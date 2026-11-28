@@ -1,14 +1,14 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.png">
-    <img src="docs/assets/logo-light.png" alt="Alibi for AI (alibai) 로고" width="240">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-dark.png">
+    <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-light.png" alt="Alibi for AI (alibai) 로고" width="240">
   </picture>
 </h1>
 
 <p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.ko.md">한국어</a> |
-  <a href="README.ja.md">日本語</a>
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/README.md">English</a> |
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/README.ko.md">한국어</a> |
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/README.ja.md">日本語</a>
 </p>
 
 <p align="center"><strong>AI 코딩 에이전트의 테스트 증거를 기록하고 공유하세요.</strong></p>
@@ -18,24 +18,24 @@
   <a href="https://github.com/kut7728/alibi-for-ai/releases"><img alt="GitHub 최신 릴리스" src="https://img.shields.io/github/v/release/kut7728/alibi-for-ai?color=F2C230&amp;labelColor=14171D&amp;label=GitHub%20%EB%A6%B4%EB%A6%AC%EC%8A%A4"></a>
   <img alt="Node.js 22 이상 필요" src="https://img.shields.io/badge/node-22%20%EC%9D%B4%EC%83%81-4A5161?labelColor=14171D&amp;label=Node.js">
   <img alt="뷰어 지원 언어 영어, 한국어, 일본어" src="https://img.shields.io/badge/viewer-EN%20%C2%B7%20%ED%95%9C%20%C2%B7%20%E6%97%A5-4A5161?labelColor=14171D&amp;label=%EB%B7%B0%EC%96%B4">
-  <a href="LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/license-MIT-4A5161?labelColor=14171D&amp;label=%EB%9D%BC%EC%9D%B4%EC%84%A0%EC%8A%A4"></a>
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/license-MIT-4A5161?labelColor=14171D&amp;label=%EB%9D%BC%EC%9D%B4%EC%84%A0%EC%8A%A4"></a>
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.gif" alt="실패한 장바구니 테스트를 열어 UI 전후 슬라이더와 쿠폰 계산 diff를 확인하고 뷰어 언어를 바꾸는 과정" width="860">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="실패한 장바구니 테스트를 열어 UI 전후 슬라이더와 쿠폰 계산 diff를 확인하고 뷰어 언어를 바꾸는 과정" width="860">
 </p>
 
 <p align="center">
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12">라이브 데모</a> ·
-  <a href="docs/assets/hero.mp4?raw=true">데모 영상 (MP4 다운로드)</a>
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">데모 영상 (MP4 다운로드)</a>
 </p>
 
 <details>
 <summary>정지 화면 보기</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/still-dark.png">
-  <img src="docs/assets/still-light.png" alt="장바구니 테스트의 전후 스크린샷, 증거에 달린 댓글, HTML 및 PDF 내보내기 도구 모음" width="860">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/still-dark.png">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/still-light.png" alt="장바구니 테스트의 전후 스크린샷, 증거에 달린 댓글, HTML 및 PDF 내보내기 도구 모음" width="860">
 </picture>
 
 </details>
@@ -72,11 +72,11 @@ Node.js 22 이상과 Git이 필요합니다.
 
 <a name="예제-실행"></a>
 
-기존 기록을 전역 설치 없이 보려면 해당 Git 작업 트리에서 `npx alibai open`을 실행합니다. 스크린샷이 있는 기록이나 로컬 빌드가 필요하면 [장바구니 예제](docs/cli.md#try-the-cart-example)와 [소스에서 설치하기](docs/cli.md#install-from-source)를 참고하세요.
+기존 기록을 전역 설치 없이 보려면 해당 Git 작업 트리에서 `npx alibai open`을 실행합니다. 스크린샷이 있는 기록이나 로컬 빌드가 필요하면 [장바구니 예제](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#try-the-cart-example)와 [소스에서 설치하기](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#install-from-source)를 참고하세요.
 
 ## 에이전트 스킬 설치
 
-Alibai를 설치한 뒤 [`skills/alibai` 디렉터리](skills/alibai)를 아래 경로 중 한 곳에 복사하고 에이전트에게 “alibai로 테스트해 줘”라고 요청합니다.
+Alibai를 설치한 뒤 [`SKILL.md`](https://github.com/kut7728/alibi-for-ai/blob/main/skills/alibai/SKILL.md)가 들어 있는 `skills/alibai` 디렉터리를 아래 경로 중 한 곳에 복사하고 에이전트에게 “alibai로 테스트해 줘”라고 요청합니다.
 
 | 에이전트 | 프로젝트 경로 | 사용자 경로 |
 | --- | --- | --- |
@@ -84,7 +84,7 @@ Alibai를 설치한 뒤 [`skills/alibai` 디렉터리](skills/alibai)를 아래 
 | [Codex](https://learn.chatgpt.com/docs/build-skills) | `.agents/skills/` | `~/.agents/skills/` |
 | [Cursor](https://cursor.com/docs/skills) | `.cursor/skills/` 또는 `.agents/skills/` | `~/.cursor/skills/` 또는 `~/.agents/skills/` |
 
-Claude Code에서는 `/alibai`로도 실행할 수 있습니다. 에이전트가 스킬을 자동으로 찾지 못하면 [수동 설정 방법](docs/cli.md#agent-skill-fallbacks)을 참고하세요.
+Claude Code에서는 `/alibai`로도 실행할 수 있습니다. 에이전트가 스킬을 자동으로 찾지 못하면 [수동 설정 방법](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks)을 참고하세요.
 
 <a name="브라우저에서-증거-보기"></a>
 
@@ -112,4 +112,4 @@ Claude Code에서는 `/alibai`로도 실행할 수 있습니다. 에이전트가
 <a name="포맷과-git-기준"></a>
 <a name="개발-및-테스트"></a>
 
-예제, 옵션, 개발 환경 설정은 [CLI 레퍼런스](docs/cli.md)를 참고하세요. [버전 1 스키마](src/run.schema.json), Git 스냅샷, 해시와 잠금은 [기록 형식 문서](docs/format.md)에서 설명합니다. 버전별 변경 사항은 [변경 이력](CHANGELOG.md)에서 볼 수 있습니다.
+예제, 옵션, 개발 환경 설정은 [CLI 레퍼런스](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md)를 참고하세요. [버전 1 스키마](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json), Git 스냅샷, 해시와 잠금은 [기록 형식 문서](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md)에서 설명합니다. 버전별 변경 사항은 [변경 이력](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md)에서 볼 수 있습니다.

@@ -61,7 +61,7 @@ A CLI error exits with code 1 and writes `{"error":"…"}` to stderr in JSON mod
 
 ## Try the cart example
 
-From a clone of this repository, copy the [sample case](../examples/cart-rounding) into a temporary Git working tree and open the viewer.
+From a clone of this repository, copy the [sample case](https://github.com/kut7728/alibi-for-ai/blob/main/examples/cart-rounding/run.json) and its screenshots into a temporary Git working tree and open the viewer.
 
 ```sh
 example_root="$(mktemp -d)"
