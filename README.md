@@ -108,7 +108,3 @@ To share the case itself, copy its whole directory from `.alibai/runs/`, includi
 <a name="development-and-testing"></a>
 
 See the [CLI reference](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md) for examples, options, and development setup. See the [run format](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md) for the [version 1 schema](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json), Git snapshots, hashing, and locking. Changes by version are in the [changelog](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md).
-
-## How this was built
-
-Alibai was designed, built, reviewed, and released by a team of AI agents (lead, developer, designer, cross-check, and QA) with one human owner: 30 pull requests and three releases in four days, with 11 of them reviewed on GitHub by an agent that did not write the code. Read [how the cross-check rejected the installer three times](https://github.com/kut7728/alibi-for-ai/blob/main/docs/building-with-ai-agents.md) and what that changed.

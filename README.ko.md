@@ -108,7 +108,3 @@ Node.js 22 이상과 Git이 필요합니다.
 <a name="개발-및-테스트"></a>
 
 예제, 옵션, 개발 환경 설정은 [CLI 레퍼런스](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md)를 참고하세요. [버전 1 스키마](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json), Git 스냅샷, 해시와 잠금은 [기록 형식 문서](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md)에서 설명합니다. 버전별 변경 사항은 [변경 이력](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md)에서 볼 수 있습니다.
-
-## 이렇게 만들었습니다
-
-Alibai는 헤드·개발·디자이너·크로스체크·QA로 이루어진 AI 에이전트 팀이 설계·구현·리뷰·배포했고, 사람은 오너 한 명이 결정만 내렸습니다. 4일 동안 PR 30개와 릴리스 3개가 나왔고, 그중 11개는 코드를 쓰지 않은 다른 에이전트가 GitHub에서 리뷰했습니다. [교차검토가 설치기를 세 번 반려한 이야기](https://github.com/kut7728/alibi-for-ai/blob/main/docs/building-with-ai-agents.md)(영어)에서 무엇이 바뀌었는지 볼 수 있습니다.
