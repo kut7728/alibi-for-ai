@@ -46,6 +46,19 @@
 - Review each test run as a case in a local-only browser viewer with English, Korean, and Japanese interfaces. Its summary groups the verdict and counts above the evidence timeline.
 - Comment on individual exhibits and send managers or clients a report containing the evidence they need.
 
+## Use cases
+
+| When | What you get | Ask your agent |
+| --- | --- | --- |
+| Your agent says "fixed it" | Before-and-after screenshots and check results from reproducing the change, not just a claim | "Reproduce the bug and test the fix with alibai." |
+| Reporting a fix to a manager or client | Selected exhibits with your comments, saved as one PDF or HTML file | "Test the login fix with alibai." |
+| Reviewing a UI pull request | A PDF report of the changed screens to attach to the pull request | "Test the screens changed in this branch with alibai." |
+| Checking a Flutter app for regressions | The same scenario captured on the base and current code on an iOS simulator or Android emulator | "Test the checkout flow on the iOS simulator with alibai." |
+| Changing calculation or validation logic | Return values or errors for the same inputs before and after, next to the expected value | "Test the discount calculation with alibai, including invalid input." |
+| Refactoring | Evidence that the same inputs and screens still behave the same | "Test with alibai that this refactor doesn't change behavior." |
+| Sharing a design fix | A slider comparison designers and planners can open without setup | "Test the new card layout with alibai." |
+| Handing over to QA | A verdict and evidence for each case in one report | "Test each case in this ticket with alibai." |
+
 ## Quick start
 
 You’ll need Node.js 22 or later and Git.
