@@ -1,14 +1,16 @@
 const assert = require("node:assert/strict");
 const { execFile } = require("node:child_process");
 const { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require("node:fs/promises");
-const { get } = require("node:http");
+const { once } = require("node:events");
+const { createServer, get } = require("node:http");
 const { tmpdir } = require("node:os");
-const { join } = require("node:path");
+const { extname, join } = require("node:path");
 const { test } = require("node:test");
 const { pathToFileURL } = require("node:url");
 const { promisify } = require("node:util");
 const { runInNewContext } = require("node:vm");
 const { startViewer } = require("../dist/viewer");
+const { buildPages } = require("../scripts/build-pages");
 const sample = require("../examples/cart-rounding/run.json");
 
 const invalidId = "10000000-0000-0000-0000-000000000000";
@@ -74,7 +76,7 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
   const html = await response.text();
   assert.match(html, /<main id="app"/);
   assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="\.\/favicon\.svg">/);
-  for (const asset of ["tokens.css", "viewer.css", "viewer.js", "messages.js"]) {
+  for (const asset of ["tokens.css", "viewer.css", "viewer.js", "messages.js", "evidence.js"]) {
     assert.equal((await fetch(url + asset)).status, 200);
   }
   const icon = await fetch(url + "favicon.svg");
@@ -112,6 +114,72 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
     if (expected === 403 && headers.Host) assert.match(body, /127\.0\.0\.1 URL printed by alibai open/);
   }
   assert.equal((await fetch(url + "api/runs", { method: "POST" })).status, 405);
+});
+
+test("viewer reads and edits comments without rewriting recorded evidence", async (t) => {
+  const { url, directory, run } = await fixture(t);
+  const [step] = run.steps;
+  const [check] = run.checks;
+  const path = `api/comments/${run.id}`;
+  const comment = { id: otherId, text: "  Include the receipt.  " };
+  const write = (exhibit, body = comment, headers = {}, base = path) => fetch(`${url}${base}/${exhibit}`, {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
+  });
+  const original = await readFile(join(directory, "run.json"));
+  assert.deepEqual(await (await fetch(url + path)).json(), {});
+  const [ui, logic] = await Promise.all([write(step.id), write(check.id, { ...comment, text: "Check the total." })]);
+  assert.equal(ui.status, 200);
+  assert.equal(logic.status, 200);
+  const [created] = await ui.json();
+  assert.equal(created.id, comment.id);
+  assert.equal(created.text, "Include the receipt.");
+  assert.equal(created.createdAt, new Date(created.createdAt).toISOString());
+  const [edited] = await (await write(step.id, { ...comment, text: "Attach the receipt." })).json();
+  assert.equal(edited.text, "Attach the receipt.");
+  assert.equal(edited.createdAt, created.createdAt);
+  assert.equal(edited.updatedAt, new Date(edited.updatedAt).toISOString());
+  const saved = await (await fetch(url + path)).json();
+  assert.deepEqual(saved, { [step.id]: [edited], [check.id]: await logic.json() });
+  assert.deepEqual(JSON.parse(await readFile(join(directory, "comments.json"), "utf8")), saved);
+  assert.deepEqual(await (await write(step.id, { ...comment, text: null })).json(), []);
+  assert.deepEqual(await (await fetch(url + path)).json(), { [check.id]: saved[check.id] });
+  assert.deepEqual(await readFile(join(directory, "run.json")), original);
+});
+
+test("comments API rejects invalid IDs, invalid bodies, and cross-origin writes", async (t) => {
+  const { url, run, directory, root } = await fixture(t);
+  const path = `api/comments/${run.id}/`;
+  const valid = `${path}${run.steps[0].id}`;
+  const body = JSON.stringify({ id: otherId, text: "Comment" });
+  const post = (endpoint, options = {}) => fetch(url + endpoint, {
+    method: "POST", body, ...options,
+    headers: { "Content-Type": "application/json", ...options.headers },
+  });
+  for (const endpoint of ["api/comments/%2e%2e%2fruns", path + "%2e%2e%2fother", path + "__proto__", path + "short"]) {
+    assert.equal((await post(endpoint)).status, 400, endpoint);
+  }
+  assert.equal((await post(path + otherId)).status, 404);
+  assert.equal((await fetch(url + `api/comments/${otherId}`)).status, 404);
+  assert.equal((await post(valid, { headers: { Origin: "https://example.com" } })).status, 403);
+  assert.equal((await post(valid, { headers: { "Sec-Fetch-Site": "same-site" } })).status, 403);
+  assert.equal((await post(valid, { headers: { "Content-Type": "text/plain" } })).status, 415);
+  for (const data of ["{", "{}",
+    JSON.stringify({ id: "../comment", text: "x" }),
+    JSON.stringify({ id: otherId + "\n", text: "x" }),
+    JSON.stringify({ id: otherId, text: "   " }),
+    JSON.stringify({ id: otherId, text: "x".repeat(4001) })]) {
+    assert.equal((await post(valid, { body: data })).status, 400);
+  }
+  assert.equal((await post(valid, { body: "x".repeat(33000) })).status, 413);
+  assert.deepEqual(await (await fetch(url + path.slice(0, -1))).json(), {});
+  if (process.platform !== "win32") {
+    const privatePath = join(root, "private.json");
+    await writeFile(privatePath, "{}");
+    await symlink(privatePath, join(directory, "comments.json"));
+    assert.equal((await post(valid)).status, 500);
+    assert.equal((await fetch(url + path.slice(0, -1))).status, 500);
+    assert.equal(await readFile(privatePath, "utf8"), "{}");
+  }
 });
 
 test("viewer serves only supported referenced images inside their owning run", async (t) => {
@@ -236,26 +304,143 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(changed, /<button[^>]*disabled[^>]*aria-label="Next case"/);
 });
 
-async function probeViewports(t, probe, viewports, locales) {
-  const root = await mkdtemp(join(tmpdir(), "alibai-comparison-"));
+async function probeViewports(t, probe, viewports, locales, site) {
+  const root = await mkdtemp(join(tmpdir(), "alibai-viewports-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const script = join(root, "measure.js");
+  const directory = site ?? root;
+  const script = join(directory, "measure.js");
   await writeFile(script, `(${probe})().catch((error) => parent.postMessage({ error: String(error) }, "*"));`);
-  const index = await readFile(join(viewer, "index.html"), "utf8");
-  await writeFile(join(root, "probe.html"), index
-    .replace("<head>", `<head><base href="${pathToFileURL(viewer + "/")}">`)
-    .replace("</head>", `<script defer src="${pathToFileURL(script)}"></script></head>`));
+  const index = await readFile(join(site ?? viewer, "index.html"), "utf8");
+  const template = site ? index : index.replace("<head>", `<head><base href="${pathToFileURL(viewer + "/")}">`);
+  await writeFile(join(directory, "probe.html"), template
+    .replace("</head>", `<script defer src="${site ? "./measure.js" : pathToFileURL(script)}"></script></head>`));
   const frames = viewports.flatMap(([width, height]) => locales.map((locale) =>
     `<iframe width="${width}" height="${height}" src="./probe.html?lang=${locale}"></iframe>`));
-  const page = join(root, "viewports.html");
+  const page = join(directory, "viewports.html");
   await writeFile(page, `<!doctype html><script>
     addEventListener("message", ({ data }) => {
       document.body.appendChild(document.createElement("output")).textContent = JSON.stringify(data);
     });
     </script><body>${frames.join("")}</body>`);
-  const html = await dumpChromium(pathToFileURL(page).href, join(root, "profile"));
+  let url = pathToFileURL(page).href;
+  if (site) {
+    const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript",
+      ".css": "text/css", ".json": "application/json", ".png": "image/png", ".woff2": "font/woff2" };
+    const server = createServer(async (request, response) => {
+      const path = new URL(request.url, "http://127.0.0.1").pathname;
+      try {
+        const data = await readFile(join(directory, path));
+        response.setHeader("Content-Type", types[extname(path)] ?? "application/octet-stream");
+        response.end(data);
+      } catch {
+        response.writeHead(404).end();
+      }
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    url = `http://127.0.0.1:${server.address().port}/viewports.html`;
+  }
+  const html = await dumpChromium(url, join(root, "profile"));
   return [...html.matchAll(/<output>(.*?)<\/output>/g)].map(([, result]) => JSON.parse(result));
 }
+
+test("static viewer persists comment edits and exports only selected evidence", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-static-sharing-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples/cart-rounding"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  async function measure() {
+    if (app.hasAttribute("aria-busy")) {
+      await new Promise((resolve) => {
+        const observer = new MutationObserver(() => {
+          if (app.hasAttribute("aria-busy")) return;
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(app, { attributeFilter: ["aria-busy"] });
+      });
+    }
+    const run = files.runs[0];
+    const exhibits = timeline(run);
+    app.replaceChildren();
+    showCase(run);
+    const cards = [...app.querySelectorAll(".exhibit")];
+    await Promise.resolve();
+    const save = async (index, text, edit = false) => {
+      const card = cards[index];
+      card.querySelector(edit ? ".comment-edit" : ".comment-add").click();
+      card.querySelector("textarea").value = text;
+      card.querySelector("form").requestSubmit();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const editedText = "Include the <img src=x onerror=alert(1)> receipt.";
+    await save(0, "Draft receipt.");
+    await save(0, editedText, true);
+    await save(1, "Keep the calculated total.");
+    await save(2, "Exclude this comment from the report.");
+    await save(3, "Delete this comment.");
+    cards[3].querySelector(".comment-actions button:last-child").click();
+    await document.fonts.ready;
+    const stored = JSON.parse(localStorage.getItem(commentStorageKey(run.id)));
+    const all = app.querySelector(".select-all input");
+    const remote = app.querySelector(".export-remote");
+    const boxes = cards.map((card) => card.querySelector(".exhibit-select input"));
+    all.click();
+    const selectedAll = boxes.every((box) => box.checked);
+    remote.querySelector(".clear-selection").click();
+    const cleared = remote.hidden && boxes.every((box) => !box.checked);
+    boxes[1].click();
+    boxes[0].click();
+    const selectedCount = remote.querySelector(".selection-count").textContent;
+    cards[4].scrollIntoView({ block: "center" });
+    const panel = remote.getBoundingClientRect();
+    const buttons = [...remote.querySelectorAll("button")].map((button) => button.getBoundingClientRect());
+    const arrows = [...app.querySelectorAll(".case-navigation .icon-control")].map((arrow) => arrow.getBoundingClientRect());
+    const remoteFits = scrollY > 0 && panel.bottom <= innerHeight && panel.top >= 0 &&
+      panel.left >= arrows[0].right && panel.right <= arrows[1].left &&
+      buttons.every((button) => button.left >= panel.left && button.right <= panel.right) &&
+      buttons[1].top === buttons[2].top;
+    const html = await new Promise((resolve, reject) => {
+      const original = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () {
+        HTMLAnchorElement.prototype.click = original;
+        fetch(this.href).then((response) => response.text()).then(resolve, reject);
+      };
+      remote.querySelector(".report-actions button").click();
+    });
+    const report = new DOMParser().parseFromString(html, "text/html");
+    const reported = [...report.querySelectorAll(".exhibit")];
+    const sources = [...report.images].map((image) => image.getAttribute("src"));
+    const expected = await Promise.all(["before", "after"].map((side) =>
+      inlineAsset(screenshotUrl(run.id, exhibits[0].item[side]))));
+    parent.postMessage({
+      selectedAll, cleared, selectedCount, remoteFits, partial: all.indeterminate,
+      editingPersisted: stored[exhibits[0].item.id][0].text === editedText &&
+        Boolean(stored[exhibits[0].item.id][0].updatedAt),
+      deletionPersisted: !stored[exhibits[3].item.id],
+      order: reported.map((card) => card.querySelector("h3").textContent),
+      comments: reported[0].querySelector(".comment-text").textContent === editedText &&
+        reported[1].querySelector(".comment-text").textContent === "Keep the calculated total.",
+      dateCount: report.querySelectorAll(".comment time[datetime]").length,
+      noExternalAssets: !report.querySelector("link, script") && sources.every((src, i) => src === expected[i]) &&
+        sources.length === 2 && report.querySelector("style").textContent.includes("url(\"data:font/woff2;"),
+      language: report.documentElement.lang,
+      metadata: [...report.querySelectorAll(".meta code")].map((item) => item.textContent),
+    }, "*");
+  }
+  const results = await probeViewports(t, measure, [[320, 740]], ["ja"], await buildPages(root));
+  assert.equal(results.length, 1);
+  for (const result of results) assert.deepEqual(result, {
+    selectedAll: true, cleared: true, selectedCount: "2件選択", remoteFits: true, partial: true,
+    editingPersisted: true, deletionPersisted: true,
+    order: ["Add Grid Linen to the basket", "calcTotal"],
+    comments: true,
+    dateCount: 2, noExternalAssets: true, language: "ja",
+    metadata: [sample.git.headSha, sample.git.baseSha],
+  });
+});
 
 test("case header fits the card and case arrows stay in their gutters", { skip: !chromium, timeout: 15000 }, async (t) => {
   async function measure() {

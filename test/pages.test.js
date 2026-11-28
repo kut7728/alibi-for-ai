@@ -20,6 +20,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   const output = await buildPages(root);
   const html = await readFile(join(output, "index.html"), "utf8");
   assert.match(html, /data-runs-url="\.\/runs\.json"/);
+  assert.match(html, /<script src="\.\/evidence.js" defer>/);
   const data = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
   assert.deepEqual(data, { project: "Field Supply (demo)", runs: [run], invalidRuns: [] });
   assert.equal(run.steps.length, 3);
@@ -30,7 +31,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
     .filter((entry) => entry.isFile())
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));
   assert.deepEqual(outputFiles.filter((name) => name.startsWith("screenshots")).sort(), expected.sort());
-  assert.equal(outputFiles.length, 18);
+  assert.equal(outputFiles.length, 19);
 
   if (process.platform !== "win32") {
     const source = join(root, "examples/cart-rounding/screenshots");

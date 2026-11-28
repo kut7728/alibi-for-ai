@@ -4,7 +4,7 @@ const { assertRun, parseJson } = require("../dist/report");
 
 const example = "examples/cart-rounding";
 const assets = [
-  "index.html", "favicon.svg", "tokens.css", "viewer.css", "messages.js", "viewer.js",
+  "index.html", "favicon.svg", "tokens.css", "viewer.css", "messages.js", "evidence.js", "viewer.js",
   "fonts/OFL.txt",
   ...["Sans-Regular", "Sans-SemiBold", "SansCondensed-Bold", "Mono-Regular", "Mono-SemiBold", "Mono-Bold"]
     .map((font) => `fonts/IBMPlex${font}-Latin1.woff2`),

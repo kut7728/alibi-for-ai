@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { basename, extname, join } from "node:path";
 import { RunStore } from "./store";
+import { runId } from "./report";
 
 const host = "127.0.0.1";
 const fonts = [
@@ -18,11 +19,33 @@ const assets = new Map([
   ["/viewer.css", ["viewer.css", "text/css; charset=utf-8"]],
   ["/viewer.js", ["viewer.js", "text/javascript; charset=utf-8"]],
   ["/messages.js", ["messages.js", "text/javascript; charset=utf-8"]],
+  ["/evidence.js", ["evidence.js", "text/javascript; charset=utf-8"]],
   ...fonts.map((file): [string, string[]] => [`/fonts/${file}`, [`fonts/${file}`, "font/woff2"]]),
 ]);
 const imageTypes = new Map([
   [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".webp", "image/webp"],
 ]);
+
+async function readComment(request: IncomingMessage) {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > 32768) return { status: 413 } as const;
+    chunks.push(chunk);
+  }
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const text = typeof value?.text === "string" ? value.text.trim() : value?.text;
+    if (typeof value?.id === "string" && value.id.length === 36 && runId.test(value.id) &&
+        (text === null || (typeof text === "string" && text.length > 0 && text.length <= 4000))) {
+      return { id: value.id as string, text: text as string | null };
+    }
+  } catch {
+    // Malformed JSON is a bad request.
+  }
+  return { status: 400 } as const;
+}
 
 export async function startViewer(root: string) {
   const store = new RunStore(root);
@@ -31,25 +54,53 @@ export async function startViewer(root: string) {
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     response.setHeader("Content-Security-Policy",
-      "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+      "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
     const send = (status: number, type: string, body: string | Buffer) => {
       response.writeHead(status, { "Content-Type": type });
       response.end(body);
     };
     const text = (status: number, message: string) => send(status, "text/plain; charset=utf-8", message);
+    const json = (value: unknown) => send(200, "application/json; charset=utf-8", JSON.stringify(value));
     const address = server.address();
     if (!address || typeof address === "string" ||
         ![host, "localhost", "[::1]"].some((name) => request.headers.host === `${name}:${address.port}`)) {
       return text(403, "Forbidden. Open the 127.0.0.1 URL printed by alibai open.");
     }
-    if (request.method !== "GET") {
-      response.setHeader("Allow", "GET");
-      return text(405, "Method not allowed.");
-    }
     const path = request.url?.split("?", 1)[0] ?? "";
     const site = request.headers["sec-fetch-site"];
     if (path !== "/" && site && site !== "same-origin" && site !== "none") return text(403, "Forbidden.");
     try {
+      if (path.startsWith("/api/comments/")) {
+        const [, , , id, exhibit, ...rest] = path.split("/");
+        if (!runId.test(id) || (exhibit !== undefined && !runId.test(exhibit)) || rest.length) {
+          return text(400, "Invalid run or exhibit id.");
+        }
+        if (request.method === "GET" && !exhibit) {
+          const comments = await store.comments(id);
+          return comments === undefined ? text(404, "Run not found.") : json(comments);
+        }
+        if (request.method === "POST" && exhibit) {
+          if (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`) {
+            return text(403, "Forbidden.");
+          }
+          if (request.headers["content-type"]?.split(";", 1)[0].trim() !== "application/json") {
+            return text(415, "Expected application/json.");
+          }
+          const comment = await readComment(request);
+          if (comment.status !== undefined) {
+            request.resume();
+            return text(comment.status, "Invalid comment.");
+          }
+          const thread = await store.editComment(id, exhibit, comment.id, comment.text);
+          return thread === undefined ? text(404, "Run or exhibit not found.") : json(thread);
+        }
+        response.setHeader("Allow", exhibit ? "POST" : "GET");
+        return text(405, "Method not allowed.");
+      }
+      if (request.method !== "GET") {
+        response.setHeader("Allow", "GET");
+        return text(405, "Method not allowed.");
+      }
       const asset = assets.get(path);
       if (asset) {
         const [file, type] = asset;
@@ -57,9 +108,9 @@ export async function startViewer(root: string) {
       }
       if (path === "/api/runs") {
         const { runs, invalidRuns } = await store.list();
-        return send(200, "application/json; charset=utf-8", JSON.stringify({
+        return json({
           project: basename(root), runs: runs.map(({ run }) => run), invalidRuns,
-        }));
+        });
       }
       const screenshot = /^\/screenshots\/([0-9a-f-]+)\/([a-zA-Z0-9_-]+\.[a-zA-Z0-9]+)$/.exec(path);
       if (screenshot) {
