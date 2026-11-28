@@ -1,6 +1,22 @@
 # CLI reference
 
-Run Alibai in the Git working tree you want to test. [Quick start](../README.md#quick-start) covers installation and recording your first case.
+[Quick start](../README.md#quick-start) covers installation and recording your first case. Run recording and viewer commands in the Git working tree you want to test.
+
+## Install the agent skill
+
+`alibai skill install` copies the bundled skill for every agent detected in your home directory. Repeat `--agent` or pass a comma-separated list such as `--agent claude,codex` to choose agents explicitly.
+
+| Agent | Detected by | User install path | `--project` path |
+| --- | --- | --- | --- |
+| Claude Code (`claude`) | `~/.claude` | `~/.claude/skills/alibai` | `.claude/skills/alibai` |
+| Codex (`codex`) | `~/.codex` or `~/.agents` | `~/.agents/skills/alibai` | `.agents/skills/alibai` |
+| Cursor (`cursor`) | `~/.cursor` | `~/.cursor/skills/alibai` | `.agents/skills/alibai` |
+
+If no agent is detected, the installer uses the shared `.agents/skills/alibai` directory and prints a notice. With `--project`, paths are relative to the Git work tree root. Codex and Cursor share one project copy, which is reported once under the first selected agent for that path.
+
+Repeat the command to update an installed skill. An identical copy is `up to date`. An existing skill whose `SKILL.md` has `name: alibai` in its frontmatter is `replaced` when its contents differ. Replacement copies the bundled directory in full, including removing any previous files that are absent from the bundle. To replace any other entry at the target path, explicitly pass `--force`.
+
+`alibai skill path` prints the absolute path to the bundled `SKILL.md`. User-level installs and the path command also work outside a Git work tree.
 
 ## Record a case
 
@@ -51,6 +67,8 @@ Add `--json` to any command for machine-readable output. `alibai --help` lists a
 | `run start`, `step`, `check`, `run end` | `{"id":"…","path":"…"}` with the run ID and absolute path to `run.json` |
 | `list` | `{"runs":[…],"invalidRuns":[…]}` |
 | `open` | `{"url":"…"}` |
+| `skill install` | `{"installed":[{"agent":"…","path":"…","status":"…"}]}` with one entry per path and status `installed`, `up to date`, or `replaced` |
+| `skill path` | `{"path":"…"}` with the absolute path to the bundled `SKILL.md` |
 | `--help` | `{"usage":"…"}` |
 
 The `runs` array is newest first. Each entry has `id`, `path`, `title`, `createdAt`, `platform`, and `verdict` (`null` for open runs). Each `invalidRuns` entry contains `id`, `path`, and `error` for a run that could not be read or validated.
@@ -73,7 +91,7 @@ cp -R examples/cart-rounding "$example_root/.alibai/runs/8b37f2ac-7506-4585-9d86
 
 ## Agent skill fallbacks
 
-If skill discovery is unavailable, add the absolute path to [`skills/alibai/SKILL.md`](../skills/alibai/SKILL.md) to your agent’s project instructions. Tell the agent to read and follow the file whenever you ask it to test with Alibai.
+To install manually, run `alibai skill path` and copy the enclosing `alibai` directory to the user or project skills directory listed above. If skill discovery is unavailable, add the printed absolute path to your agent’s project instructions. Tell the agent to read and follow the file whenever you ask it to test with Alibai.
 
 - **Codex.** Add the instruction to the project’s `AGENTS.md`.
 - **Cursor.** Create an **Apply Intelligently** rule in `.cursor/rules/alibai.mdc`. State in the description that it applies to Alibai test requests and put the instruction in the rule body. [Cursor rules documentation](https://cursor.com/docs/rules)
@@ -87,6 +105,7 @@ npm ci
 pack_dir="$(mktemp -d)"
 npm pack --pack-destination "$pack_dir"
 npm install --global "$pack_dir"/alibai-*.tgz
+alibai skill install
 ```
 
 ## Development and testing

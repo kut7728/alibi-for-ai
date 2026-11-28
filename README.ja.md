@@ -50,10 +50,11 @@
 
 Node.js 22 以降と Git が必要です。
 
-1. **CLI をインストールします。**
+1. **CLI とエージェントスキルをインストールします。**
 
    ```sh
    npm i -g alibai
+   alibai skill install
    ```
 
 2. **サンプルのロジック検証を記録します。** Git 作業ツリー内で次のコマンドを実行します。
@@ -76,15 +77,9 @@ Node.js 22 以降と Git が必要です。
 
 ## エージェントスキルの設定
 
-Alibai をインストールしたら、[`SKILL.md`](https://github.com/kut7728/alibi-for-ai/blob/main/skills/alibai/SKILL.md) が入った `skills/alibai` ディレクトリを以下のいずれかにコピーして、エージェントに「alibai でテストして」と依頼します。
+インストールコマンドは、検出した Claude Code、Codex、Cursor にスキルをインストールします。`alibai skill install --agent codex` でエージェントを指定できます。`--project` を追加すると、現在の Git 作業ツリーにインストールします。設定後、エージェントに「alibai でテストして」と依頼してください。Claude Code では `/alibai` でも呼び出せます。
 
-| エージェント | プロジェクト用 | ユーザー用 |
-| --- | --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/skills) | `.claude/skills/` | `~/.claude/skills/` |
-| [Codex](https://learn.chatgpt.com/docs/build-skills) | `.agents/skills/` | `~/.agents/skills/` |
-| [Cursor](https://cursor.com/docs/skills) | `.cursor/skills/` または `.agents/skills/` | `~/.cursor/skills/` または `~/.agents/skills/` |
-
-Claude Code では `/alibai` でも呼び出せます。エージェントがスキルを自動検出できない場合は、[手動設定の手順](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks)を参照してください。
+手動で設定する場合は、`alibai skill path` で `SKILL.md` の場所を確認し、そのファイルが入っている `alibai` ディレクトリをエージェントのスキルディレクトリにコピーしてください。エージェントがスキルを自動検出できない場合は、[プロジェクトの指示にファイルパスを追加してください](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks)。
 
 <a name="ブラウザーで証拠を確認する"></a>
 
