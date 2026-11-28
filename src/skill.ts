@@ -1,6 +1,6 @@
-import { copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { parse } from "yaml";
 
 const bundled = resolve(__dirname, "../skills/alibai");
@@ -54,72 +54,6 @@ function ensureDirectory(path: string): void {
 }
 
 const entry = (path: string) => lstatSync(path, { throwIfNoEntry: false });
-const stagingName = /^\.alibai-install-([1-9]\d{0,9})-([a-zA-Z0-9]{6})$/;
-const stagingMarker = ".alibai-install-token";
-
-function ownsStaging(path: string, token: string): boolean {
-  try {
-    if (!entry(path)?.isDirectory()) return false;
-    const marker = join(path, stagingMarker);
-    const info = entry(marker);
-    return !!info?.isFile() && info.size === token.length && readFileSync(marker, "utf8") === token && ownsSkill(path);
-  } catch {
-    return false;
-  }
-}
-
-function installerRunning(pid: number): boolean {
-  if (pid === process.pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ESRCH") return false;
-    if (code === "EPERM") return true;
-    throw error;
-  }
-}
-
-function cleanStaging(path: string, warnings: string[]): void {
-  try {
-    // Preserve the staging identity if removing the old backup fails.
-    rmSync(join(path, "previous"), { recursive: true, force: true });
-    rmSync(path, { recursive: true, force: true });
-  } catch (error) {
-    warnings.push(`Could not clean up ${path}: ${(error as Error).message}`);
-  }
-}
-
-function recover(directory: string, staging: string, target: string, warnings: string[]): void {
-  const abandoned: string[] = [];
-  // Register before looking for other installers so only one attempt can start a swap.
-  for (const name of readdirSync(directory)) {
-    const match = stagingName.exec(name);
-    if (!match) continue;
-    const path = join(directory, name);
-    if (path === staging) continue;
-    const pid = Number(match[1]);
-    if (pid > 0x7fffffff || !ownsStaging(path, match[2])) {
-      warnings.push(`Ignoring unrecognized installation staging at ${path}.`);
-      continue;
-    }
-    if (installerRunning(pid)) throw new Error(`Another install is in progress at ${path}. Retry when it finishes.`);
-    abandoned.push(path);
-  }
-  for (const path of abandoned) {
-    const previous = join(path, "previous");
-    // Both entries remain only if promotion did not finish.
-    if (entry(previous) && entry(join(path, "next"))) {
-      if (entry(target)) {
-        warnings.push(`A backup from an interrupted install is still at ${previous}.`);
-        continue;
-      }
-      renameSync(previous, target);
-    }
-    cleanStaging(path, warnings);
-  }
-}
 
 function matchesBundle(target: string, force: boolean): boolean {
   try {
@@ -134,28 +68,36 @@ function matchesBundle(target: string, force: boolean): boolean {
 type InstallStatus = "installed" | "up to date" | "replaced";
 
 function install(directory: string, target: string, force: boolean, warnings: string[]): InstallStatus {
-  const staging = mkdtempSync(join(directory, `.alibai-install-${process.pid}-`));
+  for (const name of readdirSync(directory)) {
+    if (/^\.alibai-(?:install|backup)(?:-|$)/.test(name)) {
+      warnings.push(`Left staging or backup untouched at ${join(directory, name)}.`);
+    }
+  }
+  const existing = entry(target);
+  if (existing?.isDirectory() && matchesBundle(target, force)) return "up to date";
+  if (existing && !force && !(existing.isDirectory() && ownsSkill(target))) {
+    throw new Error(`Refusing to replace the unrecognized skill at ${target}. Use --force to replace it.`);
+  }
+
+  const staging = mkdtempSync(join(directory, ".alibai-install-"));
   const next = join(staging, "next");
   const previous = join(staging, "previous");
   let keepBackup = false;
   try {
-    writeFileSync(join(staging, stagingMarker), basename(staging).slice(-6), { flag: "wx", mode: 0o600 });
-    // The identity stays with the staging directory when next is promoted.
-    copyFileSync(skillPath, join(staging, "SKILL.md"));
-    recover(directory, staging, target, warnings);
-    const existing = entry(target);
-    if (existing?.isDirectory() && matchesBundle(target, force)) return "up to date";
-    if (existing && !force && !(existing.isDirectory() && ownsSkill(target))) {
-      throw new Error(`Refusing to replace the unrecognized skill at ${target}. Use --force to replace it.`);
-    }
-
     cpSync(bundled, next, { recursive: true });
+    const current = entry(target);
+    if (current?.dev !== existing?.dev || current?.ino !== existing?.ino) {
+      throw new Error(`The skill at ${target} changed during installation. Retry the command.`);
+    }
     if (existing) renameSync(target, previous);
     try {
       renameSync(next, target);
     } catch (error) {
       try {
-        if (existing) renameSync(previous, target);
+        if (existing) {
+          if (entry(target)) throw new Error(`The skill path ${target} is occupied.`);
+          renameSync(previous, target);
+        }
       } catch {
         keepBackup = true;
         throw new Error(`Could not install the skill at ${target}. The previous contents are at ${previous}.`, { cause: error });
@@ -164,7 +106,13 @@ function install(directory: string, target: string, force: boolean, warnings: st
     }
     return existing ? "replaced" : "installed";
   } finally {
-    if (!keepBackup) cleanStaging(staging, warnings);
+    if (!keepBackup) {
+      try {
+        rmSync(staging, { recursive: true, force: true });
+      } catch (error) {
+        warnings.push(`Could not clean up ${staging}: ${(error as Error).message}`);
+      }
+    }
   }
 }
 

@@ -16,7 +16,7 @@ If no agent is detected, the installer uses the shared `.agents/skills/alibai` d
 
 Repeat the command to update an installed skill. An identical copy is `up to date`. An existing skill whose `SKILL.md` has `name: alibai` in its frontmatter is `replaced` when its contents differ. Replacement copies the bundled directory in full, including removing any previous files that are absent from the bundle. To replace any other entry at the target path, explicitly pass `--force`.
 
-The agent configuration directory and its `skills` directory must be real directories, even with `--force`. If an update is interrupted after moving the old skill aside, rerun the installer to recover it and retry. A backup that cannot be deleted is reported on stderr and does not block future installs. Recovery leaves unrecognized staging directories in place and warns on stderr.
+The agent configuration directory and its `skills` directory must be real directories, even with `--force`. If the swap fails, the installer tries to restore the previous copy from that attempt. Staging directories and backups from earlier attempts stay in place, and the installer warns with their paths. If an interruption leaves the skill missing, the reported staging directory may contain the old copy under `previous` for manual restoration.
 
 `alibai skill path` prints the absolute path to the bundled `SKILL.md`. User-level installs and the path command also work outside a Git work tree.
 
@@ -69,7 +69,7 @@ Add `--json` to any command for machine-readable output. `alibai --help` lists a
 | `run start`, `step`, `check`, `run end` | `{"id":"…","path":"…"}` with the run ID and absolute path to `run.json` |
 | `list` | `{"runs":[…],"invalidRuns":[…]}` |
 | `open` | `{"url":"…"}` |
-| `skill install` | `{"installed":[{"agent":"…","path":"…","status":"…"}]}` with status `installed`, `up to date`, or `replaced`. If a destination fails, adds `"failed":[{"agent":"…","path":"…","error":"…"}]` and exits with code 1 after trying all destinations. |
+| `skill install` | `{"installed":[{"agent":"…","path":"…","status":"…"}]}` with status `installed`, `up to date`, or `replaced`. Reports install warnings in a `warnings` array when present. If a destination fails, adds `"failed":[{"agent":"…","path":"…","error":"…"}]` and exits with code 1 after trying all destinations. |
 | `skill path` | `{"path":"…"}` with the absolute path to the bundled `SKILL.md` |
 | `--help` | `{"usage":"…"}` |
 

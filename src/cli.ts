@@ -114,7 +114,11 @@ async function main(): Promise<void> {
     if (fallback) console.error("No supported agent detected. Using the shared .agents skill directory.");
     for (const warning of warnings) console.error(`alibai: ${warning}`);
     if (json) {
-      console.log(JSON.stringify(failed.length ? { installed, failed } : { installed }));
+      console.log(JSON.stringify({
+        installed,
+        ...(failed.length ? { failed } : {}),
+        ...(warnings.length ? { warnings } : {}),
+      }));
     } else {
       for (const { agent, path, status } of installed) console.log(`${agent}\t${path}\t${status}`);
       for (const { agent, path, error } of failed) console.error(`${agent}\t${path}\tfailed\t${error}`);
