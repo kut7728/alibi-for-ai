@@ -4,6 +4,7 @@ import { extname } from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { gitChanges, gitMetadata, gitRoot } from "./git";
 import { parseJson, type Platform, type Result, type Step } from "./report";
+import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
 import { openViewer } from "./viewer";
 
@@ -14,6 +15,8 @@ const flagNames = {
   "run end": ["run", "verdict", "summary"],
   list: [],
   open: ["lang"],
+  "skill install": ["agent", "project", "force"],
+  "skill path": [],
 } as const;
 const usage = `Usage
   alibai run start --title <title> [--platform <platform>] [--agent <name>] [--base <ref>]
@@ -23,15 +26,22 @@ const usage = `Usage
   alibai run end --verdict <result> [--summary <text>] [--run <id>]
   alibai list
   alibai open [--lang <en|ko|ja>]
+  alibai skill install [--agent <claude|codex|cursor>] [--project] [--force]
+  alibai skill path
 
 Provide at least one PNG, JPG, JPEG, or WebP screenshot for step.
 Provide --after for check unless recording --error. Results and verdicts are pass, fail, or info.
+Install the bundled skill for detected agents, or pass --agent repeatedly or as a comma-separated list.
+Use --project to install in the Git working tree and --force to replace an unrecognized skill.
 Add --json to any command for machine-readable output.`;
 
 const platforms: readonly Platform[] = ["flutter", "ios", "android", "web"];
 const results: readonly Result[] = ["pass", "fail", "info"];
 const options: ParseArgsOptionsConfig = {
   ...Object.fromEntries(Object.values(flagNames).flat().map((flag) => [flag, { type: "string" }])),
+  agent: { type: "string", multiple: true },
+  project: { type: "boolean" },
+  force: { type: "boolean" },
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
 };
@@ -70,17 +80,52 @@ async function main(): Promise<void> {
   }
 
   const [first, second] = positionals;
-  const command = first === "run" ? `run ${second ?? ""}` : first;
+  const grouped = first === "run" || first === "skill";
+  const command = grouped ? `${first} ${second ?? ""}` : first;
   if (!command || !Object.hasOwn(flagNames, command)) {
     throw new Error(`Unknown command "${command?.trim()}". See alibai --help.`);
   }
   const allowed: readonly string[] = flagNames[command as keyof typeof flagNames];
+  const agentValues = Array.isArray(values.agent) ? values.agent : undefined;
+  const runAgent = agentValues?.at(-1);
   for (const flag of optionNames) {
     if (!allowed.includes(flag)) throw new Error(`Unknown option '--${flag}'.`);
-    if (typeof values[flag] !== "string") throw new Error(`--${flag} requires a value.`);
+    if (flag === "agent" && command === "skill install") continue;
+    if (flag === "project" || flag === "force") {
+      if (values[flag] !== true) throw new Error(`--${flag} does not take a value.`);
+    } else if (typeof (flag === "agent" ? runAgent : values[flag]) !== "string") {
+      throw new Error(`--${flag} requires a value.`);
+    }
   }
-  const unexpected = positionals[first === "run" ? 2 : 1] ?? trailing[0];
+  const unexpected = positionals[grouped ? 2 : 1] ?? trailing[0];
   if (unexpected !== undefined) throw new Error(`Unexpected argument "${unexpected}".`);
+  if (command === "skill path") {
+    console.log(json ? JSON.stringify({ path: skillPath }) : skillPath);
+    return;
+  }
+  if (command === "skill install") {
+    const agents = agentValues?.flatMap((value) => {
+      if (typeof value !== "string") throw new Error("--agent requires a value.");
+      return value.split(",").map((name) => choice(name.trim(), "agent", skillAgents));
+    }) ?? detectAgents();
+    const root = values.project === true ? gitRoot() : undefined;
+    const fallback = agents.length === 0;
+    const { installed, failed, warnings } = installSkill(root, fallback ? ["codex"] : agents, values.force === true);
+    if (fallback) console.error("No supported agent detected. Using the shared .agents skill directory.");
+    for (const warning of warnings) console.error(`alibai: ${warning}`);
+    if (json) {
+      console.log(JSON.stringify({
+        installed,
+        ...(failed.length ? { failed } : {}),
+        ...(warnings.length ? { warnings } : {}),
+      }));
+    } else {
+      for (const { agent, path, status } of installed) console.log(`${agent}\t${path}\t${status}`);
+      for (const { agent, path, error } of failed) console.error(`${agent}\t${path}\tfailed\t${error}`);
+    }
+    if (failed.length) process.exitCode = 1;
+    return;
+  }
   const flags = values as Record<string, string | undefined>;
   if (command === "open") {
     const lang = flags.lang === undefined ? undefined : choice(flags.lang, "lang", ["en", "ko", "ja"]);
@@ -108,7 +153,7 @@ async function main(): Promise<void> {
     case "run start": {
       const title = textFlag(flags.title, "title");
       const platform = choice(flags.platform ?? "web", "platform", platforms);
-      const agent = flags.agent === undefined ? undefined : textFlag(flags.agent, "agent");
+      const agent = typeof runAgent === "string" ? textFlag(runAgent, "agent") : undefined;
       const base = flags.base === undefined ? undefined : textFlag(flags.base, "base");
       printMutation(await store.start({
         formatVersion: 1,

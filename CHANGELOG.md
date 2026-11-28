@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-29
+
+### Added
+
+- Bundle the Alibai agent skill in the npm package and install or update it for Claude Code, Codex, and Cursor with `alibai skill install`.
+- Find the bundled `SKILL.md` for manual setup with `alibai skill path`.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added
@@ -44,5 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Accept loopback Host headers on the viewer port, show a browser tab icon, recognize regional language tags, and distinguish an omitted expectation from an explicit JSON `null` in exception evidence. [#6](https://github.com/kut7728/alibi-for-ai/pull/6)
 
+[0.3.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kut7728/alibi-for-ai/releases/tag/v0.1.0

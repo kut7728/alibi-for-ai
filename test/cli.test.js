@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { execFile, execFileSync, spawnSync } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
-const { mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
 const { test } = require("node:test");
@@ -38,6 +38,35 @@ function fail(cwd, args, message, env = process.env) {
   assert.match(JSON.parse(child.stderr).error, message);
 }
 
+function skillHome(t) {
+  const home = mkdtempSync(join(tmpdir(), "alibai-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: home, env, encoding: "utf8" });
+  const inject = (fault, ...args) => {
+    const hook = join(home, "skill-fault.cjs");
+    writeFileSync(hook, `(${fault.toString()})();`);
+    return spawnSync(process.execPath, ["--require", hook, cli, "skill", "install", "--agent", "codex", "--json", ...args],
+      { cwd: home, env, encoding: "utf8" });
+  };
+  const install = (...args) => {
+    const child = run("skill", "install", "--json", ...args);
+    assert.equal(child.status, 0, child.stderr);
+    return { installed: JSON.parse(child.stdout).installed, notice: child.stderr };
+  };
+  return { home, env, run, inject, install };
+}
+
+function skillFailure(child, agent, path, message) {
+  assert.equal(child.status, 1, child.stderr);
+  const { installed, failed } = JSON.parse(child.stdout);
+  assert.deepEqual(installed, []);
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].agent, agent);
+  assert.equal(failed[0].path, path);
+  assert.match(failed[0].error, message);
+}
+
 function read(path) {
   return JSON.parse(readFileSync(path, "utf8"));
 }
@@ -58,6 +87,316 @@ test("CLI validates the viewer language option", (t) => {
   fail(cwd, ["open", "--lang"], /--lang requires a value/);
   fail(cwd, ["list", "--lang", "ko"], /Unknown option '--lang'/);
   assert.match(run(cwd, "open", "--help").usage, /alibai open \[--lang <en\|ko\|ja>\]/);
+});
+
+test("CLI detects agents and installs their bundled skill outside a Git work tree", (t) => {
+  const { home, install, run } = skillHome(t);
+  for (const name of [".claude", ".codex", ".cursor"]) mkdirSync(join(home, name));
+  const agents = [
+    { agent: "claude", path: join(home, ".claude", "skills", "alibai"), status: "installed" },
+    { agent: "codex", path: join(home, ".agents", "skills", "alibai"), status: "installed" },
+    { agent: "cursor", path: join(home, ".cursor", "skills", "alibai"), status: "installed" },
+  ];
+  const bundled = join(__dirname, "../skills/alibai/SKILL.md");
+  const pathCommand = run("skill", "path");
+  assert.equal(pathCommand.status, 0, pathCommand.stderr);
+  assert.equal(pathCommand.stdout.trim(), bundled);
+  assert.deepEqual(JSON.parse(run("skill", "path", "--json").stdout), { path: bundled });
+  assert.deepEqual(install(), { installed: agents, notice: "" });
+  for (const { path } of agents) assert.deepEqual(readFileSync(join(path, "SKILL.md")), readFileSync(bundled));
+
+  rmSync(join(home, ".codex"), { recursive: true });
+  assert.deepEqual(install(), { installed: agents.map((agent) => ({ ...agent, status: "up to date" })), notice: "" });
+});
+
+test("CLI falls back to .agents and allows explicit repeated and comma-separated agents", (t) => {
+  const { home, env, install } = skillHome(t);
+  const codex = { agent: "codex", path: join(home, ".agents", "skills", "alibai") };
+  const fallback = install();
+  assert.match(fallback.notice, /No supported agent detected/);
+  assert.deepEqual(fallback.installed, [{ ...codex, status: "installed" }]);
+
+  fail(home, ["skill", "install", "--agent", "claude,other"], /--agent must be one of claude, codex, cursor/, env);
+  fail(home, ["skill", "install", "--agent"], /--agent requires a value/, env);
+  fail(home, ["skill", "install", "--force=true"], /--force does not take a value/, env);
+  fail(home, ["skill", "path", "--project"], /Unknown option '--project'/, env);
+  assert.deepEqual(readdirSync(home), [".agents"]);
+  assert.deepEqual(install("--agent", "claude, cursor", "--agent=codex", "--agent", "claude").installed, [
+    { agent: "claude", path: join(home, ".claude", "skills", "alibai"), status: "installed" },
+    { agent: "cursor", path: join(home, ".cursor", "skills", "alibai"), status: "installed" },
+    { ...codex, status: "up to date" },
+  ]);
+});
+
+test("CLI installs project skills into the Git root and deduplicates Codex and Cursor", (t) => {
+  const { home, env } = skillHome(t);
+  const root = repo(t);
+  const nested = join(root, "nested");
+  mkdirSync(nested);
+  const child = spawnSync(process.execPath,
+    [cli, "skill", "install", "--project", "--agent", "claude,codex,cursor", "--json"],
+    { cwd: nested, env, encoding: "utf8" });
+  assert.equal(child.status, 0, child.stderr);
+  const gitRoot = git(root, "rev-parse", "--show-toplevel");
+  assert.deepEqual(JSON.parse(child.stdout), { installed: [
+    { agent: "claude", path: join(gitRoot, ".claude", "skills", "alibai"), status: "installed" },
+    { agent: "codex", path: join(gitRoot, ".agents", "skills", "alibai"), status: "installed" },
+  ] });
+  assert.deepEqual(readdirSync(home), []);
+  assert.deepEqual(readdirSync(nested), []);
+  assert.ok(!existsSync(join(root, ".cursor")));
+  fail(home, ["skill", "install", "--project"], /Run alibai from a Git working tree/, env);
+});
+
+test("CLI updates owned skills and requires force to replace a foreign directory", (t) => {
+  const { home, install, run } = skillHome(t);
+  const directory = join(home, ".agents", "skills");
+  const target = join(directory, "alibai");
+  const file = join(target, "SKILL.md");
+  const sibling = join(directory, "another-skill");
+  mkdirSync(target, { recursive: true });
+  mkdirSync(sibling);
+  writeFileSync(join(sibling, "SKILL.md"), "Keep this skill");
+  writeFileSync(join(target, "stale.txt"), "Remove this old Alibai file");
+  writeFileSync(file, "\uFEFF---\r\nname: 'alibai' # old version\r\n---\r\nOld skill");
+
+  const entry = { agent: "codex", path: target, status: "replaced" };
+  assert.deepEqual(install().installed, [entry]);
+  assert.deepEqual(readdirSync(target), ["SKILL.md"]);
+  const bundled = readFileSync(file);
+  const upToDate = run("skill", "install");
+  assert.equal(upToDate.status, 0, upToDate.stderr);
+  assert.equal(upToDate.stdout.trim(), `codex\t${target}\tup to date`);
+
+  const foreign = "---\nname: other\nmetadata:\n  name: alibai\n---\nForeign skill";
+  writeFileSync(file, foreign);
+  skillFailure(run("skill", "install", "--json"), "codex", target, /Refusing to replace.*--force/);
+  assert.equal(readFileSync(file, "utf8"), foreign);
+  assert.deepEqual(install("--force").installed, [entry]);
+  assert.deepEqual(readFileSync(file), bundled);
+  assert.equal(readFileSync(join(sibling, "SKILL.md"), "utf8"), "Keep this skill");
+  assert.deepEqual(readdirSync(directory).sort(), ["alibai", "another-skill"]);
+});
+
+test("CLI keeps skill installs inside the chosen directory when paths are symlinked", { skip: process.platform === "win32" }, (t) => {
+  const { home, install, run } = skillHome(t);
+  const outside = join(home, "outside");
+  const directory = join(home, ".agents", "skills");
+  const path = join(directory, "alibai");
+  mkdirSync(outside);
+  mkdirSync(join(home, ".agents"));
+  const file = join(outside, "SKILL.md");
+  const original = "---\nname: alibai\n---\nLeave this file alone.";
+  writeFileSync(file, original);
+  symlinkSync(outside, directory);
+  skillFailure(run("skill", "install", "--agent", "codex", "--json", "--force"), "codex", path, /Expected a real directory/);
+  assert.deepEqual(readdirSync(outside), ["SKILL.md"]);
+
+  unlinkSync(directory);
+  mkdirSync(directory);
+  symlinkSync(outside, path);
+  skillFailure(run("skill", "install", "--agent", "codex", "--json"), "codex", path, /Refusing to replace.*--force/);
+  assert.deepEqual(install("--agent", "codex", "--force").installed, [{ agent: "codex", path, status: "replaced" }]);
+  assert.equal(readFileSync(file, "utf8"), original);
+});
+
+test("CLI reports a successful replacement even when its old backup cannot be cleaned up", (t) => {
+  const { home, inject, run } = skillHome(t);
+  const directory = join(home, ".agents", "skills");
+  const path = join(directory, "alibai");
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "SKILL.md"), "---\nname: alibai\n---\nOld skill");
+  const blockCleanup = () => {
+    const fs = require("node:fs");
+    const { join } = require("node:path");
+    const rm = fs.rmSync;
+    fs.rmSync = (path, options) => {
+      if (fs.existsSync(join(path, "previous", "SKILL.md"))) throw new Error("Backup is read-only");
+      return rm(path, options);
+    };
+  };
+  const first = inject(blockCleanup);
+  assert.equal(first.status, 0, first.stderr);
+  const [leftover, ...others] = readdirSync(directory).filter((name) => name !== "alibai");
+  assert.deepEqual(others, []);
+  const staging = join(directory, leftover);
+  assert.deepEqual(JSON.parse(first.stdout), {
+    installed: [{ agent: "codex", path, status: "replaced" }],
+    warnings: [`Could not clean up ${staging}: Backup is read-only`],
+  });
+
+  const retry = run("skill", "install", "--agent", "codex", "--json");
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.deepEqual(JSON.parse(retry.stdout), {
+    installed: [{ agent: "codex", path, status: "up to date" }],
+    warnings: [`Left staging or backup untouched at ${staging}.`],
+  });
+  assert.equal(readFileSync(join(staging, "previous", "SKILL.md"), "utf8"), "---\nname: alibai\n---\nOld skill");
+});
+
+test("CLI restores the previous skill after a failed promotion in the same run", (t) => {
+  const { home, inject } = skillHome(t);
+  const directory = join(home, ".agents", "skills");
+  const path = join(directory, "alibai");
+  const file = join(path, "SKILL.md");
+  const foreign = "---\nname: foreign\n---\nKeep this skill";
+  mkdirSync(path, { recursive: true });
+  writeFileSync(file, foreign);
+
+  const failed = inject(() => {
+    const fs = require("node:fs");
+    const { basename } = require("node:path");
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (basename(from) === "next") throw new Error("Could not promote staged skill");
+      return rename(from, to);
+    };
+  }, "--force");
+  skillFailure(failed, "codex", path, /Could not promote staged skill/);
+  assert.equal(readFileSync(file, "utf8"), foreign);
+  assert.deepEqual(readdirSync(directory), ["alibai"]);
+
+  const occupied = inject(() => {
+    const fs = require("node:fs");
+    const { basename } = require("node:path");
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (basename(from) === "next") {
+        fs.mkdirSync(to);
+        throw new Error("Destination became occupied");
+      }
+      return rename(from, to);
+    };
+  }, "--force");
+  const [staging] = readdirSync(directory).filter((name) => name !== "alibai");
+  skillFailure(occupied, "codex", path, /The previous contents are at/);
+  assert.deepEqual(readdirSync(path), []);
+  assert.equal(readFileSync(join(directory, staging, "previous", "SKILL.md"), "utf8"), foreign);
+});
+
+test("CLI leaves the target alone if its directory changes while staging the skill", (t) => {
+  const { home, inject } = skillHome(t);
+  const directory = join(home, ".agents", "skills");
+  const path = join(directory, "alibai");
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "SKILL.md"), "---\nname: alibai\n---\nOld skill");
+  const child = inject(() => {
+    const fs = require("node:fs");
+    const { dirname, join } = require("node:path");
+    const copy = fs.cpSync;
+    fs.cpSync = (from, to, options) => {
+      copy(from, to, options);
+      const target = join(dirname(dirname(to)), "alibai");
+      fs.renameSync(target, target + "-moved");
+      fs.mkdirSync(target);
+      fs.writeFileSync(join(target, "SKILL.md"), "Unrelated skill");
+    };
+  });
+  skillFailure(child, "codex", path, /changed during installation/);
+  assert.equal(readFileSync(join(path, "SKILL.md"), "utf8"), "Unrelated skill");
+  assert.deepEqual(readdirSync(directory).sort(), ["alibai", "alibai-moved"]);
+});
+
+test("CLI warns about staging and backups from earlier runs and leaves their files in place", (t) => {
+  const { home, inject, run } = skillHome(t);
+  const directory = join(home, ".agents", "skills");
+  const path = join(directory, "alibai");
+  const old = "---\nname: alibai\n---\nOld skill";
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "SKILL.md"), old);
+  const interrupted = inject(() => {
+    const fs = require("node:fs");
+    const { basename } = require("node:path");
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (basename(to) === "previous") process.exit(88);
+    };
+  });
+  assert.equal(interrupted.status, 88, interrupted.stderr);
+  assert.equal(existsSync(path), false);
+  const [leftover] = readdirSync(directory);
+  const staging = join(directory, leftover);
+  const backup = join(directory, ".alibai-backup-manual");
+  mkdirSync(backup);
+  for (const location of [staging, backup]) writeFileSync(join(location, "notes.txt"), "Keep this note");
+
+  const args = ["skill", "install", "--agent", "codex"];
+  const result = run(...args, "--json");
+  assert.equal(result.status, 0, result.stderr);
+  const warnings = [backup, staging].map((location) => `Left staging or backup untouched at ${location}.`);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.installed, [{ agent: "codex", path, status: "installed" }]);
+  assert.deepEqual(report.warnings.sort(), warnings);
+  const plain = run(...args);
+  assert.equal(plain.status, 0, plain.stderr);
+  for (const warning of warnings) assert.ok(plain.stderr.includes(warning));
+
+  for (const location of [staging, backup]) assert.equal(readFileSync(join(location, "notes.txt"), "utf8"), "Keep this note");
+  assert.equal(readFileSync(join(staging, "previous", "SKILL.md"), "utf8"), old);
+});
+
+test("CLI force can replace a skill even when the existing SKILL.md is unreadable", (t) => {
+  const { home, inject } = skillHome(t);
+  const path = join(home, ".agents", "skills", "alibai");
+  const bundled = readFileSync(join(__dirname, "../skills/alibai/SKILL.md"));
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "SKILL.md"), Buffer.alloc(bundled.length, "x"));
+
+  const denyRead = () => {
+    const fs = require("node:fs");
+    const { join } = require("node:path");
+    const read = fs.readFileSync;
+    fs.readFileSync = (path, options) => {
+      if (path === join(process.env.HOME, ".agents", "skills", "alibai", "SKILL.md")) {
+        throw Object.assign(new Error("Cannot read existing SKILL.md"), { code: "EACCES" });
+      }
+      return read(path, options);
+    };
+  };
+  skillFailure(inject(denyRead), "codex", path, /Cannot read existing SKILL.md/);
+  const forced = inject(denyRead, "--force");
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.deepEqual(JSON.parse(forced.stdout), { installed: [{ agent: "codex", path, status: "replaced" }] });
+  assert.deepEqual(readFileSync(join(path, "SKILL.md")), bundled);
+});
+
+test("CLI continues skill installs and reports each destination when one fails", (t) => {
+  const { home, run } = skillHome(t);
+  const claude = join(home, ".claude", "skills", "alibai");
+  const codex = join(home, ".agents", "skills", "alibai");
+  const cursor = join(home, ".cursor", "skills", "alibai");
+  mkdirSync(codex, { recursive: true });
+  writeFileSync(join(codex, "SKILL.md"), "Foreign skill");
+  const args = ["skill", "install", "--agent", "claude,codex,cursor"];
+
+  const result = run(...args, "--json");
+  assert.equal(result.status, 1);
+  const { installed, failed } = JSON.parse(result.stdout);
+  assert.deepEqual(installed, [
+    { agent: "claude", path: claude, status: "installed" },
+    { agent: "cursor", path: cursor, status: "installed" },
+  ]);
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].agent, "codex");
+  assert.equal(failed[0].path, codex);
+  assert.match(failed[0].error, /Refusing to replace.*--force/);
+  assert.equal(readFileSync(join(codex, "SKILL.md"), "utf8"), "Foreign skill");
+
+  const plain = run(...args);
+  assert.equal(plain.status, 1);
+  assert.deepEqual(plain.stdout.trim().split(/\r?\n/), [`claude\t${claude}\tup to date`, `cursor\t${cursor}\tup to date`]);
+  assert.ok(plain.stderr.startsWith(`codex\t${codex}\tfailed\t`));
+});
+
+test("npm package includes the bundled skill and CLI", () => {
+  const args = ["pack", "--dry-run", "--json", "--ignore-scripts"];
+  const npm = process.env.npm_execpath;
+  const [pack] = JSON.parse(execFileSync(npm ? process.execPath : "npm", npm ? [npm, ...args] : args,
+    { cwd: join(__dirname, ".."), encoding: "utf8" }));
+  const paths = pack.files.map(({ path }) => path);
+  assert.ok(paths.includes("skills/alibai/SKILL.md"));
+  assert.ok(paths.includes("dist/cli.js"));
 });
 
 test("CLI records evidence from a subdirectory and completes the run", (t) => {

@@ -50,10 +50,11 @@
 
 You’ll need Node.js 22 or later and Git.
 
-1. **Install the CLI.**
+1. **Install the CLI and the agent skill.**
 
    ```sh
    npm i -g alibai
+   alibai skill install
    ```
 
 2. **Record a sample logic check.** From any Git working tree, run the following commands.
@@ -76,15 +77,9 @@ To open an existing case without a global install, run `npx alibai open` in its 
 
 ## Set up the agent skill
 
-After installing Alibai, copy the `skills/alibai` directory containing [`SKILL.md`](https://github.com/kut7728/alibi-for-ai/blob/main/skills/alibai/SKILL.md) to one of these locations, then ask your agent to “test this with alibai.”
+The installer sets up the skill for detected Claude Code, Codex, and Cursor installations. Use `alibai skill install --agent codex` to select an agent or add `--project` to install in the current Git work tree. Then ask your agent to “test this with alibai.” Claude Code also accepts `/alibai`.
 
-| Agent | Project directory | User directory |
-| --- | --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/skills) | `.claude/skills/` | `~/.claude/skills/` |
-| [Codex](https://learn.chatgpt.com/docs/build-skills) | `.agents/skills/` | `~/.agents/skills/` |
-| [Cursor](https://cursor.com/docs/skills) | `.cursor/skills/` or `.agents/skills/` | `~/.cursor/skills/` or `~/.agents/skills/` |
-
-Claude Code also accepts `/alibai`. If your agent cannot discover the skill, see [manual setup](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks).
+For manual setup, use `alibai skill path` to locate `SKILL.md` and copy its enclosing `alibai` directory to your agent’s skills directory. If discovery is unavailable, [reference the bundled file in your project instructions](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks).
 
 <a name="review-evidence-in-the-browser"></a>
 
