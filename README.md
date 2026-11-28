@@ -147,6 +147,10 @@ Run `alibai open` in the Git working tree that contains your records. It opens y
 
 The viewer also lists runs it can't read. The timeline preserves UI steps by `order` and logic checks in the order they were recorded. When both next entries have timestamps, the timeline compares them. It shows the UI step first when the timestamps match or either timestamp is missing.
 
+Use **Add comment** under any exhibit to start a timestamped thread. You can edit or delete each comment. The local viewer keeps comments in `.alibai/runs/<run-id>/comments.json` alongside the original evidence. The GitHub Pages demo saves comments in your browser.
+
+Check individual exhibits or use **Select all**. The floating toolbar shows the selection count and lets you clear it or share the selected evidence. **HTML report** downloads one file with the case summary, screenshots, logic checks, and comments embedded. **PDF** opens the same report in the browser's print dialog, where you can choose **Save as PDF**.
+
 Switch languages with the EN / 한 / 日 buttons at the top of the viewer. To set the initial language, pass `en`, `ko`, or `ja`, as in `alibai open --lang ko`. The viewer checks the URL's `lang` value first, then the preference saved for that viewer URL, then the browser's language settings. It falls back to English.
 
 ## Evidence format and Git baseline
