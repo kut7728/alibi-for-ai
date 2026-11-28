@@ -61,6 +61,12 @@ AI agents now write and test more code, faster, than a person can check. The bot
 | Sharing a design fix | A slider comparison designers and planners can open without setup | "Test the new card layout with alibai." |
 | Handing over to QA | A verdict and evidence for each case in one report | "Test each case in this ticket with alibai." |
 
+Real example: a design refresh of an iOS app, with 7 screens in light and dark mode and 14 before-and-after comparisons. [Open the case](https://kut7728.github.io/alibi-for-ai/?lang=en#case/8ee7dc1c-e30b-43b0-9ac9-5e6056f7a33d).
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/example-ios-design.png" alt="Before-and-after slider for a word detail screen: the light screen before the change and the dark mode screen after it" width="450">
+</p>
+
 ## Quick start
 
 You’ll need Node.js 22 or later and Git.
