@@ -336,8 +336,10 @@ tbody tr:hover td:first-child, tbody tr:focus-within td:first-child { box-shadow
   box-shadow: 0 1px 2px rgba(20, 23, 29, .06), 0 8px 24px rgba(20, 23, 29, .12);
 }
 .remote-selection, .report-actions { display: flex; align-items: center; gap: 4px; }
+/* A zero basis keeps the bar on one row; the count truncates before anything wraps. */
+.remote-selection { flex: 1 1 0; min-width: 0; }
 .report-actions { padding-inline-start: 8px; border-inline-start: 1px solid var(--al-line); gap: 6px; }
-.selection-count { color: var(--al-ink); font: 600 var(--al-text-sm) var(--al-font-mono); white-space: nowrap; }
+.selection-count { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--al-ink); font: 600 var(--al-text-sm) var(--al-font-mono); white-space: nowrap; }
 .evidence-button, .clear-selection, .comment-submit, .comment-cancel {
   min-height: 32px;
   padding: 4px 12px;
@@ -356,6 +358,7 @@ tbody tr:hover td:first-child, tbody tr:focus-within td:first-child { box-shadow
 .clear-selection { padding-inline: 8px; color: var(--al-muted); }
 .clear-selection:hover { color: var(--al-ink); background: var(--al-surface-2); }
 :is(.evidence-button, .clear-selection, .comment-submit, .comment-cancel):disabled { opacity: .45; cursor: default; }
+.comment-submit:not(.danger):disabled { opacity: 1; border-color: var(--al-line); background: transparent; color: var(--al-ink-3); }
 .export-status, .comment-status { color: var(--al-muted); font-size: var(--al-text-sm); }
 .export-status { flex-basis: 100%; padding-inline-end: 10px; }
 :is(.export-status, .comment-status):empty { display: none; }
@@ -741,7 +744,11 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .counts { column-gap: 12px; }
   .case-header .count { column-gap: 4px; }
   .diff { grid-template-columns: minmax(0, 1fr); }
-  .export-remote { padding-inline-start: 12px; }
+  .export-remote { gap: 4px; padding: 4px 4px 4px 10px; }
+  .report-actions { padding-inline-start: 4px; gap: 4px; }
+  .export-remote .evidence-button { padding-inline: 8px; }
+  .clear-selection { padding-inline: 6px; }
+  .selection-count { font-size: var(--al-text-xs); }
 }
 
 .case-report { max-width: 960px; }
