@@ -401,21 +401,46 @@ test("static viewer persists comment edits and exports only selected evidence", 
     app.replaceChildren();
     showCase(run);
     const cards = [...app.querySelectorAll(".exhibit")];
-    await Promise.resolve();
-    const save = async (index, text, edit = false) => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const send = async (index, text, edit = false) => {
       const card = cards[index];
-      card.querySelector(edit ? ".comment-edit" : ".comment-add").click();
-      card.querySelector("textarea").value = text;
-      card.querySelector("form").requestSubmit();
+      if (edit) card.querySelector(".comment-edit").click();
+      const field = card.querySelector(".comment-form textarea");
+      field.value = text;
+      if (edit) field.form.requestSubmit();
+      else card.querySelector(".comment-send").click();
       await new Promise((resolve) => setTimeout(resolve, 0));
     };
+    const field = cards[0].querySelector(".comment-form textarea");
+    const composerVisible = cards.every((card) => !card.querySelector(".comment-add") &&
+      card.querySelector(".comment-form textarea").getBoundingClientRect().height > 0);
+    const enter = (options) => field.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", bubbles: true, cancelable: true, ...options,
+    }));
+    field.focus();
+    field.value = "Draft receipt.\nInclude the total.";
+    const shiftedEnter = enter({ shiftKey: true });
+    const compositionEnter = enter({ isComposing: true });
+    const compositionKeyCode = enter({ keyCode: 229 });
+    const draftPreserved = field.value === "Draft receipt.\nInclude the total." && !cards[0].querySelector(".comment");
+    const normalEnter = !enter();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const sentWithKeyboard = normalEnter && document.activeElement === field && field.value === "" &&
+      cards[0].querySelector(".comment-text").textContent === "Draft receipt.\nInclude the total.";
+    field.value = "A separate draft.";
+    const edit = cards[0].querySelector(".comment-edit");
+    edit.focus();
+    const actionsOnFocus = getComputedStyle(edit.parentElement).opacity === "1";
+    edit.click();
+    field.form.querySelector(".clear-selection").click();
+    const cancelRestoresDraft = field.value === "A separate draft." && document.activeElement === edit;
     const editedText = "Include the <img src=x onerror=alert(1)> receipt.";
-    await save(0, "Draft receipt.");
-    await save(0, editedText, true);
-    await save(1, "Keep the calculated total.");
-    await save(2, "Exclude this comment from the report.");
-    await save(3, "Delete this comment.");
-    cards[3].querySelector(".comment-actions button:last-child").click();
+    await send(0, editedText, true);
+    const editPreservesDraft = field.value === "A separate draft.";
+    await send(1, "Keep the calculated total.");
+    await send(2, "Exclude this comment from the report.");
+    await send(3, "Delete this comment.");
+    cards[3].querySelector(".comment-delete").click();
     await document.fonts.ready;
     const stored = JSON.parse(localStorage.getItem(commentStorageKey(run.id)));
     const all = app.querySelector(".select-all input");
@@ -445,6 +470,36 @@ test("static viewer persists comment edits and exports only selected evidence", 
       remote.querySelector(".report-actions button").click();
     });
     const report = new DOMParser().parseFromString(await download(), "text/html");
+    const printButton = remote.querySelector(".report-actions button:last-child");
+    let tabsOpened = 0;
+    const open = window.open;
+    window.open = () => { tabsOpened++; };
+    const printed = await new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        observer.disconnect();
+        resolve(false);
+      }, 1000);
+      const observer = new MutationObserver(() => {
+        const frame = document.querySelector(".report-print-frame");
+        if (!frame) return;
+        observer.disconnect();
+        const printWindow = frame.contentWindow;
+        printWindow.print = () => {
+          clearTimeout(timeout);
+          const bounds = frame.getBoundingClientRect();
+          const ready = frame.contentDocument.documentElement.outerHTML === report.documentElement.outerHTML &&
+            frame.contentDocument.fonts.status === "loaded" && [...frame.contentDocument.images].every((image) => image.complete);
+          const hidden = bounds.width === 0 && bounds.height === 0 && frame.getAttribute("aria-hidden") === "true";
+          setTimeout(() => {
+            printWindow.dispatchEvent(new Event("afterprint"));
+            setTimeout(() => resolve(ready && hidden && !frame.isConnected && !printButton.disabled), 0);
+          }, 0);
+        };
+      });
+      observer.observe(document.body, { childList: true });
+      printButton.click();
+    });
+    window.open = open;
     const reported = [...report.querySelectorAll(".exhibit")];
     const sources = [...report.images].map((image) => image.getAttribute("src"));
     const expected = await Promise.all(["before", "after"].map((side) =>
@@ -453,7 +508,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
     const current = JSON.parse(localStorage.getItem(commentStorageKey(run.id)));
     delete current[removedId];
     localStorage.setItem(commentStorageKey(run.id), JSON.stringify(current));
-    await save(2, "A stale edit must not bring the comment back.", true);
+    await send(2, "A stale edit must not bring the comment back.", true);
     const conflict = cards[2].querySelector(".comment-status").textContent === t("commentConflict") &&
       !JSON.parse(localStorage.getItem(commentStorageKey(run.id)))[removedId];
     delete document.documentElement.dataset.runsUrl;
@@ -465,6 +520,8 @@ test("static viewer persists comment edits and exports only selected evidence", 
       t("reportCommentsUnavailable") && !evidenceOnly.querySelector(".comment") &&
       evidenceOnly.querySelectorAll(".exhibit").length === reported.length && evidenceOnly.images.length === sources.length;
     parent.postMessage({
+      composerVisible, sentWithKeyboard, draftPreserved, shiftedEnter, compositionEnter, compositionKeyCode,
+      actionsOnFocus, cancelRestoresDraft, editPreservesDraft, printed, tabsOpened,
       selectedAll, cleared, selectedCount, remoteFits, conflict, malformedComments, partial: all.indeterminate,
       editingPersisted: stored[exhibits[0].item.id][0].text === editedText &&
         Boolean(stored[exhibits[0].item.id][0].updatedAt),
@@ -482,6 +539,9 @@ test("static viewer persists comment edits and exports only selected evidence", 
   const results = await probeViewports(t, measure, [[320, 740]], ["ja"], await buildPages(root));
   assert.equal(results.length, 1);
   for (const result of results) assert.deepEqual(result, {
+    composerVisible: true, sentWithKeyboard: true, draftPreserved: true, shiftedEnter: true,
+    compositionEnter: true, compositionKeyCode: true, actionsOnFocus: true,
+    cancelRestoresDraft: true, editPreservesDraft: true, printed: true, tabsOpened: 0,
     selectedAll: true, cleared: true, selectedCount: "2件選択", remoteFits: true, partial: true,
     conflict: true, malformedComments: true,
     editingPersisted: true, deletionPersisted: true,
