@@ -1,14 +1,14 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.png">
-    <img src="docs/assets/logo-light.png" alt="Alibi for AI（alibai）のロゴ" width="240">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-dark.png">
+    <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-light.png" alt="Alibi for AI（alibai）のロゴ" width="240">
   </picture>
 </h1>
 
 <p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.ko.md">한국어</a> |
-  <a href="README.ja.md">日本語</a>
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/README.md">English</a> |
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/README.ko.md">한국어</a> |
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/README.ja.md">日本語</a>
 </p>
 
 <p align="center"><strong>AI コーディングエージェントのテスト結果を、証拠として記録・共有できます。</strong></p>
@@ -18,24 +18,24 @@
   <a href="https://github.com/kut7728/alibi-for-ai/releases"><img alt="GitHub の最新リリース" src="https://img.shields.io/github/v/release/kut7728/alibi-for-ai?color=F2C230&amp;labelColor=14171D&amp;label=GitHub%20%E3%83%AA%E3%83%AA%E3%83%BC%E3%82%B9"></a>
   <img alt="Node.js 22 以降が必要" src="https://img.shields.io/badge/node-22%20%E4%BB%A5%E9%99%8D-4A5161?labelColor=14171D&amp;label=Node.js">
   <img alt="ビューアーの対応言語は英語、韓国語、日本語" src="https://img.shields.io/badge/viewer-EN%20%C2%B7%20%ED%95%9C%20%C2%B7%20%E6%97%A5-4A5161?labelColor=14171D&amp;label=%E3%83%93%E3%83%A5%E3%83%BC%E3%82%A2%E3%83%BC">
-  <a href="LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-4A5161?labelColor=14171D&amp;label=%E3%83%A9%E3%82%A4%E3%82%BB%E3%83%B3%E3%82%B9"></a>
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-4A5161?labelColor=14171D&amp;label=%E3%83%A9%E3%82%A4%E3%82%BB%E3%83%B3%E3%82%B9"></a>
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.gif" alt="失敗したカートのテストを開き、スライダーで変更前後の UI を見比べ、クーポン計算の差分を確認してビューアーの言語を切り替えるデモ" width="860">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="失敗したカートのテストを開き、スライダーで変更前後の UI を見比べ、クーポン計算の差分を確認してビューアーの言語を切り替えるデモ" width="860">
 </p>
 
 <p align="center">
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12">ライブデモ</a> ·
-  <a href="docs/assets/hero.mp4?raw=true">デモ動画をダウンロード（MP4）</a>
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">デモ動画をダウンロード（MP4）</a>
 </p>
 
 <details>
 <summary>静止画を見る</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/still-dark.png">
-  <img src="docs/assets/still-light.png" alt="カートのテストの変更前後のスクリーンショット、証拠へのコメント、HTML・PDF のエクスポートツールバー" width="860">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/still-dark.png">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/still-light.png" alt="カートのテストの変更前後のスクリーンショット、証拠へのコメント、HTML・PDF のエクスポートツールバー" width="860">
 </picture>
 
 </details>
@@ -72,11 +72,11 @@ Node.js 22 以降と Git が必要です。
 
 <a name="サンプルを試す"></a>
 
-既存の記録をグローバルインストールなしで開くには、記録のある Git 作業ツリーで `npx alibai open` を実行します。スクリーンショット付きの記録やローカルビルドについては、[カートのサンプル](docs/cli.md#try-the-cart-example)と[ソースからのインストール](docs/cli.md#install-from-source)を参照してください。
+既存の記録をグローバルインストールなしで開くには、記録のある Git 作業ツリーで `npx alibai open` を実行します。スクリーンショット付きの記録やローカルビルドについては、[カートのサンプル](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#try-the-cart-example)と[ソースからのインストール](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#install-from-source)を参照してください。
 
 ## エージェントスキルの設定
 
-Alibai をインストールしたら、[`skills/alibai` ディレクトリ](skills/alibai)を以下のいずれかにコピーして、エージェントに「alibai でテストして」と依頼します。
+Alibai をインストールしたら、[`SKILL.md`](https://github.com/kut7728/alibi-for-ai/blob/main/skills/alibai/SKILL.md) が入った `skills/alibai` ディレクトリを以下のいずれかにコピーして、エージェントに「alibai でテストして」と依頼します。
 
 | エージェント | プロジェクト用 | ユーザー用 |
 | --- | --- | --- |
@@ -84,7 +84,7 @@ Alibai をインストールしたら、[`skills/alibai` ディレクトリ](ski
 | [Codex](https://learn.chatgpt.com/docs/build-skills) | `.agents/skills/` | `~/.agents/skills/` |
 | [Cursor](https://cursor.com/docs/skills) | `.cursor/skills/` または `.agents/skills/` | `~/.cursor/skills/` または `~/.agents/skills/` |
 
-Claude Code では `/alibai` でも呼び出せます。エージェントがスキルを自動検出できない場合は、[手動設定の手順](docs/cli.md#agent-skill-fallbacks)を参照してください。
+Claude Code では `/alibai` でも呼び出せます。エージェントがスキルを自動検出できない場合は、[手動設定の手順](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks)を参照してください。
 
 <a name="ブラウザーで証拠を確認する"></a>
 
@@ -112,4 +112,4 @@ Claude Code では `/alibai` でも呼び出せます。エージェントがス
 <a name="記録形式と-git-の比較基準"></a>
 <a name="開発とテスト"></a>
 
-使用例、オプション、開発環境の準備方法は [CLI リファレンス](docs/cli.md)を参照してください。[バージョン 1 のスキーマ](src/run.schema.json)、Git スナップショット、ハッシュ、ロックについては、[記録形式](docs/format.md)で説明しています。バージョンごとの変更点は[変更履歴](CHANGELOG.md)にあります。
+使用例、オプション、開発環境の準備方法は [CLI リファレンス](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md)を参照してください。[バージョン 1 のスキーマ](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json)、Git スナップショット、ハッシュ、ロックについては、[記録形式](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md)で説明しています。バージョンごとの変更点は[変更履歴](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md)にあります。

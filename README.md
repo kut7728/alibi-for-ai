@@ -76,7 +76,7 @@ To open an existing case without a global install, run `npx alibai open` in its 
 
 ## Set up the agent skill
 
-After installing Alibai, copy the [`skills/alibai` directory](https://github.com/kut7728/alibi-for-ai/tree/main/skills/alibai) to one of these locations, then ask your agent to “test this with alibai.”
+After installing Alibai, copy the `skills/alibai` directory containing [`SKILL.md`](https://github.com/kut7728/alibi-for-ai/blob/main/skills/alibai/SKILL.md) to one of these locations, then ask your agent to “test this with alibai.”
 
 | Agent | Project directory | User directory |
 | --- | --- | --- |
