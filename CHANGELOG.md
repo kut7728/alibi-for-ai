@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Refresh the README hero GIF and video to show the before/after slider, exhibit comments, selection, HTML report, and language switching.
+
+### Fixed
+
+- Show the disabled comment button as a subtle outline instead of a solid gray fill.
+- Keep the evidence selection bar on one row on 320px-wide screens in every language.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added
