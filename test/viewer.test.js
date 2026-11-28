@@ -457,7 +457,8 @@ test("static viewer persists comment edits and exports only selected evidence", 
     const submit = form.querySelector(".comment-submit");
     const composerVisible = cards.every((card) => composer(card).getBoundingClientRect().height > 0);
     const compactWhenEmpty = form.classList.contains("compact") && field.rows === 1 &&
-      getComputedStyle(form.querySelector(".comment-hint")).display === "none" && submit.disabled;
+      getComputedStyle(form.querySelector(".comment-hint")).display === "none" && submit.disabled &&
+      getComputedStyle(submit).backgroundColor === "rgba(0, 0, 0, 0)";
     field.focus();
     await tick();
     const expandsOnFocus = !form.classList.contains("compact") && field.rows === 2 &&
@@ -466,7 +467,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
       key: "Enter", bubbles: true, cancelable: true, ...options,
     }));
     typeIn(field, "Draft receipt.\nInclude the total.");
-    const enabledWithText = !submit.disabled;
+    const enabledWithText = !submit.disabled && getComputedStyle(submit).backgroundColor !== "rgba(0, 0, 0, 0)";
     const plainEnter = enter({});
     const composingEnter = enter({ metaKey: true, isComposing: true });
     const composingKeyCode = enter({ ctrlKey: true, keyCode: 229 });
@@ -545,7 +546,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
       panel.left >= column.left && panel.right <= column.right &&
       Math.abs(panel.left + panel.width / 2 - (column.left + column.width / 2)) <= 1 &&
       buttons.every((button) => button.left >= panel.left && button.right <= panel.right) &&
-      buttons[1].top === buttons[2].top;
+      buttons.every((button) => button.top === buttons[0].top);
     const download = () => new Promise((resolve, reject) => {
       const original = HTMLAnchorElement.prototype.click;
       HTMLAnchorElement.prototype.click = function () {
