@@ -42,6 +42,8 @@
 
 ## Why Alibai?
 
+AI agents now write and test more code, faster, than a person can check. The bottleneck is no longer the work but the human review of it. When your agent says "Tests passed!", Alibai has it capture each step and compare before and after where it matters, so you can confirm the result is what you wanted by looking at the comparisons alone.
+
 - Compare before-and-after UI screenshots with a slider. Review logic checks alongside their inputs, results, and expected values.
 - Review each test run as a case in a local-only browser viewer with English, Korean, and Japanese interfaces. Its summary groups the verdict and counts above the evidence timeline.
 - Comment on individual exhibits and send managers or clients a report containing the evidence they need.
