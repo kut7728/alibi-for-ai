@@ -66,56 +66,69 @@ function renderCommentList(thread, actions) {
     const bar = el("div", "comment-bar",
       comment.updatedAt ? el("span", "comment-date", t("commentEdited"), " ", date) : date);
     if (actions) bar.append(actions(comment));
-    return el("li", "comment", bar, el("p", "comment-text", comment.text));
+    return el("li", "comment", el("p", "comment-text", comment.text), bar);
   }));
   list.hidden = thread.length === 0;
   return list;
 }
 
-function renderCommentEditor(runId, exhibitId, comments) {
-  const add = el("button", "evidence-button comment-add", t("addComment"));
-  add.hidden = true;
-  const label = el("h4", "label", t("comments"));
-  const thread = el("div", "comments",
-    el("div", "comment-bar", label, add));
+function renderCommentThread(runId, exhibitId, comments) {
+  const thread = el("div", "comments", el("h4", "label", t("comments")));
   const message = el("p", "comment-status");
   message.setAttribute("role", "status");
   let list = renderCommentList([]);
   const field = el("textarea", "");
-  field.rows = 2;
+  field.rows = 1;
   field.maxLength = 4000;
   field.required = true;
+  field.disabled = true;
+  field.placeholder = t("writeComment");
   field.setAttribute("aria-label", t("commentText"));
-  const save = el("button", "evidence-button", t("saveComment"));
-  save.type = "submit";
+  const send = iconControl(el("button", "icon-control comment-send"), t("sendComment"), "M3 4l18 8-18 8 4-8zm4 8h14");
+  send.type = "submit";
+  send.disabled = true;
   const cancel = el("button", "clear-selection", t("cancel"));
   cancel.type = "button";
-  const form = el("form", "comment-form", field, el("div", "comment-actions", save, cancel));
-  form.hidden = true;
+  cancel.hidden = true;
+  const save = el("button", "evidence-button", t("saveComment"));
+  save.type = "submit";
+  save.hidden = true;
+  const form = el("form", "comment-form", field, cancel, save, send);
   thread.append(list, form, message);
   let editing;
-  let trigger;
+  let draft = "";
+  let previousAdd;
 
-  function start(button, comment) {
-    trigger = button;
-    editing = comment ? { id: comment.id, action: "edit" } : { id: crypto.randomUUID(), action: "add" };
-    field.value = comment?.text ?? "";
+  function editComment(comment) {
+    if (!editing && comment) draft = field.value;
+    editing = comment;
+    field.value = comment?.text ?? draft;
+    field.setAttribute("aria-label", t(comment ? "editComment" : "commentText"));
+    send.hidden = Boolean(comment);
+    cancel.hidden = save.hidden = !comment;
     message.textContent = "";
-    form.hidden = false;
-    field.focus();
   }
 
   function show(data) {
     const updated = renderCommentList(data, (comment) => {
-      const edit = el("button", "clear-selection comment-edit", t("editComment"));
+      const edit = iconControl(el("button", "icon-control comment-edit"), t("editComment"),
+        "M4 15v5h5L20 9l-5-5zM13 6l5 5");
       edit.dataset.commentId = comment.id;
-      edit.addEventListener("click", () => start(edit, comment));
-      const remove = el("button", "clear-selection", t("deleteComment"));
+      edit.addEventListener("click", () => {
+        editComment(comment);
+        field.focus();
+      });
+      const remove = iconControl(el("button", "icon-control comment-delete"), t("deleteComment"),
+        "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7");
       remove.addEventListener("click", () => update({ id: comment.id, action: "delete" }, remove));
       return el("div", "comment-actions", edit, remove);
     });
     list.replaceWith(updated);
     list = updated;
+  }
+
+  function editButton(id) {
+    return [...list.querySelectorAll(".comment-edit")].find((button) => button.dataset.commentId === id);
   }
 
   async function update(change, retryFocus) {
@@ -131,33 +144,49 @@ function renderCommentEditor(runId, exhibitId, comments) {
         return;
       }
       show(saved);
-      form.hidden = true;
-      focus = [...list.querySelectorAll(".comment-edit")].find((button) => button.dataset.commentId === change.id) ?? add;
+      if (change.action === "add") {
+        field.value = "";
+        previousAdd = undefined;
+      } else if (change.id === editing?.id) {
+        editComment();
+      }
+      focus = change.action === "edit" ? editButton(change.id) ?? field : field;
     } catch {
       message.textContent = t("commentSaveError");
     } finally {
       field.readOnly = false;
       for (const button of buttons) button.disabled = false;
-      focus?.focus({ preventScroll: true });
+      if (document.activeElement === document.body || thread.contains(document.activeElement)) {
+        focus.focus({ preventScroll: true });
+      }
     }
   }
 
-  add.addEventListener("click", () => start(add));
   cancel.addEventListener("click", () => {
-    form.hidden = true;
-    message.textContent = "";
+    const trigger = editButton(editing.id) ?? field;
+    editComment();
     trigger.focus();
+  });
+  field.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    form.requestSubmit();
   });
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const text = field.value.trim();
-    if (!save.disabled && text) update({ ...editing, text }, field);
+    if (send.disabled || !text) return;
+    if (editing) update({ id: editing.id, action: "edit", text }, field);
+    else {
+      if (previousAdd?.text !== text) previousAdd = { id: crypto.randomUUID(), action: "add", text };
+      update(previousAdd, field);
+    }
   });
   comments.then((data) => {
     if (!data) message.textContent = t("commentLoadError");
     else {
       show(data[exhibitId] ?? []);
-      add.hidden = false;
+      field.disabled = send.disabled = false;
     }
   });
   return thread;
@@ -234,34 +263,32 @@ async function buildReport(run, exhibits, selected) {
 }
 
 async function exportReport(run, exhibits, selected, print) {
-  const popup = print ? window.open("", "_blank") : null;
+  const report = await buildReport(run, exhibits, selected);
+  if (!print) {
+    const href = URL.createObjectURL(new Blob([report], { type: "text/html;charset=utf-8" }));
+    const download = link("", href);
+    download.download = `alibai-${run.id.slice(0, 8)}.html`;
+    download.click();
+    setTimeout(() => URL.revokeObjectURL(href), 30_000);
+    return;
+  }
+
+  const frame = el("iframe", "report-print-frame");
+  frame.setAttribute("aria-hidden", "true");
+  frame.tabIndex = -1;
+  document.body.append(frame);
   try {
-    if (print && !popup) throw new Error("Could not open the print window.");
-    if (popup) {
-      popup.opener = null;
-      popup.document.body.textContent = t("preparingReport");
-    }
-    const report = await buildReport(run, exhibits, selected);
-    if (!popup) {
-      const href = URL.createObjectURL(new Blob([report], { type: "text/html;charset=utf-8" }));
-      const download = link("", href);
-      download.download = `alibai-${run.id.slice(0, 8)}.html`;
-      download.click();
-      setTimeout(() => URL.revokeObjectURL(href), 30_000);
-      return;
-    }
-    if (popup.closed) return;
-    popup.document.open();
-    popup.document.write(report);
-    popup.document.close();
-    await Promise.all([...popup.document.images].map((image) => image.decode().catch(() => {})));
-    await popup.document.fonts.ready;
-    if (!popup.closed) {
-      popup.focus();
-      popup.print();
-    }
-  } catch (error) {
-    popup?.close();
-    throw error;
+    const page = frame.contentDocument;
+    page.open();
+    page.write(report);
+    page.close();
+    await Promise.all([...page.images].map((image) => image.decode().catch(() => {})));
+    await page.fonts.ready;
+    await new Promise((resolve) => {
+      frame.contentWindow.addEventListener("afterprint", resolve, { once: true });
+      frame.contentWindow.print();
+    });
+  } finally {
+    frame.remove();
   }
 }

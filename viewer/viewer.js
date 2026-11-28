@@ -360,7 +360,7 @@ function showEvidence(evidence, run, exhibits) {
       updateSelection();
     });
     boxes.push([id, box]);
-    card.append(renderCommentEditor(run.id, id, comments));
+    card.append(renderCommentThread(run.id, id, comments));
     return card;
   }));
   const count = el("span", "selection-count");

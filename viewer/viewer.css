@@ -328,7 +328,7 @@ tbody tr:hover td:first-child, tbody tr:focus-within td:first-child { box-shadow
   background: var(--al-paper);
   box-shadow: var(--al-shadow);
 }
-.remote-selection, .report-actions, .comment-actions {
+.remote-selection, .report-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -410,26 +410,52 @@ tbody tr:hover td:first-child, tbody tr:focus-within td:first-child { box-shadow
   padding: 0;
 }
 .comment {
-  padding: 8px 10px;
-  border: 1px solid var(--al-line);
-  border-radius: var(--al-radius-sm);
+  justify-self: end;
+  min-width: 0;
+  max-width: min(100%, 56ch);
+}
+.comment-bar, .comment-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 0 4px; }
+.comment :is(time, .comment-date) { color: var(--al-muted); font-size: var(--al-text-xs); }
+.comment-text {
+  padding: 6px 10px;
+  border-radius: var(--al-radius-md) var(--al-radius-md) 2px var(--al-radius-md);
+  background: var(--al-surface-2);
+  white-space: pre-wrap;
+}
+.comment-actions .icon-control, .comment-send { width: 28px; height: 28px; }
+.comment-actions .icon-control { background: transparent; border-color: transparent; color: var(--al-muted); }
+.comment-actions .icon-control:hover { background: var(--al-surface-2); color: var(--al-ink); }
+.comment-actions svg, .comment-send svg { width: 16px; height: 16px; }
+@media (hover: hover) {
+  .comment:not(:hover):not(:focus-within) .comment-actions { opacity: 0; }
+}
+.comment-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--al-ink-3);
+  border-radius: var(--al-radius-md);
   background: var(--al-paper);
 }
-.comment-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; }
-.comment :is(time, .comment-date) { color: var(--al-muted); font-size: var(--al-text-xs); }
-.comment-text { margin-top: 2px; white-space: pre-wrap; }
-.comment-form { display: grid; gap: 8px; }
+.comment-form:focus-within { outline: 2px solid var(--al-focus); }
 .comment-form textarea {
-  width: 100%;
-  min-height: 56px;
-  resize: vertical;
-  padding: 6px 8px;
-  border: 1px solid var(--al-ink-3);
-  border-radius: var(--al-radius-sm);
-  background: var(--al-paper);
-  font: inherit;
+  flex: 1;
+  min-width: 0;
+  min-height: 28px;
+  max-height: 7rem;
+  field-sizing: content;
+  resize: none;
+  padding: 4px 6px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font: var(--al-text-sm)/20px var(--al-font-sans);
   color: inherit;
 }
+.comment-form textarea::placeholder { color: var(--al-muted); }
+.comment-form button { flex: none; }
+.comment-send { background: var(--al-tape); border-color: var(--al-tape); color: var(--al-tape-ink); }
 
 .screenshots { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; row-gap: 10px; }
 .screenshots > .note { grid-column: 1; }
@@ -654,6 +680,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .case-report .screenshot-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .case-report .shot { max-height: 520px; }
 .report-evidence { display: grid; gap: 12px; min-width: 0; }
+.report-print-frame { position: fixed; width: 0; height: 0; border: 0; }
 
 @media print {
   .case-report {
