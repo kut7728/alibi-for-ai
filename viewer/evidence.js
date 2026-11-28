@@ -60,136 +60,323 @@ async function saveComment(runId, exhibitId, change) {
   return thread;
 }
 
-function renderCommentList(thread, actions) {
-  const list = el("ul", "comment-list", ...thread.map((comment) => {
-    const date = timestamp(comment.updatedAt ?? comment.createdAt);
-    const bar = el("div", "comment-bar",
-      comment.updatedAt ? el("span", "comment-date", t("commentEdited"), " ", date) : date);
-    if (actions) bar.append(actions(comment));
-    return el("li", "comment", el("p", "comment-text", comment.text), bar);
-  }));
-  list.hidden = thread.length === 0;
-  return list;
+function escapeHtml(text) {
+  return text.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+}
+
+// Renders matches with `match` and the text between them with `rest`.
+function replaceOutside(text, pattern, match, rest) {
+  let html = "";
+  let last = 0;
+  for (const found of text.matchAll(pattern)) {
+    html += rest(text.slice(last, found.index)) + match(found);
+    last = found.index + found[0].length;
+  }
+  return html + rest(text.slice(last));
+}
+
+const boldMarkdown = (html) => html.replace(/\*\*(?=\S)([^*\n]*?\S)\*\*/g, "<strong>$1</strong>");
+const linkPattern = /\[([^\]\n]+)\]\((https?:\/\/[^\s()<>"]+)\)|https?:\/\/[^\s<>"]*[^\s<>".,:;!?')\]]/g;
+
+function inlineMarkdown(text) {
+  return replaceOutside(text, /`([^`\n]+)`/g, ([, code]) => `<code>${escapeHtml(code)}</code>`, (plain) =>
+    replaceOutside(plain, linkPattern, ([url, label, href]) =>
+      `<a href="${escapeHtml(href ?? url)}" target="_blank" rel="noopener noreferrer">${
+        label === undefined ? escapeHtml(url) : boldMarkdown(escapeHtml(label))}</a>`,
+    (rest) => boldMarkdown(escapeHtml(rest))));
+}
+
+// Every piece of comment text passes through escapeHtml before it is emitted;
+// only the tags written here (p, br, pre, code, strong, http(s) links) reach the page.
+function markdownToHtml(source) {
+  return replaceOutside(source.replace(/\r\n?/g, "\n"), /```[^`\n]*\n([\s\S]*?)\n?```/g,
+    ([, code]) => `<pre><code>${escapeHtml(code)}</code></pre>`,
+    (text) => text.split(/\n{2,}/).map((part) => part.replace(/^\n+|\n+$/g, "")).filter((part) => part.trim())
+      .map((part) => `<p>${inlineMarkdown(part).replaceAll("\n", "<br>")}</p>`).join(""));
+}
+
+function commentBody(text) {
+  const body = el("div", "comment-body");
+  body.innerHTML = markdownToHtml(text);
+  return body;
+}
+
+function relativeTime(value) {
+  const seconds = (new Date(value) - Date.now()) / 1000;
+  const format = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+  for (const [unit, size, limit] of [["second", 1, 45], ["minute", 60, 3600], ["hour", 3600, 86400], ["day", 86400, 604800]]) {
+    if (Math.abs(seconds) < limit) return unit === "second" ? format.format(0, "second") : format.format(Math.round(seconds / size), unit);
+  }
+  return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
+}
+
+function commentDate(comment, relative) {
+  const full = new Intl.DateTimeFormat(locale, { dateStyle: "full", timeStyle: "long" });
+  const date = (value) => {
+    const node = el("time", "", relative ? relativeTime(value) : formats.timestamp.format(new Date(value)));
+    node.dateTime = value;
+    node.title = full.format(new Date(value));
+    return node;
+  };
+  const meta = el("span", "comment-meta", date(comment.createdAt));
+  if (comment.updatedAt) {
+    const edited = el("span", "comment-edited", t("commentEdited"));
+    edited.title = full.format(new Date(comment.updatedAt));
+    meta.append(" · ", edited);
+  }
+  return meta;
+}
+
+function commentsTitle(count) {
+  return el("h4", "comments-title", t("comments"), el("span", "comments-count", ` · ${formats.count.format(count)}`));
+}
+
+// Report and print copies: timestamp and body only.
+function renderReportComments(thread) {
+  return el("div", "comments", commentsTitle(thread.length), el("ul", "comment-list", ...thread.map((comment) =>
+    el("li", "comment", el("div", "comment-head", commentDate(comment, false)), commentBody(comment.text)))));
+}
+
+function commentEditor({ value = "", label, submitLabel, hint, isCompact, onSubmit, onCancel }) {
+  const field = el("textarea", "");
+  field.rows = 2;
+  field.maxLength = 4000;
+  field.value = value;
+  field.placeholder = t("writeComment");
+  field.setAttribute("aria-label", label);
+  const submit = el("button", "comment-submit", submitLabel);
+  submit.type = "submit";
+  const actions = el("div", "comment-buttons");
+  if (onCancel) {
+    const cancel = el("button", "comment-cancel", t("cancel"));
+    cancel.type = "button";
+    cancel.addEventListener("click", onCancel);
+    actions.append(cancel);
+  }
+  actions.append(submit);
+  const hintNode = el("span", "comment-hint", hint);
+  const form = el("form", "comment-form", field, el("div", "comment-footer", hintNode, actions));
+  let busy = false;
+  const sync = () => {
+    submit.disabled = busy || !field.value.trim();
+    const compact = Boolean(isCompact?.()) && !field.value && !form.contains(document.activeElement);
+    form.classList.toggle("compact", compact);
+    field.rows = compact ? 1 : 2;
+    if (!CSS.supports("field-sizing", "content")) {
+      field.style.height = "";
+      field.style.height = `${field.scrollHeight + 2}px`;
+    }
+  };
+  field.addEventListener("input", sync);
+  form.addEventListener("focusin", sync);
+  form.addEventListener("focusout", () => setTimeout(sync));
+  field.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      form.requestSubmit();
+    } else if (event.key === "Escape" && onCancel) {
+      event.preventDefault();
+      onCancel();
+    }
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = field.value.trim();
+    if (text && !busy) onSubmit(text);
+  });
+  sync();
+  return {
+    form, field, sync,
+    set busy(value) {
+      busy = value;
+      field.readOnly = value;
+      sync();
+    },
+  };
+}
+
+function commentMenu(items) {
+  const button = iconControl(el("button", "icon-control comment-menu-button"), t("commentActions"),
+    "M5 12h.01M12 12h.01M19 12h.01");
+  button.type = "button";
+  button.setAttribute("aria-haspopup", "menu");
+  button.setAttribute("aria-expanded", "false");
+  const menu = el("div", "comment-menu");
+  menu.setAttribute("role", "menu");
+  menu.hidden = true;
+  const wrap = el("div", "comment-menu-wrap", button, menu);
+  const entries = items.map(({ action, label, run }) => {
+    const item = el("button", `comment-menu-item ${action}`, label);
+    item.type = "button";
+    item.tabIndex = -1;
+    item.dataset.action = action;
+    item.setAttribute("role", "menuitem");
+    item.addEventListener("click", () => {
+      close();
+      run();
+    });
+    return item;
+  });
+  menu.append(...entries);
+  const outside = (event) => {
+    if (!wrap.contains(event.target)) close();
+  };
+  function close(restoreFocus = false) {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    document.removeEventListener("click", outside, true);
+    if (restoreFocus) button.focus();
+  }
+  function open(index = 0) {
+    menu.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    document.addEventListener("click", outside, true);
+    entries.at(index).focus();
+  }
+  button.addEventListener("click", () => menu.hidden ? open() : close(true));
+  button.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    open(event.key === "ArrowUp" ? -1 : 0);
+  });
+  menu.addEventListener("keydown", (event) => {
+    const index = entries.indexOf(document.activeElement);
+    const moves = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: -1 };
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close(true);
+    } else if (Object.hasOwn(moves, event.key)) {
+      event.preventDefault();
+      entries.at(moves[event.key] % entries.length).focus();
+    }
+  });
+  menu.addEventListener("focusout", (event) => {
+    if (!wrap.contains(event.relatedTarget)) close();
+  });
+  return { wrap, button };
 }
 
 function renderCommentThread(runId, exhibitId, comments) {
-  const thread = el("div", "comments", el("h4", "label", t("comments")));
+  let title = commentsTitle(0);
+  const list = el("ul", "comment-list");
   const message = el("p", "comment-status");
   message.setAttribute("role", "status");
-  let list = renderCommentList([]);
-  const field = el("textarea", "");
-  field.rows = 1;
-  field.maxLength = 4000;
-  field.required = true;
-  field.disabled = true;
-  field.placeholder = t("writeComment");
-  field.setAttribute("aria-label", t("commentText"));
-  const send = iconControl(el("button", "icon-control comment-send"), t("sendComment"), "M3 4l18 8-18 8 4-8zm4 8h14");
-  send.type = "submit";
-  send.disabled = true;
-  const cancel = el("button", "clear-selection", t("cancel"));
-  cancel.type = "button";
-  cancel.hidden = true;
-  const save = el("button", "evidence-button", t("saveComment"));
-  save.type = "submit";
-  save.hidden = true;
-  const form = el("form", "comment-form", field, cancel, save, send);
-  thread.append(list, form, message);
-  let editing;
-  let draft = "";
+  let thread = [];
+  const composer = commentEditor({
+    label: t("commentText"), submitLabel: t("submitComment"), hint: t("commentHint"),
+    isCompact: () => thread.length === 0,
+    onSubmit: (text) => {
+      if (previousAdd?.text !== text) previousAdd = { id: crypto.randomUUID(), action: "add", text };
+      update(previousAdd, () => {
+        composer.field.value = "";
+        previousAdd = undefined;
+        return composer.field;
+      });
+    },
+  });
+  composer.form.classList.add("comment-composer");
+  composer.field.disabled = true;
+  const section = el("section", "comments", title, list, composer.form, message);
   let previousAdd;
-
-  function editComment(comment) {
-    if (!editing && comment) draft = field.value;
-    editing = comment;
-    field.value = comment?.text ?? draft;
-    field.setAttribute("aria-label", t(comment ? "editComment" : "commentText"));
-    send.hidden = Boolean(comment);
-    cancel.hidden = save.hidden = !comment;
-    message.textContent = "";
-  }
+  const menuButtons = new Map();
 
   function show(data) {
-    const updated = renderCommentList(data, (comment) => {
-      const edit = iconControl(el("button", "icon-control comment-edit"), t("editComment"),
-        "M4 15v5h5L20 9l-5-5zM13 6l5 5");
-      edit.dataset.commentId = comment.id;
-      edit.addEventListener("click", () => {
-        editComment(comment);
-        field.focus();
+    thread = data;
+    const fresh = commentsTitle(thread.length);
+    title.replaceWith(fresh);
+    title = fresh;
+    menuButtons.clear();
+    list.replaceChildren(...thread.map(renderComment));
+    list.hidden = thread.length === 0;
+    composer.sync();
+  }
+
+  function renderComment(comment) {
+    const item = el("li", "comment");
+    const body = commentBody(comment.text);
+    const { wrap, button } = commentMenu([
+      { action: "edit", label: t("editComment"), run: () => edit() },
+      { action: "delete", label: t("deleteComment"), run: () => confirmDelete() },
+    ]);
+    menuButtons.set(comment.id, button);
+    item.append(el("div", "comment-head", commentDate(comment, true), wrap), body);
+    let editor;
+    function edit() {
+      const restore = () => {
+        editor.form.replaceWith(body);
+        wrap.hidden = false;
+        button.focus();
+      };
+      editor = commentEditor({
+        value: comment.text, label: t("editCommentLabel"), submitLabel: t("saveComment"), hint: t("saveHint"),
+        onCancel: restore,
+        onSubmit: (text) => update({ id: comment.id, action: "edit", text }, () => () => menuButtons.get(comment.id), editor),
       });
-      const remove = iconControl(el("button", "icon-control comment-delete"), t("deleteComment"),
-        "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7");
-      remove.addEventListener("click", () => update({ id: comment.id, action: "delete" }, remove));
-      return el("div", "comment-actions", edit, remove);
-    });
-    list.replaceWith(updated);
-    list = updated;
+      editor.form.classList.add("comment-edit-form");
+      body.replaceWith(editor.form);
+      wrap.hidden = true;
+      editor.field.focus();
+      editor.field.setSelectionRange(editor.field.value.length, editor.field.value.length);
+    }
+    function confirmDelete() {
+      const cancel = el("button", "comment-cancel", t("cancel"));
+      cancel.type = "button";
+      const remove = el("button", "comment-submit danger", t("deleteComment"));
+      remove.type = "button";
+      const confirm = el("div", "comment-confirm", el("span", "", t("deleteConfirm")), el("div", "comment-buttons", cancel, remove));
+      confirm.setAttribute("role", "group");
+      confirm.setAttribute("aria-label", t("deleteConfirm"));
+      item.append(confirm);
+      wrap.hidden = true;
+      cancel.addEventListener("click", () => {
+        confirm.remove();
+        wrap.hidden = false;
+        button.focus();
+      });
+      confirm.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") cancel.click();
+      });
+      remove.addEventListener("click", () => update({ id: comment.id, action: "delete" }, () => composer.field));
+      cancel.focus();
+    }
+    return item;
   }
 
-  function editButton(id) {
-    return [...list.querySelectorAll(".comment-edit")].find((button) => button.dataset.commentId === id);
-  }
-
-  async function update(change, retryFocus) {
-    const buttons = thread.querySelectorAll("button");
+  async function update(change, done, editor = composer) {
+    const buttons = [...section.querySelectorAll("button")].filter((button) => !button.disabled);
     for (const button of buttons) button.disabled = true;
-    field.readOnly = true;
+    editor.busy = true;
     message.textContent = "";
-    let focus = retryFocus;
+    let focus;
     try {
       const saved = await saveComment(runId, exhibitId, change);
       if (saved === null) {
         message.textContent = t("commentConflict");
         return;
       }
+      focus = done();
       show(saved);
-      if (change.action === "add") {
-        field.value = "";
-        previousAdd = undefined;
-      } else if (change.id === editing?.id) {
-        editComment();
-      }
-      focus = change.action === "edit" ? editButton(change.id) ?? field : field;
     } catch {
       message.textContent = t("commentSaveError");
     } finally {
-      field.readOnly = false;
       for (const button of buttons) button.disabled = false;
-      if (document.activeElement === document.body || thread.contains(document.activeElement)) {
-        focus.focus({ preventScroll: true });
+      editor.busy = false;
+      if (document.activeElement === document.body || section.contains(document.activeElement)) {
+        (typeof focus === "function" ? focus() : focus)?.focus({ preventScroll: true });
       }
     }
   }
 
-  cancel.addEventListener("click", () => {
-    const trigger = editButton(editing.id) ?? field;
-    editComment();
-    trigger.focus();
-  });
-  field.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
-    event.preventDefault();
-    form.requestSubmit();
-  });
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const text = field.value.trim();
-    if (send.disabled || !text) return;
-    if (editing) update({ id: editing.id, action: "edit", text }, field);
-    else {
-      if (previousAdd?.text !== text) previousAdd = { id: crypto.randomUUID(), action: "add", text };
-      update(previousAdd, field);
-    }
-  });
   comments.then((data) => {
     if (!data) message.textContent = t("commentLoadError");
     else {
       show(data[exhibitId] ?? []);
-      field.disabled = send.disabled = false;
+      composer.field.disabled = false;
     }
   });
-  return thread;
+  return section;
 }
 
 function inlineAsset(url, type) {
@@ -251,8 +438,7 @@ async function buildReport(run, exhibits, selected) {
   const cards = included.map(({ exhibit, index }) => {
     const card = renderExhibit(run, exhibit, index, images);
     const thread = comments?.[exhibit.item.id];
-    if (thread?.length) card.append(el("div", "comments", el("h4", "label", t("comments")),
-      renderCommentList(thread)));
+    if (thread?.length) card.append(renderReportComments(thread));
     return card;
   });
   report.body.append(el("main", "case-report", summary,
