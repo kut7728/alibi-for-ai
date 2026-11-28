@@ -2,7 +2,7 @@ const { lstat, mkdir, readFile, realpath, rm, writeFile } = require("node:fs/pro
 const { dirname, join } = require("node:path");
 const { assertRun, parseJson } = require("../dist/report");
 
-const example = "examples/cart-rounding";
+const examples = ["examples/cart-rounding", "examples/kanjiyomi-design-refresh"];
 const assets = [
   "index.html", "favicon.svg", "tokens.css", "viewer.css", "messages.js", "evidence.js", "viewer.js",
   "fonts/OFL.txt",
@@ -21,20 +21,24 @@ async function buildPages(directory) {
     return readFile(path);
   }
 
-  const report = `${example}/run.json`;
-  const run = parseJson((await readSource(report)).toString("utf8"), report);
-  assertRun(run, report);
   const files = new Map();
   for (const name of assets) files.set(name, await readSource(`viewer/${name}`));
-  for (const name of new Set(run.steps.flatMap(({ before, after }) => [before, after]).filter(Boolean))) {
-    if (!name.endsWith(".png")) throw new Error(`Expected a PNG demo screenshot: ${name}`);
-    files.set(`screenshots/${run.id}/${name.split("/")[1]}`, await readSource(`${example}/${name}`));
+  const runs = [];
+  for (const example of examples) {
+    const report = `${example}/run.json`;
+    const run = parseJson((await readSource(report)).toString("utf8"), report);
+    assertRun(run, report);
+    runs.push(run);
+    for (const name of new Set(run.steps.flatMap(({ before, after }) => [before, after]).filter(Boolean))) {
+      if (!/\.(png|webp)$/.test(name)) throw new Error(`Expected a PNG or WebP demo screenshot: ${name}`);
+      files.set(`screenshots/${run.id}/${name.split("/")[1]}`, await readSource(`${example}/${name}`));
+    }
   }
   const index = files.get("index.html").toString("utf8");
   const staticIndex = index.replace('<html lang="en">', '<html lang="en" data-runs-url="./runs.json">');
   if (staticIndex === index) throw new Error('Expected <html lang="en"> in viewer/index.html');
   files.set("index.html", staticIndex);
-  files.set("runs.json", JSON.stringify({ project: "Field Supply (demo)", runs: [run], invalidRuns: [] }, null, 2) + "\n");
+  files.set("runs.json", JSON.stringify({ project: "alibai demo", runs, invalidRuns: [] }, null, 2) + "\n");
 
   await rm(output, { recursive: true, force: true });
   for (const [name, content] of files) {

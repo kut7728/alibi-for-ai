@@ -1,0 +1,192 @@
+{
+  "formatVersion": 1,
+  "id": "8ee7dc1c-e30b-43b0-9ac9-5e6056f7a33d",
+  "title": "PR #2 디자인 리프레시: 다크 모드·버튼 행 정리",
+  "createdAt": "2026-11-28T18:41:30.050Z",
+  "platform": "ios",
+  "git": {
+    "branch": "feat/design-refresh",
+    "headSha": "7b9a6401dfdff19801348776d890f87b02037707",
+    "dirty": false,
+    "baseSha": "8e6bc22d4e9ce5b6649d34b7bfdca6fe3b714eda"
+  },
+  "agent": "claude",
+  "steps": [
+    {
+      "id": "f8e083e2-2721-49bb-847e-44366d88726d",
+      "order": 1,
+      "action": "스캔 홈 (라이트)",
+      "createdAt": "2026-11-28T18:43:26.302Z",
+      "note": "카메라·앨범 버튼을 세로 2단에서 한 행으로 묶음.",
+      "result": "pass",
+      "before": "screenshots/f8e083e2-2721-49bb-847e-44366d88726d-before.webp",
+      "after": "screenshots/f8e083e2-2721-49bb-847e-44366d88726d-after.webp"
+    },
+    {
+      "id": "05b76cf5-e441-4d2b-b22f-82b0ff004051",
+      "order": 2,
+      "action": "스캔 결과 (라이트)",
+      "createdAt": "2026-11-28T18:43:26.379Z",
+      "note": "레이아웃 변경 없음. 동적 색으로 바꾼 뒤 라이트 모드 모양이 그대로인지 확인.",
+      "result": "pass",
+      "before": "screenshots/05b76cf5-e441-4d2b-b22f-82b0ff004051-before.webp",
+      "after": "screenshots/05b76cf5-e441-4d2b-b22f-82b0ff004051-after.webp"
+    },
+    {
+      "id": "a2a9cd00-fdc3-44a8-b228-4fb3e475a0be",
+      "order": 3,
+      "action": "단어장 (라이트)",
+      "createdAt": "2026-11-28T18:43:26.463Z",
+      "note": "레이아웃 변경 없음. 라이트 모드 회귀 없음 확인.",
+      "result": "pass",
+      "before": "screenshots/a2a9cd00-fdc3-44a8-b228-4fb3e475a0be-before.webp",
+      "after": "screenshots/a2a9cd00-fdc3-44a8-b228-4fb3e475a0be-after.webp"
+    },
+    {
+      "id": "bad29c93-67e9-4171-abbf-21b972a747e2",
+      "order": 4,
+      "action": "단어 상세 위 (라이트)",
+      "createdAt": "2026-11-28T18:43:26.542Z",
+      "note": "표제어 카드 안에 저장 상태 행 추가: '단어장에 저장됨' + '스캔 보기' 캡슐 버튼.",
+      "result": "pass",
+      "before": "screenshots/bad29c93-67e9-4171-abbf-21b972a747e2-before.webp",
+      "after": "screenshots/bad29c93-67e9-4171-abbf-21b972a747e2-after.webp"
+    },
+    {
+      "id": "6cf664a5-f48e-4178-ae4a-b398615db4ac",
+      "order": 5,
+      "action": "단어 상세 아래 (라이트)",
+      "createdAt": "2026-11-28T18:43:26.631Z",
+      "note": "맨 아래 전체 폭 '이 단어가 나온 스캔 보기' 버튼과 '단어장에 저장됨' 문구 제거 (위 저장 상태 행으로 이동).",
+      "result": "pass",
+      "before": "screenshots/6cf664a5-f48e-4178-ae4a-b398615db4ac-before.webp",
+      "after": "screenshots/6cf664a5-f48e-4178-ae4a-b398615db4ac-after.webp"
+    },
+    {
+      "id": "332b765a-35c4-4055-b2a0-2cf5ecbbcd9c",
+      "order": 6,
+      "action": "퀴즈 설정 (라이트)",
+      "createdAt": "2026-11-28T18:43:26.768Z",
+      "note": "따로 있던 전체 폭 '퀴즈 시작'을 모드 카드 안내 문구 행의 '시작' 버튼으로 옮기고 화면 위쪽 정렬.",
+      "result": "pass",
+      "before": "screenshots/332b765a-35c4-4055-b2a0-2cf5ecbbcd9c-before.webp",
+      "after": "screenshots/332b765a-35c4-4055-b2a0-2cf5ecbbcd9c-after.webp"
+    },
+    {
+      "id": "03cd5731-9cbb-4d04-8c04-8c5b0baf4355",
+      "order": 7,
+      "action": "설정 (라이트)",
+      "createdAt": "2026-11-28T18:43:26.860Z",
+      "note": "변경 없음. 시스템 Form 화면 회귀 없음 확인.",
+      "result": "pass",
+      "before": "screenshots/03cd5731-9cbb-4d04-8c04-8c5b0baf4355-before.webp",
+      "after": "screenshots/03cd5731-9cbb-4d04-8c04-8c5b0baf4355-after.webp"
+    },
+    {
+      "id": "37c33399-835e-4ed5-953b-d366b1bfd54d",
+      "order": 8,
+      "action": "스캔 홈 (다크 모드)",
+      "createdAt": "2026-11-28T18:43:26.941Z",
+      "note": "시스템 다크 모드에서: 전은 라이트 강제라 밝게 표시, 후는 다크 팔레트(배경 #101114·카드 #1D1F24·테두리)로 표시.",
+      "result": "pass",
+      "before": "screenshots/37c33399-835e-4ed5-953b-d366b1bfd54d-before.webp",
+      "after": "screenshots/37c33399-835e-4ed5-953b-d366b1bfd54d-after.webp"
+    },
+    {
+      "id": "10a1f42c-c20e-41a9-ba96-4c08a7979c12",
+      "order": 9,
+      "action": "스캔 결과 (다크 모드)",
+      "createdAt": "2026-11-28T18:43:27.021Z",
+      "note": "시스템 다크 모드에서: 전은 라이트 강제라 밝게 표시, 후는 다크 팔레트(배경 #101114·카드 #1D1F24·테두리)로 표시.",
+      "result": "pass",
+      "before": "screenshots/10a1f42c-c20e-41a9-ba96-4c08a7979c12-before.webp",
+      "after": "screenshots/10a1f42c-c20e-41a9-ba96-4c08a7979c12-after.webp"
+    },
+    {
+      "id": "c57e48ce-c67c-4376-9a4c-af88ffa1ea38",
+      "order": 10,
+      "action": "단어장 (다크 모드)",
+      "createdAt": "2026-11-28T18:43:27.099Z",
+      "note": "시스템 다크 모드에서: 전은 라이트 강제라 밝게 표시, 후는 다크 팔레트(배경 #101114·카드 #1D1F24·테두리)로 표시.",
+      "result": "pass",
+      "before": "screenshots/c57e48ce-c67c-4376-9a4c-af88ffa1ea38-before.webp",
+      "after": "screenshots/c57e48ce-c67c-4376-9a4c-af88ffa1ea38-after.webp"
+    },
+    {
+      "id": "68978ba1-f562-46d4-a120-da6f4a5fcc9c",
+      "order": 11,
+      "action": "단어 상세 위 (다크 모드)",
+      "createdAt": "2026-11-28T18:43:27.178Z",
+      "note": "시스템 다크 모드에서: 전은 라이트 강제라 밝게 표시, 후는 다크 팔레트(배경 #101114·카드 #1D1F24·테두리)로 표시.",
+      "result": "pass",
+      "before": "screenshots/68978ba1-f562-46d4-a120-da6f4a5fcc9c-before.webp",
+      "after": "screenshots/68978ba1-f562-46d4-a120-da6f4a5fcc9c-after.webp"
+    },
+    {
+      "id": "07c6480a-772e-47d6-b1b8-b4235bb45892",
+      "order": 12,
+      "action": "단어 상세 아래 (다크 모드)",
+      "createdAt": "2026-11-28T18:43:27.256Z",
+      "note": "시스템 다크 모드에서: 전은 라이트 강제라 밝게 표시, 후는 다크 팔레트(배경 #101114·카드 #1D1F24·테두리)로 표시.",
+      "result": "pass",
+      "before": "screenshots/07c6480a-772e-47d6-b1b8-b4235bb45892-before.webp",
+      "after": "screenshots/07c6480a-772e-47d6-b1b8-b4235bb45892-after.webp"
+    },
+    {
+      "id": "463be108-44cb-4471-af15-071810d195c7",
+      "order": 13,
+      "action": "퀴즈 설정 (다크 모드)",
+      "createdAt": "2026-11-28T18:43:27.337Z",
+      "note": "시스템 다크 모드에서: 전은 라이트 강제라 밝게 표시, 후는 다크 팔레트(배경 #101114·카드 #1D1F24·테두리)로 표시.",
+      "result": "pass",
+      "before": "screenshots/463be108-44cb-4471-af15-071810d195c7-before.webp",
+      "after": "screenshots/463be108-44cb-4471-af15-071810d195c7-after.webp"
+    },
+    {
+      "id": "04f853a1-1d66-476c-b790-34920c854d51",
+      "order": 14,
+      "action": "설정 (다크 모드)",
+      "createdAt": "2026-11-28T18:43:27.409Z",
+      "note": "시스템 다크 모드에서: 전은 라이트 강제라 밝게 표시, 후는 다크 팔레트(배경 #101114·카드 #1D1F24·테두리)로 표시.",
+      "result": "pass",
+      "before": "screenshots/04f853a1-1d66-476c-b790-34920c854d51-before.webp",
+      "after": "screenshots/04f853a1-1d66-476c-b790-34920c854d51-after.webp"
+    }
+  ],
+  "checks": [
+    {
+      "id": "8c20b078-ea5b-41e0-8a0c-a47804d272d5",
+      "target": "xcodebuild test (KanjiyomiTests + KanjiyomiUITests)",
+      "createdAt": "2026-11-28T18:48:09.653Z",
+      "input": {
+        "scheme": "Kanjiyomi",
+        "destination": "iPhone 17 Pro, iOS 27.2 simulator"
+      },
+      "before": {
+        "result": "Passed",
+        "passed": 59,
+        "failed": 0,
+        "skipped": 0,
+        "total": 59
+      },
+      "expected": {
+        "result": "Passed",
+        "passed": 59,
+        "failed": 0,
+        "skipped": 0,
+        "total": 59
+      },
+      "result": "pass",
+      "after": {
+        "result": "Passed",
+        "passed": 59,
+        "failed": 0,
+        "skipped": 0,
+        "total": 59
+      }
+    }
+  ],
+  "verdict": "pass",
+  "summary": "7개 화면 라이트 전/후와 다크 모드 7개 지점에서 의도한 변경만 보이고, 테스트 59개가 main·PR 모두 통과했습니다.",
+  "endedAt": "2026-11-28T18:48:09.727Z"
+}

@@ -406,7 +406,7 @@ async function probeViewports(t, probe, viewports, locales, site) {
 test("static viewer persists comment edits and exports only selected evidence", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-static-sharing-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding"]) {
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   async function measure() {
