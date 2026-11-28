@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { execFile, execFileSync, spawnSync } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
-const { mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
 const { test } = require("node:test");
@@ -38,6 +38,19 @@ function fail(cwd, args, message, env = process.env) {
   assert.match(JSON.parse(child.stderr).error, message);
 }
 
+function skillHome(t) {
+  const home = mkdtempSync(join(tmpdir(), "alibai-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: home, env, encoding: "utf8" });
+  const install = (...args) => {
+    const child = run("skill", "install", "--json", ...args);
+    assert.equal(child.status, 0, child.stderr);
+    return { installed: JSON.parse(child.stdout).installed, notice: child.stderr };
+  };
+  return { home, env, run, install };
+}
+
 function read(path) {
   return JSON.parse(readFileSync(path, "utf8"));
 }
@@ -58,6 +71,127 @@ test("CLI validates the viewer language option", (t) => {
   fail(cwd, ["open", "--lang"], /--lang requires a value/);
   fail(cwd, ["list", "--lang", "ko"], /Unknown option '--lang'/);
   assert.match(run(cwd, "open", "--help").usage, /alibai open \[--lang <en\|ko\|ja>\]/);
+});
+
+test("CLI detects agents and installs their bundled skill outside a Git work tree", (t) => {
+  const { home, install, run } = skillHome(t);
+  for (const name of [".claude", ".codex", ".cursor"]) mkdirSync(join(home, name));
+  const agents = [
+    { agent: "claude", path: join(home, ".claude", "skills", "alibai"), status: "installed" },
+    { agent: "codex", path: join(home, ".agents", "skills", "alibai"), status: "installed" },
+    { agent: "cursor", path: join(home, ".cursor", "skills", "alibai"), status: "installed" },
+  ];
+  const bundled = join(__dirname, "../skills/alibai/SKILL.md");
+  const pathCommand = run("skill", "path");
+  assert.equal(pathCommand.status, 0, pathCommand.stderr);
+  assert.equal(pathCommand.stdout.trim(), bundled);
+  assert.deepEqual(JSON.parse(run("skill", "path", "--json").stdout), { path: bundled });
+  assert.deepEqual(install(), { installed: agents, notice: "" });
+  for (const { path } of agents) assert.deepEqual(readFileSync(join(path, "SKILL.md")), readFileSync(bundled));
+
+  rmSync(join(home, ".codex"), { recursive: true });
+  assert.deepEqual(install(), { installed: agents.map((agent) => ({ ...agent, status: "up to date" })), notice: "" });
+});
+
+test("CLI falls back to .agents and allows explicit repeated and comma-separated agents", (t) => {
+  const { home, env, install } = skillHome(t);
+  const codex = { agent: "codex", path: join(home, ".agents", "skills", "alibai") };
+  const fallback = install();
+  assert.match(fallback.notice, /No supported agent detected/);
+  assert.deepEqual(fallback.installed, [{ ...codex, status: "installed" }]);
+
+  fail(home, ["skill", "install", "--agent", "claude,other"], /--agent must be one of claude, codex, cursor/, env);
+  fail(home, ["skill", "install", "--agent"], /--agent requires a value/, env);
+  fail(home, ["skill", "install", "--force=true"], /--force does not take a value/, env);
+  fail(home, ["skill", "path", "--project"], /Unknown option '--project'/, env);
+  assert.deepEqual(readdirSync(home), [".agents"]);
+  assert.deepEqual(install("--agent", "claude, cursor", "--agent=codex", "--agent", "claude").installed, [
+    { agent: "claude", path: join(home, ".claude", "skills", "alibai"), status: "installed" },
+    { agent: "cursor", path: join(home, ".cursor", "skills", "alibai"), status: "installed" },
+    { ...codex, status: "up to date" },
+  ]);
+});
+
+test("CLI installs project skills into the Git root and deduplicates Codex and Cursor", (t) => {
+  const { home, env } = skillHome(t);
+  const root = repo(t);
+  const nested = join(root, "nested");
+  mkdirSync(nested);
+  const child = spawnSync(process.execPath,
+    [cli, "skill", "install", "--project", "--agent", "claude,codex,cursor", "--json"],
+    { cwd: nested, env, encoding: "utf8" });
+  assert.equal(child.status, 0, child.stderr);
+  const gitRoot = git(root, "rev-parse", "--show-toplevel");
+  assert.deepEqual(JSON.parse(child.stdout), { installed: [
+    { agent: "claude", path: join(gitRoot, ".claude", "skills", "alibai"), status: "installed" },
+    { agent: "codex", path: join(gitRoot, ".agents", "skills", "alibai"), status: "installed" },
+  ] });
+  assert.deepEqual(readdirSync(home), []);
+  assert.deepEqual(readdirSync(nested), []);
+  assert.ok(!existsSync(join(root, ".cursor")));
+  fail(home, ["skill", "install", "--project"], /Run alibai from a Git working tree/, env);
+});
+
+test("CLI updates owned skills and requires force to replace a foreign directory", (t) => {
+  const { home, env, install, run } = skillHome(t);
+  const directory = join(home, ".agents", "skills");
+  const target = join(directory, "alibai");
+  const file = join(target, "SKILL.md");
+  const sibling = join(directory, "another-skill");
+  mkdirSync(target, { recursive: true });
+  mkdirSync(sibling);
+  writeFileSync(join(sibling, "SKILL.md"), "Keep this skill");
+  writeFileSync(join(target, "stale.txt"), "Remove this old Alibai file");
+  writeFileSync(file, "\uFEFF---\r\nname: 'alibai' # old version\r\n---\r\nOld skill");
+
+  const entry = { agent: "codex", path: target, status: "replaced" };
+  assert.deepEqual(install().installed, [entry]);
+  assert.deepEqual(readdirSync(target), ["SKILL.md"]);
+  const bundled = readFileSync(file);
+  const upToDate = run("skill", "install");
+  assert.equal(upToDate.status, 0, upToDate.stderr);
+  assert.equal(upToDate.stdout.trim(), `codex\t${target}\tup to date`);
+
+  const foreign = "---\nname: other\nmetadata:\n  name: alibai\n---\nForeign skill";
+  writeFileSync(file, foreign);
+  fail(home, ["skill", "install"], /Refusing to replace.*--force/, env);
+  assert.equal(readFileSync(file, "utf8"), foreign);
+  assert.deepEqual(install("--force").installed, [entry]);
+  assert.deepEqual(readFileSync(file), bundled);
+  assert.equal(readFileSync(join(sibling, "SKILL.md"), "utf8"), "Keep this skill");
+  assert.deepEqual(readdirSync(directory).sort(), ["alibai", "another-skill"]);
+});
+
+test("CLI keeps skill installs inside the chosen directory when paths are symlinked", { skip: process.platform === "win32" }, (t) => {
+  const { home, env, install } = skillHome(t);
+  const outside = join(home, "outside");
+  const directory = join(home, ".agents", "skills");
+  mkdirSync(outside);
+  mkdirSync(join(home, ".agents"));
+  const file = join(outside, "SKILL.md");
+  const original = "---\nname: alibai\n---\nLeave this file alone.";
+  writeFileSync(file, original);
+  symlinkSync(outside, directory);
+  fail(home, ["skill", "install", "--agent", "codex", "--force"], /Expected a real directory/, env);
+  assert.deepEqual(readdirSync(outside), ["SKILL.md"]);
+
+  unlinkSync(directory);
+  mkdirSync(directory);
+  const path = join(directory, "alibai");
+  symlinkSync(outside, path);
+  fail(home, ["skill", "install", "--agent", "codex"], /Refusing to replace.*--force/, env);
+  assert.deepEqual(install("--agent", "codex", "--force").installed, [{ agent: "codex", path, status: "replaced" }]);
+  assert.equal(readFileSync(file, "utf8"), original);
+});
+
+test("npm package includes the bundled skill and CLI", () => {
+  const args = ["pack", "--dry-run", "--json", "--ignore-scripts"];
+  const npm = process.env.npm_execpath;
+  const [pack] = JSON.parse(execFileSync(npm ? process.execPath : "npm", npm ? [npm, ...args] : args,
+    { cwd: join(__dirname, ".."), encoding: "utf8" }));
+  const paths = pack.files.map(({ path }) => path);
+  assert.ok(paths.includes("skills/alibai/SKILL.md"));
+  assert.ok(paths.includes("dist/cli.js"));
 });
 
 test("CLI records evidence from a subdirectory and completes the run", (t) => {
