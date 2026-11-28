@@ -110,10 +110,16 @@ async function main(): Promise<void> {
     }) ?? detectAgents();
     const root = values.project === true ? gitRoot() : undefined;
     const fallback = agents.length === 0;
-    const installed = installSkill(root, fallback ? ["codex"] : agents, values.force === true);
+    const { installed, failed, warnings } = installSkill(root, fallback ? ["codex"] : agents, values.force === true);
     if (fallback) console.error("No supported agent detected. Using the shared .agents skill directory.");
-    if (json) console.log(JSON.stringify({ installed }));
-    else for (const { agent, path, status } of installed) console.log(`${agent}\t${path}\t${status}`);
+    for (const warning of warnings) console.error(`alibai: ${warning}`);
+    if (json) {
+      console.log(JSON.stringify(failed.length ? { installed, failed } : { installed }));
+    } else {
+      for (const { agent, path, status } of installed) console.log(`${agent}\t${path}\t${status}`);
+      for (const { agent, path, error } of failed) console.error(`${agent}\t${path}\tfailed\t${error}`);
+    }
+    if (failed.length) process.exitCode = 1;
     return;
   }
   const flags = values as Record<string, string | undefined>;
