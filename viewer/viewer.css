@@ -254,7 +254,11 @@ tbody tr:hover td:first-child, tbody tr:focus-within td:first-child { box-shadow
   margin-bottom: 10px;
 }
 .case-heading { display: flex; flex: 1 1 min-content; min-width: 0; align-items: center; gap: inherit; }
-.case-back { flex: none; }
+.case-back {
+  flex: none;
+  background: transparent;
+  border: 0;
+}
 .case-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; overflow-wrap: break-word; }
 .case-identity .badge { white-space: normal; }
 .case-identity .badge:is(.info, .open) { overflow-wrap: anywhere; }
