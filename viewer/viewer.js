@@ -19,6 +19,7 @@ let files;
 let loadFailed = false;
 let query = "";
 let filter = "all";
+const selections = new Map();
 
 const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", open: "inProgress" };
 const t = (key, values) => translate(locale, key, values);
@@ -274,9 +275,8 @@ function appendGitChanges(meta, git) {
   }
 }
 
-function showCase(run) {
+function renderCaseSummary(run, exhibits, back) {
   const title = heading(run.title);
-  const exhibits = timeline(run);
   const result = run.verdict ?? "open";
   const count = (result) => exhibits.filter(({ item }) => item.result === result).length;
   const counts = [
@@ -285,7 +285,7 @@ function showCase(run) {
     el("b", "", formats.count.format(number)), el("span", "", t(label))));
   const meta = el("dl", "meta");
   const sha = (value) => {
-    const code = el("code", "", value?.slice(0, 12) ?? "—");
+    const code = el("code", "", (back ? value?.slice(0, 12) : value) ?? "—");
     if (value) code.title = value;
     return code;
   };
@@ -293,17 +293,27 @@ function showCase(run) {
     ["branch", branchChip(run.git.branch)],
     ["commit", sha(run.git.headSha)],
     ["base", sha(run.git.baseSha)],
-    ["worktree", t(run.git.dirty === undefined ? "notRecorded" : run.git.dirty ? "dirty" : "clean")],
+    ...(back ? [["worktree", t(run.git.dirty === undefined ? "notRecorded" : run.git.dirty ? "dirty" : "clean")]] : []),
     ["platform", run.platform],
-    ...(run.agent ? [["agent", run.agent]] : []),
+    ...(run.agent || !back ? [["agent", run.agent ?? t("notRecorded")]] : []),
     ["started", timestamp(run.createdAt)],
     ...(run.verdict ? [["ended", timestamp(run.endedAt)]] : []),
   ]) {
     meta.append(el("div", "", el("dt", "", t(label)), el("dd", "", value)));
   }
-  appendGitChanges(meta, run.git);
+  if (back) appendGitChanges(meta, run.git);
   const caseIdentity = el("div", "case-identity",
     el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })), badge(result, verdicts[result]));
+  const caseHeader = el("header", "case-header", el("div", "case-heading", ...(back ? [back] : []), caseIdentity),
+    el("div", "counts", ...counts));
+  const summary = el("section", "summary", caseHeader, title);
+  if (run.summary) summary.append(el("p", "note", run.summary));
+  summary.append(meta);
+  return { summary, title };
+}
+
+function showCase(run) {
+  const exhibits = timeline(run);
   const cases = visibleRuns();
   const position = cases.indexOf(run);
   const arrow = (offset, label, path) => {
@@ -320,20 +330,90 @@ function showCase(run) {
     arrow(1, "nextCase", "m9 5 7 7-7 7"));
   navigation.setAttribute("aria-label", t("caseNavigation"));
   const back = iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7");
-  const caseHeader = el("header", "case-header", el("div", "case-heading", back, caseIdentity),
-    el("div", "counts", ...counts));
-  const summary = el("section", "summary", caseHeader, title);
-  if (run.summary) summary.append(el("p", "note", run.summary));
-  summary.append(meta);
-  const evidence = el("section", "evidence",
-    el("h2", "", t("timeline")),
-    exhibits.length ? el("ol", "timeline", ...exhibits.map((exhibit, index) => renderExhibit(run, exhibit, index)))
-      : el("p", "empty", t("noExhibits")));
+  const { summary, title } = renderCaseSummary(run, exhibits, back);
+  const evidence = el("section", "evidence");
+  if (exhibits.length) showEvidence(evidence, run, exhibits);
+  else evidence.append(el("h2", "", t("timeline")), el("p", "empty", t("noExhibits")));
   app.append(el("div", "case-detail", summary, navigation, evidence));
   return title;
 }
 
-function renderExhibit(run, { kind, item }, index) {
+function showEvidence(evidence, run, exhibits) {
+  const selected = selections.get(run.id) ?? new Set();
+  selections.set(run.id, selected);
+  const all = el("input", "");
+  all.type = "checkbox";
+  const toolbar = el("div", "evidence-head", el("h2", "", t("timeline")),
+    el("label", "select-all", all, t("selectAll")));
+  const comments = loadComments(run.id).catch(() => null);
+  const boxes = [];
+  const list = el("ol", "timeline", ...exhibits.map((exhibit, index) => {
+    const { id } = exhibit.item;
+    const card = renderExhibit(run, exhibit, index);
+    const box = el("input", "");
+    box.type = "checkbox";
+    box.setAttribute("aria-label", t("selectExhibit", { exhibit: card.querySelector(".tag").textContent }));
+    card.querySelector(".exhibit-head").prepend(el("label", "exhibit-select", box));
+    box.addEventListener("change", () => {
+      if (box.checked) selected.add(id);
+      else selected.delete(id);
+      updateSelection();
+    });
+    boxes.push([id, box]);
+    card.append(renderCommentEditor(run.id, id, comments));
+    return card;
+  }));
+  const count = el("span", "selection-count");
+  count.setAttribute("aria-live", "polite");
+  const clear = el("button", "clear-selection", t("clearSelection"));
+  const html = el("button", "evidence-button", t("htmlReport"));
+  const pdf = el("button", "evidence-button", "PDF");
+  const exportStatus = el("p", "export-status");
+  exportStatus.setAttribute("role", "status");
+  const remote = el("div", "export-remote",
+    el("div", "remote-selection", count, clear), el("div", "report-actions", html, pdf), exportStatus);
+  remote.setAttribute("role", "group");
+  remote.setAttribute("aria-label", t("reportActions"));
+  let exporting = false;
+  function updateSelection() {
+    for (const [id, box] of boxes) box.checked = selected.has(id);
+    all.checked = selected.size === boxes.length;
+    all.indeterminate = selected.size > 0 && !all.checked;
+    count.textContent = t("selectedCount", { count: formats.count.format(selected.size) });
+    remote.hidden = selected.size === 0;
+    html.disabled = pdf.disabled = exporting;
+  }
+  all.addEventListener("change", () => {
+    selected.clear();
+    if (all.checked) for (const [id] of boxes) selected.add(id);
+    updateSelection();
+  });
+  clear.addEventListener("click", () => {
+    selected.clear();
+    all.focus({ preventScroll: true });
+    updateSelection();
+  });
+  for (const [button, print] of [[html, false], [pdf, true]]) {
+    button.addEventListener("click", async () => {
+      exporting = true;
+      updateSelection();
+      exportStatus.textContent = t("preparingReport");
+      try {
+        await exportReport(run, exhibits, new Set(selected), print);
+        exportStatus.textContent = "";
+      } catch {
+        exportStatus.textContent = t("reportError");
+      } finally {
+        exporting = false;
+        updateSelection();
+      }
+    });
+  }
+  updateSelection();
+  evidence.append(toolbar, list, remote);
+}
+
+function renderExhibit(run, { kind, item }, index, reportImages) {
   const isStep = kind === "ui";
   const name = isStep ? item.action : item.target.split("(")[0].trim();
   const title = isStep ? name : name.split(/[./\\:#›\s]+/).filter(Boolean).at(-1) ?? t("logicCheck");
@@ -342,7 +422,7 @@ function renderExhibit(run, { kind, item }, index) {
   const header = el("header", "exhibit-head", el("span", "tag", t("exhibitNumber", { number })),
     el("span", "kind mono", t(isStep ? "uiStep" : "logicCheck")), titleNode);
   header.append(badge(item.result, item.result));
-  const content = isStep ? renderScreenshots(run.id, item) : renderCheck(item);
+  const content = isStep ? renderScreenshots(run.id, item, reportImages) : renderCheck(item);
   return el("li", `exhibit ${item.result}`, header, content);
 }
 
@@ -402,7 +482,11 @@ async function copyScreenshot(image, button, label) {
   copyTimeout = setTimeout(() => { copyStatus.textContent = ""; }, 4000);
 }
 
-function renderScreenshots(runId, step) {
+function screenshotUrl(runId, path) {
+  return `./screenshots/${runId}/${encodeURIComponent(path.split("/")[1])}`;
+}
+
+function renderScreenshots(runId, step, reportImages) {
   const screenshots = el("div", "screenshots");
   const pair = el("div", "screenshot-pair");
   let toggle;
@@ -413,6 +497,17 @@ function renderScreenshots(runId, step) {
     pair.append(el("figure", "", el("figcaption", "label", label), thumb));
     if (!step[side]) {
       thumb.append(el("div", "missing", t("noScreenshot")));
+      return null;
+    }
+
+    if (reportImages) {
+      const source = reportImages.get(step[side]);
+      if (source) {
+        const image = el("img", "shot");
+        image.alt = t("screenshotAlt", { label, action: step.action });
+        image.src = source;
+        thumb.append(image);
+      } else thumb.append(el("div", "missing", t("screenshotError")));
       return null;
     }
 
@@ -432,7 +527,7 @@ function renderScreenshots(runId, step) {
       const img = el("img", "shot");
       img.alt = t("screenshotAlt", { label, action: step.action });
       img.addEventListener("error", unavailable, { once: true });
-      img.src = `./screenshots/${runId}/${encodeURIComponent(step[side].split("/")[1])}`;
+      img.src = screenshotUrl(runId, step[side]);
       return img;
     };
     const image = picture();
@@ -468,7 +563,7 @@ function renderScreenshots(runId, step) {
     toggle.addEventListener("click", () => showScreenshotDialog(screenshots,
       comparison ??= renderComparison(step.action, pictures.map((picture) => picture())), toggle));
     screenshots.append(toggle);
-  } else pair.classList.add("single");
+  } else if (!reportImages) pair.classList.add("single");
   return el("div", "exhibit-body", screenshots);
 }
 

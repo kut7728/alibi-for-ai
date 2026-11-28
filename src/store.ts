@@ -23,12 +23,15 @@ async function createDirectory(path: string): Promise<void> {
 }
 
 async function save(directory: string, run: Run): Promise<void> {
-  const path = join(directory, "run.json");
-  assertRun(run, path);
-  const temporary = join(directory, `.run-${randomUUID()}.tmp`);
+  assertRun(run, join(directory, "run.json"));
+  await saveJson(directory, "run.json", run);
+}
+
+async function saveJson(directory: string, name: string, value: unknown): Promise<void> {
+  const temporary = join(directory, `.${name}-${randomUUID()}.tmp`);
   try {
-    await writeFile(temporary, JSON.stringify(run, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    await rename(temporary, path);
+    await writeFile(temporary, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    await rename(temporary, join(directory, name));
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});
     throw error;
@@ -37,6 +40,40 @@ async function save(directory: string, run: Run): Promise<void> {
 
 type StoredRun = { path: string; run: Run };
 export type InvalidRun = { id: string; path: string; error: string };
+type ExhibitComment = { id: string; text: string; createdAt: string; updatedAt?: string };
+type Comments = Record<string, ExhibitComment[]>;
+export type CommentChange = { id: string } & ({ action: "add" | "edit"; text: string } | { action: "delete" });
+
+function isComment(value: unknown): value is ExhibitComment {
+  if (!value || typeof value !== "object") return false;
+  const { id, text, createdAt, updatedAt } = value as Partial<ExhibitComment>;
+  return typeof id === "string" && id.length === 36 && runId.test(id) &&
+    typeof text === "string" && typeof createdAt === "string" && Number.isFinite(Date.parse(createdAt)) &&
+    (updatedAt === undefined || (typeof updatedAt === "string" && Number.isFinite(Date.parse(updatedAt))));
+}
+
+async function readComments(directory: string): Promise<Comments> {
+  const path = join(directory, "comments.json");
+  try {
+    if (!(await lstat(path)).isFile()) throw new Error(`Expected a regular file at ${path}.`);
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!(await file.stat()).isFile()) throw new Error(`Expected a regular file at ${path}.`);
+      const comments = parseJson(await file.readFile("utf8"), path);
+      if (!comments || typeof comments !== "object" || Array.isArray(comments) ||
+          !Object.entries(comments).every(([id, thread]) => id.length === 36 && runId.test(id) &&
+            Array.isArray(thread) && thread.every(isComment))) {
+        throw new Error(`Invalid comments in ${path}.`);
+      }
+      return comments as Comments;
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return {};
+    throw error;
+  }
+}
 
 export class RunStore {
   private readonly home: string;
@@ -124,21 +161,56 @@ export class RunStore {
     }
   }
 
-  async mutate(
-    id: string,
-    edit: (run: Run, screenshot: (source: string, name: string) => Promise<string>) => Promise<void>,
-  ): Promise<StoredRun> {
-    if (!runId.test(id)) throw new Error("--run must be a run UUID.");
-
+  private async existingDirectory(id: string): Promise<string | undefined> {
+    if (!runId.test(id)) return;
     const directory = join(this.runs, id);
     try {
       await requireDirectory(this.home);
       await requireDirectory(this.runs);
       await requireDirectory(directory);
     } catch (error) {
-      if (hasCode(error, "ENOENT")) throw new Error(`Run ${id} was not found.`);
+      if (hasCode(error, "ENOENT")) return;
       throw error;
     }
+    return directory;
+  }
+
+  async comments(id: string): Promise<Comments | undefined> {
+    const directory = await this.existingDirectory(id);
+    if (!directory) return;
+    await this.read(directory, id);
+    return readComments(directory);
+  }
+
+  async changeComment(id: string, exhibitId: string, change: CommentChange) {
+    if (!runId.test(exhibitId) || !runId.test(change.id)) return;
+    const directory = await this.existingDirectory(id);
+    if (!directory) return;
+    return this.withRunLock(directory, id, async () => {
+      const { run } = await this.read(directory, id);
+      if (![...run.steps, ...run.checks].some((item) => item.id === exhibitId)) return;
+      const comments = await readComments(directory);
+      const thread = comments[exhibitId] ?? [];
+      const index = thread.findIndex((comment) => comment.id === change.id);
+      if (change.action === "delete") {
+        if (index === -1) return thread;
+        thread.splice(index, 1);
+      } else if (change.action === "add") {
+        if (index >= 0) return thread[index].text === change.text ? thread : null;
+        thread.push({ id: change.id, text: change.text, createdAt: new Date().toISOString() });
+      } else {
+        if (index === -1) return null;
+        if (thread[index].text === change.text) return thread;
+        thread[index] = { ...thread[index], text: change.text, updatedAt: new Date().toISOString() };
+      }
+      if (thread.length) comments[exhibitId] = thread;
+      else delete comments[exhibitId];
+      await saveJson(directory, "comments.json", comments);
+      return thread;
+    });
+  }
+
+  private async withRunLock<T>(directory: string, id: string, action: () => Promise<T>): Promise<T> {
     const lock = join(directory, ".lock");
     const deadline = Date.now() + 5000;
     // shortcut: recover interrupted writers manually as lock age cannot prove that a writer has exited.
@@ -159,30 +231,44 @@ export class RunStore {
       }
     }
 
-    const copied: string[] = [];
     try {
-      const stored = await this.read(directory, id);
-      if (stored.run.verdict !== undefined) throw new Error(`Run ${id} is already completed.`);
-      await edit(stored.run, async (source, name) => {
-        const sourceStat = await stat(source).catch((error: unknown) => {
-          if (!hasCode(error, "ENOENT")) throw error;
-          throw new Error(`Screenshot was not found: ${source}`);
-        });
-        if (!sourceStat.isFile()) throw new Error(`Screenshot must be a regular file: ${source}`);
-        await requireDirectory(join(directory, "screenshots"));
-        const relative = `screenshots/${name}${extname(source).toLowerCase()}`;
-        const destination = join(directory, relative);
-        await copyFile(source, destination, constants.COPYFILE_EXCL);
-        copied.push(destination);
-        return relative;
-      });
-      await save(directory, stored.run);
-      return stored;
-    } catch (error) {
-      await Promise.allSettled(copied.map((path) => rm(path, { force: true })));
-      throw error;
+      return await action();
     } finally {
       await rmdir(lock).catch(() => {});
     }
+  }
+
+  async mutate(
+    id: string,
+    edit: (run: Run, screenshot: (source: string, name: string) => Promise<string>) => Promise<void>,
+  ): Promise<StoredRun> {
+    if (!runId.test(id)) throw new Error("--run must be a run UUID.");
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new Error(`Run ${id} was not found.`);
+    return this.withRunLock(directory, id, async () => {
+      const copied: string[] = [];
+      try {
+        const stored = await this.read(directory, id);
+        if (stored.run.verdict !== undefined) throw new Error(`Run ${id} is already completed.`);
+        await edit(stored.run, async (source, name) => {
+          const sourceStat = await stat(source).catch((error: unknown) => {
+            if (!hasCode(error, "ENOENT")) throw error;
+            throw new Error(`Screenshot was not found: ${source}`);
+          });
+          if (!sourceStat.isFile()) throw new Error(`Screenshot must be a regular file: ${source}`);
+          await requireDirectory(join(directory, "screenshots"));
+          const relative = `screenshots/${name}${extname(source).toLowerCase()}`;
+          const destination = join(directory, relative);
+          await copyFile(source, destination, constants.COPYFILE_EXCL);
+          copied.push(destination);
+          return relative;
+        });
+        await save(directory, stored.run);
+        return stored;
+      } catch (error) {
+        await Promise.allSettled(copied.map((path) => rm(path, { force: true })));
+        throw error;
+      }
+    });
   }
 }

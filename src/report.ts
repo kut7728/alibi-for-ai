@@ -64,6 +64,12 @@ export function assertRun(value: unknown, label: string): asserts value is Run {
     const error = validate.errors?.[0];
     throw new Error(`${label}: invalid run format at ${error?.instancePath || "/"} (${error?.message}).`);
   }
+  const { steps, checks } = value as Run;
+  const ids = new Set<string>();
+  for (const { id } of [...steps, ...checks]) {
+    if (ids.has(id)) throw new Error(`${label}: invalid run format (duplicate exhibit id ${id}).`);
+    ids.add(id);
+  }
 }
 
 export function parseJson(value: string, label: string): Json {

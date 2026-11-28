@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add, edit, and delete timestamped comments on UI steps and logic checks in the viewer and the GitHub Pages demo.
+- Select exhibits and export a self-contained HTML report with their comments, or save the same report as a PDF through the browser.
+
 ## [0.1.1] - 2026-11-27
 
 ### Added

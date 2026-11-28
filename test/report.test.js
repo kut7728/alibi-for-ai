@@ -13,7 +13,7 @@ test("v1 accepts optional evidence and arbitrary JSON, and rejects invalid recor
     git: { branch: null, baseSha: null, headSha: "a".repeat(64) },
     platform: "ios",
     steps: [{ id, order: 1, action: "Tap", after: "screenshots/after.png", note: "", result: "pass" }],
-    checks: [{ id, target: "validate", input: null, before: [false], after: {}, expected: 42, result: "pass" }],
+    checks: [{ id: randomUUID(), target: "validate", input: null, before: [false], after: {}, expected: 42, result: "pass" }],
     verdict: "pass",
     summary: "Verified.",
   };
