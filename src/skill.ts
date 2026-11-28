@@ -1,6 +1,6 @@
-import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { parse } from "yaml";
 
 const bundled = resolve(__dirname, "../skills/alibai");
@@ -54,6 +54,19 @@ function ensureDirectory(path: string): void {
 }
 
 const entry = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+const stagingName = /^\.alibai-install-([1-9]\d{0,9})-([a-zA-Z0-9]{6})$/;
+const stagingMarker = ".alibai-install-token";
+
+function ownsStaging(path: string, token: string): boolean {
+  try {
+    if (!entry(path)?.isDirectory()) return false;
+    const marker = join(path, stagingMarker);
+    const info = entry(marker);
+    return !!info?.isFile() && info.size === token.length && readFileSync(marker, "utf8") === token && ownsSkill(path);
+  } catch {
+    return false;
+  }
+}
 
 function installerRunning(pid: number): boolean {
   if (pid === process.pid) return false;
@@ -70,6 +83,8 @@ function installerRunning(pid: number): boolean {
 
 function cleanStaging(path: string, warnings: string[]): void {
   try {
+    // Preserve the staging identity if removing the old backup fails.
+    rmSync(join(path, "previous"), { recursive: true, force: true });
     rmSync(path, { recursive: true, force: true });
   } catch (error) {
     warnings.push(`Could not clean up ${path}: ${(error as Error).message}`);
@@ -79,13 +94,16 @@ function cleanStaging(path: string, warnings: string[]): void {
 function recover(directory: string, staging: string, target: string, warnings: string[]): void {
   const abandoned: string[] = [];
   // Register before looking for other installers so only one attempt can start a swap.
-  for (const child of readdirSync(directory, { withFileTypes: true })) {
-    const match = /^\.alibai-install-([1-9]\d{0,9})-[a-zA-Z0-9]{6}$/.exec(child.name);
-    if (!child.isDirectory() || !match) continue;
-    const path = join(directory, child.name);
+  for (const name of readdirSync(directory)) {
+    const match = stagingName.exec(name);
+    if (!match) continue;
+    const path = join(directory, name);
     if (path === staging) continue;
     const pid = Number(match[1]);
-    if (pid > 0x7fffffff) continue;
+    if (pid > 0x7fffffff || !ownsStaging(path, match[2])) {
+      warnings.push(`Ignoring unrecognized installation staging at ${path}.`);
+      continue;
+    }
     if (installerRunning(pid)) throw new Error(`Another install is in progress at ${path}. Retry when it finishes.`);
     abandoned.push(path);
   }
@@ -121,6 +139,9 @@ function install(directory: string, target: string, force: boolean, warnings: st
   const previous = join(staging, "previous");
   let keepBackup = false;
   try {
+    writeFileSync(join(staging, stagingMarker), basename(staging).slice(-6), { flag: "wx", mode: 0o600 });
+    // The identity stays with the staging directory when next is promoted.
+    copyFileSync(skillPath, join(staging, "SKILL.md"));
     recover(directory, staging, target, warnings);
     const existing = entry(target);
     if (existing?.isDirectory() && matchesBundle(target, force)) return "up to date";

@@ -16,7 +16,7 @@ If no agent is detected, the installer uses the shared `.agents/skills/alibai` d
 
 Repeat the command to update an installed skill. An identical copy is `up to date`. An existing skill whose `SKILL.md` has `name: alibai` in its frontmatter is `replaced` when its contents differ. Replacement copies the bundled directory in full, including removing any previous files that are absent from the bundle. To replace any other entry at the target path, explicitly pass `--force`.
 
-The agent configuration directory and its `skills` directory must be real directories, even with `--force`. If an update is interrupted after moving the old skill aside, rerun the installer to recover it and retry. A backup that cannot be deleted is reported on stderr and does not block future installs.
+The agent configuration directory and its `skills` directory must be real directories, even with `--force`. If an update is interrupted after moving the old skill aside, rerun the installer to recover it and retry. A backup that cannot be deleted is reported on stderr and does not block future installs. Recovery leaves unrecognized staging directories in place and warns on stderr.
 
 `alibai skill path` prints the absolute path to the bundled `SKILL.md`. User-level installs and the path command also work outside a Git work tree.
 

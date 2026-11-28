@@ -208,10 +208,10 @@ test("CLI reports a successful replacement even when its old backup cannot be cl
   writeFileSync(join(path, "SKILL.md"), "---\nname: alibai\n---\nOld skill");
   const blockCleanup = () => {
     const fs = require("node:fs");
-    const { join } = require("node:path");
+    const { basename, join } = require("node:path");
     const rm = fs.rmSync;
     fs.rmSync = (path, options) => {
-      if (fs.existsSync(join(path, "previous", "SKILL.md"))) throw new Error("Backup is read-only");
+      if (basename(path) === "previous" && fs.existsSync(join(path, "SKILL.md"))) throw new Error("Backup is read-only");
       return rm(path, options);
     };
   };
@@ -275,11 +275,45 @@ test("CLI leaves a live installer’s staging directory alone", (t) => {
   mkdirSync(previous);
   mkdirSync(join(staging, "next"));
   const original = "---\nname: alibai\n---\nOld skill";
+  writeFileSync(join(staging, "SKILL.md"), original);
+  writeFileSync(join(staging, ".alibai-install-token"), staging.slice(-6));
   writeFileSync(join(previous, "SKILL.md"), original);
 
   skillFailure(run("skill", "install", "--agent", "codex", "--json"), "codex", path, /Another install is in progress/);
   assert.equal(existsSync(path), false);
   assert.equal(readFileSync(join(previous, "SKILL.md"), "utf8"), original);
+});
+
+test("CLI leaves look-alike staging directories untouched unless both identity checks pass", (t) => {
+  const { home, install } = skillHome(t);
+  const directory = join(home, ".agents", "skills");
+  const path = join(directory, "alibai");
+  const bundled = "---\nname: alibai\n---\nSkill";
+  const foreign = "---\nname: foreign\n---\nUnrelated skill";
+  const lookAlikes = [
+    { token: "abc123" },
+    { token: "def456", marker: "wrong1", skill: bundled },
+    { token: "ghi789", marker: "ghi789", skill: foreign },
+  ].map(({ token, marker, skill }) => {
+    const staging = join(directory, `.alibai-install-2147483647-${token}`);
+    mkdirSync(staging, { recursive: true });
+    writeFileSync(join(staging, "keep.txt"), "Unrelated files");
+    if (marker) writeFileSync(join(staging, ".alibai-install-token"), marker);
+    if (skill) writeFileSync(join(staging, "SKILL.md"), skill);
+    return staging;
+  });
+  const foreignStaging = lookAlikes[2];
+  mkdirSync(join(foreignStaging, "next"));
+  mkdirSync(join(foreignStaging, "previous"));
+  writeFileSync(join(foreignStaging, "previous", "SKILL.md"), foreign);
+
+  const result = install("--agent", "codex");
+  assert.deepEqual(result.installed, [{ agent: "codex", path, status: "installed" }]);
+  for (const staging of lookAlikes) {
+    assert.ok(result.notice.includes(`Ignoring unrecognized installation staging at ${staging}.`));
+    assert.equal(readFileSync(join(staging, "keep.txt"), "utf8"), "Unrelated files");
+  }
+  assert.equal(readFileSync(join(foreignStaging, "previous", "SKILL.md"), "utf8"), foreign);
 });
 
 test("CLI force can replace a skill even when the existing SKILL.md is unreadable", (t) => {
