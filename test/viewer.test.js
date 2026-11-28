@@ -121,9 +121,9 @@ test("viewer reads and edits comments without rewriting recorded evidence", asyn
   const [step] = run.steps;
   const [check] = run.checks;
   const path = `api/comments/${run.id}`;
-  const comment = { id: otherId, text: "  Include the receipt.  " };
-  const write = (exhibit, body = comment, headers = {}, base = path) => fetch(`${url}${base}/${exhibit}`, {
-    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
+  const comment = { id: otherId, action: "add", text: "  Include the receipt.  " };
+  const write = (exhibit, body = comment) => fetch(`${url}${path}/${exhibit}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   const original = await readFile(join(directory, "run.json"));
   assert.deepEqual(await (await fetch(url + path)).json(), {});
@@ -134,14 +134,19 @@ test("viewer reads and edits comments without rewriting recorded evidence", asyn
   assert.equal(created.id, comment.id);
   assert.equal(created.text, "Include the receipt.");
   assert.equal(created.createdAt, new Date(created.createdAt).toISOString());
-  const [edited] = await (await write(step.id, { ...comment, text: "Attach the receipt." })).json();
+  assert.deepEqual(await (await write(step.id)).json(), [created]);
+  assert.equal((await write(step.id, { ...comment, text: "Conflicting add." })).status, 409);
+  const edit = { ...comment, action: "edit", text: "Attach the receipt." };
+  const [edited] = await (await write(step.id, edit)).json();
   assert.equal(edited.text, "Attach the receipt.");
   assert.equal(edited.createdAt, created.createdAt);
   assert.equal(edited.updatedAt, new Date(edited.updatedAt).toISOString());
   const saved = await (await fetch(url + path)).json();
   assert.deepEqual(saved, { [step.id]: [edited], [check.id]: await logic.json() });
   assert.deepEqual(JSON.parse(await readFile(join(directory, "comments.json"), "utf8")), saved);
-  assert.deepEqual(await (await write(step.id, { ...comment, text: null })).json(), []);
+  assert.deepEqual(await (await write(step.id, { id: comment.id, action: "delete" })).json(), []);
+  const stale = await write(step.id, edit);
+  assert.equal(stale.status, 409);
   assert.deepEqual(await (await fetch(url + path)).json(), { [check.id]: saved[check.id] });
   assert.deepEqual(await readFile(join(directory, "run.json")), original);
 });
@@ -150,7 +155,8 @@ test("comments API rejects invalid IDs, invalid bodies, and cross-origin writes"
   const { url, run, directory, root } = await fixture(t);
   const path = `api/comments/${run.id}/`;
   const valid = `${path}${run.steps[0].id}`;
-  const body = JSON.stringify({ id: otherId, text: "Comment" });
+  const comment = { id: otherId, action: "add", text: "Comment" };
+  const body = JSON.stringify(comment);
   const post = (endpoint, options = {}) => fetch(url + endpoint, {
     method: "POST", body, ...options,
     headers: { "Content-Type": "application/json", ...options.headers },
@@ -164,10 +170,11 @@ test("comments API rejects invalid IDs, invalid bodies, and cross-origin writes"
   assert.equal((await post(valid, { headers: { "Sec-Fetch-Site": "same-site" } })).status, 403);
   assert.equal((await post(valid, { headers: { "Content-Type": "text/plain" } })).status, 415);
   for (const data of ["{", "{}",
-    JSON.stringify({ id: "../comment", text: "x" }),
-    JSON.stringify({ id: otherId + "\n", text: "x" }),
-    JSON.stringify({ id: otherId, text: "   " }),
-    JSON.stringify({ id: otherId, text: "x".repeat(4001) })]) {
+    JSON.stringify({ ...comment, id: "../comment" }),
+    JSON.stringify({ ...comment, id: otherId + "\n" }),
+    JSON.stringify({ ...comment, action: "upsert" }),
+    JSON.stringify({ ...comment, text: "   " }),
+    JSON.stringify({ ...comment, text: "x".repeat(4001) })]) {
     assert.equal((await post(valid, { body: data })).status, 400);
   }
   assert.equal((await post(valid, { body: "x".repeat(33000) })).status, 413);
@@ -182,12 +189,39 @@ test("comments API rejects invalid IDs, invalid bodies, and cross-origin writes"
   }
 });
 
+test("viewer excludes runs with duplicate exhibit IDs from the case list", async (t) => {
+  const { url, directory, run } = await fixture(t);
+  for (const exhibit of [run.steps[0], run.checks[1]]) {
+    run.checks[0].id = exhibit.id;
+    await writeFile(join(directory, "run.json"), JSON.stringify(run));
+    const { runs, invalidRuns } = await (await fetch(url + "api/runs")).json();
+    assert.deepEqual(runs, []);
+    assert.match(invalidRuns.find(({ id }) => id === run.id).error, /duplicate exhibit id/);
+  }
+});
+
+test("comments API preserves a malformed sidecar", async (t) => {
+  const { url, directory, run } = await fixture(t);
+  const path = join(directory, "comments.json");
+  const truncated = '{"' + run.steps[0].id + '":[{"text":';
+  await writeFile(path, truncated);
+  const endpoint = `${url}api/comments/${run.id}`;
+  assert.equal((await fetch(endpoint)).status, 500);
+  const write = await fetch(`${endpoint}/${run.steps[0].id}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: otherId, action: "add", text: "Keep this note." }),
+  });
+  assert.equal(write.status, 500);
+  assert.equal(await readFile(path, "utf8"), truncated);
+});
+
 test("viewer serves only supported referenced images inside their owning run", async (t) => {
   const { url, runs, directory, root, run } = await fixture(t);
   const shots = join(directory, "screenshots");
   await writeFile(join(shots, "unreferenced.png"), "private");
   await writeFile(join(shots, "file.svg"), "<svg></svg>");
-  run.steps.push({ ...run.steps[0], before: "screenshots/file.svg", after: "screenshots/link.png" });
+  run.steps.push({ ...run.steps[0], id: otherId, before: "screenshots/file.svg", after: "screenshots/link.png" });
   await writeFile(join(directory, "run.json"), JSON.stringify(run));
   await mkdir(join(runs, otherId, "screenshots"), { recursive: true });
   await writeFile(join(runs, otherId, "run.json"), JSON.stringify({ ...run, id: otherId, steps: [] }));
@@ -402,7 +436,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
       panel.left >= arrows[0].right && panel.right <= arrows[1].left &&
       buttons.every((button) => button.left >= panel.left && button.right <= panel.right) &&
       buttons[1].top === buttons[2].top;
-    const html = await new Promise((resolve, reject) => {
+    const download = () => new Promise((resolve, reject) => {
       const original = HTMLAnchorElement.prototype.click;
       HTMLAnchorElement.prototype.click = function () {
         HTMLAnchorElement.prototype.click = original;
@@ -410,13 +444,28 @@ test("static viewer persists comment edits and exports only selected evidence", 
       };
       remote.querySelector(".report-actions button").click();
     });
-    const report = new DOMParser().parseFromString(html, "text/html");
+    const report = new DOMParser().parseFromString(await download(), "text/html");
     const reported = [...report.querySelectorAll(".exhibit")];
     const sources = [...report.images].map((image) => image.getAttribute("src"));
     const expected = await Promise.all(["before", "after"].map((side) =>
       inlineAsset(screenshotUrl(run.id, exhibits[0].item[side]))));
+    const removedId = exhibits[2].item.id;
+    const current = JSON.parse(localStorage.getItem(commentStorageKey(run.id)));
+    delete current[removedId];
+    localStorage.setItem(commentStorageKey(run.id), JSON.stringify(current));
+    await save(2, "A stale edit must not bring the comment back.", true);
+    const conflict = cards[2].querySelector(".comment-status").textContent === t("commentConflict") &&
+      !JSON.parse(localStorage.getItem(commentStorageKey(run.id)))[removedId];
+    delete document.documentElement.dataset.runsUrl;
+    const fetchAsset = window.fetch;
+    window.fetch = (path, options) => path === `./api/comments/${run.id}`
+      ? Promise.resolve(new Response("", { status: 500 })) : fetchAsset(path, options);
+    const evidenceOnly = new DOMParser().parseFromString(await download(), "text/html");
+    const malformedComments = evidenceOnly.querySelector(".report-evidence .warning").textContent ===
+      t("reportCommentsUnavailable") && !evidenceOnly.querySelector(".comment") &&
+      evidenceOnly.querySelectorAll(".exhibit").length === reported.length && evidenceOnly.images.length === sources.length;
     parent.postMessage({
-      selectedAll, cleared, selectedCount, remoteFits, partial: all.indeterminate,
+      selectedAll, cleared, selectedCount, remoteFits, conflict, malformedComments, partial: all.indeterminate,
       editingPersisted: stored[exhibits[0].item.id][0].text === editedText &&
         Boolean(stored[exhibits[0].item.id][0].updatedAt),
       deletionPersisted: !stored[exhibits[3].item.id],
@@ -434,6 +483,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
   assert.equal(results.length, 1);
   for (const result of results) assert.deepEqual(result, {
     selectedAll: true, cleared: true, selectedCount: "2件選択", remoteFits: true, partial: true,
+    conflict: true, malformedComments: true,
     editingPersisted: true, deletionPersisted: true,
     order: ["Add Grid Linen to the basket", "calcTotal"],
     comments: true,

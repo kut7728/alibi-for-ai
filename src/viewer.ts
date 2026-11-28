@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import { basename, extname, join } from "node:path";
-import { RunStore } from "./store";
+import { RunStore, type CommentChange } from "./store";
 import { runId } from "./report";
 
 const host = "127.0.0.1";
@@ -26,25 +26,28 @@ const imageTypes = new Map([
   [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".webp", "image/webp"],
 ]);
 
-async function readComment(request: IncomingMessage) {
+async function readComment(request: IncomingMessage): Promise<CommentChange | { status: 400 | 413 }> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 32768) return { status: 413 } as const;
+    if (size > 32768) return { status: 413 };
     chunks.push(chunk);
   }
   try {
-    const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    const text = typeof value?.text === "string" ? value.text.trim() : value?.text;
-    if (typeof value?.id === "string" && value.id.length === 36 && runId.test(value.id) &&
-        (text === null || (typeof text === "string" && text.length > 0 && text.length <= 4000))) {
-      return { id: value.id as string, text: text as string | null };
+    const value: { id?: unknown; action?: unknown; text?: unknown } | null = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (typeof value?.id === "string" && value.id.length === 36 && runId.test(value.id)) {
+      const { id, action } = value;
+      if (action === "delete") return { id, action };
+      if ((action === "add" || action === "edit") && typeof value.text === "string") {
+        const text = value.text.trim();
+        if (text.length > 0 && text.length <= 4000) return { id, action, text };
+      }
     }
   } catch {
     // Malformed JSON is a bad request.
   }
-  return { status: 400 } as const;
+  return { status: 400 };
 }
 
 export async function startViewer(root: string) {
@@ -87,11 +90,12 @@ export async function startViewer(root: string) {
             return text(415, "Expected application/json.");
           }
           const comment = await readComment(request);
-          if (comment.status !== undefined) {
+          if ("status" in comment) {
             request.resume();
             return text(comment.status, "Invalid comment.");
           }
-          const thread = await store.editComment(id, exhibit, comment.id, comment.text);
+          const thread = await store.changeComment(id, exhibit, comment);
+          if (thread === null) return text(409, "Comment changed.");
           return thread === undefined ? text(404, "Run or exhibit not found.") : json(thread);
         }
         response.setHeader("Allow", exhibit ? "POST" : "GET");

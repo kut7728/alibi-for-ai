@@ -22,26 +22,32 @@ async function loadComments(runId) {
   return response.json();
 }
 
-async function saveComment(runId, exhibitId, id, text) {
+async function saveComment(runId, exhibitId, change) {
   if (!document.documentElement.dataset.runsUrl) {
     const response = await fetch(`./api/comments/${runId}/${exhibitId}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, text }),
+      body: JSON.stringify(change),
     });
+    if (response.status === 409) return null;
     if (!response.ok) throw new Error(String(response.status));
     return response.json();
   }
 
   const comments = readDemoComments(runId);
   const thread = [...(comments[exhibitId] ?? [])];
+  const { id, action, text } = change;
   const index = thread.findIndex((comment) => comment.id === id);
-  if (text === null) {
-    if (index >= 0) thread.splice(index, 1);
+  if (action === "delete") {
+    if (index === -1) return thread;
+    thread.splice(index, 1);
+  } else if (action === "add") {
+    if (index >= 0) return thread[index].text === text ? thread : null;
+    thread.push({ id, text, createdAt: new Date().toISOString() });
   } else {
-    const now = new Date().toISOString();
-    if (index === -1) thread.push({ id, text, createdAt: now });
-    else if (thread[index].text !== text) thread[index] = { ...thread[index], text, updatedAt: now };
+    if (index === -1) return null;
+    if (thread[index].text === text) return thread;
+    thread[index] = { ...thread[index], text, updatedAt: new Date().toISOString() };
   }
   if (thread.length) comments[exhibitId] = thread;
   else delete comments[exhibitId];
@@ -92,7 +98,7 @@ function renderCommentEditor(runId, exhibitId, comments) {
 
   function start(button, comment) {
     trigger = button;
-    editing = comment?.id ?? crypto.randomUUID();
+    editing = comment ? { id: comment.id, action: "edit" } : { id: crypto.randomUUID(), action: "add" };
     field.value = comment?.text ?? "";
     message.textContent = "";
     form.hidden = false;
@@ -105,23 +111,28 @@ function renderCommentEditor(runId, exhibitId, comments) {
       edit.dataset.commentId = comment.id;
       edit.addEventListener("click", () => start(edit, comment));
       const remove = el("button", "clear-selection", t("deleteComment"));
-      remove.addEventListener("click", () => update(comment.id, null, remove));
+      remove.addEventListener("click", () => update({ id: comment.id, action: "delete" }, remove));
       return el("div", "comment-actions", edit, remove);
     });
     list.replaceWith(updated);
     list = updated;
   }
 
-  async function update(id, text, retryFocus) {
+  async function update(change, retryFocus) {
     const buttons = thread.querySelectorAll("button");
     for (const button of buttons) button.disabled = true;
     field.readOnly = true;
     message.textContent = "";
     let focus = retryFocus;
     try {
-      show(await saveComment(runId, exhibitId, id, text));
+      const saved = await saveComment(runId, exhibitId, change);
+      if (saved === null) {
+        message.textContent = t("commentConflict");
+        return;
+      }
+      show(saved);
       form.hidden = true;
-      focus = [...list.querySelectorAll(".comment-edit")].find((button) => button.dataset.commentId === id) ?? add;
+      focus = [...list.querySelectorAll(".comment-edit")].find((button) => button.dataset.commentId === change.id) ?? add;
     } catch {
       message.textContent = t("commentSaveError");
     } finally {
@@ -140,7 +151,7 @@ function renderCommentEditor(runId, exhibitId, comments) {
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const text = field.value.trim();
-    if (!save.disabled && text) update(editing, text, field);
+    if (!save.disabled && text) update({ ...editing, text }, field);
   });
   comments.then((data) => {
     if (!data) message.textContent = t("commentLoadError");
@@ -191,7 +202,7 @@ async function buildReport(run, exhibits, selected) {
     kind === "ui" ? [item.before, item.after].filter(Boolean) : []));
   const [css, comments, images] = await Promise.all([
     inlineReportStyles(),
-    loadComments(run.id),
+    loadComments(run.id).catch(() => null),
     Promise.all([...paths].map(async (path) => {
       const data = await inlineAsset(screenshotUrl(run.id, path), /^image\/(?:png|jpeg|webp)$/).catch(() => null);
       return [path, data];
@@ -210,13 +221,15 @@ async function buildReport(run, exhibits, selected) {
   const { summary } = renderCaseSummary(run, exhibits);
   const cards = included.map(({ exhibit, index }) => {
     const card = renderExhibit(run, exhibit, index, images);
-    const thread = comments[exhibit.item.id];
+    const thread = comments?.[exhibit.item.id];
     if (thread?.length) card.append(el("div", "comments", el("h4", "label", t("comments")),
       renderCommentList(thread)));
     return card;
   });
   report.body.append(el("main", "case-report", summary,
-    el("section", "report-evidence", el("h2", "", t("selectedEvidence")), el("ol", "timeline", ...cards))));
+    el("section", "report-evidence", el("h2", "", t("selectedEvidence")),
+      ...(comments === null ? [el("p", "warning", t("reportCommentsUnavailable"))] : []),
+      el("ol", "timeline", ...cards))));
   return "<!doctype html>\n" + report.documentElement.outerHTML;
 }
 

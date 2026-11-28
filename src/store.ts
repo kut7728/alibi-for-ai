@@ -42,6 +42,7 @@ type StoredRun = { path: string; run: Run };
 export type InvalidRun = { id: string; path: string; error: string };
 type ExhibitComment = { id: string; text: string; createdAt: string; updatedAt?: string };
 type Comments = Record<string, ExhibitComment[]>;
+export type CommentChange = { id: string } & ({ action: "add" | "edit"; text: string } | { action: "delete" });
 
 function isComment(value: unknown): value is ExhibitComment {
   if (!value || typeof value !== "object") return false;
@@ -181,8 +182,8 @@ export class RunStore {
     return readComments(directory);
   }
 
-  async editComment(id: string, exhibitId: string, commentId: string, text: string | null) {
-    if (!runId.test(exhibitId) || !runId.test(commentId)) return;
+  async changeComment(id: string, exhibitId: string, change: CommentChange) {
+    if (!runId.test(exhibitId) || !runId.test(change.id)) return;
     const directory = await this.existingDirectory(id);
     if (!directory) return;
     return this.withRunLock(directory, id, async () => {
@@ -190,15 +191,17 @@ export class RunStore {
       if (![...run.steps, ...run.checks].some((item) => item.id === exhibitId)) return;
       const comments = await readComments(directory);
       const thread = comments[exhibitId] ?? [];
-      const index = thread.findIndex((comment) => comment.id === commentId);
-      if (text === null) {
+      const index = thread.findIndex((comment) => comment.id === change.id);
+      if (change.action === "delete") {
         if (index === -1) return thread;
         thread.splice(index, 1);
+      } else if (change.action === "add") {
+        if (index >= 0) return thread[index].text === change.text ? thread : null;
+        thread.push({ id: change.id, text: change.text, createdAt: new Date().toISOString() });
       } else {
-        const now = new Date().toISOString();
-        if (index === -1) thread.push({ id: commentId, text, createdAt: now });
-        else if (thread[index].text === text) return thread;
-        else thread[index] = { ...thread[index], text, updatedAt: now };
+        if (index === -1) return null;
+        if (thread[index].text === change.text) return thread;
+        thread[index] = { ...thread[index], text: change.text, updatedAt: new Date().toISOString() };
       }
       if (thread.length) comments[exhibitId] = thread;
       else delete comments[exhibitId];
