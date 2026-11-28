@@ -5,17 +5,6 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Changed
-
-- Refresh the README hero GIF and video to show the before/after slider, exhibit comments, selection, HTML report, and language switching.
-
-### Fixed
-
-- Show the disabled comment button as a subtle outline instead of a solid gray fill.
-- Keep the evidence selection bar on one row on 320px-wide screens in every language.
-
 ## [0.2.0] - 2026-11-29
 
 ### Added
@@ -31,9 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Group the verdict and counts in the case summary, show metadata in a grid, timestamp exhibit headers, and show a compact case pager on phones. [#25](https://github.com/kut7728/alibi-for-ai/pull/25)
 - Show comments as cards with timestamps, in-place editing and delete confirmation, basic Markdown, and a ⌘/Ctrl+Enter shortcut to post. [#25](https://github.com/kut7728/alibi-for-ai/pull/25)
 - Streamline the English, Korean, and Japanese READMEs and move the CLI and run format details to dedicated reference pages.
+- Refresh the README hero GIF and video to show the screenshot slider, exhibit comments, selection, HTML report, and language switching. [#27](https://github.com/kut7728/alibi-for-ai/pull/27)
 - Preview the viewer in the README with screenshots and a video, and use the project under the MIT license. [#10](https://github.com/kut7728/alibi-for-ai/pull/10)
 - Publish npm releases with Trusted Publishing and provenance, and run tests and validate the viewer template before deploying the Pages demo. [#12](https://github.com/kut7728/alibi-for-ai/pull/12)
 - Read the documentation in English, Korean, or Japanese, with English as the default README. [#13](https://github.com/kut7728/alibi-for-ai/pull/13)
+
+### Fixed
+
+- Style the disabled comment button with a subtle outline and keep the evidence selection bar on one row at 320px in all three languages. [#27](https://github.com/kut7728/alibi-for-ai/pull/27)
 
 ## [0.1.0] - 2026-11-27
 
