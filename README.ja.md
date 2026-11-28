@@ -63,6 +63,12 @@
 | デザイン修正を共有するとき | デザイナーや企画者がセットアップなしで開ける前後スライダー | 「新しいカードレイアウトを alibai でテストして」 |
 | QA に引き継ぐとき | ケースごとの判定と証拠をまとめたレポート 1 つ | 「このチケットのケースを 1 つずつ alibai でテストして」 |
 
+実例: iOS アプリのデザイン刷新で、7 画面をライト・ダークモードで記録した変更前後の比較 14 件です。[事例を開く](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/8ee7dc1c-e30b-43b0-9ac9-5e6056f7a33d)。
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/example-ios-design.png" alt="単語詳細画面の変更前後スライダー: 変更前のライト画面と変更後のダークモード画面" width="450">
+</p>
+
 ## クイックスタート
 
 Node.js 22 以降と Git が必要です。

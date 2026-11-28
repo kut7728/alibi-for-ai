@@ -5,11 +5,12 @@ const { join, relative } = require("node:path");
 const { test } = require("node:test");
 const { buildPages } = require("../scripts/build-pages");
 const run = require("../examples/cart-rounding/run.json");
+const ios = require("../examples/kanjiyomi-design-refresh/run.json");
 
 test("Pages builds the public run and only its referenced evidence", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-pages-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding"]) {
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   for (const path of [".alibai", "_site"]) await mkdir(join(root, path));
@@ -22,16 +23,18 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   assert.match(html, /data-runs-url="\.\/runs\.json"/);
   assert.match(html, /<script src="\.\/evidence.js" defer>/);
   const data = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
-  assert.deepEqual(data, { project: "Field Supply (demo)", runs: [run], invalidRuns: [] });
+  assert.deepEqual(data, { project: "alibai demo", runs: [run, ios], invalidRuns: [] });
   assert.equal(run.steps.length, 3);
   assert.ok(run.steps.every(({ before, after }) => before && after));
   assert.deepEqual(run.checks.map(({ result }) => result), ["pass", "fail", "info"]);
-  const expected = ["before", "after", "cart", "coupon"].map((name) => join("screenshots", run.id, `${name}.png`));
+  const expected = ["before", "after", "cart", "coupon"].map((name) => join("screenshots", run.id, `${name}.png`))
+    .concat(ios.steps.flatMap(({ before, after }) => [before, after]).map((name) => join("screenshots", ios.id, name.split("/")[1])));
+  assert.equal(expected.length, 4 + 28);
   const outputFiles = (await readdir(output, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));
   assert.deepEqual(outputFiles.filter((name) => name.startsWith("screenshots")).sort(), expected.sort());
-  assert.equal(outputFiles.length, 19);
+  assert.equal(outputFiles.length, 15 + expected.length);
 
   if (process.platform !== "win32") {
     const source = join(root, "examples/cart-rounding/screenshots");
@@ -44,7 +47,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
 test("Pages rejects a viewer template without the expected HTML marker", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-pages-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding"]) {
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   const index = join(root, "viewer/index.html");

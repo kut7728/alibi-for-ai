@@ -63,6 +63,12 @@
 | 디자인 수정을 공유할 때 | 디자이너·기획자가 설치 없이 여는 전후 슬라이더 | "새 카드 레이아웃을 alibai로 테스트해줘" |
 | QA에 넘길 때 | 케이스별 판정과 증거가 담긴 보고서 하나 | "이 티켓의 케이스를 하나씩 alibai로 테스트해줘" |
 
+실제 사례: iOS 앱 디자인 리프레시에서 7개 화면을 라이트·다크 모드로 기록한 전후 비교 14건입니다. [사례 열기](https://kut7728.github.io/alibi-for-ai/?lang=ko#case/8ee7dc1c-e30b-43b0-9ac9-5e6056f7a33d).
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/example-ios-design.png" alt="단어 상세 화면의 전후 슬라이더: 변경 전 라이트 화면과 변경 후 다크 모드 화면" width="450">
+</p>
+
 ## 빠른 시작
 
 Node.js 22 이상과 Git이 필요합니다.
