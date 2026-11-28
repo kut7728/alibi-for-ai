@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Show exhibit comments as chat bubbles with a composer that supports Enter to send and Shift+Enter for a new line.
+- Show exhibit comments as GitHub-style cards with a ⋯ menu for in-place editing and inline delete confirmation, simple Markdown (code, bold, http(s) links), and a composer that submits with ⌘/Ctrl+Enter.
+- Tidy the case view: group the verdict with the counts, lay out metadata as a key/value grid, align exhibit headers with their recorded time, blend the case arrows and the selection bar into the page, and replace the side arrows with a pager on phones.
 - Open the browser print dialog for the PDF export from the current viewer tab.
 
 ## [0.1.1] - 2026-11-27

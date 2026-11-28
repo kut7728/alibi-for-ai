@@ -35,6 +35,30 @@ test("viewer dictionaries share keys and interpolation parameters", async () => 
   assert.equal(translate("ko", "constructor"), "constructor");
 });
 
+test("comment Markdown escapes HTML and links only http(s) URLs", async () => {
+  const source = await readFile(join(viewer, "evidence.js"), "utf8");
+  const markdown = runInNewContext(source + "\nmarkdownToHtml");
+  const link = (href, text = href) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+  assert.equal(markdown("<img src=x onerror=alert(1)>"), "<p>&#60;img src=x onerror=alert(1)&#62;</p>");
+  assert.equal(markdown("<script>alert(1)</script>"), "<p>&#60;script&#62;alert(1)&#60;/script&#62;</p>");
+  assert.equal(markdown("[x](javascript:alert(1))"), "<p>[x](javascript:alert(1))</p>");
+  assert.equal(markdown("[x](data:text/html,<b>)"), "<p>[x](data:text/html,&#60;b&#62;)</p>");
+  assert.equal(markdown("javascript:alert(1)"), "<p>javascript:alert(1)</p>");
+  assert.equal(markdown('[a"b](https://x.test/" onmouseover="alert(1))'), `<p>[a&#34;b](${link("https://x.test/")}&#34; onmouseover=&#34;alert(1))</p>`);
+  assert.equal(markdown('https://x.test/"onmouseover="alert(1)'),
+    `<p>${link("https://x.test/")}&#34;onmouseover=&#34;alert(1)</p>`);
+  assert.equal(markdown("[**docs**](https://x.test/a?b=1&c=2)"), `<p>${link("https://x.test/a?b=1&#38;c=2", "<strong>docs</strong>")}</p>`);
+  assert.equal(markdown("See https://x.test/path."), `<p>See ${link("https://x.test/path")}.</p>`);
+  assert.equal(markdown("**bold** and `<b>code</b>` and **`x`**"),
+    "<p><strong>bold</strong> and <code>&#60;b&#62;code&#60;/b&#62;</code> and **<code>x</code>**</p>");
+  assert.equal(markdown("`https://x.test`"), "<p><code>https://x.test</code></p>");
+  assert.equal(markdown("one\ntwo\n\nthree"), "<p>one<br>two</p><p>three</p>");
+  assert.equal(markdown("before\n```js\n<i>**not bold**</i>\nhttps://x.test\n```\nafter"),
+    "<p>before</p><pre><code>&#60;i&#62;**not bold**&#60;/i&#62;\nhttps://x.test</code></pre><p>after</p>");
+  assert.equal(markdown("# heading\n- item\n> quote _em_"), "<p># heading<br>- item<br>&#62; quote _em_</p>");
+  assert.equal(markdown(""), "");
+});
+
 test("viewer resolves locale from URL, storage and supported browser language in order", async () => {
   const source = await readFile(join(viewer, "messages.js"), "utf8");
   const resolve = runInNewContext(source + "\nresolveLocale");
@@ -272,15 +296,15 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   const [, caseHeader] = detail.match(/<section class="summary"><header class="case-header">(.*?)<\/header><h1/s) ?? [];
   assert.ok(caseHeader, "Expected the header band above the case title");
   assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
-  assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><span class="badge fail" lang="en">Alibi broken<\/span><\/div>/);
-  assert.match(caseHeader, /<div class="counts"><div class="count pass"><b>3<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>7<\/b><span>Exhibits<\/span><\/div><\/div>$/);
+  assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><\/div><\/div>/);
+  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>3<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>7<\/b><span>Exhibits<\/span><\/div><\/div>$/);
   assert.match(detail, /<\/h1><p class="note">[^<]+<\/p><dl class="meta">/);
-  assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
+  assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<\/figure><\/div><p class="note">The basket count increases and the confirmation appears\.<\/p><button class="icon-control compare-toggle" aria-label="Open full-screen slider"[^>]*aria-haspopup="dialog"><svg/);
   assert.match(detail, /class="screenshot-pair"[^>]*><figure><figcaption class="label">Before<\/figcaption>.*?<figcaption class="label">After<\/figcaption>/s);
   assert.match(detail, /class="shot-open"[^>]*aria-label="Enlarge Before screenshot — [^"]*"[^>]*><img[^>]*><\/button><button class="icon-control shot-copy" aria-label="Copy Before screenshot — /);
   assert.doesNotMatch(detail, /type="range"|<dialog/);
-  assert.doesNotMatch(detail, /exhibit-time/);
+  assert.match(detail, /<time class="exhibit-time mono" datetime="2026-11-26T04:05:00.800Z" title="[^"]+">04:05:00<\/time><span class="badge pass">/);
   assert.match(detail, /class="screenshot-pair single"/);
   assert.equal((detail.match(/class="icon-control compare-toggle"/g) ?? []).length, 2);
   assert.equal((detail.match(/class="shot-open"/g) ?? []).length, 5);
@@ -402,45 +426,105 @@ test("static viewer persists comment edits and exports only selected evidence", 
     showCase(run);
     const cards = [...app.querySelectorAll(".exhibit")];
     await new Promise((resolve) => setTimeout(resolve, 0));
-    const send = async (index, text, edit = false) => {
-      const card = cards[index];
-      if (edit) card.querySelector(".comment-edit").click();
-      const field = card.querySelector(".comment-form textarea");
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const typeIn = (field, text) => {
       field.value = text;
-      if (edit) field.form.requestSubmit();
-      else card.querySelector(".comment-send").click();
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      field.dispatchEvent(new Event("input", { bubbles: true }));
     };
-    const field = cards[0].querySelector(".comment-form textarea");
-    const composerVisible = cards.every((card) => !card.querySelector(".comment-add") &&
-      card.querySelector(".comment-form textarea").getBoundingClientRect().height > 0);
+    const composer = (card) => card.querySelector(".comment-composer");
+    const add = async (index, text) => {
+      typeIn(composer(cards[index]).querySelector("textarea"), text);
+      composer(cards[index]).querySelector(".comment-submit").click();
+      await tick();
+    };
+    const menuButton = (comment) => comment.querySelector(".comment-menu-button");
+    const choose = (comment, action) => {
+      menuButton(comment).click();
+      comment.querySelector(`[data-action=${action}]`).click();
+    };
+    const editVia = async (index, text) => {
+      const comment = cards[index].querySelector(".comment");
+      choose(comment, "edit");
+      const editField = comment.querySelector(".comment-edit-form textarea");
+      typeIn(editField, text);
+      editField.form.requestSubmit();
+      await tick();
+    };
+    let confirmCalls = 0;
+    window.confirm = () => { confirmCalls++; return true; };
+    const form = composer(cards[0]);
+    const field = form.querySelector("textarea");
+    const submit = form.querySelector(".comment-submit");
+    const composerVisible = cards.every((card) => composer(card).getBoundingClientRect().height > 0);
+    const compactWhenEmpty = form.classList.contains("compact") && field.rows === 1 &&
+      getComputedStyle(form.querySelector(".comment-hint")).display === "none" && submit.disabled;
+    field.focus();
+    await tick();
+    const expandsOnFocus = !form.classList.contains("compact") && field.rows === 2 &&
+      getComputedStyle(form.querySelector(".comment-hint")).display !== "none";
     const enter = (options) => field.dispatchEvent(new KeyboardEvent("keydown", {
       key: "Enter", bubbles: true, cancelable: true, ...options,
     }));
-    field.focus();
-    field.value = "Draft receipt.\nInclude the total.";
-    const shiftedEnter = enter({ shiftKey: true });
-    const compositionEnter = enter({ isComposing: true });
-    const compositionKeyCode = enter({ keyCode: 229 });
-    const draftPreserved = field.value === "Draft receipt.\nInclude the total." && !cards[0].querySelector(".comment");
-    const normalEnter = !enter();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const sentWithKeyboard = normalEnter && document.activeElement === field && field.value === "" &&
-      cards[0].querySelector(".comment-text").textContent === "Draft receipt.\nInclude the total.";
-    field.value = "A separate draft.";
-    const edit = cards[0].querySelector(".comment-edit");
-    edit.focus();
-    const actionsOnFocus = getComputedStyle(edit.parentElement).opacity === "1";
-    edit.click();
-    field.form.querySelector(".clear-selection").click();
-    const cancelRestoresDraft = field.value === "A separate draft." && document.activeElement === edit;
+    typeIn(field, "Draft receipt.\nInclude the total.");
+    const enabledWithText = !submit.disabled;
+    const plainEnter = enter({});
+    const composingEnter = enter({ metaKey: true, isComposing: true });
+    const composingKeyCode = enter({ ctrlKey: true, keyCode: 229 });
+    const draftPreserved = plainEnter && composingEnter && composingKeyCode &&
+      field.value === "Draft receipt.\nInclude the total." && !cards[0].querySelector(".comment");
+    const shortcut = !enter({ metaKey: true });
+    await tick();
+    const first = () => cards[0].querySelector(".comment");
+    const sentWithKeyboard = shortcut && document.activeElement === field && field.value === "" && submit.disabled &&
+      first().querySelector(".comment-body").innerHTML === "<p>Draft receipt.<br>Include the total.</p>" &&
+      cards[0].querySelector(".comments-title").textContent === `${t("comments")} · 1`;
+    typeIn(field, "A separate draft.");
+    const menu = first().querySelector(".comment-menu");
+    menuButton(first()).click();
+    const menuOpens = !menu.hidden && menuButton(first()).getAttribute("aria-expanded") === "true" &&
+      document.activeElement.dataset.action === "edit";
+    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    const arrowMoves = document.activeElement.dataset.action === "delete";
+    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    const escapeCloses = menu.hidden && document.activeElement === menuButton(first());
+    menuButton(first()).click();
+    document.body.click();
+    const outsideCloses = menu.hidden && menuButton(first()).getAttribute("aria-expanded") === "false";
+    choose(first(), "edit");
+    const editField = first().querySelector(".comment-edit-form textarea");
+    const editOpens = editField === document.activeElement && editField.value === "Draft receipt.\nInclude the total." &&
+      !first().querySelector(".comment-body");
+    editField.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    const escapeCancels = !first().querySelector(".comment-edit-form") && Boolean(first().querySelector(".comment-body")) &&
+      document.activeElement === menuButton(first()) && field.value === "A separate draft.";
     const editedText = "Include the <img src=x onerror=alert(1)> receipt.";
-    await send(0, editedText, true);
-    const editPreservesDraft = field.value === "A separate draft.";
-    await send(1, "Keep the calculated total.");
-    await send(2, "Exclude this comment from the report.");
-    await send(3, "Delete this comment.");
-    cards[3].querySelector(".comment-delete").click();
+    choose(first(), "edit");
+    const savingField = first().querySelector(".comment-edit-form textarea");
+    typeIn(savingField, editedText);
+    savingField.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }));
+    await tick();
+    const editSaved = first().querySelector(".comment-body").textContent === editedText &&
+      !first().querySelector(".comment-body img") && Boolean(first().querySelector(".comment-edited")) &&
+      document.activeElement === menuButton(first()) && field.value === "A separate draft.";
+    await add(1, "Keep the calculated total.");
+    await add(2, "Exclude this comment from the report.");
+    await add(3, "**Bold** `code` [spec](https://example.com/spec) [x](javascript:alert(1)) <img src=x onerror=alert(1)>");
+    const rendered = cards[3].querySelector(".comment-body");
+    const links = [...rendered.querySelectorAll("a")];
+    const markdown = rendered.querySelector("strong").textContent === "Bold" && rendered.querySelector("code").textContent === "code" &&
+      links.length === 1 && links[0].href === "https://example.com/spec" && links[0].rel === "noopener noreferrer" &&
+      links[0].target === "_blank" && !rendered.querySelector("img") && rendered.textContent.includes("[x](javascript:alert(1))");
+    const doomed = cards[3].querySelector(".comment");
+    choose(doomed, "delete");
+    const confirmShown = doomed.querySelector(".comment-confirm").textContent.startsWith(t("deleteConfirm")) &&
+      document.activeElement === doomed.querySelector(".comment-confirm .comment-cancel");
+    doomed.querySelector(".comment-confirm .comment-cancel").click();
+    const deleteCancelled = !doomed.querySelector(".comment-confirm") && cards[3].querySelectorAll(".comment").length === 1;
+    choose(doomed, "delete");
+    doomed.querySelector(".comment-confirm .danger").click();
+    await tick();
+    const deleted = !cards[3].querySelector(".comment") && confirmCalls === 0 &&
+      composer(cards[3]).classList.contains("compact") === (document.activeElement !== composer(cards[3]).querySelector("textarea"));
     await document.fonts.ready;
     const stored = JSON.parse(localStorage.getItem(commentStorageKey(run.id)));
     const all = app.querySelector(".select-all input");
@@ -456,9 +540,10 @@ test("static viewer persists comment edits and exports only selected evidence", 
     cards[4].scrollIntoView({ block: "center" });
     const panel = remote.getBoundingClientRect();
     const buttons = [...remote.querySelectorAll("button")].map((button) => button.getBoundingClientRect());
-    const arrows = [...app.querySelectorAll(".case-navigation .icon-control")].map((arrow) => arrow.getBoundingClientRect());
+    const column = app.querySelector(".evidence").getBoundingClientRect();
     const remoteFits = scrollY > 0 && panel.bottom <= innerHeight && panel.top >= 0 &&
-      panel.left >= arrows[0].right && panel.right <= arrows[1].left &&
+      panel.left >= column.left && panel.right <= column.right &&
+      Math.abs(panel.left + panel.width / 2 - (column.left + column.width / 2)) <= 1 &&
       buttons.every((button) => button.left >= panel.left && button.right <= panel.right) &&
       buttons[1].top === buttons[2].top;
     const download = () => new Promise((resolve, reject) => {
@@ -467,10 +552,10 @@ test("static viewer persists comment edits and exports only selected evidence", 
         HTMLAnchorElement.prototype.click = original;
         fetch(this.href).then((response) => response.text()).then(resolve, reject);
       };
-      remote.querySelector(".report-actions button").click();
+      remote.querySelector(".report-html").click();
     });
     const report = new DOMParser().parseFromString(await download(), "text/html");
-    const printButton = remote.querySelector(".report-actions button:last-child");
+    const printButton = remote.querySelector(".report-pdf");
     let tabsOpened = 0;
     const open = window.open;
     window.open = () => { tabsOpened++; };
@@ -508,7 +593,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
     const current = JSON.parse(localStorage.getItem(commentStorageKey(run.id)));
     delete current[removedId];
     localStorage.setItem(commentStorageKey(run.id), JSON.stringify(current));
-    await send(2, "A stale edit must not bring the comment back.", true);
+    await editVia(2, "A stale edit must not bring the comment back.");
     const conflict = cards[2].querySelector(".comment-status").textContent === t("commentConflict") &&
       !JSON.parse(localStorage.getItem(commentStorageKey(run.id)))[removedId];
     delete document.documentElement.dataset.runsUrl;
@@ -520,15 +605,17 @@ test("static viewer persists comment edits and exports only selected evidence", 
       t("reportCommentsUnavailable") && !evidenceOnly.querySelector(".comment") &&
       evidenceOnly.querySelectorAll(".exhibit").length === reported.length && evidenceOnly.images.length === sources.length;
     parent.postMessage({
-      composerVisible, sentWithKeyboard, draftPreserved, shiftedEnter, compositionEnter, compositionKeyCode,
-      actionsOnFocus, cancelRestoresDraft, editPreservesDraft, printed, tabsOpened,
+      composerVisible, compactWhenEmpty, expandsOnFocus, enabledWithText, draftPreserved, sentWithKeyboard,
+      menuOpens, arrowMoves, escapeCloses, outsideCloses, editOpens, escapeCancels, editSaved, markdown,
+      confirmShown, deleteCancelled, deleted, printed, tabsOpened,
       selectedAll, cleared, selectedCount, remoteFits, conflict, malformedComments, partial: all.indeterminate,
       editingPersisted: stored[exhibits[0].item.id][0].text === editedText &&
         Boolean(stored[exhibits[0].item.id][0].updatedAt),
       deletionPersisted: !stored[exhibits[3].item.id],
       order: reported.map((card) => card.querySelector("h3").textContent),
-      comments: reported[0].querySelector(".comment-text").textContent === editedText &&
-        reported[1].querySelector(".comment-text").textContent === "Keep the calculated total.",
+      comments: reported[0].querySelector(".comment-body").textContent === editedText &&
+        reported[1].querySelector(".comment-body").textContent === "Keep the calculated total." &&
+        !report.querySelector(".comment-menu, .comment-form"),
       dateCount: report.querySelectorAll(".comment time[datetime]").length,
       noExternalAssets: !report.querySelector("link, script") && sources.every((src, i) => src === expected[i]) &&
         sources.length === 2 && report.querySelector("style").textContent.includes("url(\"data:font/woff2;"),
@@ -539,9 +626,10 @@ test("static viewer persists comment edits and exports only selected evidence", 
   const results = await probeViewports(t, measure, [[320, 740]], ["ja"], await buildPages(root));
   assert.equal(results.length, 1);
   for (const result of results) assert.deepEqual(result, {
-    composerVisible: true, sentWithKeyboard: true, draftPreserved: true, shiftedEnter: true,
-    compositionEnter: true, compositionKeyCode: true, actionsOnFocus: true,
-    cancelRestoresDraft: true, editPreservesDraft: true, printed: true, tabsOpened: 0,
+    composerVisible: true, compactWhenEmpty: true, expandsOnFocus: true, enabledWithText: true,
+    draftPreserved: true, sentWithKeyboard: true, menuOpens: true, arrowMoves: true, escapeCloses: true,
+    outsideCloses: true, editOpens: true, escapeCancels: true, editSaved: true, markdown: true,
+    confirmShown: true, deleteCancelled: true, deleted: true, printed: true, tabsOpened: 0,
     selectedAll: true, cleared: true, selectedCount: "2件選択", remoteFits: true, partial: true,
     conflict: true, malformedComments: true,
     editingPersisted: true, deletionPersisted: true,
@@ -579,6 +667,7 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
       .map((selector) => summary.querySelector(selector).getBoundingClientRect());
     const heading = title.getBoundingClientRect();
     const arrows = [...app.querySelectorAll(".case-navigation a")];
+    const pager = document.documentElement.clientWidth <= 760;
     const exhibits = app.querySelectorAll(".exhibit");
     const evidence = app.querySelector(".evidence");
     const viewport = document.documentElement.clientWidth;
@@ -586,6 +675,14 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
       exhibit?.scrollIntoView({ block: "center" });
       const content = (exhibit ? evidence : summary).getBoundingClientRect();
       const [left, right] = arrows.map((arrow) => arrow.getBoundingClientRect());
+      if (pager) {
+        const card = summary.getBoundingClientRect();
+        return {
+          scroll: scrollY,
+          gutters: left.left >= card.left && right.right <= card.right && left.bottom <= card.top && left.top === right.top,
+          targets: [left, right].every(({ width, height }) => width >= 44 && height >= 40),
+        };
+      }
       return {
         scroll: scrollY,
         center: left.top + left.height / 2,
@@ -597,7 +694,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
     const result = {
       locale: document.documentElement.lang, viewport, height: innerHeight, positions,
       overflow: document.documentElement.scrollWidth > viewport,
-      headerFits: back.left === heading.left && back.right <= identity.left && identity.right <= counts.left &&
+      headerFits: back.left === heading.left && back.right <= identity.left &&
+        (identity.right <= counts.left || counts.top >= identity.bottom) &&
         counts.right === band.right && band.bottom + 8 <= heading.top,
       counts: [...summary.querySelectorAll(".case-header .count b")].map((number) => number.textContent),
     };
@@ -649,6 +747,11 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
       })));
     }
     const [top, middle, last] = result.positions;
+    if (result.viewport <= 760) {
+      // Phones get a pager above the summary instead of sticky side arrows.
+      assert.ok(top.scroll === 0 && top.gutters && top.targets, JSON.stringify(result));
+      continue;
+    }
     assert.ok(top.scroll === 0 && middle.scroll > result.height && last.scroll > middle.scroll, JSON.stringify(result));
     for (const position of result.positions) {
       assert.ok(position.gutters && position.targets && Math.abs(position.center - result.height / 2) <= 1, JSON.stringify(result));

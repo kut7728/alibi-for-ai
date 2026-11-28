@@ -104,6 +104,7 @@ function applyLocale() {
   };
   formats = {
     compact: new Intl.DateTimeFormat(locale, date),
+    time: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZone: "UTC" }),
     timestamp: new Intl.DateTimeFormat(locale, { ...date, timeZoneName: "short" }),
     count: new Intl.NumberFormat(locale),
     percent: new Intl.NumberFormat(locale, { style: "percent" }),
@@ -302,10 +303,9 @@ function renderCaseSummary(run, exhibits, back) {
     meta.append(el("div", "", el("dt", "", t(label)), el("dd", "", value)));
   }
   if (back) appendGitChanges(meta, run.git);
-  const caseIdentity = el("div", "case-identity",
-    el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })), badge(result, verdicts[result]));
+  const caseIdentity = el("div", "case-identity", el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })));
   const caseHeader = el("header", "case-header", el("div", "case-heading", ...(back ? [back] : []), caseIdentity),
-    el("div", "counts", ...counts));
+    el("div", "counts", badge(result, verdicts[result]), ...counts));
   const summary = el("section", "summary", caseHeader, title);
   if (run.summary) summary.append(el("p", "note", run.summary));
   summary.append(meta);
@@ -327,6 +327,8 @@ function showCase(run) {
   };
   const navigation = el("nav", "case-navigation",
     arrow(-1, "previousCase", "m15 5-7 7 7 7"),
+    el("span", "case-position mono", position < 0 ? "" : t("casePosition", {
+      current: formats.count.format(position + 1), total: formats.count.format(cases.length) })),
     arrow(1, "nextCase", "m9 5 7 7-7 7"));
   navigation.setAttribute("aria-label", t("caseNavigation"));
   const back = iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7");
@@ -343,8 +345,9 @@ function showEvidence(evidence, run, exhibits) {
   selections.set(run.id, selected);
   const all = el("input", "");
   all.type = "checkbox";
+  const headCount = el("span", "head-count");
   const toolbar = el("div", "evidence-head", el("h2", "", t("timeline")),
-    el("label", "select-all", all, t("selectAll")));
+    el("div", "evidence-tools", headCount, el("label", "select-all", all, t("selectAll"))));
   const comments = loadComments(run.id).catch(() => null);
   const boxes = [];
   const list = el("ol", "timeline", ...exhibits.map((exhibit, index) => {
@@ -366,12 +369,13 @@ function showEvidence(evidence, run, exhibits) {
   const count = el("span", "selection-count");
   count.setAttribute("aria-live", "polite");
   const clear = el("button", "clear-selection", t("clearSelection"));
-  const html = el("button", "evidence-button", t("htmlReport"));
-  const pdf = el("button", "evidence-button", "PDF");
+  clear.type = "button";
+  const html = el("button", "evidence-button primary report-html", t("htmlReport"));
+  const pdf = el("button", "evidence-button report-pdf", "PDF");
   const exportStatus = el("p", "export-status");
   exportStatus.setAttribute("role", "status");
   const remote = el("div", "export-remote",
-    el("div", "remote-selection", count, clear), el("div", "report-actions", html, pdf), exportStatus);
+    el("div", "remote-selection", count, clear), el("div", "report-actions", pdf, html), exportStatus);
   remote.setAttribute("role", "group");
   remote.setAttribute("aria-label", t("reportActions"));
   let exporting = false;
@@ -380,6 +384,7 @@ function showEvidence(evidence, run, exhibits) {
     all.checked = selected.size === boxes.length;
     all.indeterminate = selected.size > 0 && !all.checked;
     count.textContent = t("selectedCount", { count: formats.count.format(selected.size) });
+    headCount.textContent = selected.size ? count.textContent : "";
     remote.hidden = selected.size === 0;
     html.disabled = pdf.disabled = exporting;
   }
@@ -421,6 +426,12 @@ function renderExhibit(run, { kind, item }, index, reportImages) {
   const number = index < 26 ? String.fromCharCode(65 + index) : formats.count.format(index + 1);
   const header = el("header", "exhibit-head", el("span", "tag", t("exhibitNumber", { number })),
     el("span", "kind mono", t(isStep ? "uiStep" : "logicCheck")), titleNode);
+  if (item.createdAt) {
+    const time = el("time", "exhibit-time mono", formats.time.format(new Date(item.createdAt)));
+    time.dateTime = item.createdAt;
+    time.title = formats.timestamp.format(new Date(item.createdAt));
+    header.append(time);
+  }
   header.append(badge(item.result, item.result));
   const content = isStep ? renderScreenshots(run.id, item, reportImages) : renderCheck(item);
   return el("li", `exhibit ${item.result}`, header, content);
@@ -562,7 +573,9 @@ function renderScreenshots(runId, step, reportImages) {
     toggle.setAttribute("aria-haspopup", "dialog");
     toggle.addEventListener("click", () => showScreenshotDialog(screenshots,
       comparison ??= renderComparison(step.action, pictures.map((picture) => picture())), toggle));
-    screenshots.append(toggle);
+    // Without a note, the toggle joins the After caption instead of taking a row of its own.
+    if (step.note) screenshots.append(toggle);
+    else pair.querySelectorAll("figcaption")[1].append(toggle);
   } else if (!reportImages) pair.classList.add("single");
   return el("div", "exhibit-body", screenshots);
 }
