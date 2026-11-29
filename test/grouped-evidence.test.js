@@ -69,3 +69,18 @@ test("only an outlier against a unanimous majority differs", () => {
       .map((cell) => cell.differs), differs);
   }
 });
+
+test("evidence without the selected grouping metadata neither votes nor differs", () => {
+  for (const [tagged, legacy, differs] of [
+    [["pass", "pass"], "fail", [false, false, false]],
+    [["pass", "fail"], "pass", [false, false, false]],
+    [["pass", "pass", "fail"], "fail", [false, false, true, false]],
+  ]) {
+    const checks = tagged.map((result, i) => check(`ios-${i}`, [], { os: `iOS ${16 + i}`, result }));
+    checks.push(check("legacy", [], { result: legacy }), check("no-os", [], { device: "iPhone", result: legacy }));
+    const { columns, rows } = groupEvidence({ platform: "ios", steps: [], checks }, "os");
+    assert.equal(columns.at(-1).os, null);
+    assert.deepEqual(rows[0].cells.at(-1).exhibits.map(({ item }) => item.id), ["legacy", "no-os"]);
+    assert.deepEqual(rows[0].cells.map((cell) => cell.differs), differs);
+  }
+});

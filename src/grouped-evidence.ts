@@ -80,17 +80,21 @@ export function groupEvidence<Step extends StepEvidence, Check extends CheckEvid
   const columns = [...columnsByKey.values()].sort(compareColumns);
   const rows = Array.from(rowsByKey, ([key, { heading, byTarget }]) => {
     const results = { pass: 0, fail: 0, info: 0 };
-    for (const exhibits of byTarget.values()) {
+    let taggedCount = 0;
+    for (const [columnKey, exhibits] of byTarget) {
+      const { target, os } = columnsByKey.get(columnKey)!;
+      if (!target && !os) continue;
       const result = exhibits.at(-1)!.item.result;
       results[result]++;
+      taggedCount++;
     }
-    const onlyOneDiffers = byTarget.size >= 3 && Object.values(results).includes(byTarget.size - 1);
-    const cells = columns.map(({ key }) => {
+    const onlyOneDiffers = taggedCount >= 3 && Object.values(results).includes(taggedCount - 1);
+    const cells = columns.map(({ key, target, os }) => {
       const exhibits = byTarget.get(key);
       if (!exhibits) return null;
       const latest = exhibits.at(-1)!;
       const { result } = latest.item;
-      return { exhibits, latest, result, differs: onlyOneDiffers && results[result] === 1 };
+      return { exhibits, latest, result, differs: Boolean(target || os) && onlyOneDiffers && results[result] === 1 };
     });
     return { key, heading, cells };
   });
