@@ -85,11 +85,13 @@ In a terminal, `alibai devices pick` uses Up/Down to move, Space to toggle, and 
 }
 ```
 
-Alibai prefers an exact device and OS match. For substitutions it keeps the platform and form factor, prefers the same OS major, and chooses the nearest version within that group. `min` selects the lowest available compatible version and reports a substitution if it exceeds the project minimum. `latest` selects the highest available version for the form factor. Minimums come from the iOS project deployment setting or Podfile and the Android app Gradle file. Flutter's Android default is read from the installed Flutter SDK when the project points to it in `android/local.properties`. Build settings calculated at build time may be unavailable to discovery.
+The config accepts `presets` and an optional `defaultPreset` at the top level. Each preset accepts `targets` and optional `web.widths`. Extra keys make the config invalid. Fix the file at the Git root to resume discovery and editing.
+
+Alibai prefers an exact device and OS match. For substitutions it keeps the platform and form factor, prefers the same OS major, and chooses the nearest version within that group. `min` selects the lowest available compatible version and reports a substitution if it exceeds the project minimum. `latest` selects the highest available version for the form factor. Discovery reads literal iOS app-target deployment settings and inherited project defaults when they can be determined, or a top-level Podfile platform when no Xcode project exists. Android uses the app's `android.defaultConfig`. Flutter's Android default is read from the installed Flutter SDK when the project points to it in `android/local.properties`. Indirect Xcode settings and Gradle flavor overrides require build-time configuration.
 
 Form factors use device names and available Android logical screen dimensions. Foldable and tablet model names take precedence. A shortest side of at least 600 dp is tablet and 375 dp or less is small phone. Web form factors use the viewport width. Unknown device models with no dimensions use `custom`.
 
-Pass `--preset <name>` to select a named preset. With no name, the CLI uses `defaultPreset`, then currently booted iOS simulators and Android emulators. `selection.targets` lists rows with `requested` and `status`. The `ok` and `substituted` rows contain a runnable `target`. The `missing` rows contain `reason` and `installCommand`. Native target IDs are a simulator UDID, an AVD name, or an ADB serial, according to `kind`. Web targets provide a `width`.
+Pass `--preset <name>` to select a named preset. With no name, the CLI uses `defaultPreset`, then currently booted iOS simulators and Android emulators. `selection.targets` lists rows with `requested` and `status`. The `ok` and `substituted` rows contain a runnable `target`. The `missing` rows contain `reason` and `installCommand`, which contains an install command or guidance for creating the target on a compatible host. Native target IDs are a simulator UDID, an AVD name, or an ADB serial, according to `kind`. Web targets provide a `width`.
 
 ### Viewer API
 

@@ -46,10 +46,11 @@ For Flutter, follow the project's SDK and device instructions. Use `fvm flutter 
 ```sh
 alibai step --action "Open cart" \
   --before "$evidence_dir/base cart.png" --after "$evidence_dir/head cart.png" \
+  --form-factor desktop --device "$test_browser" --os "$test_os" --viewport "$test_viewport" \
   --note "The subtotal rounds to 130 cents." --result pass
 ```
 
-Use distinct filenames for each action. Relative paths resolve from the directory where you run `alibai step`. If only one capture is available, pass its flag and explain the gap in `--note`. Each step needs at least one screenshot.
+Set `test_browser`, `test_os`, and `test_viewport` from the selected web environment and use its form factor. Use distinct filenames for each action. Relative paths resolve from the directory where you run `alibai step`. If only one capture is available, pass its flag and explain the gap in `--note`. Each step needs at least one screenshot.
 
 ## Record each changed logic check
 

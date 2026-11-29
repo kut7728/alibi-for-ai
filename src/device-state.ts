@@ -36,7 +36,7 @@ export const releases = ["5.0", "5.1", "6", "7.0", "7.1", "8.0", "8.1", "9", "10
 export function androidApi(release: string): number | undefined {
   const explicit = /\bAPI\s+(\d+)\b/i.exec(release)?.[1];
   if (explicit) return Number(explicit);
-  const version = /^(?:Android\s+)?(\d+(?:\.\d+)*L?)$/i.exec(release)?.[1];
+  const version = /^(?:Android\s+)?(\d+(?:\.\d+)*L?)$/i.exec(release)?.[1].toUpperCase();
   if (!version) return;
   const exact = releases.indexOf(version);
   const major = releases.findIndex((candidate) => candidate.split(".")[0] === version.split(".")[0]);
@@ -44,13 +44,13 @@ export function androidApi(release: string): number | undefined {
 }
 
 export function compareVersions(a: string, b: string) {
-  const left = a.split(".").map(Number);
-  const right = b.split(".").map(Number);
+  const left = a.replace(/L$/i, "").split(".").map(Number);
+  const right = b.replace(/L$/i, "").split(".").map(Number);
   for (let i = 0; i < Math.max(left.length, right.length); i++) {
     const difference = (left[i] ?? 0) - (right[i] ?? 0);
     if (difference) return difference;
   }
-  return 0;
+  return Number(/L$/i.test(a)) - Number(/L$/i.test(b));
 }
 
 export type Preset = { targets: PresetTarget[]; web?: { widths: number[] } };
@@ -66,7 +66,7 @@ export type Resolution = { requested: TargetRequest } & (
   | { status: "missing"; installCommand: string; reason: string }
 );
 const iosVersion = (os: string) => /^iOS (\d+(?:\.\d+)*)$/i.exec(os)?.[1];
-const androidVersion = (os: string) => /^Android (\d+(?:\.\d+)*)(?:L)?(?: \(API \d+\))?$/i.exec(os)?.[1];
+const androidVersion = (os: string) => /^Android (\d+(?:\.\d+)*L?)(?: \(API \d+\))?$/i.exec(os)?.[1];
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -148,7 +148,43 @@ function distance(a: string | undefined, b: string | undefined) {
     right.slice(left.length).reduce((total, value, i) => total + value / (1000 ** (i + left.length)), 0));
 }
 
-function resolveTarget(discovery: Discovery, requested: PresetTarget, hostAbi: string): Resolution {
+type Host = { platform: string; abi?: string };
+
+function installHint(discovery: Discovery, requested: PresetTarget, host: Host) {
+  const { os } = requested;
+  if (requested.platform === "ios") {
+    if (host.platform !== "darwin") return "Use a macOS host with Xcode to create an iOS simulator.";
+    const minimum = discovery.minimums.ios;
+    const desired = iosVersion(os);
+    const version = minimum && desired && compareVersions(desired, minimum) < 0 ? minimum : desired;
+    const installed = discovery.iosRuntimes.map((runtime) => runtime.version)
+      .filter((runtime) => (!minimum || compareVersions(runtime, minimum) >= 0) &&
+        (!version || compareVersions(runtime, version) === 0))
+      .sort(compareVersions);
+    const runtime = os === "min" ? installed[0] : installed.at(-1);
+    return runtime ? `Create a matching simulator in Xcode using the installed iOS ${runtime} runtime.` :
+      "xcodebuild -downloadPlatform iOS";
+  }
+  if (!host.abi || !["darwin", "linux", "win32"].includes(host.platform)) {
+    return "Use a host supported by Android Emulator and install Android Studio.";
+  }
+  const minimum = discovery.minimums.android ?? 0;
+  const api = androidApi(os);
+  if (api === undefined && os !== "min" && os !== "latest") {
+    return `Install an Android SDK image for ${os} (${host.abi}) and create a matching AVD.`;
+  }
+  const desired = api === undefined ? undefined : Math.max(api, minimum);
+  const images = discovery.androidSystemImages
+    .filter((image) => image.abi === host.abi && image.api >= minimum)
+    .sort((a, b) => a.api - b.api);
+  const installed = desired ? images.find((image) => image.api === desired) :
+    os === "min" ? images[0] : images.at(-1);
+  if (installed) return `Create an AVD in Android Studio Device Manager using the installed ${installed.id} image.`;
+  const imageApi = desired ?? (os === "min" ? minimum : 0);
+  return `sdkmanager "system-images;android-${imageApi || "<api>"};google_apis;${host.abi}"`;
+}
+
+function resolveTarget(discovery: Discovery, requested: PresetTarget, host: Host): Resolution {
   const { platform, device, formFactor, os } = requested;
   const ios = platform === "ios";
   const version = ios ? iosVersion(os) : androidVersion(os);
@@ -161,9 +197,10 @@ function resolveTarget(discovery: Discovery, requested: PresetTarget, hostAbi: s
     (ios ? Boolean(entry.version) && (!minimum || compareVersions(entry.version!, String(minimum)) >= 0) :
       (entry.api !== undefined || entry.version !== undefined) && (!minimum || (entry.api ?? 0) >= Number(minimum))),
   );
-  const exactOs = (entry: MobileDevice) => ios ?
-    Boolean(version && entry.version && compareVersions(version, entry.version) === 0) :
-    api !== undefined ? api === entry.api : Boolean(version && entry.version && compareVersions(version, entry.version) === 0);
+  const explicitApi = !ios && /\bAPI\s+\d+\b/i.test(os);
+  const exactOs = (entry: MobileDevice) =>
+    (!explicitApi || api === entry.api) &&
+    (version ? Boolean(entry.version && compareVersions(version, entry.version) === 0) : explicitApi);
   const closeness = (entry: MobileDevice) => ios || api === undefined ? distance(version, entry.version) :
     Math.abs(api - (entry.api ?? Infinity));
   const order = (a: MobileDevice, b: MobileDevice) =>
@@ -184,28 +221,22 @@ function resolveTarget(discovery: Discovery, requested: PresetTarget, hostAbi: s
     const matched = alias ? target.device === device && meetsRequestedMin : exact(target);
     return { requested, target, status: matched ? "ok" : "substituted" };
   }
-  const androidMinimum = discovery.minimums.android ?? 0;
-  const imageApi = os === "min" && androidMinimum ? androidMinimum :
-    Math.max(androidMinimum, api ?? Math.max(0, ...discovery.androidSystemImages.map((image) => image.api)));
-  const abi = discovery.androidSystemImages.find((image) => image.api === imageApi)?.abi ??
-    hostAbi;
   return { requested, status: "missing",
     reason: `No available ${platform} ${formFactor} target${minimum ? ` meeting the project minimum (${minimum})` : ""}.`,
-    installCommand: ios ? "xcodebuild -downloadPlatform iOS" :
-      `sdkmanager "system-images;android-${imageApi || "<api>"};google_apis;${abi}"` };
+    installCommand: installHint(discovery, requested, host) };
 }
 
-export function resolvePreset(discovery: Discovery, preset: Preset, hostAbi = "x86_64"): Resolution[] {
+export function resolvePreset(discovery: Discovery, preset: Preset, host: Host = { platform: "darwin", abi: "arm64-v8a" }): Resolution[] {
   return [
-    ...preset.targets.map((requested) => resolveTarget(discovery, requested, hostAbi)),
+    ...preset.targets.map((requested) => resolveTarget(discovery, requested, host)),
     ...(preset.web?.widths ?? []).map((width): Resolution => ({
       status: "ok", requested: { platform: "web", width }, target: webDevice(width),
     })),
   ];
 }
 
-export function deviceState(discovery: Discovery, config: Config, hostAbi?: string) {
+export function deviceState(discovery: Discovery, config: Config, host?: Host) {
   const resolvedPresets = Object.fromEntries(Object.entries(config.presets)
-    .map(([name, preset]) => [name, resolvePreset(discovery, preset, hostAbi)]));
+    .map(([name, preset]) => [name, resolvePreset(discovery, preset, host)]));
   return { ...discovery, ...config, resolvedPresets };
 }

@@ -1,7 +1,8 @@
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { discoverDevices } from "./devices";
 import {
-  applyPresetChange, deviceState, isConfig, isPresetChange, type Config, type PresetChange, type Resolution,
+  applyPresetChange, deviceState, isConfig, isPresetChange, type Config, type Preset, type PresetChange, type Resolution,
 } from "./device-state";
 import { readOptionalJson, saveJson, withDirectoryLock } from "./files";
 
@@ -15,18 +16,33 @@ export async function readConfig(root: string): Promise<Config> {
   return value;
 }
 
-export async function changeConfig(root: string, change: PresetChange): Promise<Config | null> {
+export async function changeConfig(
+  root: string, change: PresetChange, confirmReplace?: (preset: Preset) => Promise<boolean>,
+): Promise<Config | null> {
   if (!isPresetChange(change)) throw new Error("Invalid preset change.");
-  return withDirectoryLock(join(root, `.${fileName}.lock`), fileName, "these presets", async () => {
-    const config = applyPresetChange(await readConfig(root), change);
-    if (config) await saveJson(root, fileName, config);
-    return config;
-  });
+  let confirmed: Preset | undefined;
+  for (;;) {
+    const result = await withDirectoryLock(join(root, `.${fileName}.lock`), fileName, "these presets", async () => {
+      const current = await readConfig(root);
+      if (confirmReplace && change.action === "save" && Object.hasOwn(current.presets, change.name)) {
+        const existing = current.presets[change.name];
+        if (!isDeepStrictEqual(existing, confirmed)) return { existing, confirmReplace } as const;
+      }
+      const config = applyPresetChange(current, change);
+      if (config) await saveJson(root, fileName, config);
+      return { config } as const;
+    });
+    if (result.existing === undefined) return result.config;
+    if (!await result.confirmReplace(result.existing)) return null;
+    confirmed = result.existing;
+  }
 }
 
 export async function loadDeviceState(root: string) {
   const [config, discovery] = await Promise.all([readConfig(root), discoverDevices(root)]);
-  return deviceState(discovery, config, process.arch === "arm64" ? "arm64-v8a" : "x86_64");
+  return deviceState(discovery, config, {
+    platform: process.platform, abi: process.arch === "arm64" ? "arm64-v8a" : process.arch === "x64" ? "x86_64" : undefined,
+  });
 }
 
 export function selectPreset(state: ReturnType<typeof deviceState>, name?: string) {

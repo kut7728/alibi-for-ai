@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { execFile, execFileSync, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
-const { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
+const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
 const { createServer } = require("node:net");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
@@ -10,6 +10,7 @@ const { promisify } = require("node:util");
 const { parseSimctl, parseAvd, parseAdbDevices, parseAdbTarget, classify, parseIosMinimum, parseAndroidMinimum } =
   require("../dist/devices");
 const { resolvePreset } = require("../dist/device-state");
+const { changeConfig, readConfig } = require("../dist/presets");
 const { startViewer } = require("../dist/viewer");
 
 const fixtures = join(__dirname, "fixtures/devices");
@@ -61,13 +62,24 @@ test("form factors use known models and logical screen width", () => {
   assert.equal(classify("Watching"), "custom");
 });
 
-test("minimums read versioned Xcode settings, a Podfile, and Gradle variants", () => {
-  assert.equal(parseIosMinimum('IPHONEOS_DEPLOYMENT_TARGET = "17.5"; IPHONEOS_DEPLOYMENT_TARGET = 9.0;', "platform :ios, '8.1'"), "9.0");
+test("minimums read the app configuration and ignore unrelated build settings", () => {
+  const project = sample("project.pbxproj");
+  const inherited = project.replace('IPHONEOS_DEPLOYMENT_TARGET = "17.0";', "");
+  assert.equal(parseIosMinimum(project, "platform :ios, '8.1'"), "17.0");
+  assert.equal(parseIosMinimum(inherited, ""), "13.0");
+  assert.equal(parseIosMinimum(inherited.replace(
+    "BBBBBBBBBBBBBBBBBBBBBBB2 = {", "BBBBBBBBBBBBBBBBBBBBBBB2 = {\n  baseConfigurationReference = OTHER;",
+  ), "platform :ios, '8.1'"), undefined);
+  assert.equal(parseIosMinimum("IPHONEOS_DEPLOYMENT_TARGET = 9.0;", ""), undefined);
   assert.equal(parseIosMinimum("", 'platform :ios, "16.4"'), "16.4");
-  assert.equal(parseAndroidMinimum("minSdkVersion 24"), 24);
-  assert.equal(parseAndroidMinimum("minSdkVersion(26)"), 26);
-  assert.equal(parseAndroidMinimum("// minSdk = 29\nminSdk = 23"), 23);
-  assert.equal(parseAndroidMinimum("minSdk = flutter.minSdkVersion"), undefined);
+  assert.equal(parseAndroidMinimum("val minSdk = 21\nandroid { defaultConfig { minSdk = 26 } }"), 26);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion(26) } }"), 26);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion 24 } }"), 24);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { // minSdk = 29\nminSdk = 23 } }"), 23);
+  assert.equal(parseAndroidMinimum('android { defaultConfig { applicationId = "inside{ }"; minSdk = flutter.minSdkVersion } }'),
+    "flutter.minSdkVersion");
+  assert.equal(parseAndroidMinimum("val minSdk = 21\nandroid { defaultConfig { minSdk = libs.versions.sdk } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { if (flag) {\nminSdk = 23\n} } }"), undefined);
 });
 
 test("preset resolution preserves form factor and ranks exact, same-major, nearest, min, and latest matches", () => {
@@ -96,8 +108,8 @@ test("preset resolution preserves form factor and ranks exact, same-major, neare
     ["ok", "ios-16"], ["substituted", "ios-25"], ["missing", undefined], ["missing", undefined],
     ["ok", "web:412"], ["ok", "web:1440"],
   ]);
-  assert.equal(rows[5].installCommand, 'sdkmanager "system-images;android-34;google_apis;arm64-v8a"');
-  assert.equal(rows[6].installCommand, "xcodebuild -downloadPlatform iOS");
+  assert.match(rows[5].installCommand, /Create an AVD.*system-images;android-34;google_apis;arm64-v8a/);
+  assert.match(rows[6].installCommand, /Create a matching simulator.*installed iOS 17\.5/);
   discovery.minimums = { ios: "17.4" };
   const [minimum] = resolvePreset(discovery, { targets: [{ ...requested, os: "min" }] });
   assert.equal(minimum.target.id, "fixture-se");
@@ -112,6 +124,87 @@ test("preset resolution preserves form factor and ranks exact, same-major, neare
   }] });
   assert.equal(fold.target.id, "ready");
   assert.equal(fold.status, "ok");
+});
+
+test("exact Android matches honor the release and only use API alone for API-only requests", () => {
+  const target = parseAvd("Pixel_Fold", sample("avd-config.ini"));
+  const discovery = { targets: [target], minimums: {} };
+  const rows = resolvePreset(discovery, { targets: [
+    "Android 14", "Android 14.0.0 (API 34)", "Android 14.0.1", "Android 14.0.1 (API 34)",
+    "Android 14 (API 35)", "Android API 34",
+  ].map((os) => ({ platform: target.platform, formFactor: target.formFactor, device: target.device, os })) });
+  assert.deepEqual(rows.map(({ status }) => status), ["ok", "ok", "substituted", "substituted", "substituted", "ok"]);
+  const android12 = { ...target, version: "12", api: 31 };
+  const [differentRelease] = resolvePreset({ ...discovery, targets: [android12] }, {
+    targets: [{ platform: target.platform, formFactor: target.formFactor, device: target.device, os: "Android 12L" }],
+  });
+  assert.equal(differentRelease.status, "substituted");
+  const preview = parseAdbTarget("emulator-5554", "_", sample("getprop.txt").replace(/^14/, "Preview"));
+  const [unknownRelease, knownApi] = resolvePreset({ ...discovery, targets: [preview] }, { targets: [
+    { ...preview, os: "Android 14" },
+    { ...preview, os: "Android API 34" },
+  ] });
+  assert.deepEqual([unknownRelease.status, knownApi.status], ["substituted", "ok"]);
+});
+
+test("missing targets suggest compatible installed runtimes, images, and host prerequisites", () => {
+  const discovery = {
+    ...require("../viewer/demo-devices.json").discovery, targets: [],
+    androidSystemImages: [{ id: "system-images;android-36;google_apis_playstore;arm64-v8a", api: 36, abi: "arm64-v8a" }],
+  };
+  const ios = { platform: "ios", formFactor: "foldable", device: "iPhone", os: "iOS 17.5" };
+  const android = { platform: "android", formFactor: "foldable", device: "Pixel Fold", os: "latest" };
+  const hints = (targets, host) => resolvePreset(discovery, { targets }, host).map(({ installCommand }) => installCommand);
+  assert.deepEqual(hints([ios, { ...ios, os: "iOS 16.4" }, android]), [
+    "Create a matching simulator in Xcode using the installed iOS 17.5 runtime.",
+    "xcodebuild -downloadPlatform iOS",
+    "Create an AVD in Android Studio Device Manager using the installed system-images;android-36;google_apis_playstore;arm64-v8a image.",
+  ]);
+  assert.deepEqual(hints([ios, { ...android, os: "Android API 36" }], { platform: "linux", abi: "x86_64" }), [
+    "Use a macOS host with Xcode to create an iOS simulator.",
+    'sdkmanager "system-images;android-36;google_apis;x86_64"',
+  ]);
+});
+
+test("the picker write checks for concurrent creates and asks again for changed presets", async (t) => {
+  const root = repository(t);
+  const save = (width) => ({ action: "save", name: "release", preset: { targets: [], web: { widths: [width] } } });
+  const widths = (preset) => preset.web.widths[0];
+  await changeConfig(root, save(412));
+  const seen = [];
+  const cancelled = await changeConfig(root, { ...save(375), setDefault: true }, async (current) => {
+    seen.push(widths(current));
+    if (seen.length > 1) return false;
+    await changeConfig(root, save(768));
+    return true;
+  });
+  assert.deepEqual(seen, [412, 768]);
+  assert.equal(cancelled, null);
+  assert.deepEqual(await readConfig(root), { presets: { release: save(768).preset } });
+  const saved = await changeConfig(root, { ...save(375), setDefault: true }, async (current) => widths(current) === 768);
+  assert.deepEqual(saved, { defaultPreset: "release", presets: { release: save(375).preset } });
+});
+
+test("discovery kills a tool that ignores SIGTERM at the timeout", { skip: process.platform === "win32", timeout: 12000 }, async (t) => {
+  const root = repository(t);
+  const xcrun = join(root, "bin/xcrun");
+  write(xcrun, `#!/usr/bin/env node
+process.on("SIGTERM", () => {});
+require("node:fs").writeFileSync(${JSON.stringify(join(root, "started"))}, "");
+setTimeout(() => console.log("{}"), 10000);
+`);
+  chmodSync(xcrun, 0o755);
+  const preload = join(root, "platform.cjs");
+  write(preload, 'Object.defineProperty(process, "platform", { value: "darwin" });');
+  const { stdout } = await promisify(execFile)(process.execPath, ["--require", preload, cli, "devices", "--json"], {
+    cwd: root,
+    env: { ...process.env, PATH: `${dirname(xcrun)}:${process.env.PATH}`, ANDROID_HOME: join(root, "sdk") },
+    timeout: 8000,
+  });
+  assert.equal(readFileSync(join(root, "started"), "utf8"), "");
+  const { notes, targets } = JSON.parse(stdout);
+  assert.ok(notes.includes("Xcode simctl device or runtime listing is unavailable."));
+  assert.equal(targets.filter(({ platform }) => platform === "ios").length, 0);
 });
 
 test("devices JSON resolves explicit, default, and booted selections without launching a target", async (t) => {
@@ -162,8 +255,8 @@ test("devices JSON resolves explicit, default, and booted selections without lau
     };`);
   write(join(root, "sdk/system-images/android-34/google_apis/arm64-v8a/source.properties"), "AndroidVersion.ApiLevel=34\n");
   write(join(root, "avd/Pixel_Fold.avd/config.ini"), sample("avd-config.ini"));
-  write(join(root, "ios/Runner.xcodeproj/project.pbxproj"), "IPHONEOS_DEPLOYMENT_TARGET = 16.4;");
-  write(join(root, "android/app/build.gradle.kts"), "minSdk = flutter.minSdkVersion");
+  write(join(root, "ios/Runner.xcodeproj/project.pbxproj"), sample("project.pbxproj"));
+  write(join(root, "android/app/build.gradle.kts"), "android { defaultConfig { minSdk = flutter.minSdkVersion } }");
   write(join(root, "android/local.properties"), "flutter.sdk=../flutter\n");
   write(join(root, "flutter/packages/flutter_tools/gradle/src/main/kotlin/FlutterExtension.kt"), "val minSdkVersion: Int = 24\n");
   const env = {
@@ -175,7 +268,7 @@ test("devices JSON resolves explicit, default, and booted selections without lau
   )).stdout);
   const booted = await invoke();
   assert.deepEqual(booted.targets.filter(({ platform }) => platform === "web").map(({ width }) => width), [375, 768, 1440]);
-  assert.deepEqual(booted.minimums, { ios: "16.4", android: 24 });
+  assert.deepEqual(booted.minimums, { ios: "17.0", android: 24 });
   assert.equal(booted.targets.find(({ id }) => id === "emulator-5554").device, "Pixel Fold API 34");
   assert.equal(booted.targets.some(({ kind }) => kind === "avd"), false);
   assert.ok(booted.targets.some(({ kind }) => kind === "android-device"));
@@ -239,6 +332,9 @@ test("the loopback preset API validates, serializes writes, and protects existin
   writeFileSync(configPath, "{bad json");
   assert.equal((await put(save)).status, 500);
   assert.equal(readFileSync(configPath, "utf8"), "{bad json");
+  writeFileSync(configPath, '{"presets":{},"extra":true}');
+  assert.equal((await put(save)).status, 500);
+  assert.equal(readFileSync(configPath, "utf8"), '{"presets":{},"extra":true}');
   if (process.platform !== "win32") {
     const linked = join(root, "unrelated.json");
     write(linked, '{"presets":{}}');

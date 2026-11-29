@@ -15,7 +15,9 @@ const exec = promisify(execFile);
 
 async function command(file: string, args: string[]) {
   try {
-    const { stdout } = await exec(file, args, { timeout: 5000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    const { stdout } = await exec(file, args, {
+      timeout: 5000, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+    });
     return stdout;
   } catch {
     return;
@@ -112,7 +114,8 @@ export function parseAdbDevices(text: string) {
 export function parseAdbTarget(serial: string, model: string | undefined, output: string): MobileDevice | undefined {
   const [release, sdk, deviceModel, abi, boot, bootAvd, kernelAvd, osBuild, ...display] = output.split(/\r?\n/);
   const api = /^\d+$/.test(sdk ?? "") ? Number(sdk) : undefined;
-  if (!api && !release) return;
+  const version = /^\d+(?:\.\d+)*L?$/.test(release) ? release : undefined;
+  if (!api && !version) return;
   const emulator = /^emulator-\d+$/.test(serial);
   const avd = (bootAvd || kernelAvd) || undefined;
   const device = (emulator && avd) || deviceModel || model || serial;
@@ -122,22 +125,65 @@ export function parseAdbTarget(serial: string, model: string | undefined, output
   return { platform: "android", kind: emulator ? "android-emulator" : "android-device", id: serial, device,
     formFactor: classify(`${device} ${deviceModel ?? ""}`,
       size && Number(density?.[1]) > 0 ? Math.min(Number(size[1]), Number(size[2])) * 160 / Number(density?.[1]) : undefined),
-    os: androidOs(/^\d+(?:\.\d+)*L?$/.test(release) ? release : undefined, api),
-    version: release || undefined, api, abi: abi || undefined, osBuild: osBuild || undefined,
+    os: androidOs(version, api), version, api, abi: abi || undefined, osBuild: osBuild || undefined,
     screen: size ? `${size[1]}×${size[2]}` : undefined, available: true, booted: emulator ? boot === "1" : true, avd };
 }
 
 export function parseIosMinimum(project: string, podfile: string): string | undefined {
-  const targets = [...project.matchAll(/\bIPHONEOS_DEPLOYMENT_TARGET\s*=\s*"?(\d+(?:\.\d+)*)"?\s*;/g)]
-    .map(([, version]) => version).sort(compareVersions);
-  return targets[0] ?? /^\s*platform\s*:?\s*ios\s*,\s*['"](\d+(?:\.\d+)*)['"]/m.exec(podfile)?.[1];
+  if (!project) return /^platform\s*:?\s*ios\s*,\s*['"](\d+(?:\.\d+)*)['"]/m.exec(podfile)?.[1];
+  // shortcut: read canonical pbxproj objects and literal settings, resolve xcconfig files if indirect settings are needed.
+  const objects = new Map([...project.matchAll(/^([ \t]*)([A-F0-9]{24,32})\b[^=\n]*=\s*\{([\s\S]*?)^\1\};/gm)]
+    .map(([, , id, body]) => [id, body.replace(/\/\*[\s\S]*?\*\//g, "")]));
+  const configs = (object: string) => {
+    const list = /\bbuildConfigurationList\s*=\s*([A-F0-9]+)\b/.exec(object)?.[1];
+    const ids = /\bbuildConfigurations\s*=\s*\(([^)]*)\)/.exec(objects.get(list ?? "") ?? "")?.[1];
+    return (ids?.match(/[A-F0-9]{24,32}/g) ?? []).map((id) => objects.get(id) ?? "");
+  };
+  const name = (config: string) => /^[ \t]*name\s*=\s*(.+?)\s*;/m.exec(config)?.[1];
+  const literal = (config: string) => {
+    if (/IPHONEOS_DEPLOYMENT_TARGET\[/.test(config)) return;
+    return /\bIPHONEOS_DEPLOYMENT_TARGET\s*=\s*"?(\d+(?:\.\d+)*)"?\s*;/.exec(config)?.[1];
+  };
+  const appTargets = [...objects.values()].filter((body) => /\bisa\s*=\s*PBXNativeTarget\s*;/.test(body) &&
+    /\bproductType\s*=\s*"?com\.apple\.product-type\.application"?\s*;/.test(body));
+  if (appTargets.length !== 1) return;
+  const appConfigs = configs(appTargets[0]);
+  const projectConfigs = configs([...objects.values()].find((body) => /\bisa\s*=\s*PBXProject\s*;/.test(body)) ?? "");
+  const versions = appConfigs.map((config) => {
+    if (/\bIPHONEOS_DEPLOYMENT_TARGET\b/.test(config)) return literal(config);
+    if (/\bbaseConfigurationReference(?:Anchor)?\s*=/.test(config)) return;
+    const parent = projectConfigs.find((entry) => name(config) && name(entry) === name(config));
+    return parent && literal(parent);
+  });
+  return versions.every((version) => version !== undefined) ? versions.sort(compareVersions)[0] : undefined;
 }
 
-export function parseAndroidMinimum(gradle: string): number | undefined {
-  const value = /\bminSdk(?:Version)?\s*(?:=|\()?\s*['"]?(\d+)\b/.exec(
-    gradle.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, ""),
-  )?.[1];
-  return value ? Number(value) : undefined;
+function gradleBlock(source: string, name: string): string {
+  let depth = 0;
+  let start: number | undefined;
+  for (const match of source.matchAll(/\b(\w+)\s*\{|[{}]/g)) {
+    if (match[0] === "}") {
+      if (--depth === 0 && start !== undefined) return source.slice(start, match.index);
+    } else {
+      if (depth++ === 0 && match[1] === name) start = match.index + match[0].length;
+    }
+  }
+  return "";
+}
+
+export function parseAndroidMinimum(gradle: string): number | "flutter.minSdkVersion" | undefined {
+  // shortcut: read literal app defaults without evaluating Gradle or resolving flavor-specific builds.
+  const code = gradle.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,
+    (part) => /^['"]\d+['"]$/.test(part) ? part : part.replace(/[^\r\n]/g, " "));
+  const defaults = gradleBlock(gradleBlock(code, "android"), "defaultConfig");
+  const settings = [...defaults.matchAll(/(?:^|[;\r\n])\s*minSdk(?:Version)?\b[^;\r\n]*/g)];
+  if (settings.length !== 1) return;
+  const [setting] = settings;
+  const braces = defaults.slice(0, setting.index).match(/[{}]/g) ?? [];
+  if (braces.reduce((depth, brace) => depth + (brace === "{" ? 1 : -1), 0) !== 0) return;
+  const value = /^\s*[;\r\n]?\s*minSdk(?:Version)?\s*(?:[=(]\s*)?['"]?(\d+|flutter\.minSdkVersion)['"]?\s*\)?\s*$/
+    .exec(setting[0])?.[1];
+  return value === "flutter.minSdkVersion" ? value : Number(value) || undefined;
 }
 
 async function projectMinimums(root: string, local: Record<string, string>): Promise<Minimums> {
@@ -151,10 +197,10 @@ async function projectMinimums(root: string, local: Record<string, string>): Pro
     Promise.all(["android/app/build.gradle.kts", "android/app/build.gradle", "app/build.gradle.kts", "app/build.gradle"]
       .map((name) => optionalText(join(root, name)))),
   ]);
-  const ios = projectFiles.map((file) => parseIosMinimum(file, "")).find(Boolean) ??
-    podfiles.map((file) => parseIosMinimum("", file)).find(Boolean);
-  let android = gradleFiles.map(parseAndroidMinimum).find(Boolean);
-  if (!android && local["flutter.sdk"] && gradleFiles.some((file) => /\bminSdk(?:Version)?\s*[=( ]\s*flutter\.minSdkVersion\b/.test(file))) {
+  const ios = parseIosMinimum(projectFiles.find(Boolean) ?? "", podfiles.find(Boolean) ?? "");
+  const setting = parseAndroidMinimum(gradleFiles.find(Boolean) ?? "");
+  let android = typeof setting === "number" ? setting : undefined;
+  if (setting === "flutter.minSdkVersion" && local["flutter.sdk"]) {
     const plugin = resolve(root, "android", local["flutter.sdk"].replace(/\\([:\\ ])/g, "$1"),
       "packages/flutter_tools/gradle/src/main");
     const files = await Promise.all(["kotlin/FlutterExtension.kt", "groovy/flutter.groovy"]

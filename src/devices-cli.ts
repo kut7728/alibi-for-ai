@@ -106,8 +106,6 @@ export async function pickDevices(root: string, json: boolean) {
   try {
     const name = (await input.question("Preset name: ")).trim();
     if (!isPresetName(name)) throw new Error("Use a preset name of 1–64 letters, digits, dots, underscores or hyphens, starting with a letter or digit.");
-    if (Object.hasOwn(state.presets, name) &&
-        !/^y(?:es)?$/i.test((await input.question(`Replace preset "${name}"? [y/N] `)).trim())) return;
     const setDefault = /^y(?:es)?$/i.test((await input.question("Use as the default preset? [y/N] ")).trim());
     const targets: PresetTarget[] = [];
     const widths: number[] = [];
@@ -117,7 +115,11 @@ export async function pickDevices(root: string, json: boolean) {
       else targets.push({ platform, formFactor, device: target.device, os: target.os });
     }
     const preset = { targets, ...(widths.length ? { web: { widths } } : {}) };
-    await changeConfig(root, { action: "save", name, preset, setDefault });
+    const saved = await changeConfig(root, { action: "save", name, preset, setDefault }, async (existing) => {
+      console.error(JSON.stringify(existing, null, 2));
+      return /^y(?:es)?$/i.test((await input.question(`Replace this version of preset "${name}"? [y/N] `)).trim());
+    });
+    if (!saved) return;
     console.log(json ? JSON.stringify({ name, preset, setDefault }) : `Saved preset "${name}" to alibai.config.json.`);
   } finally {
     input.close();
