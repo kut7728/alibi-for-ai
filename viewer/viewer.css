@@ -819,7 +819,13 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .grouped-report table { table-layout: fixed; }
   .case-report:has(.grouped-report) .meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grouped-report :is(th, td) { min-width: 0; }
-  .grouped-report tr { break-inside: avoid; page-break-inside: avoid; }
+  .grouped-report tr { break-inside: avoid; }
+  .grouped-report :is(.grouped-report-entry, .screenshot-pair) { break-inside: avoid; }
+  /* Block flow keeps text visible when a row or entry is too tall to keep together. */
+  .grouped-report :is(.exhibit-body, .screenshots, .comments, .comment-list) { display: block; }
+  .grouped-report .screenshot-pair + .note { margin-block-start: 10px; }
+  .grouped-report .comments-title + .comment-list { margin-block-start: 12px; }
+  .grouped-report .comment + .comment { margin-block-start: 8px; }
   .grouped-report .shot { max-height: 40mm; }
 }
 

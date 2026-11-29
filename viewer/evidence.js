@@ -420,11 +420,9 @@ function renderGroupedReport(run, { columns, rows }, images, comments) {
   const renderCell = (cell) => {
     if (!cell) return el("td", "empty-cell", el("span", "muted", t("notRecorded")));
     const node = el("td", cell.result);
-    node.append(badge(cell.result, cell.result));
-    if (cell.differs) node.append(el("span", "grouped-report-difference", t("differentResult")));
     for (const { kind, item } of cell.exhibits.toReversed()) {
-      const content = el("div", "grouped-report-entry");
-      if (item !== cell.latest.item) content.append(badge(item.result, item.result));
+      const content = el("div", "grouped-report-entry", badge(item.result, item.result));
+      if (item === cell.latest.item && cell.differs) content.append(el("span", "grouped-report-difference", t("differentResult")));
       if (kind === "ui") content.append(renderScreenshots(run.id, item, images));
       else {
         const values = el("dl", "grouped-report-values", ...["expected", "after"].map((key) =>
