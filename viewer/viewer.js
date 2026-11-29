@@ -21,11 +21,12 @@ let files;
 let timeline;
 let groupEvidence;
 let groupColumn;
+let viewportWidth;
 let loadFailed = false;
 let query = "";
 let filter = "all";
 const selections = new Map();
-const exhibitGroups = { formFactor: "formFactor", device: "deviceLabel", os: "osLabel", deviceOs: "deviceOsLabel" };
+const exhibitGroups = { width: "screenWidth", device: "deviceLabel", os: "osLabel" };
 
 const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", open: "inProgress" };
 const t = (key, values) => translate(locale, key, values);
@@ -63,7 +64,7 @@ function link(text, href, className) {
   return node;
 }
 
-function iconControl(control, label, path) {
+function icon(path) {
   const namespace = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(namespace, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -71,7 +72,36 @@ function iconControl(control, label, path) {
   const stroke = document.createElementNS(namespace, "path");
   stroke.setAttribute("d", path);
   svg.append(stroke);
-  control.append(svg);
+  return svg;
+}
+
+function platformIcon(web) {
+  return icon(web ? "M3 4h18v13H3zM8 21h8m-4-4v4" : "M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Zm4 17h2");
+}
+
+function platformBadge(platform) {
+  const web = platform === "web";
+  const label = web ? t("webPlatform") : t("appPlatform");
+  const os = { ios: "iOS", android: "Android", flutter: "Flutter" }[platform];
+  return el("span", `platform-badge ${web ? "web" : "app"}`, platformIcon(web), os ? `${label} · ${os}` : label);
+}
+
+function evidenceTargetLabel(platform, item) {
+  if (platform !== "web") return [item.device, item.os].filter(Boolean).join(" · ");
+  const width = viewportWidth(item.viewport);
+  return width ? t("widthPx", { width }) : item.viewport ?? "";
+}
+
+function caseTargetLabels(platform, items) {
+  return [...new Set(items.map((item) => evidenceTargetLabel(platform, item)).filter(Boolean))];
+}
+
+function targetChip(web, label) {
+  return el("span", "exhibit-target", platformIcon(web), label);
+}
+
+function iconControl(control, label, path) {
+  control.append(icon(path));
   control.setAttribute("aria-label", label);
   control.title = label;
   return control;
@@ -173,7 +203,7 @@ function showList() {
   table.setAttribute("role", "table");
   const header = el("tr", "");
   header.setAttribute("role", "row");
-  for (const key of ["case", "title", "branch", "exhibits", "started", "verdict"]) {
+  for (const key of ["title", "branch", "exhibits", "started", "verdict"]) {
     const cell = el("th", "", t(key));
     cell.scope = "col";
     cell.setAttribute("role", "columnheader");
@@ -209,11 +239,14 @@ function showList() {
       const marks = el("span", "ex-bar", ...exhibits.slice(0, 8).map(({ result }) => el("i", result)));
       marks.setAttribute("aria-hidden", "true");
       const caseLink = link(run.title, `#case/${run.id}`);
+      const web = run.platform === "web";
+      const targetCount = web ? caseTargetLabels(run.platform, exhibits).length : new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
+      const targetMetric = targetCount ? t(web ? "widthCount" : "deviceCount", { count: formats.count.format(targetCount) }) : "";
       const row = el("tr", "",
-        el("td", "case-no mono", run.id.slice(0, 8)),
-        el("td", "case-title", caseLink),
+        el("td", "case-title", platformBadge(run.platform), caseLink),
         el("td", "branch-cell", branchChip(run.git.branch)),
-        el("td", "exhibit-cell", marks, el("span", "mono", formats.count.format(exhibits.length))),
+        el("td", "exhibit-cell", marks, el("span", "mono", formats.count.format(exhibits.length)),
+          ...(targetMetric ? [el("span", "case-target-count muted", targetMetric)] : [])),
         el("td", "time-cell", timestamp(run.createdAt, true)),
         el("td", "result-cell", badge(result, verdicts[result])));
       row.setAttribute("role", "row");
@@ -295,7 +328,6 @@ function renderCaseSummary(run, exhibits, back) {
     ["commit", sha(run.git.headSha)],
     ["base", sha(run.git.baseSha)],
     ...(back ? [["worktree", t(run.git.dirty === undefined ? "notRecorded" : run.git.dirty ? "dirty" : "clean")]] : []),
-    ["platform", run.platform],
     ...(run.agent || !back ? [["agent", run.agent ?? t("notRecorded")]] : []),
     ["started", timestamp(run.createdAt)],
     ...(run.verdict ? [["ended", timestamp(run.endedAt)]] : []),
@@ -303,26 +335,24 @@ function renderCaseSummary(run, exhibits, back) {
     meta.append(el("div", "", el("dt", "", t(label)), el("dd", "", value)));
   }
   if (back) appendGitChanges(meta, run.git);
-  const caseIdentity = el("div", "case-identity", el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })));
+  const caseIdentity = el("div", "case-identity", el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })), platformBadge(run.platform));
   const caseHeader = el("header", "case-header", el("div", "case-heading", ...(back ? [back] : []), caseIdentity),
     el("div", "counts", badge(result, verdicts[result]), ...counts));
   const summary = el("section", "summary", caseHeader, title);
-  const targeted = exhibits.filter(({ item }) => item.formFactor || item.device || item.os || item.viewport);
-  if (targeted.length || run.preset) {
-    const targets = new Set(targeted.map(({ item: { formFactor, device, os, viewport } }) => {
-      const native = run.platform !== "web" &&
-        (["ios", "android"].includes(run.platform) || /^(?:iOS|Android)(?:\s|$)/i.test(os ?? ""));
-      return JSON.stringify([formFactor, device, os, native && device ? undefined : viewport]);
-    }));
-    const stages = new Set(targeted.map(({ kind, item }) => JSON.stringify([kind, item.action ?? item.target])));
+  const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
+  if (targets.length || run.preset) {
     const used = el("p", "case-targets");
-    if (run.preset) used.append(t("casePreset", { name: run.preset }));
-    if (run.preset && targeted.length) used.append(" · ");
-    if (targeted.length) used.append(t("caseTargetStages", { targets: targets.size, stages: stages.size }));
+    if (targets.length) {
+      const label = run.platform === "web" ? t("screenWidth") : t("deviceLabel");
+      used.append(el("span", "muted", label), " ", el("b", "", targets.join(" · ")));
+    }
+    if (run.preset) used.append(targets.length ? " · " : "", t("casePreset", { name: run.preset }));
     summary.append(used);
   }
   if (run.summary) summary.append(el("p", "note", run.summary));
-  summary.append(meta);
+  const details = el("details", "case-metadata", el("summary", "", t("details")), meta);
+  details.open = !back;
+  summary.append(details);
   return { summary, title };
 }
 
@@ -349,12 +379,21 @@ function showCase(run, params = new URLSearchParams()) {
   const { summary, title } = renderCaseSummary(run, exhibits, back);
   const evidence = el("section", "evidence");
   if (exhibits.length) {
-    const by = params.get("by") === "device+os" ? "deviceOs" : params.get("by");
+    const by = params.get("by");
+    const groupBy = run.platform === "web" ? "width" : by === "os" ? "os" : "device";
+    const rawValue = params.get("value");
+    const matches = new Set(rawValue === null ? [] : exhibits.flatMap(({ item }) => {
+      const column = groupColumn(run.platform, item, groupBy);
+      if (!column.target && !column.os) return [];
+      const legacyTarget = by === "formFactor" && item.formFactor ? ["factor", item.formFactor] :
+        by === "os" ? null : item.device ? ["device", item.device] : run.platform === "web" && item.viewport ? ["viewport", item.viewport] : null;
+      const legacyKey = JSON.stringify([legacyTarget, ["os", "deviceOs", "device+os"].includes(by) ? item.os ?? null : null]);
+      return rawValue === column.key || rawValue === legacyKey ? [column.key] : [];
+    }));
     showEvidence(evidence, run, exhibits, {
-      groupBy: Object.hasOwn(exhibitGroups, by) ? by : "formFactor",
-      value: params.get("value"),
+      groupBy,
+      value: matches.size === 1 ? matches.values().next().value : null,
       view: params.get("view") === "grouped" ? "grouped" : "timeline",
-      hiddenColumns: new Set(params.getAll("hiddenColumns")),
     });
   } else evidence.append(el("h2", "", t("timeline")), el("p", "empty", t("noExhibits")));
   app.append(el("div", "case-detail", summary, navigation, evidence));
@@ -368,8 +407,8 @@ function showEvidence(evidence, run, exhibits, state) {
   all.type = "checkbox";
   const headCount = el("span", "head-count");
   const title = el("h2", "");
-  const toolbar = el("div", "evidence-head", title,
-    el("div", "evidence-tools", headCount, el("label", "select-all", all, t("selectAll"))));
+  const tools = el("div", "evidence-tools", headCount, el("label", "select-all", all, t("selectAll")));
+  const toolbar = el("div", "evidence-head", title, tools);
   const contents = el("div", "evidence-content");
   let timelineList;
   const cards = [];
@@ -437,7 +476,7 @@ function showEvidence(evidence, run, exhibits, state) {
   });
   clear.addEventListener("click", () => {
     selected.clear();
-    (all.disabled ? evidence.querySelector(".column-toggles button") : all)?.focus({ preventScroll: true });
+    all.focus({ preventScroll: true });
     updateSelection();
   });
   for (const [button, print] of [[html, false], [pdf, true]]) {
@@ -457,13 +496,13 @@ function showEvidence(evidence, run, exhibits, state) {
       }
     });
   }
-  function showView(model, columns, ids) {
+  function showView(model, ids) {
     rowSelections = [];
     toolbar.classList.toggle("grouped-evidence-head", Boolean(model));
     title.textContent = t(model ? "groupedEvidence" : "timeline");
     if (model) {
-      visible = columns.length ? exhibits.map(({ item }) => item.id) : [];
-      contents.replaceChildren(renderGroupedView(run, model, columns, {
+      visible = exhibits.map(({ item }) => item.id);
+      contents.replaceChildren(renderGroupedView(run, model, {
         startRows: () => { rowSelections = []; },
         selectRow: (ids, action) => {
           const label = selectionInput(ids, t("selectAction", { action }));
@@ -482,41 +521,41 @@ function showEvidence(evidence, run, exhibits, state) {
     }
     updateSelection();
   }
-  if (state.view === "grouped" || exhibits.some(({ item }) => item.formFactor || item.device || item.os || item.viewport)) {
-    evidence.append(renderExhibitTargetFilters(run, exhibits, state, showView));
+  const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
+  const targetCount = run.platform === "web" ? new Set(exhibits.flatMap(({ item }) => {
+    const { key } = groupColumn(run.platform, item, "width");
+    return item.viewport ? [key] : [];
+  })).size : targets.length;
+  if (state.view === "grouped" || targetCount > 1) {
+    const controls = renderExhibitTargetFilters(run, exhibits, state, showView);
+    toolbar.insertBefore(controls, tools);
   } else showView();
   evidence.append(toolbar, contents, remote);
 }
 
-function targetGroupLabel([kind, label]) {
-  if (kind === "viewport") return t("webTarget", { viewport: label });
-  return kind === "factor" ? factorName(label) : label;
-}
-
 function columnLabel({ target, os }) {
-  return [target && targetGroupLabel(target), os].filter(Boolean).join(" · ") || t("unspecifiedTarget");
+  return target?.[0] === "width" ? t("widthPx", { width: target[1] }) : target?.[1] ?? os;
 }
 
 function renderExhibitTargetFilters(run, exhibits, state, showView) {
-  const groups = Object.entries(exhibitGroups).map(([value, label]) => [value, t(label)]);
+  const web = run.platform === "web";
+  const groups = ["device", "os"].map((value) => [value, t(exhibitGroups[value])]);
   const modes = [["timeline", t("timelineMode")], ["grouped", t("groupedMode")]];
   const values = el("div", "target-filter-values");
   values.setAttribute("role", "group");
-  const shown = el("span", "target-filter-shown");
-  shown.setAttribute("aria-live", "polite");
+  values.setAttribute("aria-label", t("targetFilters"));
 
   function save() {
-    const params = new URLSearchParams({ view: state.view, by: state.groupBy });
+    const params = new URLSearchParams({ view: state.view });
+    if (!web) params.set("by", state.groupBy);
     if (state.value !== null) params.set("value", state.value);
-    for (const key of state.hiddenColumns) params.append("hiddenColumns", key);
     history.replaceState(history.state, "", `#case/${run.id}?${params}`);
   }
 
-  const groupBy = targetSegment(t("groupTargetsBy"), groups, state.groupBy, (value) => {
+  const groupBy = web ? null : targetSegment(t("groupTargetsBy"), groups, state.groupBy, (value) => {
     if (value === state.groupBy) return;
     state.groupBy = value;
     state.value = null;
-    state.hiddenColumns.clear();
     save();
     renderValues();
   });
@@ -528,59 +567,42 @@ function renderExhibitTargetFilters(run, exhibits, state, showView) {
   });
 
   function renderValues() {
-    const model = state.view === "grouped" ? groupEvidence(run, state.groupBy) : null;
-    const entries = new Map();
-    const all = { label: t("all"), ids: [], fails: 0 };
-    if (!model) entries.set(null, all);
-    for (const { item } of exhibits) {
-      const column = groupColumn(run.platform, item, state.groupBy);
-      const value = column.target || column.os || model ? column.key : null;
-      if (!entries.has(value)) entries.set(value, { label: columnLabel(column), ids: [], fails: 0 });
-      for (const totals of value === null ? [all] : [all, entries.get(value)]) {
-        totals.ids.push(item.id);
-        if (item.result === "fail") totals.fails++;
-      }
-    }
-    if (!model && !entries.has(state.value)) state.value = null;
     for (const [segment, options, active] of [[groupBy, groups, state.groupBy], [view, modes, state.view]]) {
-      [...segment.children].forEach((button, i) => button.setAttribute("aria-pressed", String(options[i][0] === active)));
+      if (segment) [...segment.children].forEach((button, i) => button.setAttribute("aria-pressed", String(options[i][0] === active)));
     }
-    values.classList.toggle("column-toggles", Boolean(model));
-    values.setAttribute("aria-label", t(model ? "targetColumns" : "targetFilters"));
-    const keys = model ? model.columns.map(({ key }) => key) : [...entries.keys()];
-    values.replaceChildren(...keys.map((key) => {
-      const { label, ids, fails } = entries.get(key);
+    const model = groupEvidence(run, state.groupBy);
+    values.hidden = state.view === "grouped" || !model.columns.length;
+    if (state.view === "grouped") {
+      values.replaceChildren();
+      showView(model);
+      return;
+    }
+    const entries = new Map([[null, { label: t("all"), items: exhibits.map(({ item }) => item) }],
+      ...model.columns.map((column, i) => [column.key, { label: columnLabel(column),
+        items: model.rows.flatMap(({ cells }) => cells[i]?.exhibits.map(({ item }) => item) ?? []) }])]);
+    if (!entries.has(state.value)) state.value = null;
+    const chips = [...entries].map(([key, { label, items }]) => {
+      const fails = items.filter(({ result }) => result === "fail").length;
       const chip = targetButton(label, "chip", () => {
-        if (model) {
-          if (state.hiddenColumns.has(key)) state.hiddenColumns.delete(key);
-          else state.hiddenColumns.add(key);
-        } else state.value = key;
+        state.value = key;
         save();
         apply();
       });
-      chip.setAttribute("aria-label", `${label} · ${t("groupEvidenceCount", { count: ids.length })}${fails ? ` · ${t("targetFailures", { count: fails })}` : ""}`);
-      chip.append(el("span", "target-filter-count mono", formats.count.format(ids.length)));
+      if (key !== null) chip.prepend(platformIcon(web));
+      chip.setAttribute("aria-label", `${label} · ${t("groupEvidenceCount", { count: items.length })}${fails ? ` · ${t("targetFailures", { count: fails })}` : ""}`);
+      chip.append(el("span", "target-filter-count mono", formats.count.format(items.length)));
       if (fails) chip.append(el("span", "target-filter-fails mono", formats.count.format(fails)));
       return chip;
-    }));
+    });
+    values.replaceChildren(...chips);
     function apply() {
-      [...values.children].forEach((chip, i) => chip.setAttribute("aria-pressed",
-        String(model ? !state.hiddenColumns.has(keys[i]) : state.value === keys[i])));
-      if (model) {
-        const columns = model.columns.flatMap((column, index) => state.hiddenColumns.has(column.key) ? [] : [index]);
-        const fails = model.rows.reduce((count, { cells }) => count + columns.filter((i) => cells[i]?.result === "fail").length, 0);
-        shown.textContent = t("groupedEvidenceShown", { rows: model.rows.length, columns: columns.length, fails });
-        showView(model, columns);
-      } else {
-        const ids = entries.get(state.value).ids;
-        shown.textContent = t("targetEvidenceShown", { count: ids.length, total: exhibits.length });
-        showView(null, null, ids);
-      }
+      [...entries.keys()].forEach((key, i) => chips[i].setAttribute("aria-pressed", String(state.value === key)));
+      showView(null, entries.get(state.value).items.map(({ id }) => id));
     }
     apply();
   }
   renderValues();
-  return el("div", "target-filters", el("div", "target-filter-head", el("h2", "", t("target")), groupBy, view, shown), values);
+  return el("div", "evidence-controls", ...(groupBy ? [groupBy] : []), values, view);
 }
 
 function renderExhibit(run, { kind, item }, index, reportImages) {
@@ -591,6 +613,8 @@ function renderExhibit(run, { kind, item }, index, reportImages) {
   const number = index < 26 ? String.fromCharCode(65 + index) : formats.count.format(index + 1);
   const header = el("header", "exhibit-head", el("span", "tag", t("exhibitNumber", { number })),
     el("span", "kind mono", t(isStep ? "uiStep" : "logicCheck")), titleNode);
+  const target = evidenceTargetLabel(run.platform, item);
+  if (target) header.append(targetChip(run.platform === "web", target));
   if (item.createdAt) {
     const time = el("time", "exhibit-time mono", formats.time.format(new Date(item.createdAt)));
     time.dateTime = item.createdAt;
@@ -598,20 +622,6 @@ function renderExhibit(run, { kind, item }, index, reportImages) {
     header.append(time);
   }
   header.append(badge(item.result, item.result));
-  const details = [
-    item.device && el("span", "", item.device),
-    item.os && el("span", "mono", item.os),
-    item.viewport && el("span", "mono muted", item.viewport.replace(/(\d)\s*x\s*(?=\d)/i, "$1×")),
-  ].filter(Boolean);
-  if (item.formFactor || details.length) {
-    const target = el("div", "exhibit-target");
-    if (item.formFactor) target.append(el("span", "target-platform", factorName(item.formFactor)));
-    for (const [i, detail] of details.entries()) {
-      if (i) target.append(el("span", "muted", "·"));
-      target.append(detail);
-    }
-    header.append(target);
-  }
   const content = isStep ? renderScreenshots(run.id, item, reportImages) : renderCheck(item);
   return el("li", `exhibit ${item.result}`, header, content);
 }
@@ -845,15 +855,20 @@ function renderCheck(check) {
   return content;
 }
 
+function onTargets() {
+  return /^#targets(?:\/(?:app|web))?$/.test(location.hash);
+}
+
 function render(moveFocus = false) {
   copyStatus.textContent = "";
   clearGroupedLayout();
-  const targets = location.hash === "#targets";
+  const targets = onTargets();
   caseFilesTab.toggleAttribute("aria-current", !targets);
   targetsTab.toggleAttribute("aria-current", targets);
   (targets ? targetsTab : caseFilesTab).setAttribute("aria-current", "page");
   document.title = `${t(targets ? "testTargets" : "caseFiles")} · alibai`;
   if (targets) {
+    if (location.hash === "#targets") history.replaceState(history.state, "", "#targets/app");
     const { page, title } = renderTargets();
     app.replaceChildren(page);
     if (moveFocus) {
@@ -879,6 +894,10 @@ function render(moveFocus = false) {
   app.replaceChildren();
   let title;
   if (run) {
+    if (caseParams.has("hiddenColumns")) {
+      caseParams.delete("hiddenColumns");
+      history.replaceState(history.state, "", `#case/${id}${caseParams.size ? `?${caseParams}` : ""}`);
+    }
     title = showCase(run, caseParams);
   }
   else if (id) {
@@ -900,12 +919,12 @@ Promise.all([
   import("./grouped-evidence.js"),
 ])
   .then(([data, model]) => {
-    ({ timeline, groupEvidence, groupColumn } = model);
+    ({ timeline, groupEvidence, groupColumn, viewportWidth } = model);
     files = data;
-    if (location.hash !== "#targets") render();
+    if (!onTargets()) render();
   })
   .catch(() => {
     loadFailed = true;
-    if (location.hash !== "#targets") render();
+    if (!onTargets()) render();
   })
   .finally(() => app.removeAttribute("aria-busy"));

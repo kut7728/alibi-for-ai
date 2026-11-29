@@ -24,21 +24,9 @@ function groupedTally(counts, includeZero = false) {
     : []);
 }
 
-function targetDetail(item) {
-  return [item.device, item.os, item.viewport?.replace(/(\d)\s*x\s*(?=\d)/i, "$1×")].filter(Boolean).join(" · ");
-}
-
-function groupedHeader(column, cells) {
-  const latest = cells.flatMap((cell) => cell ? [cell.latest.item] : []);
-  const title = column.target ? targetGroupLabel(column.target) : columnLabel(column);
-  const details = new Set(latest.map((item) => targetDetail({
-    device: item.device !== title ? item.device : undefined,
-    os: item.os !== title ? item.os : undefined,
-    viewport: column.target?.[0] !== "viewport" ? item.viewport : undefined,
-  })).filter(Boolean));
-  const subtitle = column.target && column.os ? column.os : details.size === 1 ? details.values().next().value : "";
-  return el("div", "grouped-column", el("b", "", title), ...(subtitle ? [el("span", "mono muted", subtitle)] : []),
-    el("div", "grouped-tally mono", ...groupedTally(groupedCounts(cells), true)));
+function groupedHeader(web, column, cells) {
+  const title = targetChip(web, el("b", "", columnLabel(column)));
+  return el("div", "grouped-column", title, el("div", "grouped-tally mono", ...groupedTally(groupedCounts(cells), true)));
 }
 
 function groupedAction({ kind, item }) {
@@ -76,7 +64,7 @@ function groupedImage(run, item, side) {
 }
 
 function groupedThumbs(run, item) {
-  return el("span", `grouped-pair${item.formFactor === "tablet" ? " tablet" : ""}`, ...["before", "after"].map((side) => {
+  return el("span", `grouped-pair${run.platform !== "web" && item.formFactor === "tablet" ? " tablet" : ""}`, ...["before", "after"].map((side) => {
     const preview = el("span", "grouped-thumb");
     if (item[side]) {
       const image = groupedImage(run, item, side);
@@ -170,8 +158,8 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
     const i = targets[current];
     const cell = row.cells[i];
     const { kind, item } = cell.latest;
-    const detail = targetDetail(item);
-    meta.replaceChildren(el("b", "", names[i]), ...(detail && detail !== names[i] ? [el("span", "mono muted", detail)] : []),
+    const detail = evidenceTargetLabel(run.platform, item);
+    meta.replaceChildren(targetChip(run.platform === "web", el("b", "", detail || names[i])),
       badge(cell.result, cell.result), ...(cell.differs ? [el("span", "grouped-difference", t("differsHere"))] : []));
     position.textContent = t("casePosition", { current: current + 1, total: targets.length });
     nav.update(current, targets.length);
@@ -219,23 +207,39 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
   showScreenshotDialog(container, dialog, trigger);
 }
 
-function renderGroupedView(run, { columns, rows }, visible, selection) {
+function renderGroupedView(run, { columns, rows, withoutTarget }, selection) {
   const container = el("div", "grouped-view");
-  if (!visible.length) {
-    clearGroupedLayout();
-    container.append(el("p", "empty", t("noTargetColumns")));
-    return container;
-  }
-
+  const indices = columns.map((_, i) => i);
   const names = columns.map(columnLabel);
   const outlet = el("div", "");
-  container.append(outlet);
-  const header = (i) => groupedHeader(columns[i], rows.map(({ cells }) => cells[i]));
-  const rowHeader = (row) => groupedRowHeader(row, visible, names, selection.selectRow);
+  const common = el("div", "");
+  container.append(outlet, common);
+  const header = (i) => groupedHeader(run.platform === "web", columns[i], rows.map(({ cells }) => cells[i]));
+  const rowHeader = (row) => groupedRowHeader(row, indices, names, selection.selectRow);
   const cell = (row, i) => groupedCell(run, row, i, names, (trigger) => {
     groupedPages.set(run.id, columns[i].key);
-    openGroupedCell(run, row, visible, names, i, trigger);
+    openGroupedCell(run, row, indices, names, i, trigger);
   });
+
+  function renderWithoutTarget() {
+    if (!withoutTarget.length) return;
+    common.replaceChildren(el("section", "grouped-common",
+      el("h3", "", t("checksWithoutTarget")),
+      el("ul", "", ...withoutTarget.map(({ kind, item }) => {
+        const action = groupedAction({ kind, item });
+        const value = kind === "logic" ? (Object.hasOwn(item, "after") ? JSON.stringify(item.after) : item.error) : "";
+        const target = evidenceTargetLabel(run.platform, item);
+        const details = el("details", "", el("summary", "", badge(item.result, item.result), el("b", "", action),
+          ...(target ? [targetChip(run.platform === "web", target)] : []),
+          ...(value ? [el("code", "muted", value)] : [])));
+        details.addEventListener("toggle", () => {
+          if (details.open && details.childElementCount === 1) {
+            details.append(kind === "logic" ? renderCheck(item) : renderScreenshots(run.id, item));
+          }
+        });
+        return el("li", "", selection.selectRow([item.id], action), details);
+      }))));
+  }
 
   function renderTable() {
     const th = (scope, className, content) => {
@@ -244,11 +248,11 @@ function renderGroupedView(run, { columns, rows }, visible, selection) {
       return node;
     };
     const head = el("thead", "", el("tr", "", th("col", "grouped-row-heading", el("span", "label", t("action"))),
-      ...visible.map((i) => th("col", "", header(i)))));
+      ...indices.map((i) => th("col", "", header(i)))));
     const body = el("tbody", "", ...rows.map((row) => el("tr", "", th("row", "grouped-row-heading", rowHeader(row)),
-      ...visible.map((i) => el("td", "", cell(row, i))))));
+      ...indices.map((i) => el("td", "", cell(row, i))))));
     const table = el("table", "grouped-grid", head, body);
-    table.style.setProperty("--grouped-columns", visible.length);
+    table.style.setProperty("--grouped-columns", indices.length);
     const scroll = el("div", "grouped-scroll", table);
     scroll.tabIndex = 0;
     scroll.setAttribute("role", "region");
@@ -258,22 +262,23 @@ function renderGroupedView(run, { columns, rows }, visible, selection) {
 
   function renderPager() {
     const remembered = columns.findIndex(({ key }) => key === groupedPages.get(run.id));
-    let page = Math.max(0, visible.indexOf(remembered));
+    let page = Math.max(0, indices.indexOf(remembered));
     const position = el("div", "grouped-pager-position");
     const nav = groupedNavigation(move, position);
     const cards = el("div", "grouped-cards");
     const pager = el("div", "grouped-pager", nav.node);
     const show = () => {
-      const i = visible[page];
       selection.startRows();
-      const dots = el("div", "grouped-page-dots", ...visible.map((_, index) =>
+      renderWithoutTarget();
+      const i = indices[page];
+      const dots = el("div", "grouped-page-dots", ...indices.map((_, index) =>
         el("span", index === page ? "current" : "")));
       dots.setAttribute("aria-hidden", "true");
       position.replaceChildren(header(i),
-        el("span", "sr-only", t("casePosition", { current: page + 1, total: visible.length })), dots);
-      nav.update(page, visible.length);
+        el("span", "sr-only", t("casePosition", { current: page + 1, total: indices.length })), dots);
+      nav.update(page, indices.length);
       cards.replaceChildren(...rows.map((row) => {
-        const others = visible.filter((j) => j !== i).map((j) =>
+        const others = indices.filter((j) => j !== i).map((j) =>
           el("span", "grouped-other", groupedDot(row.cells[j], names[j]), el("span", "", names[j])));
         return el("article", "grouped-card", rowHeader(row), cell(row, i),
           el("div", "grouped-others", el("span", "muted", t("otherTargets")), ...others));
@@ -282,9 +287,9 @@ function renderGroupedView(run, { columns, rows }, visible, selection) {
     };
     function move(offset) {
       const next = page + offset;
-      if (next < 0 || next >= visible.length) return;
+      if (next < 0 || next >= indices.length) return;
       page = next;
-      groupedPages.set(run.id, columns[visible[page]].key);
+      groupedPages.set(run.id, columns[indices[page]].key);
       show();
     }
     groupedArrowKeys(pager, move);
@@ -312,13 +317,14 @@ function renderGroupedView(run, { columns, rows }, visible, selection) {
 
   const layout = () => {
     selection.startRows();
-    if (groupedPhone.matches && visible.length > 2) renderPager();
+    if (groupedPhone.matches && indices.length > 2) renderPager();
     else {
-      renderTable();
+      renderWithoutTarget();
+      if (indices.length) renderTable();
       selection.updateSelection();
     }
   };
-  activeGroupedLayout = visible.length > 2 ? layout : undefined;
+  activeGroupedLayout = indices.length > 2 ? layout : undefined;
   layout();
   return container;
 }

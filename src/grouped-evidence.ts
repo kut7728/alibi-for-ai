@@ -1,7 +1,7 @@
-import { formFactors, type EvidenceTarget } from "./device-state.js";
+import type { EvidenceTarget } from "./device-state.js";
 
-export type GroupBy = "formFactor" | "device" | "os" | "deviceOs" | "device+os";
-type Target = [kind: "factor" | "device" | "viewport", label: string];
+export type GroupBy = "width" | "device" | "os";
+type Target = [kind: "device" | "width" | "viewport", label: string];
 type Column = { key: string; target: Target | null; os: string | null };
 
 type Result = "pass" | "fail" | "info";
@@ -12,26 +12,22 @@ type CheckEvidence = Evidence & { target: string; input: unknown };
 type Exhibit<Step, Check> = { kind: "ui"; item: Step } | { kind: "logic"; item: Check };
 
 const natural = new Intl.Collator("en", { numeric: true });
-const factorOrder: readonly string[] = formFactors;
+export function viewportWidth(viewport?: string): string | undefined {
+  const match = /^(\d+)\s*[x×]\s*\d+$/i.exec(viewport?.trim() ?? "");
+  const width = Number(match?.[1]);
+  if (Number.isSafeInteger(width) && width > 0) return String(width);
+}
 
 export function groupColumn(platform: string, item: EvidenceTarget, groupBy: GroupBy): Column {
-  const viewport: Target | null = platform === "web" && item.viewport ? ["viewport", item.viewport] : null;
-  const device: Target | null = item.device ? ["device", item.device] : viewport;
-  const target: Target | null = groupBy === "formFactor" ? (item.formFactor ? ["factor", item.formFactor] : viewport)
-    : groupBy === "os" ? null : device;
-  const os = groupBy === "os" || groupBy === "deviceOs" || groupBy === "device+os" ? item.os ?? null : null;
+  const width = platform === "web" ? viewportWidth(item.viewport) : undefined;
+  const target: Target | null = platform === "web" ? (width ? ["width", width] : item.viewport ? ["viewport", item.viewport] : null) :
+    groupBy === "device" && item.device ? ["device", item.device] : null;
+  const os = platform !== "web" && groupBy === "os" ? item.os ?? null : null;
   return { key: JSON.stringify([target, os]), target, os };
 }
 
 function compareColumns(a: Column, b: Column): number {
-  if (!a.target && !a.os) return b.target || b.os ? 1 : 0;
-  if (!b.target && !b.os) return -1;
-  if (a.target?.[0] === "factor" && b.target?.[0] === "factor") {
-    return factorOrder.indexOf(a.target[1]) - factorOrder.indexOf(b.target[1]);
-  }
-  return natural.compare(a.target?.[0] ?? "", b.target?.[0] ?? "") ||
-    natural.compare(a.target?.[1] ?? "", b.target?.[1] ?? "") ||
-    natural.compare(a.os ?? "", b.os ?? "");
+  return natural.compare(a.target?.[1] ?? a.os ?? "", b.target?.[1] ?? b.os ?? "");
 }
 
 // V1 keeps two sequences. Merge their next entries by timestamp when both have one.
@@ -63,9 +59,14 @@ export function groupEvidence<Step extends StepEvidence, Check extends CheckEvid
   type Row = { heading: Entry; byTarget: Map<string, Entry[]> };
   const columnsByKey = new Map<string, Column>();
   const rowsByKey = new Map<string, Row>();
+  const withoutTarget: Entry[] = [];
   for (const exhibit of timeline(run)) {
     if (selected && !selected.has(exhibit.item.id)) continue;
     const column = groupColumn(run.platform, exhibit.item, groupBy);
+    if (!column.target && !column.os) {
+      withoutTarget.push(exhibit);
+      continue;
+    }
     columnsByKey.set(column.key, column);
     const key = exhibit.kind === "ui" ? JSON.stringify(["ui", exhibit.item.action]) :
       JSON.stringify(["logic", exhibit.item.target, exhibit.item.input], (_key, value: unknown) =>
@@ -81,22 +82,20 @@ export function groupEvidence<Step extends StepEvidence, Check extends CheckEvid
   const rows = Array.from(rowsByKey, ([key, { heading, byTarget }]) => {
     const results = { pass: 0, fail: 0, info: 0 };
     let taggedCount = 0;
-    for (const [columnKey, exhibits] of byTarget) {
-      const { target, os } = columnsByKey.get(columnKey)!;
-      if (!target && !os) continue;
+    for (const exhibits of byTarget.values()) {
       const result = exhibits.at(-1)!.item.result;
       results[result]++;
       taggedCount++;
     }
     const onlyOneDiffers = taggedCount >= 3 && Object.values(results).includes(taggedCount - 1);
-    const cells = columns.map(({ key, target, os }) => {
+    const cells = columns.map(({ key }) => {
       const exhibits = byTarget.get(key);
       if (!exhibits) return null;
       const latest = exhibits.at(-1)!;
       const { result } = latest.item;
-      return { exhibits, latest, result, differs: Boolean(target || os) && onlyOneDiffers && results[result] === 1 };
+      return { exhibits, latest, result, differs: onlyOneDiffers && results[result] === 1 };
     });
     return { key, heading, cells };
   });
-  return { columns, rows };
+  return { columns, rows, withoutTarget };
 }

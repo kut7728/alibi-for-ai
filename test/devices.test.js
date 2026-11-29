@@ -311,6 +311,20 @@ test("devices JSON resolves explicit, default, and booted selections without lau
   const named = await invoke("--preset", "compact");
   assert.equal(named.selection.source, "named");
   assert.equal(named.selection.targets[0].target.width, 375);
+  write(join(root, "alibai.config.json"), JSON.stringify({
+    defaultPresets: { app: "native", web: "compact" },
+    presets: {
+      compact: { targets: [], web: { widths: [375] } },
+      native: {
+        targets: [{ platform: "android", formFactor: "foldable", device: "Pixel Fold API 34", os: "Android API 34" }],
+        web: { widths: [1440] },
+      },
+    },
+  }));
+  const scoped = await invoke();
+  assert.equal(scoped.selection.preset, null);
+  assert.deepEqual(scoped.selection.presets, { app: "native", web: "compact" });
+  assert.deepEqual(scoped.selection.targets.map(({ target }) => target.id), ["emulator-5554", "web:375"]);
   await assert.rejects(invoke("--preset", "toString"), /Unknown preset/);
   await assert.rejects(invoke("pick"), /requires an interactive terminal/);
 
@@ -394,7 +408,21 @@ test("the loopback preset API validates, serializes writes, and protects existin
   assert.deepEqual((await (await put({ ...save, preset: updated, setDefault: false })).json()).presets.release, updated);
   assert.equal((await (await put({ action: "set-default", name: "secondary" })).json()).defaultPreset, "secondary");
   assert.equal((await (await put({ action: "set-default", name: null })).json()).defaultPreset, undefined);
+  const emptyApp = await (await put({ action: "delete", screen: "app", name: "release" })).json();
+  assert.deepEqual(emptyApp.presets.release, updated);
   await put(save);
+  assert.equal((await put({ action: "set-default", screen: "ios", name: "secondary" })).status, 400);
+  await put({ action: "set-default", screen: "web", name: "secondary" });
+  const emptyWeb = await (await put({ action: "delete", screen: "web", name: "secondary" })).json();
+  assert.deepEqual(emptyWeb.presets.secondary, preset);
+  assert.deepEqual(emptyWeb.defaultPresets, { web: "secondary" });
+  await put({ action: "set-default", screen: "app", name: "release" });
+  assert.deepEqual((await get()).defaultPresets, { app: "release", web: "secondary" });
+  await put({ action: "rename", name: "release", newName: "wide" });
+  assert.deepEqual((await get()).defaultPresets, { app: "wide", web: "secondary" });
+  await put({ action: "rename", name: "wide", newName: "release" });
+  await put({ action: "set-default", name: "release" });
+  assert.equal((await get()).defaultPresets, undefined);
   const beforeDelete = revision;
   const withoutDefault = await (await put({ action: "delete", name: "release" })).json();
   assert.deepEqual(withoutDefault, { revision, presets: { secondary: preset } });
@@ -402,6 +430,22 @@ test("the loopback preset API validates, serializes writes, and protects existin
   assert.equal(staleSave.status, 409);
   assert.deepEqual(await staleSave.json(), withoutDefault);
   assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), { presets: { secondary: preset } });
+  const mixed = { ...preset, web: { widths: [375] } };
+  assert.equal((await put({ ...save, name: "mixed", preset: mixed })).status, 200);
+  const web = await (await put({ action: "save", screen: "web", name: "mixed", preset: updated })).json();
+  assert.deepEqual(web.presets.mixed, { ...preset, web: updated.web });
+  await put({ action: "set-default", screen: "app", name: "secondary" });
+  await put({ action: "set-default", screen: "web", name: "mixed" });
+  const split = await (await put({ action: "delete", screen: "app", name: "mixed" })).json();
+  assert.deepEqual(split.presets.mixed, updated);
+  assert.deepEqual(split.defaultPresets, { app: "secondary", web: "mixed" });
+  const empty = await (await put({ action: "delete", screen: "web", name: "mixed" })).json();
+  assert.deepEqual(empty.presets.mixed, { targets: [] });
+  assert.deepEqual(empty.defaultPresets, split.defaultPresets);
+  assert.equal(empty.defaultPreset, "mixed");
+  const filled = await (await put({ action: "save", screen: "app", name: "mixed", preset })).json();
+  assert.deepEqual(filled.presets.mixed, preset);
+  assert.deepEqual(filled.defaultPresets, split.defaultPresets);
   writeFileSync(configPath, "{bad json");
   assert.equal((await put(save)).status, 500);
   assert.equal(readFileSync(configPath, "utf8"), "{bad json");

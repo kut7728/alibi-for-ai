@@ -2,13 +2,13 @@
 
 let targetState;
 let targetModel;
-let targetPreset = null;
-let targetPlatform = "all";
+const targetScreens = { app: { preset: null, edits: new Map() }, web: { preset: null, edits: new Map() } };
+const targetScreen = () => location.hash === "#targets/web" ? "web" : "app";
+const targetPreferences = () => targetScreens[targetScreen()];
 let targetScanTime;
 let targetScanning = false;
 let targetSaving = false;
 let targetError = "";
-const targetEdits = new Map();
 const webWidths = [375, 768, 1440];
 const presetSelector = "preset-selector";
 
@@ -45,35 +45,42 @@ function bootedTargets() {
     booted && (kind === "simulator" || kind === "android-emulator")).map(nativeRequest);
 }
 
-function selectedPresetName() {
-  return targetPreset !== null && Object.hasOwn(targetState.presets, targetPreset) ? targetPreset : null;
+function initialPreset(state, screen) {
+  return targetModel.defaultForScreen(state, screen) ?? Object.keys(state.presets)[0] ?? null;
+}
+
+function selectedPresetName(screen = targetScreen()) {
+  const { preset } = targetScreens[screen];
+  return preset !== null && Object.hasOwn(targetState.presets, preset) ? preset : null;
 }
 
 function acceptTargetState(state) {
   const initializing = !targetState;
   targetState = state;
-  if (initializing || (targetPreset !== null && selectedPresetName() === null && !targetEdits.has(targetPreset))) {
-    targetPreset = state.defaultPreset ?? Object.keys(state.presets)[0] ?? null;
+  for (const [screen, prefs] of Object.entries(targetScreens)) {
+    if (initializing || (prefs.preset !== null && selectedPresetName(screen) === null && !prefs.edits.has(prefs.preset))) {
+      prefs.preset = initialPreset(state, screen);
+    }
   }
 }
 
-function savedDraft() {
-  const name = selectedPresetName();
+function savedDraft(screen) {
+  const name = selectedPresetName(screen);
   return name === null ? { targets: bootedTargets() } : targetState.presets[name];
 }
 
-function targetDraft() {
-  return targetEdits.get(targetPreset)?.preset ?? savedDraft();
+function targetDraft(screen = targetScreen()) {
+  const { preset, edits } = targetScreens[screen];
+  return { ...savedDraft(screen), ...edits.get(preset)?.fields };
 }
 
-function setTargetDraft(next) {
-  const signature = ({ targets, web }) =>
-    JSON.stringify([targets.map((target) => JSON.stringify(nativeRequest(target))).sort(), (web?.widths ?? []).toSorted((a, b) => a - b)]);
-  if (signature(next) === signature(savedDraft())) targetEdits.delete(targetPreset);
-  else targetEdits.set(targetPreset, {
-    preset: next,
-    revision: targetEdits.get(targetPreset)?.revision ?? targetState.revision,
-  });
+function setTargetDraft(fields) {
+  const { preset, edits } = targetPreferences();
+  const screen = targetScreen();
+  const signature = ({ targets, web }) => JSON.stringify(screen === "app" ?
+    targets.map((target) => JSON.stringify(nativeRequest(target))).sort() : (web?.widths ?? []).toSorted((a, b) => a - b));
+  if (signature(fields) === signature(savedDraft(screen))) edits.delete(preset);
+  else edits.set(preset, { fields, revision: edits.get(preset)?.revision ?? targetState.revision });
   updateTargets();
 }
 
@@ -110,7 +117,7 @@ function targetChoices(draft = targetDraft()) {
       native.get(key).push(entry);
     }
   }
-  return { resolutions, native, widths, count: native.size + widths.size };
+  return { resolutions, native, widths };
 }
 
 function installEntries(resolutions) {
@@ -128,7 +135,7 @@ function installEntries(resolutions) {
     const missing = typeof wanted === "number" || /^\d/.test(wanted) ? !installed.includes(wanted) : !installed.length;
     if (entry.status !== "missing" && (!missing || entry.status === "ok")) continue;
     const command = entry.status === "missing" ? entry.installCommand : targetModel.installHint(targetState, requested, targetState.host);
-    entries.set(JSON.stringify([platform, wanted, missing ? "" : command]), { command, missing, os });
+    entries.set(JSON.stringify([platform, wanted, missing ? "" : command]), { command, missing });
   }
   return [...entries.values()];
 }
@@ -136,7 +143,11 @@ function installEntries(resolutions) {
 function updateTargetTab() {
   const count = document.getElementById("target-count");
   count.hidden = !targetState;
-  if (targetState) count.textContent = formats.count.format(targetChoices().count);
+  if (targetState) {
+    const app = targetChoices(targetDraft("app")).native.size;
+    const web = targetChoices(targetDraft("web")).widths.size;
+    count.textContent = formats.count.format(app + web);
+  }
 }
 
 function updateTargets(focusKey = document.activeElement?.dataset.targetFocus) {
@@ -164,14 +175,15 @@ async function scanTestTargets() {
   try {
     const [state, model] = await Promise.all([loadTestTargets(), deviceModel()]);
     targetModel = model;
-    const configChanged = targetEdits.size > 0 && state.revision !== targetState.revision;
+    const configChanged = Object.values(targetScreens).some(({ edits }) => edits.size) && state.revision !== targetState.revision;
     if (configChanged) {
-      const { presets, defaultPreset, revision } = targetState;
-      acceptTargetState(model.deviceState(state, { presets, defaultPreset, revision }, state.host));
+      const { presets, defaultPreset, defaultPresets, revision } = targetState;
+      acceptTargetState(model.deviceState(state, { presets, defaultPreset, defaultPresets, revision }, state.host));
     } else {
       acceptTargetState(state);
     }
-    const edit = targetEdits.get(targetPreset);
+    const { edits, preset } = targetPreferences();
+    const edit = edits.get(preset);
     if (configChanged || (edit && edit.revision !== state.revision)) targetError = "presetChangedOnScan";
     targetScanTime = Date.now();
   } catch {
@@ -186,31 +198,31 @@ async function writeTargetPreset(change) {
   targetSaving = true;
   const page = document.getElementById("targets-view");
   if (page) page.inert = true;
-  const edit = targetEdits.get(targetPreset);
+  const screen = targetScreen();
+  const prefs = targetScreens[screen];
+  const edit = prefs.edits.get(prefs.preset);
   const revision = (change.action === "save" ? edit?.revision : undefined) ?? targetState.revision;
   try {
-    const config = await saveTargetPreset(change, revision);
+    const config = await saveTargetPreset({ ...change, screen }, revision);
     if (change.action === "save") {
-      if (selectedPresetName() === null) targetEdits.delete(targetPreset);
-      targetPreset = change.name;
-      targetEdits.delete(targetPreset);
+      if (selectedPresetName(screen) === null) prefs.edits.delete(prefs.preset);
+      prefs.preset = change.name;
+      prefs.edits.delete(change.name);
     } else if (change.action === "rename") {
-      if (targetEdits.has(change.name)) targetEdits.set(change.newName, targetEdits.get(change.name));
-      targetEdits.delete(change.name);
-      targetPreset = change.newName;
+      if (edit) prefs.edits.set(change.newName, edit);
+      prefs.edits.delete(change.name);
+      prefs.preset = change.newName;
     } else if (change.action === "delete") {
-      const draft = edit ?? { preset: targetDraft(), revision };
-      targetEdits.delete(change.name);
-      targetPreset = config.defaultPreset ?? Object.keys(config.presets)[0] ?? null;
-      if (targetPreset === null) targetEdits.set(null, draft);
+      prefs.edits.delete(change.name);
     }
-    // The accepted revision proves this tab's write was the only change from that snapshot.
-    for (const draft of targetEdits.values()) {
-      if (draft.revision === revision) draft.revision = config.revision;
+    // This write started from the accepted revision, so unrelated drafts are still current.
+    for (const { edits } of Object.values(targetScreens)) {
+      for (const draft of edits.values()) {
+        if (draft.revision === revision) draft.revision = config.revision;
+      }
     }
     acceptTargetState(targetModel.deviceState(targetState, config, targetState.host));
     targetError = "";
-    setTargetDraft(targetDraft());
     return true;
   } catch (error) {
     if (error.latest) {
@@ -255,18 +267,23 @@ function presetTag() {
 function presetMenu(trigger, outlet) {
   const menu = el("div", "preset-menu");
   const selected = selectedPresetName();
-  for (const [name, resolutions] of Object.entries(targetState.resolvedPresets)) {
+  const prefs = targetPreferences();
+  const screen = targetScreen();
+  const defaultName = targetModel.defaultForScreen(targetState, screen);
+  for (const [name, all] of Object.entries(targetState.resolvedPresets)) {
+    const resolutions = all.filter(({ requested }) => (requested.platform === "web") === (screen === "web"));
     const substitutions = resolutions.filter(({ status }) => status === "substituted").length;
     const choose = targetButton("", "preset-option", () => {
-      targetPreset = name;
+      prefs.preset = name;
       targetError = "";
       updateTargets(presetSelector);
     });
-    if (name === targetPreset) choose.setAttribute("aria-current", "true");
-    choose.append(el("span", "preset-check", name === targetPreset ? "✓" : ""),
-      el("span", "", name), ...(name === targetState.defaultPreset ? [presetTag()] : []),
+    if (name === prefs.preset) choose.setAttribute("aria-current", "true");
+    choose.append(el("span", "preset-check", name === prefs.preset ? "✓" : ""),
+      el("span", "", name), ...(name === defaultName ? [presetTag()] : []),
       ...(substitutions ? [el("span", "target-substitute", t("substitutionCount", { count: substitutions }))] : []),
-      el("span", "preset-count mono", formats.count.format(resolutions.length)));
+      el("span", resolutions.length ? "preset-count mono" : "preset-count", resolutions.length ? formats.count.format(resolutions.length) :
+        t(screen === "web" ? "noPresetWidths" : "noPresetDevices")));
     menu.append(choose);
   }
   const actions = [
@@ -274,11 +291,11 @@ function presetMenu(trigger, outlet) {
     ["renamePreset", () => editPreset(trigger, outlet, "rename"), selected === null],
     ["setDefaultPreset", async () => {
       if (targetScanning || targetSaving) return;
-      const result = await writeTargetPreset({ action: "set-default", name: targetPreset });
+      const result = await writeTargetPreset({ action: "set-default", name: selected });
       targetError = result === true ? "" : result;
       updateTargets(presetSelector);
     },
-      selected === null || targetState.defaultPreset === selected],
+      selected === null || defaultName === selected],
     ["deletePreset", () => editPreset(trigger, outlet, "delete"), selected === null],
   ];
   if (menu.childElementCount) menu.append(el("hr", ""));
@@ -292,6 +309,8 @@ function presetMenu(trigger, outlet) {
 
 function editPreset(trigger, outlet, action) {
   if (targetScanning || targetSaving) return;
+  const selected = selectedPresetName();
+  const screen = targetScreen();
   const nameEdit = action === "save" || action === "rename";
   const label = { save: "newPresetTitle", rename: "renamePreset", delete: "deletePreset" }[action];
   const title = el("h2", "target-popover-title", t(label));
@@ -301,15 +320,15 @@ function editPreset(trigger, outlet, action) {
   field.type = "text";
   field.required = true;
   field.maxLength = 64;
-  field.value = action === "rename" ? targetPreset : "";
+  field.value = action === "rename" ? selected : "";
   const defaultBox = el("input", "");
   defaultBox.type = "checkbox";
   const cancel = targetButton(t("cancel"), "evidence-button", () => presetMenu(trigger, outlet));
   const submit = el("button", `evidence-button ${action === "delete" ? "danger" : "primary"}`,
     t(action === "delete" ? "deletePreset" : "savePresetShort"));
   const detail = action === "delete"
-    ? el("p", "", t("confirmDeletePreset", { name: targetPreset }))
-    : el("span", "muted preset-edit-count", t("presetEditCounts", { targets: targetDraft().targets.length, widths: targetChoices().widths.size }));
+    ? el("p", "", t("confirmDeletePreset", { name: selected }))
+    : el("span", "muted preset-edit-count", t("selectedCount", { count: screen === "app" ? targetDraft().targets.length : targetChoices().widths.size }));
   const form = el("form", "preset-editor", title,
     ...(nameEdit ? [el("label", "preset-field", el("span", "label", t("presetName")), field)] : []),
     ...(action === "save" ? [el("label", "preset-default-field", defaultBox, t("setDefaultPreset"))] : []),
@@ -325,7 +344,7 @@ function editPreset(trigger, outlet, action) {
     }
     const change = action === "save"
       ? { action, name, preset: targetDraft(), setDefault: defaultBox.checked, createOnly: true }
-      : { action, name: targetPreset, ...(action === "rename" ? { newName: name } : {}) };
+      : { action, name: selected, ...(action === "rename" ? { newName: name } : {}) };
     cancel.disabled = submit.disabled = true;
     const result = await writeTargetPreset(change);
     if (result === "presetChanged") {
@@ -335,16 +354,15 @@ function editPreset(trigger, outlet, action) {
       cancel.disabled = submit.disabled = false;
       status.textContent = t(result);
     } else {
-      document.querySelector('[data-target-focus="preset-selector"]')?.focus({ preventScroll: true });
+      updateTargets(presetSelector);
     }
   });
   targetPopover(trigger, outlet, form);
 }
 
-function installPopover(trigger, outlet, entries, title, explanation) {
-  const panel = el("div", "target-install", el("h2", "target-popover-title", title));
-  if (explanation) panel.append(el("p", "muted", explanation));
-  for (const { command } of entries) {
+function installPopover(trigger, outlet, commands) {
+  const panel = el("div", "target-install", el("h2", "target-popover-title", t("installCommands")));
+  for (const command of commands) {
     const copy = targetButton(t("copyCommand"), "evidence-button", async () => {
       try {
         await navigator.clipboard.writeText(command);
@@ -374,10 +392,10 @@ function toggleNative(devices, choices) {
     (choices.native.get(mobileKey(device)) ?? []).map(({ requested }) => requested)));
   const targets = added.length ? [...draft.targets, ...added.map(nativeRequest)]
     : draft.targets.filter((request) => !remove.has(request));
-  setTargetDraft({ ...draft, targets });
+  setTargetDraft({ targets });
 }
 
-function mobilePanel(platform, devices, choices, outlet) {
+function mobilePanel(platform, devices, choices, commands) {
   const ios = platform === "ios";
   const label = ios ? "iOS" : "Android";
   const runtimes = ios ? targetState.iosRuntimes : targetState.androidSystemImages;
@@ -408,19 +426,26 @@ function mobilePanel(platform, devices, choices, outlet) {
     typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b)));
   const nativeCount = new Set(devices.map(({ device }) => device)).size;
   const installed = new Set(runtimes.map((runtime) => runtimeKey(columnTarget(runtime)))).size;
-  const head = el("div", "target-panel-head", el("span", "target-platform", label),
-    el("h2", "", t(ios ? "iosPanel" : "androidPanel")),
+  const head = el("div", "target-panel-head", el("h2", "", t(ios ? "iosPanel" : "androidPanel")),
     el("span", "target-panel-meta", t(ios ? "iosPanelCounts" : "androidPanelCounts", { devices: nativeCount, installed })));
   const panel = el("section", "target-panel", head);
   if (!rows.size || !ordered.length) {
     panel.append(el("p", "target-empty", t("noNativeTargets", { platform: label })));
     return panel;
   }
-  const headerRow = el("tr", "", el("th", "target-device", t("deviceLabel")));
+  const firstHeader = el("th", "target-device", t("deviceLabel"));
+  firstHeader.scope = "col";
+  const headerRow = el("tr", "", firstHeader);
   for (const [key, column] of ordered) {
     const version = !ios && typeof key === "number" ? targetModel.releases[key - 21] : undefined;
     const name = version ? `Android ${version}` : column.os;
-    const th = el("th", "", name, ...(column.build ? [el("span", "target-build mono", column.build)] : []));
+    const eligible = [...available.values()].filter((device) => runtimeKey(device) === key);
+    const select = targetButton(name, "target-column", () => toggleNative(eligible, choices), `column:${platform}:${key}`);
+    select.disabled = !eligible.length;
+    select.setAttribute("aria-label", t("wholeTargetColumn", { os: name }));
+    select.setAttribute("aria-pressed", String(eligible.length > 0 && eligible.every((device) => choices.native.has(mobileKey(device)))));
+    if (column.build) select.append(el("span", "target-build mono", column.build));
+    const th = el("th", "", select);
     th.scope = "col";
     headerRow.append(th);
   }
@@ -471,14 +496,9 @@ function mobilePanel(platform, devices, choices, outlet) {
           toggle.setAttribute("aria-checked", String(choices.native.has(key)));
           tr.append(el("td", "", toggle));
         } else {
-          const install = targetButton(t("installTarget"), "target-text-button", () => {
-            const command = targetModel.installHint(targetState, request, targetState.host);
-            installPopover(install, outlet, [{ command }], t("missingTargetTitle", { os: column.os }),
-              t("installTargetHelp", { device: row.device }));
-          });
-          install.setAttribute("aria-label", `${t("installTarget")} · ${ariaLabel}`);
-          install.setAttribute("aria-haspopup", "dialog");
-          tr.append(el("td", "target-unavailable", el("span", "", `${t("unavailableTarget")} · `, install)));
+          commands.add(targetModel.installHint(targetState, request, targetState.host));
+          const missing = el("span", "", "—", el("span", "sr-only", t("unavailableTarget")));
+          tr.append(el("td", "target-unavailable", missing));
         }
       }
       body.append(tr);
@@ -495,20 +515,18 @@ function mobilePanel(platform, devices, choices, outlet) {
 }
 
 function webPanel(widths) {
-  const head = el("div", "target-panel-head", el("span", "target-platform", "Web"),
-    el("h2", "", t("webWidths")), el("span", "target-panel-meta", t("webWidthsUnit")));
+  const head = el("div", "target-panel-head", el("h2", "", t("webWidths")),
+    el("span", "target-panel-meta", t("webWidthsUnit")));
   const row = el("div", "target-widths");
-  const changeWidths = (next) => setTargetDraft({ ...targetDraft(), web: { widths: [...next].sort((a, b) => a - b) } });
-  for (const [width, factor] of [...webWidths.map((width, i) =>
-    [width, ["phoneWidth", "tablet", "desktop"][i]]), ...[...widths].filter((width) => !webWidths.includes(width)).map((width) => [width])]) {
-    const chip = targetButton(String(width), "target-width", () => {
+  const changeWidths = (next) => setTargetDraft({ web: { widths: [...next].sort((a, b) => a - b) } });
+  for (const width of new Set([...webWidths, ...widths].sort((a, b) => a - b))) {
+    const chip = targetButton(t("widthPx", { width }), "target-width", () => {
       if (widths.has(width)) widths.delete(width);
       else widths.add(width);
       changeWidths(widths);
     }, `width:${width}`);
     chip.setAttribute("aria-pressed", String(widths.has(width)));
-    if (factor) chip.append(el("small", "", t(factor)));
-    else {
+    if (!webWidths.includes(width)) {
       chip.append(el("span", "", "×"));
       chip.setAttribute("aria-label", t("removeWidth", { width }));
     }
@@ -539,37 +557,6 @@ function webPanel(widths) {
   return el("section", "target-panel", head, row);
 }
 
-function quickTargets() {
-  const picks = [
-    ["quickSmall", "small-phone"], ["quickLarge", "large-phone"], ["quickTablet", "tablet"],
-    ["quickLatest", "latest"], ["quickInstalled", "installed"], ["quickClear", "clear"],
-  ];
-  const latest = new Map();
-  const candidates = availableNativeTargets().filter(({ platform }) => targetPlatform === "all" || platform === targetPlatform);
-  for (const device of candidates) {
-    const { platform } = device;
-    const key = runtimeKey(device);
-    const previous = latest.get(platform);
-    if (previous === undefined || (platform === "ios" ? targetModel.compareVersions(key, previous) > 0 : key > previous)) {
-      latest.set(platform, key);
-    }
-  }
-  const quick = el("div", "target-quick", el("span", "label", t("quickTargets")));
-  quick.dataset.targetScroll = "quick";
-  for (const [label, pick] of picks) {
-    const chip = targetButton(t(label), "chip", () => {
-      const selection = candidates.filter((device) => pick === "installed" ||
-        (pick === "latest" ? runtimeKey(device) === latest.get(device.platform) : device.formFactor === pick));
-      const targets = [...new Map(selection.map((device) => [mobileKey(device), nativeRequest(device)])).values()];
-      const widths = pick === "installed" && ["all", "web"].includes(targetPlatform) ? webWidths : [];
-      setTargetDraft({ targets, web: { widths } });
-    }, `quick:${pick}`);
-    chip.disabled = targetPlatform === "web" && !["installed", "clear"].includes(pick);
-    quick.append(chip);
-  }
-  return quick;
-}
-
 function scanLabel() {
   if (!targetScanTime) return t("targetsNotScanned");
   const minutes = Math.floor((Date.now() - targetScanTime) / 60000);
@@ -594,53 +581,65 @@ function renderTargets() {
     return { page, title };
   }
 
+  const screen = targetScreen();
+  const web = screen === "web";
+  const prefs = targetPreferences();
   const draft = targetDraft();
   const choices = targetChoices(draft);
-  const dirty = targetEdits.has(targetPreset);
+  const dirty = prefs.edits.has(prefs.preset);
   const selected = selectedPresetName();
   const presetConflict = targetError === "presetChanged" || targetError === "presetChangedOnScan";
   const preset = targetButton("", "target-preset", () => presetMenu(preset, outlet), presetSelector);
   preset.setAttribute("aria-haspopup", "dialog");
   preset.disabled = targetScanning;
   preset.append(el("span", "muted", t("preset")), el("b", "", selected ?? t("noPreset")),
-    ...(selected !== null && selected === targetState.defaultPreset ? [presetTag()] : []),
+    ...(selected !== null && selected === targetModel.defaultForScreen(targetState, screen) ? [presetTag()] : []),
     ...(dirty ? [el("span", "target-dirty", el("span", "sr-only", t("unsavedPreset")))] : []), el("span", "", "▾"));
-  head.append(preset, scanInfo);
-  const platforms = [["all", t("all")], ["ios", "iOS"], ["android", "Android"], ["web", t("webPlatform")]];
-  page.append(el("div", "target-tools", targetSegment(t("platform"), platforms, targetPlatform, (platform) => {
-    targetPlatform = platform;
-    updateTargets();
-  }), quickTargets()));
-  for (const [platform] of platforms.slice(1)) {
-    if (targetPlatform !== "all" && targetPlatform !== platform) continue;
-    page.append(platform === "web" ? webPanel(choices.widths) :
-      mobilePanel(platform, targetState.targets.filter((device) => device.platform === platform), choices, outlet));
+  head.append(preset);
+  const nav = el("nav", "target-screens");
+  nav.setAttribute("aria-label", t("testTargets"));
+  for (const [id, label] of [["app", "appDevices"], ["web", "webWidths"]]) {
+    const count = id === "web" ? targetChoices(targetDraft("web")).widths.size : targetChoices(targetDraft("app")).native.size;
+    const tab = link("", `#targets/${id}`, "target-screen");
+    tab.append(platformIcon(id === "web"), t(label), el("span", "mono muted", formats.count.format(count)));
+    if (id === screen) tab.setAttribute("aria-current", "page");
+    nav.append(tab);
+  }
+  page.append(el("div", "target-tools", nav, scanInfo));
+  const installs = web ? [] : installEntries(choices.resolutions);
+  const commands = new Set(installs.map(({ command }) => command));
+  if (web) page.append(webPanel(choices.widths));
+  else {
+    for (const platform of ["ios", "android"]) {
+      page.append(mobilePanel(platform, targetState.targets.filter((device) => device.platform === platform), choices, commands));
+    }
   }
   if (targetError && !presetConflict) page.append(el("p", "error", t(targetError)));
-  if (targetState.notes.length) {
+  if (!web && targetState.notes.length) {
     page.append(el("details", "target-notes", el("summary", "", t("discoveryNotes")),
       el("ul", "", ...targetState.notes.map((note) => el("li", "", note)))));
   }
 
-  const installs = installEntries(choices.resolutions);
   const missingCount = installs.filter(({ missing }) => missing).length;
   const metric = (key, count, className = "") => {
     const [before, after] = t(key, { count: "|" }).split("|");
     return el("span", className, before, el("b", "mono", formats.count.format(count)), after);
   };
-  const missing = metric("missingRuntimes", missingCount, missingCount ? "target-missing" : "");
-  if (installs.length) {
+  const missing = missingCount ? metric("missingRuntimes", missingCount, "target-missing") : el("span", "");
+  if (commands.size) {
     const install = targetButton(t("installCommands"), "target-text-button", () =>
-      installPopover(install, outlet, installs, t("installCommands")));
+      installPopover(install, outlet, commands), "install-commands");
     install.setAttribute("aria-haspopup", "dialog");
-    missing.append(" · ", install);
+    if (missingCount) missing.append(" · ");
+    missing.append(install);
   }
+  const count = web ? choices.widths.size : choices.native.size;
   const summary = el("div", "target-summary",
-    metric("selectedCount", choices.count), metric("estimatedRuns", choices.count), missing,
+    metric("selectedCount", count), metric("estimatedRuns", count), ...(missingCount || commands.size ? [missing] : []),
     ...(dirty ? [el("span", "target-summary-dirty muted", t("unsavedPreset"))] : []));
   summary.setAttribute("aria-live", "polite");
   const revert = targetButton(t("revertPreset"), "evidence-button", () => {
-    targetEdits.delete(targetPreset);
+    prefs.edits.delete(prefs.preset);
     targetError = "";
     updateTargets();
   }, "revert");
@@ -652,7 +651,7 @@ function renderTargets() {
       return;
     }
     save.disabled = true;
-    const result = await writeTargetPreset({ action: "save", name: targetPreset, preset: draft });
+    const result = await writeTargetPreset({ action: "save", name: selected, preset: draft });
     targetError = result === true ? "" : result;
     updateTargets("save");
   }, "save");

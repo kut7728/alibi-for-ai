@@ -295,9 +295,9 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   const [, caseHeader] = detail.match(/<section class="summary"><header class="case-header">(.*?)<\/header><h1/s) ?? [];
   assert.ok(caseHeader, "Expected the header band above the case title");
   assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
-  assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><\/div><\/div>/);
+  assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg/);
   assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div>$/);
-  assert.match(detail, /<\/h1><p class="case-targets">[^<]+<\/p><p class="note">[^<]+<\/p><dl class="meta">/);
+  assert.match(detail, /<\/h1><p class="case-targets">.*?375px · 1440px.*?<\/p><p class="note">[^<]+<\/p><details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<\/figure><\/div><p class="note">The basket count increases and the confirmation appears\.<\/p><button class="icon-control compare-toggle" aria-label="Open full-screen slider"[^>]*aria-haspopup="dialog"><svg/);
   assert.match(detail, /class="screenshot-pair"[^>]*><figure><figcaption class="label">Before<\/figcaption>.*?<figcaption class="label">After<\/figcaption>/s);
@@ -494,7 +494,7 @@ test("viewer settings and target controls support keyboard use and preserve pref
   assert.equal(await evaluate('document.activeElement.dataset.lang'), "en");
   await pressKey("Tab", "Tab", 9);
   await pressKey("Enter", "Enter", 13, "\r");
-  assert.equal(await evaluate("location.search + location.hash"), "?lang=ko#targets");
+  assert.equal(await evaluate("location.search + location.hash"), "?lang=ko#targets/app");
   assert.equal(await evaluate("settingsToggle.getAttribute('aria-label')"), "설정");
   for (const name of ["Light", "Dark"]) {
     const layout = await evaluate(`(() => {
@@ -524,7 +524,7 @@ test("viewer settings and target controls support keyboard use and preserve pref
   assert.equal(await evaluate('localStorage.getItem("alibai-lang")'), "ko");
   await send("Emulation.clearDeviceMetricsOverride");
 
-  await send("Page.navigate", { url: url + "?lang=en#targets" });
+  await send("Page.navigate", { url: url + "?lang=en#targets/web" });
   await waitFor('document.querySelector(".target-width-input")');
   await evaluate(`document.querySelector(".target-width-input input").value = "1024";
     document.querySelector(".target-width-input").requestSubmit();
@@ -609,13 +609,13 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     run.preset = "Small phones";
     run.steps = run.steps.slice(0, 3);
     run.checks = run.checks.slice(0, 3).map(({ formFactor, viewport, ...check }) => check);
-    const phone = { formFactor: "small-phone", device: "iPhone SE", os: "iOS 17.5", viewport: "375x667" };
+    const phone = { formFactor: "small-phone", viewport: "375x667" };
     Object.assign(run.steps[0], phone);
     Object.assign(run.steps[1], phone, { result: "fail" });
     Object.assign(run.steps[2], { formFactor: "desktop", viewport: "1440x900", result: "pass" });
     app.replaceChildren();
     showCase(run);
-    const chips = [...app.querySelectorAll(".target-filters .chip")];
+    const chips = [...app.querySelectorAll(".target-filter-values .chip")];
     const visible = () => app.querySelectorAll(".exhibit:not([hidden])").length;
     const total = visible();
     chips[1].click();
@@ -625,53 +625,103 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     const checked = app.querySelectorAll(".exhibit-select input:checked").length;
     chips[0].click();
     const reset = visible();
-    app.querySelector('.target-filters [aria-label="Group targets by"]').lastElementChild.click();
-    const combined = [...app.querySelectorAll(".target-filter-values .chip")].map((chip) => chip.getAttribute("aria-label"));
+    const webGroupControl = Boolean(app.querySelector('[aria-label="Group targets by"]'));
     const header = app.querySelector(".exhibit-target").textContent;
     const used = app.querySelector(".case-targets").textContent;
-    const viewports = ["extra-small", "extra-large", "mobile 375px", "375x667", "375x812"];
-    const showTargetCase = (platform, steps) => {
-      app.replaceChildren();
-      showCase({ ...run, id: crypto.randomUUID(), preset: undefined, platform, steps, checks: [] });
-    };
-    showTargetCase("web", viewports.map((viewport, order) =>
-      ({ ...run.steps[0], id: crypto.randomUUID(), order, device: undefined, formFactor: undefined, os: undefined, viewport })));
-    app.querySelector('.target-filters [aria-label="Group targets by"]').lastElementChild.click();
-    const viewportChips = [...app.querySelectorAll(".target-filter-values .chip")];
-    const viewportLabels = viewportChips.map((chip) => chip.getAttribute("aria-label"));
-    viewportChips[2].click();
-    const viewportFiltered = [...app.querySelectorAll(".exhibit:not([hidden]) .exhibit-target")].map((target) => target.textContent);
 
-    showTargetCase("flutter", [
-      { ...run.steps[0] },
-      { ...run.steps[1], viewport: "667x375" },
-    ]);
-    const orientationSummary = app.querySelector(".case-targets").textContent;
-    document.getElementById("test-targets").click();
-    await new Promise((resolve) => addEventListener("hashchange", resolve, { once: true }));
+    app.replaceChildren();
+    showCase({ ...run, id: crypto.randomUUID(), preset: undefined, platform: "flutter", checks: [],
+      steps: [
+        { ...run.steps[0], device: "iPhone SE", os: "iOS 17.5" },
+        { ...run.steps[1], device: "iPhone SE", os: "iOS 17.5", viewport: "667x375" },
+      ] });
+    const singleTarget = app.querySelector(".case-targets").textContent;
+    const hidesSingleControls = !app.querySelector(".evidence-controls");
+    const go = async (href) => {
+      const changed = new Promise((resolve) => addEventListener("hashchange", resolve, { once: true }));
+      location.hash = href;
+      await changed;
+    };
+    await go("#targets/app");
     while (!targetState) await new Promise((resolve) => setTimeout(resolve, 20));
     await scanTestTargets();
-    const presetSelector = app.querySelector(".target-preset");
-    presetSelector.click();
-    const menu = [...app.querySelectorAll(".preset-option")].map((button) => button.textContent.replace(/^✓/, ""));
-    [...app.querySelectorAll(".preset-option")].find((button) => button.textContent.includes("Small phones")).click();
-    const install = app.querySelector(".target-unavailable button");
-    install.click();
-    const hasInstall = Boolean(app.querySelector(".target-install code"));
+    const choose = (name) => {
+      app.querySelector(".target-preset").click();
+      [...app.querySelectorAll(".preset-option")].find((button) => button.textContent.includes(name)).click();
+    };
+    app.querySelector(".target-preset").click();
+    const appPresetNames = [...app.querySelectorAll(".preset-option")].map((button) => button.textContent);
+    const emptyAppPreset = appPresetNames.includes("Responsive webNo devices");
     app.querySelector(".target-popover").hidePopover();
+    choose("Small phones");
+    const nativeOnly = !app.querySelector(".target-width-input") && app.querySelectorAll(".target-matrix").length === 2;
+    const column = app.querySelector(".target-column:not(:disabled)");
+    const desired = column.getAttribute("aria-pressed") !== "true";
+    column.click();
+    const wholeColumn = app.querySelector(`[data-target-focus='${column.dataset.targetFocus}']`).getAttribute("aria-pressed") === String(desired);
+    const nativeDirty = Boolean(app.querySelector(".target-dirty"));
+    const nativeWidth = document.documentElement.scrollWidth;
+    app.querySelector('[data-target-focus="install-commands"]').click();
+    const hasInstall = Boolean(app.querySelector(".target-install code")) && !app.querySelector(".target-unavailable button");
+    app.querySelector(".target-popover").hidePopover();
+
+    await go("#targets/web");
+    const webOnly = !app.querySelector(".target-matrix, .target-notes") && Boolean(app.querySelector(".target-width-input"));
+    const initiallyClean = !app.querySelector(".target-dirty");
+    choose("Responsive web");
     app.querySelector('.target-width-input input').value = "1024";
     app.querySelector(".target-width-input").requestSubmit();
     const dirty = Boolean(app.querySelector(".target-dirty") && app.querySelector('[aria-label="Remove 1024 px"]'));
     app.querySelector('[data-target-focus="revert"]').click();
     const reverted = !app.querySelector(".target-dirty") && !app.querySelector('[aria-label="Remove 1024 px"]');
+    const webWidth = document.documentElement.scrollWidth;
+    await go("#targets/app");
+    const independent = initiallyClean && nativeDirty && Boolean(app.querySelector(".target-dirty")) &&
+      app.querySelector(".target-preset b").textContent === "Small phones";
+    await go("#targets/web");
+    choose("Small phones");
+    app.querySelector('[data-target-focus="width:1440"]').click();
+    app.querySelector('[data-target-focus="save"]').click();
+    while (targetSaving) await new Promise((resolve) => setTimeout(resolve, 20));
+    const partialSave = (await loadTestTargets()).presets["Small phones"];
+    await go("#targets/app");
+    app.querySelector('[data-target-focus="save"]').click();
+    while (targetSaving) await new Promise((resolve) => setTimeout(resolve, 20));
+    const mixedSave = (await loadTestTargets()).presets["Small phones"];
+    const preservedMixedPreset = JSON.stringify(partialSave.targets) === JSON.stringify(preset.targets) &&
+      mixedSave.targets.length > partialSave.targets.length && mixedSave.web.widths.join(",") === "412,1440";
+    const menuAction = (text) => {
+      app.querySelector(".target-preset").click();
+      [...app.querySelectorAll(".preset-option")].find((button) => button.textContent === text).click();
+    };
+    menuAction("Move targets…");
+    app.querySelector(".preset-editor input[type=text]").value = "Native branch";
+    app.querySelector(".preset-editor").requestSubmit();
+    while (targetSaving) await new Promise((resolve) => setTimeout(resolve, 20));
+    const renamed = await loadTestTargets();
+    menuAction("Set as default");
+    while (targetSaving) await new Promise((resolve) => setTimeout(resolve, 20));
+    menuAction("Clear targets");
+    app.querySelector(".preset-editor").requestSubmit();
+    while (targetSaving) await new Promise((resolve) => setTimeout(resolve, 20));
+    const deleted = await loadTestTargets();
+    await go("#targets/web");
+    app.querySelector(".target-preset").click();
+    const webPresetNames = [...app.querySelectorAll(".preset-option")].map((button) => button.textContent);
+    const emptyWebPreset = webPresetNames.includes("Native branchNo web widths");
+    const scopeManaged = JSON.stringify(renamed.presets["Native branch"].targets) === JSON.stringify(mixedSave.targets) &&
+      !renamed.defaultPresets && renamed.defaultPreset === "Small phones" &&
+      deleted.presets["Native branch"].targets.length === 0 &&
+      deleted.defaultPreset === "Small phones" && deleted.defaultPresets.app === "Native branch" &&
+      deleted.presets["Small phones"].targets.length === 0 && deleted.presets["Small phones"].web.widths.join(",") === "412,1440";
     parent.postMessage({
       initial: initial.resolvedPresets.release.map(({ status }) => status),
       matches: updated.resolvedPresets["Small phones"].map(({ status, target }) => [status, target.id]),
       defaults: [updated.defaultPreset, saved.defaultPreset],
       labels: chips.map((chip) => chip.getAttribute("aria-label")),
-      header, used, combined, total, filtered, pressed, checked, reset, viewportLabels, viewportFiltered, orientationSummary,
-      route: location.hash, menu, hasInstall, dirty, reverted,
-      widths: [innerWidth, document.documentElement.scrollWidth],
+      header, used, total, filtered, pressed, checked, reset, webGroupControl, singleTarget, hidesSingleControls,
+      nativeOnly, webOnly, wholeColumn, hasInstall, dirty, reverted, independent, preservedMixedPreset, emptyAppPreset, emptyWebPreset, scopeManaged,
+      widths: [innerWidth, nativeWidth, webWidth],
     }, "*");
   }
   const [result] = await probeViewports(t, probe, [[390, 844]], ["en"], site);
@@ -679,19 +729,15 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     initial: ["substituted", "ok", "substituted", "ok", "ok"],
     matches: [["substituted", "demo-iphone-se"], ["ok", "web:412"]],
     defaults: ["Small phones", "Small phones"],
-    labels: ["All · Exhibits 6 · 2 failed", "Small phone · Exhibits 2 · 1 failed", "Desktop · Exhibits 1"],
-    header: "Small phoneiPhone SE·iOS 17.5·375×667",
-    used: "Preset Small phones · Targets 2 × Steps 3",
-    combined: ["All · Exhibits 6 · 2 failed", "iPhone SE · iOS 17.5 · Exhibits 2 · 1 failed", "Web 1440x900 · Exhibits 1"],
-    viewportLabels: ["All · Exhibits 5", "Web extra-small · Exhibits 1", "Web extra-large · Exhibits 1",
-      "Web mobile 375px · Exhibits 1", "Web 375x667 · Exhibits 1", "Web 375x812 · Exhibits 1"],
-    viewportFiltered: ["extra-large"], orientationSummary: "Targets 1 × Steps 2",
+    labels: ["All · Exhibits 6 · 2 failed", "375px · Exhibits 2 · 1 failed", "1440px · Exhibits 1"],
+    header: "375px",
+    used: "Screen width 375px · 1440px · Preset Small phones",
+    webGroupControl: false,
+    singleTarget: "Device iPhone SE · iOS 17.5",
+    hidesSingleControls: true,
     total: 6, filtered: 2, pressed: "true", checked: 2, reset: 6,
-    route: "#targets",
-    menu: ["Phone baselineSubstituted 27", "Tablet regression3", "Responsive web3",
-      "releaseSubstituted 25", "Small phonesDefaultSubstituted 12", "Save selection as a new preset…", "Rename…", "Set as default", "Delete"],
-    hasInstall: true, dirty: true, reverted: true,
-    widths: [390, 390],
+    nativeOnly: true, webOnly: true, wholeColumn: true, hasInstall: true, dirty: true, reverted: true, independent: true, preservedMixedPreset: true, emptyAppPreset: true, emptyWebPreset: true, scopeManaged: true,
+    widths: [390, 390, 390],
   });
 });
 
@@ -944,7 +990,7 @@ test("grouped evidence keeps its filters and shares row selections across layout
     const run = files.runs[0];
     const coupon = "Apply the SAVE10 coupon";
     const phone = { formFactor: "small-phone", device: "Phone SE", os: "iOS 16.4" };
-    const large = { formFactor: "large-phone", device: "Phone Pro", os: "iOS 18.2" };
+    const large = { formFactor: "large-phone", device: "Phone XL", os: "iOS 18.2" };
     const tablet = { formFactor: "tablet", device: "Tablet Mini", os: "iOS 18.2" };
     Object.assign(run, { platform: "ios", steps: [
       ...run.steps.map((step, i) => ({ ...step, ...(i < 3 ? phone : large) })),
@@ -953,6 +999,7 @@ test("grouped evidence keeps its filters and shares row selections across layout
     ], checks: [
       { ...run.checks[1], ...phone },
       { ...run.checks[3], ...large },
+      { ...run.checks[0] },
     ] });
     const $ = (selector) => app.querySelector(selector);
     const $$ = (selector) => [...app.querySelectorAll(selector)];
@@ -966,7 +1013,12 @@ test("grouped evidence keeps its filters and shares row selections across layout
     render();
     chip(1).click();
     const value = params().get("value");
-    mode("grouped").click();
+    const legacy = params();
+    legacy.set("view", "grouped");
+    legacy.append("hiddenColumns", value);
+    history.replaceState(null, "", `#case/${run.id}?${legacy}`);
+    render();
+    const ignoredHiddenColumns = !params().has("hiddenColumns") && !$(".target-filter-values .chip");
     const phoneLayout = innerWidth === 390;
     const initial = {
       width: pageWidth(),
@@ -1005,15 +1057,6 @@ test("grouped evidence keeps its filters and shares row selections across layout
       window.scrollTo(0, header.getBoundingClientRect().top + scrollY + 40);
       pager = [other, swiped, Math.round(header.getBoundingClientRect().top), $$(".grouped-card:first-child .grouped-other").length];
     }
-    chip(2).click();
-    const hidden = params().getAll("hiddenColumns").length;
-    render();
-    const scroll = $(".grouped-scroll");
-    const row = $(".grouped-row-heading");
-    const pinned = row.getBoundingClientRect().left;
-    scroll.scrollLeft = 1000;
-    const narrowed = [scroll.scrollWidth > scroll.clientWidth, row.getBoundingClientRect().left === pinned,
-      $$(".grouped-column b").map(({ textContent }) => textContent), pageWidth(), chip(2).getAttribute("aria-pressed")];
     couponInput().click();
     const count = $(".export-remote .selection-count").textContent;
     mode("timeline").click();
@@ -1025,14 +1068,16 @@ test("grouped evidence keeps its filters and shares row selections across layout
     $(".clear-selection").click();
     const cleared = !couponInput().checked && $(".export-remote").hidden;
 
-    mode("deviceOs").click();
-    const regrouped = [params().get("by"), params().getAll("hiddenColumns").length,
-      $(".grouped-column b").textContent, $(".grouped-column .muted").textContent];
-    const missing = Boolean($(".grouped-no-record"));
-    const undotted = !missing || getComputedStyle($(".grouped-no-record")).borderStyle === "none";
-    $$(".target-filter-values .chip").forEach((button) => button.click());
-    parent.postMessage({ phoneLayout, initial, overlay, pager, hidden, narrowed, count, timeline, restored, cleared, regrouped,
-      undotted, noColumns: Boolean($(".grouped-view .empty")) && $(".select-all input").disabled }, "*");
+    mode("os").click();
+    const regrouped = [params().get("by"), ...$$(".grouped-column b").map(({ textContent }) => textContent)];
+    const missing = $(".grouped-no-record");
+    const undotted = !missing || getComputedStyle(missing).borderStyle === "none";
+    const common = $(".grouped-common");
+    const commonInput = common.querySelector("input[type=checkbox]");
+    commonInput.click();
+    const commonSelected = $(".export-remote .selection-count").textContent;
+    parent.postMessage({ phoneLayout, initial, overlay, pager, ignoredHiddenColumns, count, timeline, restored, cleared,
+      regrouped, undotted, commonSelected, common: common.querySelector("h3").textContent }, "*");
   }
   const results = await probeViewports(t, measure, [[390, 844], [1280, 900]], ["en"], await buildPages(root));
   assert.equal(results.length, 2, JSON.stringify(results));
@@ -1041,19 +1086,19 @@ test("grouped evidence keeps its filters and shares row selections across layout
     const width = mobile ? 390 : 1280;
     assert.deepEqual(actual, {
       phoneLayout: mobile,
-      initial: { width, titles: mobile ? ["Small phone"] : ["Small phone", "Large phone", "Tablet"],
-        result: true, rowBadge: ["Differs only on Small phone"], repeated: "+1 more", logic: ["18"] },
-      overlay: ["Small phone", "50", "Large phone", "Tablet", "After", true],
-      ...(mobile ? { pager: ["Large phone", "Tablet", 0, 2] } : {}),
-      hidden: 1,
-      narrowed: [mobile, true, ["Small phone", "Large phone"], width, "false"],
+      initial: { width, titles: mobile ? ["Phone SE"] : ["Phone SE", "Phone XL", "Tablet Mini"],
+        result: true, rowBadge: ["Differs only on Phone SE"], repeated: "+1 more", logic: ["18"] },
+      overlay: ["Phone SE · iOS 16.4", "50", "Phone XL · iOS 18.2", "Tablet Mini · iOS 18.2", "After", true],
+      ...(mobile ? { pager: ["Phone XL", "Tablet Mini", 0, 2] } : {}),
+      ignoredHiddenColumns: true,
       count: "4 selected",
       timeline: [true, 5, 2],
       restored: true,
       cleared: true,
-      regrouped: ["deviceOs", 0, "Phone Pro", "iOS 18.2"],
+      regrouped: ["os", "iOS 16.4", "iOS 18.2"],
       undotted: true,
-      noColumns: true,
+      commonSelected: "1 selected",
+      common: "Checks without a target",
     });
   }
 });
@@ -1084,8 +1129,14 @@ test("grouped comparison survives layout changes and keeps an available capture"
 
   await resize(390, 844);
   await send("Page.navigate", { url: `${site}?lang=en#case/${sample.id}?view=grouped&by=formFactor` });
+  await waitFor('app.querySelector(".grouped-grid")');
+  await evaluate(`(() => {
+    const steps = files.runs[0].steps;
+    steps.push({ ...steps[0], id: crypto.randomUUID(), order: steps.length + 1, viewport: "768x900" });
+    render();
+  })()`);
   await waitFor('app.querySelector(".grouped-pager")');
-  await open("Small phone");
+  await open("375px");
   await evaluate(`window.mobileDialog = app.querySelector(".grouped-dialog");
     window.focusedSlider = mobileDialog.querySelector("input[type=range]");
     focusedSlider.value = "73";
@@ -1095,9 +1146,9 @@ test("grouped comparison survives layout changes and keeps an available capture"
   assert.equal(await evaluate(`mobileDialog.open && app.querySelector(".grouped-dialog") === mobileDialog &&
     document.activeElement === focusedSlider && focusedSlider.value === "73"`), true);
   await close();
-  assert.equal(await evaluate(`document.activeElement === ${coupon("Small phone")}`), true);
+  assert.equal(await evaluate(`document.activeElement === ${coupon("375px")}`), true);
 
-  await open("Desktop");
+  await open("1440px");
   await evaluate(`window.desktopDialog = app.querySelector(".grouped-dialog");
     window.focusedArrow = desktopDialog.querySelector('button[aria-label="Previous target"]');
     focusedArrow.focus();`);
@@ -1105,8 +1156,8 @@ test("grouped comparison survives layout changes and keeps an available capture"
   assert.equal(await evaluate(`desktopDialog.open && app.querySelector(".grouped-dialog") === desktopDialog &&
     document.activeElement === focusedArrow`), true);
   await close();
-  assert.equal(await evaluate(`document.activeElement === ${coupon("Desktop")}`), true);
-  assert.equal(await evaluate('app.querySelector(".grouped-pager-position b").textContent'), "Desktop");
+  assert.equal(await evaluate(`document.activeElement === ${coupon("1440px")}`), true);
+  assert.equal(await evaluate('app.querySelector(".grouped-pager-position b").textContent'), "1440px");
 
   await resize(844, 390, ".grouped-grid");
   for (const [missing, surviving] of [["before", "After"], ["after", "Before"], ["both", null]]) {
@@ -1118,7 +1169,7 @@ test("grouped comparison survives layout changes and keeps an available capture"
       }
       render();
     })()`);
-    await open("Small phone");
+    await open("375px");
     const placeholders = surviving ? 1 : 2;
     await waitFor(`app.querySelectorAll(".grouped-dialog-body .grouped-absent").length === ${placeholders}`);
     if (surviving) await waitFor('app.querySelector(".grouped-dialog-body img").naturalWidth > 0');
@@ -1153,6 +1204,86 @@ test("grouped comparison survives layout changes and keeps an available capture"
   }
 });
 
+test("a web case keeps stored viewport labels even when exhibits have device metadata", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-web-evidence-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  async function measure() {
+    while (app.hasAttribute("aria-busy")) await new Promise((resolve) => setTimeout(resolve, 20));
+    const run = files.runs[0];
+    run.steps = [
+      { ...run.steps[0], viewport: "Desktop 1440" }, { ...run.steps[1], viewport: "small viewport" },
+      { ...run.steps[2], device: "iPhone SE", os: "iOS 16.4", viewport: "600x900" },
+      { ...run.steps[3], viewport: "375x667" },
+    ];
+    run.checks = [];
+    history.replaceState(null, "", `#case/${run.id}`);
+    render();
+    const labels = [...app.querySelectorAll(".target-filter-values button")].map((chip) => chip.getAttribute("aria-label").split(" · ")[0]);
+    const groupControl = Boolean(app.querySelector('[aria-label="Group targets by"]'));
+    const timelineTargets = [...app.querySelectorAll(".exhibit-target")].map((target) => target.textContent);
+    [...app.querySelectorAll(".target-filter-values button")].find((chip) => chip.textContent.startsWith("Desktop 1440")).click();
+    const filterValue = new URLSearchParams(location.hash.split("?")[1]).get("value");
+    render();
+    const visible = [...app.querySelectorAll(".exhibit:not([hidden]) .exhibit-target")].map((node) => node.textContent);
+    const exhibits = timeline(run);
+    const selection = new Set(exhibits.map(({ item }) => item.id));
+    const report = new DOMParser().parseFromString(await buildReport(run, exhibits, selection, "width"), "text/html");
+    parent.postMessage({
+      labels, groupControl, timelineTargets, filterValue, visible,
+      headers: [...report.querySelectorAll(".grouped-report thead .exhibit-target")].map((node) => node.textContent),
+      appLabel: report.body.textContent.includes("iPhone SE"),
+    }, "*");
+  }
+  const [result] = await probeViewports(t, measure, [[390, 844]], ["en"], await buildPages(root));
+  assert.deepEqual(result, {
+    labels: ["All", "375px", "600px", "Desktop 1440", "small viewport"],
+    groupControl: false,
+    timelineTargets: ["Desktop 1440", "small viewport", "600px", "375px"],
+    filterValue: '[["viewport","Desktop 1440"],null]',
+    visible: ["Desktop 1440"],
+    headers: ["375px", "600px", "Desktop 1440", "small viewport"],
+    appLabel: false,
+  });
+});
+
+test("two iPhone columns fit the 390px page and scroll inside their grid", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const { url, root, run, directory } = await fixture(t);
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  run.platform = "ios";
+  run.steps = [
+    { ...run.steps[0], device: "iPhone SE", os: "iOS 16.4", viewport: "375x667" },
+    { ...run.steps[1], device: "iPhone 17", os: "iOS 26.0", viewport: "402x874" },
+    { ...run.steps[2], viewport: "430x932" },
+  ];
+  run.checks = [];
+  await writeFile(join(directory, "run.json"), JSON.stringify(run));
+  await writeFile(join(root, "examples/cart-rounding/run.json"), JSON.stringify(run));
+  const site = await serveSite(t, await buildPages(root));
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  for (const base of [url, site]) {
+    await send("Page.navigate", { url: `${base}?lang=en#case/${run.id}?view=grouped` });
+    await waitFor('Boolean(app.querySelector(".grouped-grid"))');
+    const layout = await evaluate(`(() => {
+      const grid = app.querySelector(".grouped-scroll");
+      return {
+        width: innerWidth, page: document.documentElement.scrollWidth, body: document.body.scrollWidth,
+        columns: [...grid.querySelectorAll(".grouped-column b")].map((column) => column.textContent),
+        contained: grid.scrollWidth > grid.clientWidth && grid.getBoundingClientRect().right <= innerWidth,
+        untagged: app.querySelectorAll(".grouped-common li").length,
+      };
+    })()`);
+    assert.deepEqual(layout, {
+      width: 390, page: 390, body: 390, columns: ["iPhone 17", "iPhone SE"], contained: true, untagged: 1,
+    });
+  }
+});
+
 test("grouped report exports selected steps and checks in a light, printable table", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-grouped-report-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1171,7 +1302,7 @@ test("grouped report exports selected steps and checks in a light, printable tab
     document.documentElement.dataset.theme = "dark";
     history.replaceState(null, "", `#case/${run.id}?view=grouped&by=formFactor`);
     render();
-    for (const action of ["Apply the SAVE10 coupon", "applyCoupon(code, total)"]) {
+    for (const action of ["Apply the SAVE10 coupon", "applyCoupon(code, total)", "calcTotal(items)"]) {
       app.querySelector(`input[aria-label="Select evidence for ${action}"]`).click();
     }
     const parse = (html) => new DOMParser().parseFromString(html, "text/html");
@@ -1186,9 +1317,9 @@ test("grouped report exports selected steps and checks in a light, printable tab
     const table = report.querySelector(".grouped-report table");
     const dataCells = [...table.querySelectorAll("td")];
     const versions = [18, 12, 13, 14, 15, 16];
-    const wide = { ...run, steps: [], checks: versions.map((version, index) => ({ ...run.checks[0],
+    const wide = { ...run, platform: "ios", steps: [], checks: versions.map((version, index) => ({ ...run.checks[0],
       id: String(index), device: "Phone", os: `iOS ${version}`, result: index === 0 ? "fail" : "pass" })) };
-    const wideReport = parse(await buildReport(wide, timeline(wide), new Set(wide.checks.map(({ id }) => id)), "device+os"));
+    const wideReport = parse(await buildReport(wide, timeline(wide), new Set(wide.checks.map(({ id }) => id)), "os"));
     const frame = document.createElement("iframe");
     frame.width = 320;
     frame.srcdoc = report.documentElement.outerHTML;
@@ -1211,19 +1342,20 @@ test("grouped report exports selected steps and checks in a light, printable tab
       noExternalAssets: !report.querySelector("link, script"),
       narrowLayout,
       splits: [...wideReport.querySelectorAll(".grouped-report table")].map((table) =>
-        [...table.querySelectorAll("thead .grouped-report-os")].map(({ textContent }) => textContent)),
+        [...table.querySelectorAll("thead .exhibit-target")].map(({ textContent }) => textContent)),
+      common: report.querySelector(".grouped-report-common h3").textContent,
       outlier: wideReport.querySelectorAll("td .grouped-report-difference").length,
     }, "*");
   }
   const [result] = await probeViewports(t, measure, [[1024, 768]], ["en"], await buildPages(root));
   assert.deepEqual(result, {
     theme: "light", paper: true, rowBreak: true,
-    headers: [["col", "Action"], ["col", "Small phone"], ["col", "Desktop"]],
+    headers: [["col", "Action"], ["col", "375px"], ["col", "1440px"]],
     rows: [["row", "Apply the SAVE10 coupon"], ["row", "applyCoupon(code, total)"]],
     results: ["Fail", "Pass", "Fail", "Pass"], values: [["17.99", "18"], ["17.99", "17.99"]],
     comments: ["Phone total differs.", "Desktop expectation holds."],
     inlineImages: true, noExternalAssets: true, narrowLayout: ["table-header-group", "table-row"],
-    splits: [["iOS 12", "iOS 13", "iOS 14", "iOS 15", "iOS 16"], ["iOS 18"]], outlier: 1,
+    splits: [["iOS 12", "iOS 13", "iOS 14", "iOS 15", "iOS 16"], ["iOS 18"]], common: "Checks without a target", outlier: 1,
   });
 });
 

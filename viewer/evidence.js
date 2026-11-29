@@ -411,17 +411,19 @@ function inlineReportStyles() {
   });
 }
 
-function renderGroupedReport(run, { columns, rows }, images, comments) {
+function renderGroupedReport(run, { columns, rows, withoutTarget }, images, comments) {
   const columnHeader = (...labels) => {
     const header = el("th", "", ...labels);
     header.scope = "col";
     return header;
   };
-  const renderCell = (cell) => {
+  const renderCell = (cell, column) => {
     if (!cell) return el("td", "empty-cell", el("span", "muted", t("notRecorded")));
     const node = el("td", cell.result);
     for (const { kind, item } of cell.exhibits.toReversed()) {
       const content = el("div", "grouped-report-entry", badge(item.result, item.result));
+      const target = run.platform === "web" ? "" : evidenceTargetLabel(run.platform, item);
+      if (target && target !== columnLabel(column)) content.append(" ", targetChip(false, target));
       if (item === cell.latest.item && cell.differs) content.append(el("span", "grouped-report-difference", t("differentResult")));
       if (kind === "ui") content.append(renderScreenshots(run.id, item, images));
       else {
@@ -439,16 +441,17 @@ function renderGroupedReport(run, { columns, rows }, images, comments) {
   };
   const tables = [];
   for (let start = 0; start < columns.length; start += 5) {
-    const headers = columns.slice(start, start + 5).map(({ target, os }) => {
-      const labels = [target && targetGroupLabel(target), os && el("span", "grouped-report-os", os)].filter(Boolean);
-      return columnHeader(...(labels.length ? labels : [t("notRecorded")]));
-    });
-    const body = rows.map(({ heading: { kind, item }, cells }) => {
+    const shown = columns.slice(start, start + 5);
+    const headers = shown.map((column) =>
+      columnHeader(targetChip(run.platform === "web", columnLabel(column))));
+    const body = rows.flatMap(({ heading: { kind, item }, cells }) => {
+      const section = cells.slice(start, start + 5);
+      if (!section.some(Boolean)) return [];
       const name = el("th", "", kind === "ui" ? item.action : item.target);
       name.scope = "row";
       if (kind === "logic") name.append(el("code", "grouped-report-input", JSON.stringify(item.input)));
-      if (cells.some((cell) => cell?.differs)) name.append(el("span", "grouped-report-difference", t("differentResult")));
-      return el("tr", "", name, ...cells.slice(start, start + 5).map(renderCell));
+      if (section.some((cell) => cell?.differs)) name.append(el("span", "grouped-report-difference", t("differentResult")));
+      return [el("tr", "", name, ...section.map((cell, i) => renderCell(cell, shown[i])))];
     });
     const table = el("table", "", el("thead", "", el("tr", "", columnHeader(t("action")), ...headers)), el("tbody", "", ...body));
     table.setAttribute("aria-label", t("selectedEvidence"));
@@ -457,6 +460,15 @@ function renderGroupedReport(run, { columns, rows }, images, comments) {
     container.setAttribute("role", "region");
     container.setAttribute("aria-label", t("selectedEvidence"));
     tables.push(container);
+  }
+  if (withoutTarget.length) {
+    const cards = withoutTarget.map((exhibit, index) => {
+      const card = renderExhibit(run, exhibit, index, images);
+      const thread = comments?.[exhibit.item.id];
+      if (thread?.length) card.append(renderReportComments(thread));
+      return card;
+    });
+    tables.push(el("section", "grouped-report-common", el("h3", "", t("checksWithoutTarget")), el("ul", "timeline", ...cards)));
   }
   return tables;
 }
@@ -495,7 +507,7 @@ async function buildReport(run, exhibits, selected, groupBy) {
   const evidence = el("section", "report-evidence", el("h2", "", t("selectedEvidence")));
   if (comments === null) evidence.append(el("p", "warning", t("reportCommentsUnavailable")));
   if (grouped) {
-    const groupLabel = exhibitGroups[groupBy === "device+os" ? "deviceOs" : groupBy];
+    const groupLabel = exhibitGroups[run.platform === "web" ? "width" : groupBy];
     evidence.append(el("p", "grouped-report-meta", t("reportGrouping", { group: t(groupLabel) }), " · ",
       t("selectedCount", { count: formats.count.format(included.length) })), ...renderGroupedReport(run, grouped, images, comments));
   }
