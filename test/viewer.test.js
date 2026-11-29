@@ -1137,6 +1137,18 @@ test("grouped comparison survives layout changes and keeps an available capture"
       surviving: surviving ? [`${surviving} — Apply the SAVE10 coupon`] : [],
       slider: false,
     });
+    if (missing === "after") {
+      for (const [width, height] of [[844, 390], [1280, 900], [390, 844]]) {
+        await resize(width, height, width > 760 ? ".grouped-grid" : ".grouped-pager");
+        const fits = await evaluate(`(() => {
+          const image = app.querySelector(".grouped-dialog-body img").getBoundingClientRect();
+          const footer = app.querySelector(".grouped-dialog footer").getBoundingClientRect();
+          return image.height > 0 && image.top >= 0 && image.bottom <= footer.top && image.bottom <= innerHeight;
+        })()`);
+        assert.ok(fits, `Fallback capture fits above the footer at ${width}×${height}`);
+      }
+      await resize(844, 390, ".grouped-grid");
+    }
     await close();
   }
 });

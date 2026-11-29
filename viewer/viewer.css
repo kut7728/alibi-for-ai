@@ -1401,7 +1401,7 @@ table.target-matrix {
 .grouped-dialog-meta { font-size: var(--al-text-sm); }
 .grouped-dialog-body { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; min-height: 0; }
 .grouped-dialog-body.logic-body { display: block; overflow: auto; }
-.grouped-stills { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; grid-row: 1 / -1; gap: 8px; }
+.grouped-stills { display: grid; grid-template-rows: minmax(0, 1fr); grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; grid-row: 1 / -1; gap: 8px; }
 .grouped-stills figure { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; }
 .grouped-stills .grouped-absent { height: 100%; background: var(--al-surface-2); }
 .grouped-dialog footer { display: grid; gap: 4px; max-height: 24dvh; overflow: auto; font-size: var(--al-text-sm); }
