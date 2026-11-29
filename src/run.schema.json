@@ -63,6 +63,7 @@
       }
     },
     "result": { "enum": ["pass", "fail", "info"] },
+    "formFactor": { "enum": ["small-phone", "large-phone", "tablet", "foldable", "desktop", "custom"] },
     "screenshot": { "type": "string", "pattern": "^screenshots/[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9]+)?$" },
     "step": {
       "type": "object",
@@ -76,7 +77,7 @@
         "createdAt": { "$ref": "#/$defs/timestamp" },
         "before": { "$ref": "#/$defs/screenshot" },
         "after": { "$ref": "#/$defs/screenshot" },
-        "formFactor": { "enum": ["small-phone", "large-phone", "tablet", "foldable", "desktop", "custom"] },
+        "formFactor": { "$ref": "#/$defs/formFactor" },
         "device": { "$ref": "#/$defs/text" },
         "os": { "$ref": "#/$defs/text" },
         "viewport": { "$ref": "#/$defs/text" },
@@ -92,6 +93,10 @@
       "properties": {
         "id": { "$ref": "#/$defs/id" },
         "target": { "$ref": "#/$defs/text" },
+        "formFactor": { "$ref": "#/$defs/formFactor" },
+        "device": { "$ref": "#/$defs/text" },
+        "os": { "$ref": "#/$defs/text" },
+        "viewport": { "$ref": "#/$defs/text" },
         "createdAt": { "$ref": "#/$defs/timestamp" },
         "input": true,
         "before": true,

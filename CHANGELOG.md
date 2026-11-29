@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Compare screenshots and logic checks by action and target in grouped HTML and PDF reports with the `view=grouped` case URL option.
+- Record an optional form factor, device, OS, and viewport on logic checks.
+- Replay the basket demo at phone and desktop widths to show a coupon rounding failure on the phone.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added
@@ -15,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Record device, form factor, OS, and viewport on screenshot evidence and filter exhibits by test target.
 - Serve test target discovery and preset updates through the local viewer API, with sample targets and browser storage on the Pages demo.
 - Pick test targets in the viewer, manage presets, and copy setup commands for missing runtimes.
-- Group case evidence by form factor, device, OS, or device and OS, and see target details on each exhibit.
+- Filter case evidence by form factor, device, OS, or device and OS, and see target details on each exhibit.
 
 ## [0.3.0] - 2026-11-29
 

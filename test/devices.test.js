@@ -423,7 +423,7 @@ test("step stores optional target fields and infers dimensions from PNG, WebP, a
   const run = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args, "--json"], { cwd: root, encoding: "utf8" }));
   const { path } = run("run", "start", "--title", "Targets", "--preset", "Small phones");
   const examples = join(__dirname, "../examples");
-  const png = join(examples, "cart-rounding/screenshots/after.png");
+  const png = join(__dirname, "fixtures/cart-after.png");
   const webp = join(examples, "kanjiyomi-design-refresh/screenshots/f8e083e2-2721-49bb-847e-44366d88726d-after.webp");
   const jpeg = join(root, "capture.jpg");
   write(jpeg, Buffer.from("ffd8ffc0000b08032004b001011100ffd9", "hex"));
@@ -432,11 +432,15 @@ test("step stores optional target fields and infers dimensions from PNG, WebP, a
   run("step", "--action", "PNG", "--after", png);
   run("step", "--action", "JPEG", "--after", jpeg);
   run("step", "--action", "Explicit", "--after", png, "--viewport", "mobile layout");
-  const { formatVersion, preset, steps } = JSON.parse(readFileSync(path, "utf8"));
+  run("check", "--target", "total", "--input", "0", "--before", "0", "--after", "0",
+    "--form-factor", "desktop", "--device", "Browser", "--os", "Linux 6", "--viewport", "1440x900");
+  const { formatVersion, preset, steps, checks } = JSON.parse(readFileSync(path, "utf8"));
   assert.equal(formatVersion, 1);
   assert.equal(preset, "Small phones");
   assert.deepEqual(steps.map(({ viewport }) => viewport), ["600x1304", "800x500", "1200x800", "mobile layout"]);
   assert.deepEqual([steps[0].formFactor, steps[0].device, steps[0].os], ["small-phone", "iPhone SE", "iOS 17.5"]);
+  assert.deepEqual([checks[0].formFactor, checks[0].device, checks[0].os, checks[0].viewport],
+    ["desktop", "Browser", "Linux 6", "1440x900"]);
   const invalid = spawnSync(process.execPath, [cli, "step", "--action", "invalid", "--after", png, "--form-factor", "tv"], { cwd: root });
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr.toString(), /--form-factor must be one of/);

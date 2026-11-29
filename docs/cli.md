@@ -50,7 +50,7 @@ For a check that threw an exception, record the error code, name, or message.
 alibai check --target parseAge --input '"invalid"' --before null --error TypeError --result fail
 ```
 
-Use `--form-factor`, `--device`, `--os`, and `--viewport` to record the target beside a screenshot. Form factors are `small-phone`, `large-phone`, `tablet`, `foldable`, `desktop`, and `custom`. Use an OS label such as `"iOS 17.5"` or `"Android 14 (API 34)"`. The viewport can be dimensions such as `375x667` or a label such as `"mobile 375px"`. If you omit it, Alibai uses the after screenshot's pixel dimensions when readable, then the before screenshot's. The viewer groups tagged exhibits by form factor, device, and OS. Select All applies to the visible exhibits when a filter is active.
+Use `--form-factor`, `--device`, `--os`, and `--viewport` to record the target for a UI step or logic check. Form factors are `small-phone`, `large-phone`, `tablet`, `foldable`, `desktop`, and `custom`. Use an OS label such as `"iOS 17.5"` or `"Android 14 (API 34)"`. The viewport can be dimensions such as `375x667` or a label such as `"mobile 375px"`. When a step omits it, Alibai uses the after screenshot's pixel dimensions when readable, then the before screenshot's. The viewer filters tagged exhibits by form factor, device, and OS. Select All applies to the visible exhibits when a filter is active.
 
 See the [run format](format.md#git-baseline-and-snapshots) for baseline selection and the Git data captured at run start and end.
 
@@ -119,6 +119,8 @@ The Pages demo feeds the same helpers sample discovery data and stores preset ed
 - The viewer uses the URL’s `lang` parameter, then its saved language preference, then the browser’s preferences. It falls back to English. Switch languages in the viewer with **EN / 한 / 日** or set the initial language with `alibai open --lang ko`.
 
 See [Share evidence](../README.md#share-evidence) for comments, selection, and HTML and PDF reports.
+
+To preview grouped exports, append `?view=grouped&by=formFactor` to the case URL fragment so it reads `#case/<run-id>?view=grouped&by=formFactor`. Select exhibits and choose **HTML report** or **PDF**.
 
 ## Output and exit codes
 

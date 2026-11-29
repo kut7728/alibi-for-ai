@@ -13,37 +13,79 @@
   "platform": "web",
   "agent": "Example agent",
   "verdict": "fail",
-  "summary": "Basket subtotals round correctly. Applying SAVE10 to Grid Linen shows $18.00 at checkout instead of $17.99.",
+  "summary": "Basket subtotals round correctly at both widths. Applying SAVE10 to Grid Linen gives $18.00 on the 375px phone and the expected $17.99 on the 1440px desktop.",
   "steps": [
     {
       "id": "52ce7fd4-f24a-4523-876a-c347f3568270",
       "order": 1,
       "action": "Add Grid Linen to the basket",
       "createdAt": "2026-11-26T04:05:00.800Z",
-      "before": "screenshots/before.png",
-      "after": "screenshots/after.png",
+      "before": "screenshots/phone-before.webp",
+      "after": "screenshots/phone-after.webp",
       "note": "The basket count increases and the confirmation appears.",
-      "result": "pass"
+      "result": "pass",
+      "formFactor": "small-phone",
+      "viewport": "375x667"
     },
     {
       "id": "52ce7fd4-f24a-4523-876a-c347f3568271",
       "order": 2,
       "action": "Open the basket drawer",
       "createdAt": "2026-11-26T04:05:03.100Z",
-      "before": "screenshots/after.png",
-      "after": "screenshots/cart.png",
+      "before": "screenshots/phone-after.webp",
+      "after": "screenshots/phone-cart.webp",
       "note": "The drawer shows one Grid Linen and a $19.99 subtotal, with a field for a coupon.",
-      "result": "pass"
+      "result": "pass",
+      "formFactor": "small-phone",
+      "viewport": "375x667"
     },
     {
       "id": "52ce7fd4-f24a-4523-876a-c347f3568272",
       "order": 3,
       "action": "Apply the SAVE10 coupon",
       "createdAt": "2026-11-26T04:05:07.100Z",
-      "before": "screenshots/cart.png",
-      "after": "screenshots/coupon.png",
+      "before": "screenshots/phone-cart.webp",
+      "after": "screenshots/phone-coupon.webp",
       "note": "The drawer accepts SAVE10 but deducts $1.99. The expected discount is $2.00.",
-      "result": "fail"
+      "result": "fail",
+      "formFactor": "small-phone",
+      "viewport": "375x667"
+    },
+    {
+      "id": "52ce7fd4-f24a-4523-876a-c347f3568273",
+      "order": 4,
+      "action": "Add Grid Linen to the basket",
+      "createdAt": "2026-11-26T04:05:20.800Z",
+      "before": "screenshots/desktop-before.webp",
+      "after": "screenshots/desktop-after.webp",
+      "note": "The basket count increases and the confirmation appears.",
+      "result": "pass",
+      "formFactor": "desktop",
+      "viewport": "1440x900"
+    },
+    {
+      "id": "52ce7fd4-f24a-4523-876a-c347f3568274",
+      "order": 5,
+      "action": "Open the basket drawer",
+      "createdAt": "2026-11-26T04:05:23.100Z",
+      "before": "screenshots/desktop-after.webp",
+      "after": "screenshots/desktop-cart.webp",
+      "note": "The drawer shows one Grid Linen and a $19.99 subtotal, with a field for a coupon.",
+      "result": "pass",
+      "formFactor": "desktop",
+      "viewport": "1440x900"
+    },
+    {
+      "id": "52ce7fd4-f24a-4523-876a-c347f3568275",
+      "order": 6,
+      "action": "Apply the SAVE10 coupon",
+      "createdAt": "2026-11-26T04:05:27.100Z",
+      "before": "screenshots/desktop-cart.webp",
+      "after": "screenshots/desktop-coupon.webp",
+      "note": "The drawer applies the expected $2.00 discount and shows a $17.99 total.",
+      "result": "pass",
+      "formFactor": "desktop",
+      "viewport": "1440x900"
     }
   ],
   "checks": [
@@ -51,7 +93,11 @@
       "id": "79233e80-615d-434c-bd99-431d36cb6330",
       "target": "calcTotal(items)",
       "createdAt": "2026-11-26T04:05:01.400Z",
-      "input": [19.99, 19.99, 19.99],
+      "input": [
+        19.99,
+        19.99,
+        19.99
+      ],
       "before": 59.96999999999999,
       "after": 59.97,
       "expected": 59.97,
@@ -61,12 +107,17 @@
       "id": "79233e80-615d-434c-bd99-431d36cb6331",
       "target": "applyCoupon(code, total)",
       "createdAt": "2026-11-26T04:05:07.600Z",
-      "input": ["SAVE10", 19.99],
+      "input": [
+        "SAVE10",
+        19.99
+      ],
       "before": 17.991,
-      "after": 18.00,
+      "after": 18,
       "expected": 17.99,
       "error": "ASSERT_EQ_FAILED",
-      "result": "fail"
+      "result": "fail",
+      "formFactor": "small-phone",
+      "viewport": "375x667"
     },
     {
       "id": "79233e80-615d-434c-bd99-431d36cb6332",
@@ -76,6 +127,21 @@
       "before": null,
       "error": "TypeError: coupon code is empty",
       "result": "info"
+    },
+    {
+      "id": "79233e80-615d-434c-bd99-431d36cb6333",
+      "target": "applyCoupon(code, total)",
+      "createdAt": "2026-11-26T04:05:27.600Z",
+      "input": [
+        "SAVE10",
+        19.99
+      ],
+      "before": 17.991,
+      "after": 17.99,
+      "expected": 17.99,
+      "result": "pass",
+      "formFactor": "desktop",
+      "viewport": "1440x900"
     }
   ]
 }

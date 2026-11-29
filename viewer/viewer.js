@@ -18,11 +18,15 @@ const url = new URL(location.href);
 let locale = resolveLocale(url.searchParams.get("lang"), readPreference("alibai-lang"), navigator.languages);
 let formats;
 let files;
+let timeline;
+let groupEvidence;
+let groupColumn;
 let loadFailed = false;
 let query = "";
 let filter = "all";
 const selections = new Map();
 const exhibitTargetFilters = new Map();
+const exhibitGroups = { formFactor: "formFactor", device: "deviceLabel", os: "osLabel", deviceOs: "deviceOsLabel" };
 
 const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", open: "inProgress" };
 const t = (key, values) => translate(locale, key, values);
@@ -252,26 +256,6 @@ function showList() {
   return title;
 }
 
-// V1 keeps two sequences. Merge their next entries by timestamp when both have one.
-function timeline({ steps, checks }) {
-  const orderedSteps = steps.toSorted((a, b) => a.order - b.order);
-  const exhibits = [];
-  let ui = 0;
-  let logic = 0;
-  while (ui < orderedSteps.length || logic < checks.length) {
-    const step = orderedSteps[ui];
-    const check = checks[logic];
-    if (!step || (step.createdAt && check?.createdAt && check.createdAt < step.createdAt)) {
-      exhibits.push({ kind: "logic", item: check });
-      logic++;
-    } else {
-      exhibits.push({ kind: "ui", item: step });
-      ui++;
-    }
-  }
-  return exhibits;
-}
-
 function appendGitChanges(meta, git) {
   for (const [label, changes] of [["started", git.startChanges], ["ended", git.endChanges]]) {
     if (changes === undefined) continue;
@@ -343,7 +327,7 @@ function renderCaseSummary(run, exhibits, back) {
   return { summary, title };
 }
 
-function showCase(run) {
+function showCase(run, { view = "timeline", by } = {}) {
   const exhibits = timeline(run);
   const cases = visibleRuns();
   const position = cases.indexOf(run);
@@ -365,13 +349,22 @@ function showCase(run) {
   const back = iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7");
   const { summary, title } = renderCaseSummary(run, exhibits, back);
   const evidence = el("section", "evidence");
-  if (exhibits.length) showEvidence(evidence, run, exhibits);
+  if (exhibits.length) {
+    const state = exhibitTargetFilters.get(run.id) ?? { groupBy: "formFactor", value: null, view, hiddenColumns: [] };
+    state.view = view;
+    if (Object.hasOwn(exhibitGroups, by) && by !== state.groupBy) {
+      state.groupBy = by;
+      state.value = null;
+    }
+    exhibitTargetFilters.set(run.id, state);
+    showEvidence(evidence, run, exhibits, state);
+  }
   else evidence.append(el("h2", "", t("timeline")), el("p", "empty", t("noExhibits")));
   app.append(el("div", "case-detail", summary, navigation, evidence));
   return title;
 }
 
-function showEvidence(evidence, run, exhibits) {
+function showEvidence(evidence, run, exhibits, state) {
   const selected = selections.get(run.id) ?? new Set();
   selections.set(run.id, selected);
   const all = el("input", "");
@@ -439,7 +432,8 @@ function showEvidence(evidence, run, exhibits) {
       updateSelection();
       exportStatus.textContent = t("preparingReport");
       try {
-        await exportReport(run, exhibits, new Set(selected), print);
+        const group = state.view === "grouped" ? state.groupBy : undefined;
+        await exportReport(run, exhibits, new Set(selected), print, group);
         exportStatus.textContent = "";
       } catch {
         exportStatus.textContent = t("reportError");
@@ -450,39 +444,21 @@ function showEvidence(evidence, run, exhibits) {
     });
   }
   if (cards.some(({ item }) => item.formFactor || item.device || item.os || item.viewport)) {
-    evidence.append(renderExhibitTargetFilters(run, cards, updateSelection));
+    evidence.append(renderExhibitTargetFilters(run, cards, updateSelection, state));
   }
   updateSelection();
   evidence.append(toolbar, list, remote);
 }
 
-function renderExhibitTargetFilters(run, cards, updateSelection) {
-  const state = exhibitTargetFilters.get(run.id) ?? { groupBy: "formFactor", value: null };
-  exhibitTargetFilters.set(run.id, state);
-  const groups = Object.entries({ formFactor: "formFactor", device: "deviceLabel", os: "osLabel", deviceOs: "deviceOsLabel" });
-  const valueFor = (item) => {
-    const viewport = run.platform === "web" && item.viewport ? ["viewport", item.viewport] : null;
-    const device = item.device ? ["device", item.device] : viewport;
-    if (state.groupBy === "formFactor") {
-      return item.formFactor ? JSON.stringify(["factor", item.formFactor]) : viewport && JSON.stringify(viewport);
-    }
-    if (state.groupBy === "deviceOs") return device || item.os ? JSON.stringify([device, item.os]) : null;
-    if (state.groupBy === "device") return device && JSON.stringify(device);
-    return item.os ?? null;
-  };
-  const targetLabel = ([kind, label]) => {
-    if (kind === "viewport") return t("webTarget", { viewport: label });
-    return kind === "factor" ? factorName(label) : label;
-  };
-  const labelFor = (value) => {
-    if (value === null) return t("all");
-    if (state.groupBy === "os") return value;
-    if (state.groupBy === "deviceOs") {
-      const [device, os] = JSON.parse(value);
-      return [device && targetLabel(device), os].filter(Boolean).join(" · ");
-    }
-    return targetLabel(JSON.parse(value));
-  };
+function targetGroupLabel([kind, label]) {
+  if (kind === "viewport") return t("webTarget", { viewport: label });
+  return kind === "factor" ? factorName(label) : label;
+}
+
+function renderExhibitTargetFilters(run, cards, updateSelection, state) {
+  const groups = Object.entries(exhibitGroups);
+  const columnFor = (item) => groupColumn(run.platform, item, state.groupBy);
+  const valueFor = ({ key, target, os }) => target || os ? key : null;
   const values = el("div", "target-filter-values");
   values.setAttribute("role", "group");
   values.setAttribute("aria-label", t("targetFilters"));
@@ -491,22 +467,28 @@ function renderExhibitTargetFilters(run, cards, updateSelection) {
   const segment = targetSegment(t("groupTargetsBy"), groups.map(([value, label]) => [value, t(label)]), state.groupBy, (groupBy) => {
     state.groupBy = groupBy;
     state.value = null;
+    if (state.view === "grouped") {
+      history.replaceState(history.state, "", `#case/${run.id}?view=grouped&by=${groupBy}`);
+    }
     [...segment.children].forEach((button, i) => button.setAttribute("aria-pressed", String(groups[i][0] === groupBy)));
     renderValues();
   });
   function renderValues() {
-    const entries = new Map([[null, { count: 0, fails: 0 }]]);
+    const entries = new Map([[null, { label: t("all"), count: 0, fails: 0 }]]);
     for (const { item } of cards) {
-      const value = valueFor(item);
-      if (value !== null && !entries.has(value)) entries.set(value, { count: 0, fails: 0 });
+      const column = columnFor(item);
+      const value = valueFor(column);
+      if (value !== null && !entries.has(value)) {
+        const label = [column.target && targetGroupLabel(column.target), column.os].filter(Boolean).join(" · ");
+        entries.set(value, { label, count: 0, fails: 0 });
+      }
       for (const totals of value === null ? [entries.get(null)] : [entries.get(null), entries.get(value)]) {
         totals.count++;
         if (item.result === "fail") totals.fails++;
       }
     }
     if (!entries.has(state.value)) state.value = null;
-    values.replaceChildren(...Array.from(entries, ([value, { count, fails }]) => {
-      const label = labelFor(value);
+    values.replaceChildren(...Array.from(entries, ([value, { label, count, fails }]) => {
       const chip = targetButton(label, "chip", () => {
         state.value = value;
         for (const button of values.children) button.setAttribute("aria-pressed", String(button === chip));
@@ -523,7 +505,7 @@ function renderExhibitTargetFilters(run, cards, updateSelection) {
   function filterCards() {
     let visible = 0;
     for (const { card, item } of cards) {
-      card.hidden = state.value !== null && valueFor(item) !== state.value;
+      card.hidden = state.value !== null && valueFor(columnFor(item)) !== state.value;
       if (!card.hidden) visible++;
     }
     shown.textContent = t("targetEvidenceShown", { count: visible, total: cards.length });
@@ -816,12 +798,17 @@ function render(moveFocus = false) {
     app.replaceChildren(status);
     return;
   }
-  const id = location.hash.startsWith("#case/") ? location.hash.slice(6) : "";
+  const [id, options] = location.hash.startsWith("#case/") ? location.hash.slice(6).split("?", 2) : [""];
+  const caseParams = new URLSearchParams(options);
   const run = files.runs.find((item) => item.id === id);
   if (run) document.title = `${run.title} · alibai`;
   app.replaceChildren();
   let title;
-  if (run) title = showCase(run);
+  if (run) {
+    const view = caseParams.get("view") === "grouped" ? "grouped" : "timeline";
+    const by = caseParams.get("by");
+    title = showCase(run, { view, by: by === "device+os" ? "deviceOs" : by });
+  }
   else if (id) {
     title = heading(t("unavailable"));
     app.append(title, link(t("back"), "#"));
@@ -833,12 +820,15 @@ function render(moveFocus = false) {
 }
 
 window.addEventListener("hashchange", () => render(true));
-fetch(document.documentElement.dataset.runsUrl ?? "./api/runs")
-  .then((response) => {
+Promise.all([
+  fetch(document.documentElement.dataset.runsUrl ?? "./api/runs").then((response) => {
     if (!response.ok) throw new Error(String(response.status));
     return response.json();
-  })
-  .then((data) => {
+  }),
+  import("./grouped-evidence.js"),
+])
+  .then(([data, model]) => {
+    ({ timeline, groupEvidence, groupColumn } = model);
     files = data;
     if (location.hash !== "#targets") render();
   })

@@ -142,8 +142,8 @@ export async function startViewer(root: string) {
         response.setHeader("Allow", "GET");
         return text(405, "Method not allowed.");
       }
-      if (path === "/device-state.js") {
-        return send(200, "text/javascript; charset=utf-8", await readFile(join(__dirname, "browser", "device-state.js")));
+      if (path === "/device-state.js" || path === "/grouped-evidence.js") {
+        return send(200, "text/javascript; charset=utf-8", await readFile(join(__dirname, "browser", path.slice(1))));
       }
       const asset = assets.get(path);
       if (asset) {

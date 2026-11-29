@@ -411,11 +411,62 @@ function inlineReportStyles() {
   });
 }
 
-async function buildReport(run, exhibits, selected) {
+function renderGroupedReport(run, { columns, rows }, images, comments) {
+  const columnHeader = (...labels) => {
+    const header = el("th", "", ...labels);
+    header.scope = "col";
+    return header;
+  };
+  const renderCell = (cell) => {
+    if (!cell) return el("td", "empty-cell", el("span", "muted", t("notRecorded")));
+    const node = el("td", cell.result);
+    for (const { kind, item } of cell.exhibits.toReversed()) {
+      const content = el("div", "grouped-report-entry", badge(item.result, item.result));
+      if (item === cell.latest.item && cell.differs) content.append(el("span", "grouped-report-difference", t("differentResult")));
+      if (kind === "ui") content.append(renderScreenshots(run.id, item, images));
+      else {
+        const values = el("dl", "grouped-report-values", ...["expected", "after"].map((key) =>
+          el("div", "", el("dt", "label", t(key)), el("dd", "", Object.hasOwn(item, key)
+            ? el("code", "", JSON.stringify(item[key])) : el("span", "muted", t("notRecorded"))))));
+        content.append(values);
+        if (item.error) content.append(el("p", "", el("code", "", item.error)));
+      }
+      const thread = comments?.[item.id];
+      if (thread?.length) content.append(renderReportComments(thread));
+      node.append(content);
+    }
+    return node;
+  };
+  const tables = [];
+  for (let start = 0; start < columns.length; start += 5) {
+    const headers = columns.slice(start, start + 5).map(({ target, os }) => {
+      const labels = [target && targetGroupLabel(target), os && el("span", "grouped-report-os", os)].filter(Boolean);
+      return columnHeader(...(labels.length ? labels : [t("notRecorded")]));
+    });
+    const body = rows.map(({ heading: { kind, item }, cells }) => {
+      const name = el("th", "", kind === "ui" ? item.action : item.target);
+      name.scope = "row";
+      if (kind === "logic") name.append(el("code", "grouped-report-input", JSON.stringify(item.input)));
+      if (cells.some((cell) => cell?.differs)) name.append(el("span", "grouped-report-difference", t("differentResult")));
+      return el("tr", "", name, ...cells.slice(start, start + 5).map(renderCell));
+    });
+    const table = el("table", "", el("thead", "", el("tr", "", columnHeader(t("action")), ...headers)), el("tbody", "", ...body));
+    table.setAttribute("aria-label", t("selectedEvidence"));
+    const container = el("div", "grouped-report", table);
+    container.tabIndex = 0;
+    container.setAttribute("role", "region");
+    container.setAttribute("aria-label", t("selectedEvidence"));
+    tables.push(container);
+  }
+  return tables;
+}
+
+async function buildReport(run, exhibits, selected, groupBy) {
   const included = exhibits.map((exhibit, index) => ({ exhibit, index }))
     .filter(({ exhibit }) => selected.has(exhibit.item.id));
   const paths = new Set(included.flatMap(({ exhibit: { kind, item } }) =>
     kind === "ui" ? [item.before, item.after].filter(Boolean) : []));
+  const grouped = groupBy && included.length ? groupEvidence(run, groupBy, selected) : null;
   const [css, comments, images] = await Promise.all([
     inlineReportStyles(),
     loadComments(run.id).catch(() => null),
@@ -426,30 +477,35 @@ async function buildReport(run, exhibits, selected) {
   ]);
   const report = document.implementation.createHTMLDocument(`${run.title} · alibai`);
   report.documentElement.lang = locale;
-  report.documentElement.dataset.theme = document.documentElement.dataset.theme;
+  report.documentElement.dataset.theme = grouped ? "light" : document.documentElement.dataset.theme;
   const charset = el("meta", "");
   charset.setAttribute("charset", "utf-8");
   const viewport = el("meta", "");
   viewport.name = "viewport";
   viewport.content = "width=device-width, initial-scale=1";
   report.head.prepend(charset, viewport);
-  report.head.append(el("style", "", css));
+  report.head.append(el("style", "", grouped ? `${css}\n@page { size: A4 landscape; }` : css));
   const { summary } = renderCaseSummary(run, exhibits);
-  const cards = included.map(({ exhibit, index }) => {
+  const cards = grouped ? [] : included.map(({ exhibit, index }) => {
     const card = renderExhibit(run, exhibit, index, images);
     const thread = comments?.[exhibit.item.id];
     if (thread?.length) card.append(renderReportComments(thread));
     return card;
   });
-  report.body.append(el("main", "case-report", summary,
-    el("section", "report-evidence", el("h2", "", t("selectedEvidence")),
-      ...(comments === null ? [el("p", "warning", t("reportCommentsUnavailable"))] : []),
-      el("ol", "timeline", ...cards))));
+  const evidence = el("section", "report-evidence", el("h2", "", t("selectedEvidence")));
+  if (comments === null) evidence.append(el("p", "warning", t("reportCommentsUnavailable")));
+  if (grouped) {
+    const groupLabel = exhibitGroups[groupBy === "device+os" ? "deviceOs" : groupBy];
+    evidence.append(el("p", "grouped-report-meta", t("reportGrouping", { group: t(groupLabel) }), " · ",
+      t("selectedCount", { count: formats.count.format(included.length) })), ...renderGroupedReport(run, grouped, images, comments));
+  }
+  if (cards.length) evidence.append(el("ol", "timeline", ...cards));
+  report.body.append(el("main", "case-report", summary, evidence));
   return "<!doctype html>\n" + report.documentElement.outerHTML;
 }
 
-async function exportReport(run, exhibits, selected, print) {
-  const report = await buildReport(run, exhibits, selected);
+async function exportReport(run, exhibits, selected, print, groupBy) {
+  const report = await buildReport(run, exhibits, selected, groupBy);
   if (!print) {
     const href = URL.createObjectURL(new Blob([report], { type: "text/html;charset=utf-8" }));
     const download = link("", href);

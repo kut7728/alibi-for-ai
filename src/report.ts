@@ -1,6 +1,6 @@
 import Ajv from "ajv/dist/2020";
 import schema from "./run.schema.json";
-import type { FormFactor } from "./device-state";
+import type { EvidenceTarget } from "./device-state";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Result = "pass" | "fail" | "info";
@@ -17,21 +17,17 @@ export type GitMetadata = {
   startChanges?: GitChanges | null;
   endChanges?: GitChanges | null;
 };
-export type Step = {
+export type Step = EvidenceTarget & {
   id: string;
   order: number;
   action: string;
   createdAt?: string;
   before?: string;
   after?: string;
-  formFactor?: FormFactor;
-  device?: string;
-  os?: string;
-  viewport?: string;
   note: string;
   result: Result;
 };
-export type Check = {
+export type Check = EvidenceTarget & {
   id: string;
   target: string;
   createdAt?: string;

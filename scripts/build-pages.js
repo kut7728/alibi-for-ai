@@ -24,7 +24,9 @@ async function buildPages(directory) {
   const files = new Map();
   for (const name of assets) files.set(name, await readSource(`viewer/${name}`));
   files.set("devices.json", await readSource("viewer/demo-devices.json"));
-  files.set("device-state.js", await readFile(join(__dirname, "../dist/browser/device-state.js")));
+  for (const name of ["device-state.js", "grouped-evidence.js"]) {
+    files.set(name, await readFile(join(__dirname, "../dist/browser", name)));
+  }
   const runs = [];
   for (const example of examples) {
     const report = `${example}/run.json`;
