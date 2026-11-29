@@ -11,6 +11,7 @@ const { runInNewContext } = require("node:vm");
 const { startViewer } = require("../dist/viewer");
 const { buildPages } = require("../scripts/build-pages");
 const sample = require("../examples/cart-rounding/run.json");
+const sampleComments = require("../examples/cart-rounding/comments.json");
 
 const invalidId = "10000000-0000-0000-0000-000000000000";
 const otherId = "20000000-0000-0000-0000-000000000000";
@@ -78,7 +79,8 @@ async function fixture(t) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const runs = join(root, ".alibai", "runs");
   const directory = join(runs, sample.id);
-  await cp(join(__dirname, "../examples/cart-rounding"), directory, { recursive: true });
+  const example = join(__dirname, "../examples/cart-rounding");
+  await cp(example, directory, { recursive: true, filter: (path) => path !== join(example, "comments.json") });
   const run = { ...structuredClone(sample), title: hostileTitle };
   await writeFile(join(directory, "run.json"), JSON.stringify(run));
   await mkdir(join(runs, invalidId));
@@ -759,6 +761,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
       });
     }
     const run = files.runs[0];
+    delete files.comments;
     const exhibits = timeline(run);
     app.replaceChildren();
     showCase(run);
@@ -977,6 +980,99 @@ test("static viewer persists comment edits and exports only selected evidence", 
     dateCount: 2, noExternalAssets: true, language: "ja",
     metadata: [sample.git.headSha, sample.git.baseSha],
   });
+});
+
+test("demo comments localize seeds and persist only browser changes", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-demo-comments-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  const site = await serveSite(t, await buildPages(root));
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const url = `${site}?lang=en#case/${sample.id}`;
+  const ready = 'Boolean(document.querySelector(".comment-body"))';
+  await send("Page.navigate", { url });
+  await waitFor(ready);
+  const [edited, untouched, deleted] = Object.keys(sampleComments);
+  const seed = (id) => sampleComments[id][0];
+  const override = "Reviewed at 375px. <img src=x onerror=alert(1)>";
+  const addition = "Keep the screenshot with the receipt.";
+  const oldKey = `alibai-comments:/:${sample.id}`;
+  const key = `alibai-comments-v2:/:${sample.id}`;
+  const oldValue = JSON.stringify({ [edited]: [{ id: otherId, text: "Legacy text", createdAt: sample.createdAt }] });
+  const read = (key) => `localStorage.getItem(${JSON.stringify(key)})`;
+  const card = (id) => `app.querySelectorAll(".timeline .exhibit")[timeline(files.runs[0])
+    .findIndex(({ item }) => item.id === ${JSON.stringify(id)})]`;
+  const bodies = (id) => evaluate(`[...${card(id)}.querySelectorAll(".comment-body")].map((node) => node.textContent)`);
+  const reload = async () => {
+    await evaluate("window.wasLoaded = true");
+    await send("Page.reload");
+    await waitFor(`!window.wasLoaded && ${ready}`);
+  };
+  assert.deepEqual(await bodies(edited), [seed(edited).text]);
+  assert.equal(await evaluate(read(key)), null);
+  await evaluate(`localStorage.setItem(${JSON.stringify(oldKey)}, ${JSON.stringify(oldValue)})`);
+  await reload();
+  assert.deepEqual(await bodies(edited), [seed(edited).text]);
+  assert.equal(await evaluate(read(key)), null);
+
+  await evaluate(`(async () => {
+    const edit = ${card(edited)};
+    const remove = ${card(deleted)};
+    function choose(card, action) {
+      card.querySelector(".comment-menu-button").click();
+      card.querySelector(\`[data-action="\${action}"]\`).click();
+    }
+    function submit(form, text) {
+      const field = form.querySelector("textarea");
+      field.value = text;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      form.querySelector(".comment-submit").click();
+    }
+    choose(edit, "edit");
+    submit(edit.querySelector(".comment-edit-form"), ${JSON.stringify(override)});
+    await new Promise((resolve) => setTimeout(resolve));
+    submit(edit.querySelector(".comment-composer"), ${JSON.stringify(addition)});
+    choose(remove, "delete");
+    remove.querySelector(".comment-confirm .danger").click();
+  })()`);
+  const assertVisible = async (lang) => {
+    assert.deepEqual(await bodies(edited), [override, addition]);
+    assert.deepEqual(await bodies(untouched), [seed(untouched).translations[lang]]);
+    assert.deepEqual(await bodies(deleted), []);
+    assert.equal(await evaluate('app.querySelector(".comment-body img") === null'), true);
+  };
+  for (const lang of ["ja", "ko"]) {
+    await evaluate(`document.querySelector('[data-lang="${lang}"]').click()`);
+    await assertVisible(lang);
+  }
+  await reload();
+  await assertVisible("ko");
+  const storage = JSON.parse(await evaluate(read(key)));
+  assert.deepEqual(Object.keys(storage).sort(), [edited, deleted].sort());
+  assert.deepEqual(storage[edited].map(({ text }) => text), [override, addition]);
+  assert.equal(storage[edited][0].id, seed(edited).id);
+  assert.equal(Object.hasOwn(storage[edited][0], "translations"), false);
+  assert.deepEqual(storage[deleted], [{ id: seed(deleted).id, deleted: true }]);
+  assert.equal(await evaluate(read(oldKey)), oldValue);
+
+  const report = await evaluate(`(async () => {
+    const run = files.runs[0];
+    const html = await buildReport(run, timeline(run), new Set(${JSON.stringify([edited, untouched, deleted])}));
+    const document = new DOMParser().parseFromString(html, "text/html");
+    return { lang: document.documentElement.lang, escaped: !document.querySelector(".comment-body img"),
+      comments: [...document.querySelectorAll(".comment-body")].map((node) => node.textContent) };
+  })()`);
+  assert.deepEqual(report, { lang: "ko", escaped: true, comments: [override, addition, seed(untouched).translations.ko] });
+
+  const secondRoot = join(root, "second");
+  await mkdir(secondRoot);
+  const second = await connectChromium(t, secondRoot);
+  await second.send("Page.navigate", { url });
+  await second.waitFor(ready);
+  assert.equal(await second.evaluate("document.querySelectorAll('.comment-body').length"), 3);
+  assert.equal(await second.evaluate(read(key)), null);
 });
 
 test("grouped evidence keeps its filters and shares row selections across layouts", { skip: !chromium, timeout: 15000 }, async (t) => {
@@ -1263,6 +1359,7 @@ test("two iPhone columns fit the 390px page and scroll inside their grid", { ski
   run.checks = [];
   await writeFile(join(directory, "run.json"), JSON.stringify(run));
   await writeFile(join(root, "examples/cart-rounding/run.json"), JSON.stringify(run));
+  await writeFile(join(root, "examples/cart-rounding/comments.json"), "{}");
   const site = await serveSite(t, await buildPages(root));
   const { send, evaluate, waitFor } = await connectChromium(t, root);
   await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
@@ -1293,7 +1390,7 @@ test("grouped report exports selected steps and checks in a light, printable tab
   async function measure() {
     while (app.hasAttribute("aria-busy")) await new Promise((resolve) => setTimeout(resolve, 20));
     const run = files.runs[0];
-    const comment = (text) => [{ text, createdAt: run.createdAt }];
+    const comment = (text) => [{ id: crypto.randomUUID(), text, createdAt: run.createdAt }];
     localStorage.setItem(commentStorageKey(run.id), JSON.stringify({
       [run.steps[2].id]: comment("Phone total differs."),
       [run.checks[3].id]: comment("Desktop expectation holds."),
@@ -1353,7 +1450,8 @@ test("grouped report exports selected steps and checks in a light, printable tab
     headers: [["col", "Action"], ["col", "375px"], ["col", "1440px"]],
     rows: [["row", "Apply the SAVE10 coupon"], ["row", "applyCoupon(code, total)"]],
     results: ["Fail", "Pass", "Fail", "Pass"], values: [["17.99", "18"], ["17.99", "17.99"]],
-    comments: ["Phone total differs.", "Desktop expectation holds."],
+    comments: [sampleComments[sample.steps[2].id][0].text, "Phone total differs.", sampleComments[sample.steps[5].id][0].text,
+      sampleComments[sample.checks[1].id][0].text, "Desktop expectation holds."],
     inlineImages: true, noExternalAssets: true, narrowLayout: ["table-header-group", "table-row"],
     splits: [["iOS 12", "iOS 13", "iOS 14", "iOS 15", "iOS 16"], ["iOS 18"]], common: "Checks without a target", outlier: 1,
   });

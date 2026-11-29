@@ -1,0 +1,35 @@
+{
+  "52ce7fd4-f24a-4523-876a-c347f3568272": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000001",
+      "createdAt": "2026-11-26T04:05:48.000Z",
+      "text": "On the 375px capture, SAVE10 shows as applied but takes off $1.99. The basket ends up at $18.00, a cent above the expected total.",
+      "translations": {
+        "ko": "375px에서는 SAVE10이 적용됐다고 나오는데 할인은 $1.99만 들어가요. 합계 $18.00은 기댓값보다 1센트 높습니다.",
+        "ja": "375pxではSAVE10が適用済みなのに、割引は$1.99です。合計の$18.00は期待値より1セント高くなっています。"
+      }
+    }
+  ],
+  "52ce7fd4-f24a-4523-876a-c347f3568275": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000002",
+      "createdAt": "2026-11-26T04:05:48.000Z",
+      "text": "At 1440px, the same coupon takes $2.00 off the $19.99 subtotal. The $17.99 total matches the expected rounding.",
+      "translations": {
+        "ko": "1440px에서는 같은 쿠폰이 소계 $19.99에서 $2.00을 빼요. 합계 $17.99가 기댓값과 일치합니다.",
+        "ja": "1440pxでは同じクーポンで小計$19.99から$2.00引かれます。合計の$17.99は丸め処理の期待値どおりです。"
+      }
+    }
+  ],
+  "79233e80-615d-434c-bd99-431d36cb6331": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000003",
+      "createdAt": "2026-11-26T04:05:48.000Z",
+      "text": "This assertion catches the same one-cent gap as the 375px capture. The function returned 18 for SAVE10 on 19.99. It should return 17.99.",
+      "translations": {
+        "ko": "이 검증에서도 375px 화면과 같은 1센트 차이가 잡혀요. 19.99에 SAVE10을 적용한 결과는 18이고 기댓값은 17.99입니다.",
+        "ja": "この検証でも375pxの画面と同じ1セントの差が出ています。19.99にSAVE10を適用した結果は18で、期待値は17.99です。"
+      }
+    }
+  ]
+}

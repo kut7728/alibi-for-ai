@@ -1,0 +1,24 @@
+{
+  "0ac54987-0ee2-4697-9c2d-94804d1c0c51": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000007",
+      "createdAt": "2026-11-29T09:06:16.411Z",
+      "text": "Selecting the 10:30 slot enables the button, but its right edge sticks out by 31px at 375px. The arrow gets cut off.",
+      "translations": {
+        "ko": "10:30 회차를 고르면 버튼은 활성화돼요. 다만 375px에서는 오른쪽 31px이 화면을 벗어나 화살표가 잘립니다.",
+        "ja": "10:30の回を選ぶとボタンは有効になりますが、375pxでは右端が画面から31pxはみ出し、矢印も切れています。"
+      }
+    }
+  ],
+  "b725557c-2234-49b0-bea9-f7b077efb38a": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000008",
+      "createdAt": "2026-11-29T09:06:16.411Z",
+      "text": "At 768px, the 10:30 slot appears in the booking summary and the full button is visible, including the arrow.",
+      "translations": {
+        "ko": "768px에서는 예약 내역에 10:30 회차가 표시되고 버튼이 화살표까지 온전히 보여요.",
+        "ja": "768pxでは予約内容に10:30の回が表示され、ボタンの右端にある矢印まで見えています。"
+      }
+    }
+  ]
+}
