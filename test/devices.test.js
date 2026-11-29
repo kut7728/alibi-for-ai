@@ -311,6 +311,20 @@ test("devices JSON resolves explicit, default, and booted selections without lau
   const named = await invoke("--preset", "compact");
   assert.equal(named.selection.source, "named");
   assert.equal(named.selection.targets[0].target.width, 375);
+  write(join(root, "alibai.config.json"), JSON.stringify({
+    defaultPresets: { app: "native", web: "compact" },
+    presets: {
+      compact: { targets: [], web: { widths: [375] } },
+      native: {
+        targets: [{ platform: "android", formFactor: "foldable", device: "Pixel Fold API 34", os: "Android API 34" }],
+        web: { widths: [1440] },
+      },
+    },
+  }));
+  const scoped = await invoke();
+  assert.equal(scoped.selection.preset, null);
+  assert.deepEqual(scoped.selection.presets, { app: "native", web: "compact" });
+  assert.deepEqual(scoped.selection.targets.map(({ target }) => target.id), ["emulator-5554", "web:375"]);
   await assert.rejects(invoke("--preset", "toString"), /Unknown preset/);
   await assert.rejects(invoke("pick"), /requires an interactive terminal/);
 
@@ -395,6 +409,15 @@ test("the loopback preset API validates, serializes writes, and protects existin
   assert.equal((await (await put({ action: "set-default", name: "secondary" })).json()).defaultPreset, "secondary");
   assert.equal((await (await put({ action: "set-default", name: null })).json()).defaultPreset, undefined);
   await put(save);
+  assert.equal((await put({ action: "set-default", screen: "ios", name: "secondary" })).status, 400);
+  await put({ action: "set-default", screen: "app", name: "secondary" });
+  await put({ action: "set-default", screen: "web", name: "release" });
+  assert.deepEqual((await get()).defaultPresets, { app: "secondary", web: "release" });
+  await put({ action: "rename", name: "release", newName: "wide" });
+  assert.deepEqual((await get()).defaultPresets, { app: "secondary", web: "wide" });
+  await put({ action: "rename", name: "wide", newName: "release" });
+  await put({ action: "set-default", name: "release" });
+  assert.equal((await get()).defaultPresets, undefined);
   const beforeDelete = revision;
   const withoutDefault = await (await put({ action: "delete", name: "release" })).json();
   assert.deepEqual(withoutDefault, { revision, presets: { secondary: preset } });

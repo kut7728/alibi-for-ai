@@ -26,7 +26,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   assert.deepEqual(data, { project: "alibai demo", runs: [run, ios], invalidRuns: [] });
   const demo = JSON.parse(await readFile(join(output, "devices.json"), "utf8"));
   assert.deepEqual(demo.discovery.targets.filter(({ width }) => width).map(({ width }) => width), [375, 768, 1440]);
-  assert.equal(demo.config.defaultPreset, "Phone baseline");
+  assert.deepEqual(demo.config.defaultPresets, { app: "Phone baseline", web: "Responsive web" });
   assert.match(await readFile(join(output, "device-state.js"), "utf8"), /export function deviceState/);
   assert.match(await readFile(join(output, "grouped-evidence.js"), "utf8"), /export function groupEvidence/);
   assert.equal(run.steps.length, 6);
