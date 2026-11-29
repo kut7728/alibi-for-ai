@@ -689,6 +689,7 @@ function screenshotUrl(runId, path) {
 function renderScreenshots(runId, step, reportImages) {
   const screenshots = el("div", "screenshots");
   const pair = el("div", "screenshot-pair");
+  if (!step.before || !step.after) pair.classList.add("single");
   let toggle;
   let comparison;
   const pictures = ["before", "after"].map((side) => {
@@ -765,7 +766,7 @@ function renderScreenshots(runId, step, reportImages) {
     // Without a note, the toggle joins the After caption instead of taking a row of its own.
     if (step.note) screenshots.append(toggle);
     else pair.querySelectorAll("figcaption")[1].append(toggle);
-  } else if (!reportImages) pair.classList.add("single");
+  }
   return el("div", "exhibit-body", screenshots);
 }
 

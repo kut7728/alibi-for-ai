@@ -1478,6 +1478,60 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
   }
 });
 
+test("one-sided screenshots align captions, thumbnails and missing text across viewports", { skip: !chromium, timeout: 15000 }, async (t) => {
+  async function measure() {
+    const bounds = (node) => node.getBoundingClientRect();
+    const near = (a, b) => Math.abs(a - b) <= 1;
+    const centerX = ({ left, width }) => left + width / 2;
+    const centerY = ({ top, height }) => top + height / 2;
+    const cases = [];
+    for (const [side, width, height] of [["after", 390, 844], ["before", 1280, 720]]) {
+      const canvas = document.createElement("canvas");
+      [canvas.width, canvas.height] = [width, height];
+      const source = canvas.toDataURL();
+      const path = "screenshots/capture.png";
+      screenshotUrl = () => source;
+      for (const report of [false, true]) {
+        const card = renderScreenshots("probe", { action: "Synthetic capture", [side]: path },
+          report ? new Map([[path, source]]) : undefined);
+        card.classList.toggle("case-report", report);
+        document.body.append(card);
+        const image = card.querySelector(".shot");
+        await image.decode();
+        const [first, second] = card.querySelectorAll("figcaption");
+        const [left, right] = [...card.querySelectorAll(".thumb")].map(bounds);
+        const missing = card.querySelector(".missing");
+        const text = document.createRange();
+        text.selectNodeContents(missing);
+        const empty = bounds(missing.parentElement);
+        const picture = bounds(image);
+        const thumb = bounds(image.closest(".thumb"));
+        cases.push({ side, report,
+          aligned: near(bounds(first).top, bounds(second).top) && right.left > left.right &&
+            near(left.top, right.top) && near(left.bottom, right.bottom),
+          textCentered: near(centerX(bounds(text)), centerX(empty)) && near(centerY(bounds(text)), centerY(empty)),
+          solid: getComputedStyle(missing.parentElement).borderTopStyle === "solid",
+          imageCentered: near(centerX(picture), centerX(thumb)),
+          imageFits: getComputedStyle(image).objectFit === "contain" && picture.width <= thumb.width &&
+            picture.top >= thumb.top && picture.bottom <= thumb.bottom &&
+            (report || near(picture.height, picture.width * height / width)),
+          copyButtons: card.querySelectorAll(".shot-copy").length,
+        });
+        card.remove();
+      }
+    }
+    parent.postMessage({ width: innerWidth, cases }, "*");
+  }
+  const results = await probeViewports(t, measure, [[390, 844], [1280, 900]], ["en"]);
+  assert.deepEqual(results.map(({ width }) => width).sort((a, b) => a - b), [390, 1280]);
+  for (const { cases } of results) {
+    assert.deepEqual(cases, ["after", "before"].flatMap((side) => [false, true].map((report) => ({
+      side, report, aligned: true, textCentered: true, solid: true, imageCentered: true, imageFits: true,
+      copyButtons: report ? 0 : 1,
+    }))));
+  }
+});
+
 test("full-screen screenshot dialogs fit extreme images and survive rapid reopen", { skip: !chromium, timeout: 15000 }, async (t) => {
   async function measure() {
     const canvas = document.createElement("canvas");
