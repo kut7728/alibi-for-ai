@@ -50,7 +50,7 @@ For a check that threw an exception, record the error code, name, or message.
 alibai check --target parseAge --input '"invalid"' --before null --error TypeError --result fail
 ```
 
-Use `--form-factor`, `--device`, `--os`, and `--viewport` to record the target for a UI step or logic check. Form factors are `small-phone`, `large-phone`, `tablet`, `foldable`, `desktop`, and `custom`. Use an OS label such as `"iOS 17.5"` or `"Android 14 (API 34)"`. The viewport can be dimensions such as `375x667` or a label such as `"mobile 375px"`. When a step omits it, Alibai uses the after screenshot's pixel dimensions when readable, then the before screenshot's. The viewer filters tagged exhibits by form factor, device, and OS. Select All applies to the visible exhibits when a filter is active.
+Use `--form-factor`, `--device`, `--os`, and `--viewport` to record the target for a UI step or logic check. Form factors are `small-phone`, `large-phone`, `tablet`, `foldable`, `desktop`, and `custom`. Use an OS label such as `"iOS 17.5"` or `"Android 14 (API 34)"`. The viewport can be dimensions such as `375x667` or a label such as `"mobile 375px"`. When a step omits it, Alibai uses the after screenshot's pixel dimensions when readable, then the before screenshot's. The viewer filters web evidence by viewport and app evidence by device or OS. It displays stored viewport labels as recorded and converts dimensions such as `375x667` to `375px`. Mixed cases show web and app evidence in separate sections. Select All applies to the visible exhibits when a filter is active.
 
 See the [run format](format.md#git-baseline-and-snapshots) for baseline selection and the Git data captured at run start and end.
 
@@ -85,7 +85,7 @@ In a terminal, `alibai devices pick` uses Up/Down to move, Space to toggle, and 
 }
 ```
 
-The config accepts `presets`, an optional shared `defaultPreset`, and optional `defaultPresets` with `app` and `web` preset names. An individual default takes precedence on its screen. Setting a new shared default through `alibai devices pick` applies it to both screens. Each preset accepts `targets` and optional `web.widths`. Extra keys make the config invalid. Fix the file at the Git root to resume discovery and editing.
+The config accepts `presets`, an optional shared `defaultPreset`, and optional `defaultPresets` with `app` and `web` preset names. An individual default takes precedence on its screen. Setting a new shared default through `alibai devices pick` applies it to both screens. Each preset accepts `targets` and optional `web.widths`. In the viewer, saving and deleting affect the active tab’s targets. Renaming the active part of a mixed preset saves that part under the new name. Extra keys make the config invalid. Fix the file at the Git root to resume discovery and editing.
 
 Alibai prefers an exact device and OS match. Substitutions keep the platform and form factor. iOS prefers the same OS major and the nearest version. Android matches and ranks by API level, using the release name as a display label. `min` selects the lowest available compatible version and reports a substitution if it exceeds the project minimum. `latest` selects the highest available version for the form factor.
 
@@ -99,7 +99,7 @@ Pass `--preset <name>` to select a named preset. With no name, the CLI combines 
 
 The loopback viewer serves `GET /api/devices` with `targets`, `iosRuntimes`, `androidSystemImages`, `minimums`, `notes`, `presets`, optional `defaultPreset` and `defaultPresets`, host platform and ABI in `host`, and `resolvedPresets` keyed by preset name. Its `revision` is the SHA-256 digest of `alibai.config.json`, or of an empty string if the file is absent.
 
-Send same-origin JSON to `PUT /api/devices` with the quoted revision in the `If-Match` header. It returns the updated config and revision. A stale revision returns 409 with the current config and revision. A rename or create-only conflict returns 409 with a text message. A missing preset returns 404, and invalid data or an invalid or missing `If-Match` returns 400.
+Send same-origin JSON to `PUT /api/devices` with the quoted revision in the `If-Match` header. Include `screen: "app"` or `screen: "web"` to limit the change to that screen’s targets or default. It returns the updated config and revision. A stale revision returns 409 with the current config and revision. A rename or create-only conflict returns 409 with a text message. A missing preset returns 404, and invalid data or an invalid or missing `If-Match` returns 400.
 
 | Operation | Request body |
 | --- | --- |

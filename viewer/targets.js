@@ -46,28 +46,32 @@ function bootedTargets() {
 }
 
 function initialPreset(state, screen) {
-  return targetModel.defaultForScreen(state, screen) ?? Object.keys(state.presets).find((name) => {
-    const preset = state.presets[name];
-    return screen === "web" ? preset.web?.widths.length : preset.targets.length;
-  }) ?? Object.keys(state.presets)[0] ?? null;
+  const preferred = targetModel.defaultForScreen(state, screen);
+  const names = Object.keys(state.presets).filter((name) => targetModel.presetOnScreen(state, name, screen));
+  if (names.includes(preferred)) return preferred;
+  return names.find((name) => {
+    const { targets, web } = state.presets[name];
+    return targets.length || web?.widths.length;
+  }) ?? names[0] ?? null;
 }
 
-function selectedPresetName({ preset } = targetPreferences()) {
-  return preset !== null && Object.hasOwn(targetState.presets, preset) ? preset : null;
+function selectedPresetName(screen = targetScreen()) {
+  const { preset } = targetScreens[screen];
+  return preset !== null && targetModel.presetOnScreen(targetState, preset, screen) ? preset : null;
 }
 
 function acceptTargetState(state) {
   const initializing = !targetState;
   targetState = state;
   for (const [screen, prefs] of Object.entries(targetScreens)) {
-    if (initializing || (prefs.preset !== null && selectedPresetName(prefs) === null && !prefs.edits.has(prefs.preset))) {
+    if (initializing || (prefs.preset !== null && selectedPresetName(screen) === null && !prefs.edits.has(prefs.preset))) {
       prefs.preset = initialPreset(state, screen);
     }
   }
 }
 
 function savedDraft(screen) {
-  const name = selectedPresetName(targetScreens[screen]);
+  const name = selectedPresetName(screen);
   return name === null ? { targets: bootedTargets() } : targetState.presets[name];
 }
 
@@ -200,28 +204,25 @@ async function writeTargetPreset(change) {
   targetSaving = true;
   const page = document.getElementById("targets-view");
   if (page) page.inert = true;
-  const prefs = targetPreferences();
+  const screen = targetScreen();
+  const prefs = targetScreens[screen];
   const edit = prefs.edits.get(prefs.preset);
   const revision = (change.action === "save" ? edit?.revision : undefined) ?? targetState.revision;
   try {
-    const config = await saveTargetPreset(change, revision);
+    const config = await saveTargetPreset({ ...change, screen }, revision);
     if (change.action === "save") {
-      if (selectedPresetName(prefs) === null) prefs.edits.delete(prefs.preset);
+      if (selectedPresetName(screen) === null) prefs.edits.delete(prefs.preset);
       prefs.preset = change.name;
       prefs.edits.delete(change.name);
-    } else if (change.action === "rename" || change.action === "delete") {
-      for (const [screen, state] of Object.entries(targetScreens)) {
-        const draft = state.edits.get(change.name);
-        if (change.action === "rename") {
-          if (draft) state.edits.set(change.newName, draft);
-          if (state.preset === change.name) state.preset = change.newName;
-        } else if (state.preset === change.name) {
-          const fields = screen === "app" ? { targets: targetDraft(screen).targets } : { web: targetDraft(screen).web };
-          state.preset = initialPreset(config, screen);
-          if (state.preset === null) state.edits.set(null, draft ?? { fields, revision });
-        }
-        state.edits.delete(change.name);
-      }
+    } else if (change.action === "rename") {
+      if (edit) prefs.edits.set(change.newName, edit);
+      prefs.edits.delete(change.name);
+      prefs.preset = change.newName;
+    } else if (change.action === "delete") {
+      const { targets, web } = targetDraft(screen);
+      prefs.edits.delete(change.name);
+      prefs.preset = initialPreset(config, screen);
+      if (prefs.preset === null) prefs.edits.set(null, edit ?? { fields: screen === "app" ? { targets } : { web }, revision });
     }
     // This write started from the accepted revision, so unrelated drafts are still current.
     for (const { edits } of Object.values(targetScreens)) {
@@ -279,6 +280,7 @@ function presetMenu(trigger, outlet) {
   const screen = targetScreen();
   const defaultName = targetModel.defaultForScreen(targetState, screen);
   for (const [name, all] of Object.entries(targetState.resolvedPresets)) {
+    if (!targetModel.presetOnScreen(targetState, name, screen)) continue;
     const resolutions = all.filter(({ requested }) => (requested.platform === "web") === (screen === "web"));
     const substitutions = resolutions.filter(({ status }) => status === "substituted").length;
     const choose = targetButton("", "preset-option", () => {
@@ -298,7 +300,7 @@ function presetMenu(trigger, outlet) {
     ["renamePreset", () => editPreset(trigger, outlet, "rename"), selected === null],
     ["setDefaultPreset", async () => {
       if (targetScanning || targetSaving) return;
-      const result = await writeTargetPreset({ action: "set-default", name: selected, screen });
+      const result = await writeTargetPreset({ action: "set-default", name: selected });
       targetError = result === true ? "" : result;
       updateTargets(presetSelector);
     },
@@ -349,10 +351,8 @@ function editPreset(trigger, outlet, action) {
       field.focus();
       return;
     }
-    const draft = targetDraft();
     const change = action === "save"
-      ? { action, name, preset: screen === "app" ? { targets: draft.targets } : { targets: [], web: draft.web },
-        setDefault: defaultBox.checked, createOnly: true, screen }
+      ? { action, name, preset: targetDraft(), setDefault: defaultBox.checked, createOnly: true }
       : { action, name: selected, ...(action === "rename" ? { newName: name } : {}) };
     cancel.disabled = submit.disabled = true;
     const result = await writeTargetPreset(change);

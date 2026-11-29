@@ -1,17 +1,22 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { groupEvidence } = require("../dist/grouped-evidence");
+const { groupEvidence, evidenceScreen } = require("../dist/grouped-evidence");
 
 const step = (order, viewport, result = "pass", action = "Open basket") =>
   ({ id: `step-${order}`, order, viewport, result, action });
 const check = (id, input, extra = {}) => ({ id, target: "total()", input, result: "pass", ...extra });
+const grouped = (run, by, selected) => {
+  const { sections, withoutTarget } = groupEvidence(run, by, selected);
+  assert.equal(sections.length, 1);
+  return { ...sections[0], withoutTarget };
+};
 
 test("grouped evidence orders first appearances and screen widths, preserving repeats and gaps", () => {
   const first = step(1, "1440x900");
   const retry = step(6, "1440x900", "fail");
   const steps = [retry, step(4, "1024x768"), step(5, "768x1024", "info", "Apply coupon"), first,
     step(3, "430x932"), step(2, "375x667")];
-  const { columns, rows } = groupEvidence({ platform: "web", steps, checks: [] }, "width");
+  const { columns, rows } = grouped({ platform: "web", steps, checks: [] }, "width");
   assert.deepEqual(columns.map(({ target }) => target[1]), ["375", "430", "768", "1024", "1440"]);
   assert.deepEqual(rows.map(({ heading }) => heading.item.action), ["Open basket", "Apply coupon"]);
   assert.deepEqual(rows[0].cells.map((cell) => cell && [cell.result, cell.differs]),
@@ -32,30 +37,37 @@ test("checks group by target and equivalent JSON input in timeline order", () =>
   const steps = [{ ...step(1, "375x667", "pass", "total()"), ...ios16, createdAt: "2026-11-26T04:05:01.000Z" }];
   const run = { platform: "ios", steps, checks: [old, updated, other] };
   const expected = ["iOS 16.9", "iOS 16.10"];
-  const { columns, rows, withoutTarget } = groupEvidence(run, "os");
+  const { columns, rows, withoutTarget } = grouped(run, "os");
   assert.deepEqual(columns.map(({ os }) => os), expected);
   assert.deepEqual(rows.map(({ heading }) => heading.kind), ["logic", "ui"]);
   assert.deepEqual(rows[0].cells.map((cell) => cell?.latest.item ?? null), [old, updated]);
   assert.deepEqual(withoutTarget.map(({ item }) => item), [other]);
   assert.ok(rows[0].cells.every((cell) => !cell?.differs));
-  assert.deepEqual(groupEvidence(run, "device", new Set(["updated", "step-1"])).rows
+  assert.deepEqual(grouped(run, "device", new Set(["updated", "step-1"])).rows
     .map(({ heading }) => heading.item.id), ["step-1", "updated"]);
 });
 
-test("web grouping ignores app metadata and combines viewport heights at the same width", () => {
+test("mixed evidence keeps viewport labels, groups dimension heights, and separates native targets", () => {
   const steps = [
-    step(1, "1440x900"), step(2, "375 x 667"),
-    { ...step(3, "375 × 812"), device: "Phone", os: "iOS 18", formFactor: "small-phone" },
-    { ...step(4, "375px"), formFactor: "tablet" }, step(5, "custom label"),
+    step(1, "1440x900"), step(2, "375 x 667"), step(3, "375 × 812"),
+    { ...step(4, "600x900"), device: "iPhone SE", os: "iOS 16.4" },
+    step(5, "Desktop 1440"), step(6, "mobile 375px"), step(7, "custom label"),
+    { ...step(8, "1080x1920"), os: "Android 15" }, step(9),
   ];
   const run = { platform: "web", steps, checks: [] };
-  const { columns, rows, withoutTarget } = groupEvidence(run, "width");
-  assert.deepEqual(columns.map(({ target }) => target), [["width", "375"], ["width", "1440"]]);
-  assert.deepEqual(rows[0].cells[0].exhibits.map(({ item }) => item.id), ["step-2", "step-3", "step-4"]);
-  assert.deepEqual(withoutTarget.map(({ item }) => item.id), ["step-5"]);
-  assert.deepEqual(groupEvidence({ ...run, platform: "ios" }, "device").columns.map(({ target }) => target),
-    [["device", "Phone"]]);
-  assert.deepEqual(groupEvidence(run, "width", new Set()), { columns: [], rows: [], withoutTarget: [] });
+  const { sections: [web, app], withoutTarget } = groupEvidence(run, "device");
+  assert.equal(web.screen, "web");
+  assert.deepEqual(web.columns.map(({ target }) => target),
+    [["width", "375"], ["width", "1440"], ["viewport", "custom label"], ["viewport", "Desktop 1440"], ["viewport", "mobile 375px"]]);
+  assert.deepEqual(web.rows[0].cells[0].exhibits.map(({ item }) => item.id), ["step-2", "step-3"]);
+  assert.equal(app.screen, "app");
+  assert.deepEqual(app.columns.map(({ target }) => target), [["device", "iPhone SE"]]);
+  assert.deepEqual(groupEvidence(run, "os").sections[1].columns.map(({ os }) => os), ["Android 15", "iOS 16.4"]);
+  assert.deepEqual(withoutTarget.map(({ item }) => item.id), ["step-8", "step-9"]);
+  assert.equal(evidenceScreen("ios", steps[0]), "web");
+  assert.equal(evidenceScreen("web", { device: "Pixel", viewport: "1080x1920" }), "app");
+  assert.equal(evidenceScreen("web", steps[7]), "app");
+  assert.deepEqual(groupEvidence(run, "device", new Set()), { sections: [], withoutTarget: [] });
 });
 
 test("only an outlier against a unanimous majority differs", () => {
@@ -68,7 +80,7 @@ test("only an outlier against a unanimous majority differs", () => {
     [["pass", "pass", "pass"], [false, false, false]],
   ]) {
     const steps = results.map((result, index) => ({ ...step(index + 1, undefined, result), device: devices[index] }));
-    assert.deepEqual(groupEvidence({ platform: "ios", steps, checks: [] }, "device").rows[0].cells
+    assert.deepEqual(grouped({ platform: "ios", steps, checks: [] }, "device").rows[0].cells
       .map((cell) => cell.differs), differs);
   }
 });
@@ -81,7 +93,7 @@ test("evidence without the selected grouping metadata neither votes nor differs"
   ]) {
     const checks = tagged.map((result, i) => check(`ios-${i}`, [], { os: `iOS ${16 + i}`, result }));
     checks.push(check("legacy", [], { result: legacy }), check("no-os", [], { device: "iPhone", result: legacy }));
-    const { columns, rows, withoutTarget } = groupEvidence({ platform: "ios", steps: [], checks }, "os");
+    const { columns, rows, withoutTarget } = grouped({ platform: "ios", steps: [], checks }, "os");
     assert.equal(columns.length, tagged.length);
     assert.deepEqual(withoutTarget.map(({ item }) => item.id), ["legacy", "no-os"]);
     assert.deepEqual(rows[0].cells.map((cell) => cell.differs), differs);

@@ -609,7 +609,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     run.preset = "Small phones";
     run.steps = run.steps.slice(0, 3);
     run.checks = run.checks.slice(0, 3).map(({ formFactor, viewport, ...check }) => check);
-    const phone = { formFactor: "small-phone", device: "iPhone SE", os: "iOS 17.5", viewport: "375x667" };
+    const phone = { formFactor: "small-phone", viewport: "375x667" };
     Object.assign(run.steps[0], phone);
     Object.assign(run.steps[1], phone, { result: "fail" });
     Object.assign(run.steps[2], { formFactor: "desktop", viewport: "1440x900", result: "pass" });
@@ -631,7 +631,10 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
 
     app.replaceChildren();
     showCase({ ...run, id: crypto.randomUUID(), preset: undefined, platform: "flutter", checks: [],
-      steps: [{ ...run.steps[0] }, { ...run.steps[1], viewport: "667x375" }] });
+      steps: [
+        { ...run.steps[0], device: "iPhone SE", os: "iOS 17.5" },
+        { ...run.steps[1], device: "iPhone SE", os: "iOS 17.5", viewport: "667x375" },
+      ] });
     const singleTarget = app.querySelector(".case-targets").textContent;
     const hidesSingleControls = !app.querySelector(".evidence-controls");
     const go = async (href) => {
@@ -646,6 +649,10 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
       app.querySelector(".target-preset").click();
       [...app.querySelectorAll(".preset-option")].find((button) => button.textContent.includes(name)).click();
     };
+    app.querySelector(".target-preset").click();
+    const appPresetNames = [...app.querySelectorAll(".preset-option")].map((button) => button.textContent);
+    const noWebOnlyPreset = !appPresetNames.some((name) => name.includes("Responsive web"));
+    app.querySelector(".target-popover").hidePopover();
     choose("Small phones");
     const nativeOnly = !app.querySelector(".target-width-input") && app.querySelectorAll(".target-matrix").length === 2;
     const column = app.querySelector(".target-column:not(:disabled)");
@@ -683,13 +690,31 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     const mixedSave = (await loadTestTargets()).presets["Small phones"];
     const preservedMixedPreset = JSON.stringify(partialSave.targets) === JSON.stringify(preset.targets) &&
       mixedSave.targets.length > partialSave.targets.length && mixedSave.web.widths.join(",") === "412,1440";
+    const menuAction = (text) => {
+      app.querySelector(".target-preset").click();
+      [...app.querySelectorAll(".preset-option")].find((button) => button.textContent === text).click();
+    };
+    menuAction("Rename…");
+    app.querySelector(".preset-editor input[type=text]").value = "Native branch";
+    app.querySelector(".preset-editor").requestSubmit();
+    while (targetSaving) await new Promise((resolve) => setTimeout(resolve, 20));
+    const renamed = await loadTestTargets();
+    menuAction("Delete");
+    app.querySelector(".preset-editor").requestSubmit();
+    while (targetSaving) await new Promise((resolve) => setTimeout(resolve, 20));
+    const deleted = await loadTestTargets();
+    const scopeManaged = JSON.stringify(renamed.presets["Native branch"].targets) === JSON.stringify(mixedSave.targets) &&
+      renamed.defaultPresets.app === "Native branch" && renamed.defaultPresets.web === "Small phones" &&
+      !Object.hasOwn(deleted.presets, "Native branch") &&
+      deleted.defaultPresets.web === "Small phones" && !deleted.defaultPresets.app &&
+      deleted.presets["Small phones"].targets.length === 0 && deleted.presets["Small phones"].web.widths.join(",") === "412,1440";
     parent.postMessage({
       initial: initial.resolvedPresets.release.map(({ status }) => status),
       matches: updated.resolvedPresets["Small phones"].map(({ status, target }) => [status, target.id]),
       defaults: [updated.defaultPreset, saved.defaultPreset],
       labels: chips.map((chip) => chip.getAttribute("aria-label")),
       header, used, total, filtered, pressed, checked, reset, webGroupControl, singleTarget, hidesSingleControls,
-      nativeOnly, webOnly, wholeColumn, hasInstall, dirty, reverted, independent, preservedMixedPreset,
+      nativeOnly, webOnly, wholeColumn, hasInstall, dirty, reverted, independent, preservedMixedPreset, noWebOnlyPreset, scopeManaged,
       widths: [innerWidth, nativeWidth, webWidth],
     }, "*");
   }
@@ -705,7 +730,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     singleTarget: "Device iPhone SE · iOS 17.5",
     hidesSingleControls: true,
     total: 6, filtered: 2, pressed: "true", checked: 2, reset: 6,
-    nativeOnly: true, webOnly: true, wholeColumn: true, hasInstall: true, dirty: true, reverted: true, independent: true, preservedMixedPreset: true,
+    nativeOnly: true, webOnly: true, wholeColumn: true, hasInstall: true, dirty: true, reverted: true, independent: true, preservedMixedPreset: true, noWebOnlyPreset: true, scopeManaged: true,
     widths: [390, 390, 390],
   });
 });
@@ -1171,6 +1196,65 @@ test("grouped comparison survives layout changes and keeps an available capture"
     }
     await close();
   }
+});
+
+test("mixed case timeline, filters, and reports preserve each platform and stored viewport labels", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-mixed-evidence-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  async function measure() {
+    while (app.hasAttribute("aria-busy")) await new Promise((resolve) => setTimeout(resolve, 20));
+    const run = files.runs[0];
+    run.steps = [
+      { ...run.steps[0], viewport: "Desktop 1440" }, { ...run.steps[1], viewport: "small viewport" },
+      { ...run.steps[2], device: "iPhone SE", os: "iOS 16.4", viewport: "600x900" },
+      { ...run.steps[3], viewport: "375x667" },
+    ];
+    run.checks = [];
+    history.replaceState(null, "", `#case/${run.id}`);
+    render();
+    const chips = [...app.querySelectorAll(".target-filter-values button")];
+    const labels = chips.map((chip) => chip.getAttribute("aria-label").split(" · ")[0]);
+    chips.find((chip) => chip.textContent.startsWith("Desktop 1440")).click();
+    const filterValue = new URLSearchParams(location.hash.split("?")[1]).get("value");
+    render();
+    const visible = [...app.querySelectorAll(".exhibit:not([hidden]) .exhibit-target")].map((node) => node.textContent);
+    app.querySelector('[data-target-focus="segment:grouped"]').click();
+    const grouped = [...app.querySelectorAll(".platform-evidence")].map((section) => [
+      section.querySelector(".platform-badge").textContent,
+      (section.querySelector(".grouped-grid") || section.querySelector(".grouped-pager")).textContent.includes("600px"),
+    ]);
+    const exhibit = app.querySelector(".platform-evidence:has(.platform-badge.app) .grouped-cell");
+    exhibit.click();
+    const dialogTarget = app.querySelector(".grouped-dialog-meta .exhibit-target").textContent;
+    const exhibits = timeline(run);
+    const selection = new Set(exhibits.map(({ item }) => item.id));
+    const parse = (html) => new DOMParser().parseFromString(html, "text/html");
+    const report = parse(await buildReport(run, exhibits, selection, "device"));
+    const timelineReport = parse(await buildReport(run, exhibits, selection));
+    parent.postMessage({
+      labels, filterValue, visible, grouped, dialogTarget,
+      headers: [...report.querySelectorAll(".grouped-report thead .exhibit-target")].map((node) => node.textContent),
+      target: report.querySelector(".grouped-report-entry .exhibit-target").textContent,
+      reportSections: [...timelineReport.querySelectorAll(".platform-evidence h3 .platform-badge")].map((node) => node.textContent),
+      overflow: document.documentElement.scrollWidth > innerWidth,
+    }, "*");
+  }
+  const results = await probeViewports(t, measure, [[390, 844], [1280, 900]], ["en"], await buildPages(root));
+  assert.equal(results.length, 2, JSON.stringify(results));
+  for (const result of results) assert.deepEqual(result, {
+    labels: ["All", "375px", "Desktop 1440", "small viewport", "iPhone SE"],
+    filterValue: '[["viewport","Desktop 1440"],null]',
+    visible: ["Desktop 1440"],
+    grouped: [["Web", false], ["App", false]],
+    dialogTarget: "iPhone SE · iOS 16.4",
+    headers: ["375px", "Desktop 1440", "small viewport", "iPhone SE"],
+    target: "iPhone SE · iOS 16.4",
+    reportSections: ["Web", "App"],
+    overflow: false,
+  });
 });
 
 test("grouped report exports selected steps and checks in a light, printable table", { skip: !chromium, timeout: 15000 }, async (t) => {

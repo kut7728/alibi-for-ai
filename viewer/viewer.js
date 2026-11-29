@@ -22,6 +22,7 @@ let timeline;
 let groupEvidence;
 let groupColumn;
 let viewportWidth;
+let evidenceScreen;
 let loadFailed = false;
 let query = "";
 let filter = "all";
@@ -87,13 +88,32 @@ function platformBadge(platform) {
 }
 
 function evidenceTargetLabel(platform, item) {
-  if (platform !== "web") return [item.device, item.os].filter(Boolean).join(" · ");
+  if (evidenceScreen(platform, item) === "app") return [item.device, item.os].filter(Boolean).join(" · ");
   const width = viewportWidth(item.viewport);
-  return width ? t("widthPx", { width }) : "";
+  return width ? t("widthPx", { width }) : item.viewport ?? "";
 }
 
 function caseTargetLabels(platform, items) {
-  return [...new Set(items.map((item) => evidenceTargetLabel(platform, item)).filter(Boolean))];
+  const labels = { web: new Set(), app: new Set() };
+  for (const item of items) {
+    const label = evidenceTargetLabel(platform, item);
+    if (label) labels[evidenceScreen(platform, item)].add(label);
+  }
+  return labels;
+}
+
+function timelineSections(run, entries) {
+  const sections = new Map();
+  for (const { exhibit, card } of entries) {
+    const screen = evidenceScreen(run.platform, exhibit.item);
+    if (!sections.has(screen)) sections.set(screen, []);
+    sections.get(screen).push(card);
+  }
+  return Array.from(sections, ([screen, cards]) => {
+    const list = el("ol", "timeline", ...cards);
+    if (sections.size === 1) return list;
+    return el("section", "platform-evidence", el("h3", "", platformBadge(screen)), list);
+  });
 }
 
 function targetChip(web, label) {
@@ -239,14 +259,15 @@ function showList() {
       const marks = el("span", "ex-bar", ...exhibits.slice(0, 8).map(({ result }) => el("i", result)));
       marks.setAttribute("aria-hidden", "true");
       const caseLink = link(run.title, `#case/${run.id}`);
-      const web = run.platform === "web";
-      const targetCount = web ? caseTargetLabels(run.platform, exhibits).length : new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
-      const targetMetric = targetCount ? t(web ? "widthCount" : "deviceCount", { count: formats.count.format(targetCount) }) : "";
+      const widths = caseTargetLabels(run.platform, exhibits).web.size;
+      const devices = new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
+      const targetMetrics = [["widthCount", widths], ["deviceCount", devices]].flatMap(([key, count]) =>
+        count ? [el("span", "case-target-count muted", t(key, { count: formats.count.format(count) }))] : []);
       const row = el("tr", "",
         el("td", "case-title", platformBadge(run.platform), caseLink),
         el("td", "branch-cell", branchChip(run.git.branch)),
         el("td", "exhibit-cell", marks, el("span", "mono", formats.count.format(exhibits.length)),
-          ...(targetMetric ? [el("span", "case-target-count muted", targetMetric)] : [])),
+          ...targetMetrics),
         el("td", "time-cell", timestamp(run.createdAt, true)),
         el("td", "result-cell", badge(result, verdicts[result])));
       row.setAttribute("role", "row");
@@ -340,15 +361,14 @@ function renderCaseSummary(run, exhibits, back) {
     el("div", "counts", badge(result, verdicts[result]), ...counts));
   const summary = el("section", "summary", caseHeader, title);
   const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
-  if (targets.length || run.preset) {
-    const used = el("p", "case-targets");
-    if (targets.length) {
-      const label = run.platform === "web" ? t("screenWidth") : t("deviceLabel");
-      used.append(el("span", "muted", label), " ", el("b", "", targets.join(" · ")));
-    }
-    if (run.preset) used.append(targets.length ? " · " : "", t("casePreset", { name: run.preset }));
-    summary.append(used);
+  const used = el("p", "case-targets");
+  for (const [screen, label] of [["web", "screenWidth"], ["app", "deviceLabel"]]) {
+    if (!targets[screen].size) continue;
+    if (used.hasChildNodes()) used.append(" · ");
+    used.append(el("span", "muted", t(label)), " ", el("b", "", [...targets[screen]].join(" · ")));
   }
+  if (run.preset) used.append(used.hasChildNodes() ? " · " : "", t("casePreset", { name: run.preset }));
+  if (used.hasChildNodes()) summary.append(used);
   if (run.summary) summary.append(el("p", "note", run.summary));
   const details = el("details", "case-metadata", el("summary", "", t("details")), meta);
   details.open = !back;
@@ -380,7 +400,9 @@ function showCase(run, params = new URLSearchParams()) {
   const evidence = el("section", "evidence");
   if (exhibits.length) {
     const by = params.get("by");
-    const groupBy = run.platform === "web" ? "width" : by === "os" ? "os" : "device";
+    const appTargets = exhibits.map(({ item }) => item).filter((item) => evidenceScreen(run.platform, item) === "app");
+    const osOnly = !appTargets.some(({ device }) => device) && appTargets.some(({ os }) => os);
+    const groupBy = by === "os" || (by === null && osOnly) ? "os" : "device";
     const rawValue = params.get("value");
     const matches = new Set(rawValue === null ? [] : exhibits.flatMap(({ item }) => {
       const column = groupColumn(run.platform, item, groupBy);
@@ -410,13 +432,13 @@ function showEvidence(evidence, run, exhibits, state) {
   const tools = el("div", "evidence-tools", headCount, el("label", "select-all", all, t("selectAll")));
   const toolbar = el("div", "evidence-head", title, tools);
   const contents = el("div", "evidence-content");
-  let timelineList;
+  let timelineLists;
   const cards = [];
   let visible = [];
-  let rowSelections = [];
+  const rowSelections = new Map();
   function renderTimeline() {
     const comments = loadComments(run.id).catch(() => null);
-    return el("ol", "timeline", ...exhibits.map((exhibit, index) => {
+    return timelineSections(run, exhibits.map((exhibit, index) => {
       const { id } = exhibit.item;
       const card = renderExhibit(run, exhibit, index);
       const tag = card.querySelector(".tag").textContent;
@@ -424,7 +446,7 @@ function showEvidence(evidence, run, exhibits, state) {
       cards.push({ id, card, box: label.firstChild });
       card.querySelector(".exhibit-head").prepend(label);
       card.append(renderCommentThread(run.id, id, comments));
-      return card;
+      return { exhibit, card };
     }));
   }
   function selectionInput(ids, label) {
@@ -455,9 +477,11 @@ function showEvidence(evidence, run, exhibits, state) {
   let exporting = false;
   function updateSelection() {
     for (const { id, box } of cards) box.checked = selected.has(id);
-    for (const { ids, box } of rowSelections) {
-      box.checked = ids.every((id) => selected.has(id));
-      box.indeterminate = !box.checked && ids.some((id) => selected.has(id));
+    for (const rows of rowSelections.values()) {
+      for (const { ids, box } of rows) {
+        box.checked = ids.every((id) => selected.has(id));
+        box.indeterminate = !box.checked && ids.some((id) => selected.has(id));
+      }
     }
     all.disabled = visible.length === 0;
     all.checked = !all.disabled && visible.every((id) => selected.has(id));
@@ -497,33 +521,41 @@ function showEvidence(evidence, run, exhibits, state) {
     });
   }
   function showView(model, ids) {
-    rowSelections = [];
+    rowSelections.clear();
+    clearGroupedLayout();
     toolbar.classList.toggle("grouped-evidence-head", Boolean(model));
     title.textContent = t(model ? "groupedEvidence" : "timeline");
     if (model) {
       visible = exhibits.map(({ item }) => item.id);
       contents.replaceChildren(renderGroupedView(run, model, {
-        startRows: () => { rowSelections = []; },
-        selectRow: (ids, action) => {
+        startRows: (section) => { rowSelections.set(section, []); },
+        selectRow: (section, ids, action) => {
           const label = selectionInput(ids, t("selectAction", { action }));
-          rowSelections.push({ ids, box: label.firstChild });
+          rowSelections.get(section).push({ ids, box: label.firstChild });
           return label;
         },
         updateSelection,
       }));
     } else {
-      timelineList ??= renderTimeline();
+      timelineLists ??= renderTimeline();
       visible = ids ?? exhibits.map(({ item }) => item.id);
       const visibleIds = new Set(visible);
       for (const { id, card } of cards) card.hidden = !visibleIds.has(id);
-      if (contents.firstChild !== timelineList) contents.replaceChildren(timelineList);
-      clearGroupedLayout();
+      for (const section of timelineLists) {
+        if (section.matches(".platform-evidence")) section.hidden = !section.querySelector(".exhibit:not([hidden])");
+      }
+      if (contents.firstChild !== timelineLists[0]) contents.replaceChildren(...timelineLists);
     }
     updateSelection();
   }
   const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
-  if (state.view === "grouped" || targets.length > 1) {
-    const controls = renderExhibitTargetFilters(run, exhibits, state, showView);
+  const webColumns = new Set(exhibits.flatMap(({ item }) => {
+    if (evidenceScreen(run.platform, item) !== "web") return [];
+    const { target, key } = groupColumn(run.platform, item, "width");
+    return target ? [key] : [];
+  }));
+  if (state.view === "grouped" || webColumns.size + targets.app.size > 1) {
+    const controls = renderExhibitTargetFilters(run, exhibits, state, targets.app.size > 0, showView);
     toolbar.insertBefore(controls, tools);
   } else showView();
   evidence.append(toolbar, contents, remote);
@@ -533,8 +565,7 @@ function columnLabel({ target, os }) {
   return target?.[0] === "width" ? t("widthPx", { width: target[1] }) : target?.[1] ?? os;
 }
 
-function renderExhibitTargetFilters(run, exhibits, state, showView) {
-  const web = run.platform === "web";
+function renderExhibitTargetFilters(run, exhibits, state, hasAppTargets, showView) {
   const groups = ["device", "os"].map((value) => [value, t(exhibitGroups[value])]);
   const modes = [["timeline", t("timelineMode")], ["grouped", t("groupedMode")]];
   const values = el("div", "target-filter-values");
@@ -543,12 +574,12 @@ function renderExhibitTargetFilters(run, exhibits, state, showView) {
 
   function save() {
     const params = new URLSearchParams({ view: state.view });
-    if (!web) params.set("by", state.groupBy);
+    if (hasAppTargets) params.set("by", state.groupBy);
     if (state.value !== null) params.set("value", state.value);
     history.replaceState(history.state, "", `#case/${run.id}?${params}`);
   }
 
-  const groupBy = web ? null : targetSegment(t("groupTargetsBy"), groups, state.groupBy, (value) => {
+  const groupBy = !hasAppTargets ? null : targetSegment(t("groupTargetsBy"), groups, state.groupBy, (value) => {
     if (value === state.groupBy) return;
     state.groupBy = value;
     state.value = null;
@@ -567,24 +598,25 @@ function renderExhibitTargetFilters(run, exhibits, state, showView) {
       if (segment) [...segment.children].forEach((button, i) => button.setAttribute("aria-pressed", String(options[i][0] === active)));
     }
     const model = groupEvidence(run, state.groupBy);
-    values.hidden = state.view === "grouped" || !model.columns.length;
+    values.hidden = state.view === "grouped" || !model.sections.length;
     if (state.view === "grouped") {
       values.replaceChildren();
       showView(model);
       return;
     }
     const entries = new Map([[null, { label: t("all"), items: exhibits.map(({ item }) => item) }],
-      ...model.columns.map((column, i) => [column.key, { label: columnLabel(column),
-        items: model.rows.flatMap(({ cells }) => cells[i]?.exhibits.map(({ item }) => item) ?? []) }])]);
+      ...model.sections.flatMap(({ screen, columns, rows }) => columns.map((column, i) => [
+        column.key, { label: columnLabel(column), screen, items: rows.flatMap(({ cells }) => cells[i]?.exhibits.map(({ item }) => item) ?? []) },
+      ]))]);
     if (!entries.has(state.value)) state.value = null;
-    const chips = [...entries].map(([key, { label, items }]) => {
+    const chips = [...entries].map(([key, { label, screen, items }]) => {
       const fails = items.filter(({ result }) => result === "fail").length;
       const chip = targetButton(label, "chip", () => {
         state.value = key;
         save();
         apply();
       });
-      if (key !== null) chip.prepend(platformIcon(web));
+      if (key !== null) chip.prepend(platformIcon(screen === "web"));
       chip.setAttribute("aria-label", `${label} · ${t("groupEvidenceCount", { count: items.length })}${fails ? ` · ${t("targetFailures", { count: fails })}` : ""}`);
       chip.append(el("span", "target-filter-count mono", formats.count.format(items.length)));
       if (fails) chip.append(el("span", "target-filter-fails mono", formats.count.format(fails)));
@@ -610,7 +642,7 @@ function renderExhibit(run, { kind, item }, index, reportImages) {
   const header = el("header", "exhibit-head", el("span", "tag", t("exhibitNumber", { number })),
     el("span", "kind mono", t(isStep ? "uiStep" : "logicCheck")), titleNode);
   const target = evidenceTargetLabel(run.platform, item);
-  if (target) header.append(targetChip(run.platform === "web", target));
+  if (target) header.append(targetChip(evidenceScreen(run.platform, item) === "web", target));
   if (item.createdAt) {
     const time = el("time", "exhibit-time mono", formats.time.format(new Date(item.createdAt)));
     time.dateTime = item.createdAt;
@@ -915,7 +947,7 @@ Promise.all([
   import("./grouped-evidence.js"),
 ])
   .then(([data, model]) => {
-    ({ timeline, groupEvidence, groupColumn, viewportWidth } = model);
+    ({ timeline, groupEvidence, groupColumn, viewportWidth, evidenceScreen } = model);
     files = data;
     if (!onTargets()) render();
   })

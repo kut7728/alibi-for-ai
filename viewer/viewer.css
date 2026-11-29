@@ -1229,7 +1229,10 @@ table.target-matrix {
 
 .grouped-evidence-head { padding-inline-start: 0; }
 .evidence-content { min-width: 0; }
-.grouped-view { display: grid; gap: 12px; }
+.grouped-collections, .platform-evidence { display: grid; gap: 12px; min-width: 0; }
+.platform-evidence + .platform-evidence { margin-block-start: 16px; }
+.platform-evidence > h3 { padding-inline-start: var(--timeline-indent, 0); }
+.grouped-report-platform { break-after: avoid; }
 .grouped-view > div { min-width: 0; }
 .grouped-view > div:empty { display: none; }
 .grouped-common {
