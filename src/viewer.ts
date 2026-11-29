@@ -3,6 +3,8 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import { basename, extname, join } from "node:path";
+import { isPresetChange } from "./device-state";
+import { changeConfig, loadDeviceState } from "./presets";
 import { RunStore, type CommentChange } from "./store";
 import { runId } from "./report";
 
@@ -20,13 +22,14 @@ const assets = new Map([
   ["/viewer.js", ["viewer.js", "text/javascript; charset=utf-8"]],
   ["/messages.js", ["messages.js", "text/javascript; charset=utf-8"]],
   ["/evidence.js", ["evidence.js", "text/javascript; charset=utf-8"]],
+  ["/devices.js", ["devices.js", "text/javascript; charset=utf-8"]],
   ...fonts.map((file): [string, string[]] => [`/fonts/${file}`, [`fonts/${file}`, "font/woff2"]]),
 ]);
 const imageTypes = new Map([
   [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".webp", "image/webp"],
 ]);
 
-async function readComment(request: IncomingMessage): Promise<CommentChange | { status: 400 | 413 }> {
+async function readJson(request: IncomingMessage): Promise<{ value: unknown } | { status: 400 | 413 }> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
@@ -35,19 +38,20 @@ async function readComment(request: IncomingMessage): Promise<CommentChange | { 
     chunks.push(chunk);
   }
   try {
-    const value: { id?: unknown; action?: unknown; text?: unknown } | null = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (typeof value?.id === "string" && value.id.length === 36 && runId.test(value.id)) {
-      const { id, action } = value;
-      if (action === "delete") return { id, action };
-      if ((action === "add" || action === "edit") && typeof value.text === "string") {
-        const text = value.text.trim();
-        if (text.length > 0 && text.length <= 4000) return { id, action, text };
-      }
-    }
+    return { value: JSON.parse(Buffer.concat(chunks).toString("utf8")) };
   } catch {
-    // Malformed JSON is a bad request.
+    return { status: 400 };
   }
-  return { status: 400 };
+}
+
+function parseComment(value: unknown): CommentChange | undefined {
+  const { id, action, text: raw } = (value ?? {}) as { id?: unknown; action?: unknown; text?: unknown };
+  if (typeof id !== "string" || id.length !== 36 || !runId.test(id)) return;
+  if (action === "delete") return { id, action };
+  if ((action === "add" || action === "edit") && typeof raw === "string") {
+    const text = raw.trim();
+    if (text.length > 0 && text.length <= 4000) return { id, action, text };
+  }
 }
 
 export async function startViewer(root: string) {
@@ -72,7 +76,34 @@ export async function startViewer(root: string) {
     const path = request.url?.split("?", 1)[0] ?? "";
     const site = request.headers["sec-fetch-site"];
     if (path !== "/" && site && site !== "same-origin" && site !== "none") return text(403, "Forbidden.");
+    const acceptsJson = () => {
+      if (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`) {
+        text(403, "Forbidden.");
+        return false;
+      }
+      if (request.headers["content-type"]?.split(";", 1)[0].trim() !== "application/json") {
+        text(415, "Expected application/json.");
+        return false;
+      }
+      return true;
+    };
     try {
+      if (path === "/api/devices") {
+        if (request.method === "GET") return json(await loadDeviceState(root));
+        if (request.method === "PUT") {
+          if (!acceptsJson()) return;
+          const body = await readJson(request);
+          if ("status" in body) {
+            request.resume();
+            return text(body.status, "Invalid preset change.");
+          }
+          if (!isPresetChange(body.value)) return text(400, "Invalid preset change.");
+          const config = await changeConfig(root, body.value);
+          return config === null ? text(404, "Preset not found.") : json(config);
+        }
+        response.setHeader("Allow", "GET, PUT");
+        return text(405, "Method not allowed.");
+      }
       if (path.startsWith("/api/comments/")) {
         const [, , , id, exhibit, ...rest] = path.split("/");
         if (!runId.test(id) || (exhibit !== undefined && !runId.test(exhibit)) || rest.length) {
@@ -83,17 +114,14 @@ export async function startViewer(root: string) {
           return comments === undefined ? text(404, "Run not found.") : json(comments);
         }
         if (request.method === "POST" && exhibit) {
-          if (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`) {
-            return text(403, "Forbidden.");
-          }
-          if (request.headers["content-type"]?.split(";", 1)[0].trim() !== "application/json") {
-            return text(415, "Expected application/json.");
-          }
-          const comment = await readComment(request);
-          if ("status" in comment) {
+          if (!acceptsJson()) return;
+          const body = await readJson(request);
+          if ("status" in body) {
             request.resume();
-            return text(comment.status, "Invalid comment.");
+            return text(body.status, "Invalid comment.");
           }
+          const comment = parseComment(body.value);
+          if (!comment) return text(400, "Invalid comment.");
           const thread = await store.changeComment(id, exhibit, comment);
           if (thread === null) return text(409, "Comment changed.");
           return thread === undefined ? text(404, "Run or exhibit not found.") : json(thread);

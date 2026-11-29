@@ -1,10 +1,11 @@
 const { lstat, mkdir, readFile, realpath, rm, writeFile } = require("node:fs/promises");
 const { dirname, join } = require("node:path");
 const { assertRun, parseJson } = require("../dist/report");
+const { transpileModule, ModuleKind, ScriptTarget } = require("typescript");
 
 const examples = ["examples/cart-rounding", "examples/kanjiyomi-design-refresh"];
 const assets = [
-  "index.html", "favicon.svg", "tokens.css", "viewer.css", "messages.js", "evidence.js", "viewer.js",
+  "index.html", "favicon.svg", "tokens.css", "viewer.css", "messages.js", "evidence.js", "devices.js", "viewer.js",
   "fonts/OFL.txt",
   ...["Sans-Regular", "Sans-SemiBold", "SansCondensed-Bold", "Mono-Regular", "Mono-SemiBold", "Mono-Bold"]
     .map((font) => `fonts/IBMPlex${font}-Latin1.woff2`),
@@ -23,6 +24,11 @@ async function buildPages(directory) {
 
   const files = new Map();
   for (const name of assets) files.set(name, await readSource(`viewer/${name}`));
+  files.set("devices.json", await readSource("viewer/demo-devices.json"));
+  const deviceStateSource = await readFile(join(__dirname, "..", "src", "device-state.ts"), "utf8");
+  files.set("device-state.js", transpileModule(deviceStateSource, {
+    compilerOptions: { module: ModuleKind.ES2022, target: ScriptTarget.ES2022 },
+  }).outputText);
   const runs = [];
   for (const example of examples) {
     const report = `${example}/run.json`;

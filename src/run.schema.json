@@ -75,6 +75,10 @@
         "createdAt": { "$ref": "#/$defs/timestamp" },
         "before": { "$ref": "#/$defs/screenshot" },
         "after": { "$ref": "#/$defs/screenshot" },
+        "formFactor": { "enum": ["small-phone", "large-phone", "tablet", "foldable", "desktop", "custom"] },
+        "device": { "$ref": "#/$defs/text" },
+        "os": { "$ref": "#/$defs/text" },
+        "viewport": { "$ref": "#/$defs/text" },
         "note": { "type": "string" },
         "result": { "$ref": "#/$defs/result" }
       }

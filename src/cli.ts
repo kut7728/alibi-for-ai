@@ -2,6 +2,8 @@
 import { randomUUID } from "node:crypto";
 import { extname } from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import { formFactors } from "./device-state";
+import { listDevices, pickDevices } from "./devices-cli";
 import { gitChanges, gitMetadata, gitRoot } from "./git";
 import { parseJson, type Platform, type Result, type Step } from "./report";
 import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
@@ -10,10 +12,12 @@ import { openViewer } from "./viewer";
 
 const flagNames = {
   "run start": ["title", "platform", "agent", "base"],
-  step: ["run", "action", "before", "after", "note", "result"],
+  step: ["run", "action", "before", "after", "note", "result", "form-factor", "device", "os", "viewport"],
   check: ["run", "target", "input", "before", "after", "expected", "error", "result"],
   "run end": ["run", "verdict", "summary"],
   list: [],
+  devices: ["preset"],
+  "devices pick": [],
   open: ["lang"],
   "skill install": ["agent", "project", "force"],
   "skill path": [],
@@ -21,10 +25,13 @@ const flagNames = {
 const usage = `Usage
   alibai run start --title <title> [--platform <platform>] [--agent <name>] [--base <ref>]
   alibai step --action <action> [--before <file>] [--after <file>] [--note <text>] [--result <result>] [--run <id>]
+              [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
   alibai check --target <target> --input <json> --before <json> [--after <json>]
                [--expected <json>] [--error <text>] [--result <result>] [--run <id>]
   alibai run end --verdict <result> [--summary <text>] [--run <id>]
   alibai list
+  alibai devices [--preset <name>] [--json]
+  alibai devices pick
   alibai open [--lang <en|ko|ja>]
   alibai skill install [--agent <claude|codex|cursor>] [--project] [--force]
   alibai skill path
@@ -80,7 +87,7 @@ async function main(): Promise<void> {
   }
 
   const [first, second] = positionals;
-  const grouped = first === "run" || first === "skill";
+  const grouped = first === "run" || first === "skill" || (first === "devices" && second === "pick");
   const command = grouped ? `${first} ${second ?? ""}` : first;
   if (!command || !Object.hasOwn(flagNames, command)) {
     throw new Error(`Unknown command "${command?.trim()}". See alibai --help.`);
@@ -133,6 +140,14 @@ async function main(): Promise<void> {
     return;
   }
   const root = gitRoot();
+  if (command === "devices") {
+    await listDevices(root, flags.preset === undefined ? undefined : textFlag(flags.preset, "preset"), json);
+    return;
+  }
+  if (command === "devices pick") {
+    await pickDevices(root, json);
+    return;
+  }
   const store = new RunStore(root);
   const printMutation = ({ path, run }: { path: string; run: { id: string } }) => {
     console.log(json ? JSON.stringify({ id: run.id, path }) : `${run.id}\t${path}`);
@@ -171,6 +186,10 @@ async function main(): Promise<void> {
     case "step": {
       const action = textFlag(flags.action, "action");
       const result = choice(flags.result ?? "info", "result", results);
+      const formFactor = flags["form-factor"] === undefined ? undefined : choice(flags["form-factor"], "form-factor", formFactors);
+      const device = flags.device === undefined ? undefined : textFlag(flags.device, "device");
+      const os = flags.os === undefined ? undefined : textFlag(flags.os, "os");
+      const viewport = flags.viewport === undefined ? undefined : textFlag(flags.viewport, "viewport");
       if (flags.before === undefined && flags.after === undefined) {
         throw new Error("Provide at least one screenshot with --before or --after.");
       }
@@ -182,10 +201,18 @@ async function main(): Promise<void> {
       printMutation(await store.mutate(await selectRun(), async (run, screenshot) => {
         const step: Step = {
           id: randomUUID(), order: run.steps.length + 1, action, createdAt: new Date().toISOString(),
-          note: flags.note ?? "", result,
+          note: flags.note ?? "", result, formFactor, device, os, viewport,
         };
-        if (flags.before !== undefined) step.before = await screenshot(flags.before, `${step.id}-before`);
-        if (flags.after !== undefined) step.after = await screenshot(flags.after, `${step.id}-after`);
+        if (flags.before !== undefined) {
+          const before = await screenshot(flags.before, `${step.id}-before`, viewport === undefined);
+          step.before = before.path;
+          step.viewport ??= before.viewport;
+        }
+        if (flags.after !== undefined) {
+          const after = await screenshot(flags.after, `${step.id}-after`, viewport === undefined);
+          step.after = after.path;
+          step.viewport = viewport ?? after.viewport ?? step.viewport;
+        }
         run.steps.push(step);
       }));
       break;

@@ -1,0 +1,68 @@
+{
+  "discovery": {
+    "targets": [
+      {
+        "id": "demo-iphone-se",
+        "platform": "ios",
+        "kind": "simulator",
+        "formFactor": "small-phone",
+        "device": "iPhone SE (3rd generation)",
+        "os": "iOS 17.5",
+        "version": "17.5",
+        "osBuild": "21F79",
+        "screen": "375×667",
+        "available": true,
+        "booted": true
+      },
+      {
+        "id": "demo-iphone-16",
+        "platform": "ios",
+        "kind": "simulator",
+        "formFactor": "large-phone",
+        "device": "iPhone 16",
+        "os": "iOS 18.2",
+        "version": "18.2",
+        "screen": "393×852",
+        "available": true,
+        "booted": false
+      },
+      {
+        "id": "Pixel_8",
+        "platform": "android",
+        "kind": "avd",
+        "avd": "Pixel_8",
+        "formFactor": "large-phone",
+        "device": "Pixel 8",
+        "os": "Android 14 (API 34)",
+        "version": "14",
+        "api": 34,
+        "abi": "arm64-v8a",
+        "available": true,
+        "booted": false
+      },
+      { "id": "web:375", "platform": "web", "kind": "viewport", "width": 375, "formFactor": "small-phone", "available": true },
+      { "id": "web:768", "platform": "web", "kind": "viewport", "width": 768, "formFactor": "tablet", "available": true },
+      { "id": "web:1440", "platform": "web", "kind": "viewport", "width": 1440, "formFactor": "desktop", "available": true }
+    ],
+    "iosRuntimes": [
+      { "id": "com.apple.CoreSimulator.SimRuntime.iOS-17-5", "version": "17.5" },
+      { "id": "com.apple.CoreSimulator.SimRuntime.iOS-18-2", "version": "18.2" }
+    ],
+    "androidSystemImages": [{ "id": "system-images;android-34;google_apis;arm64-v8a", "api": 34, "abi": "arm64-v8a" }],
+    "minimums": { "ios": "16.4", "android": 26 },
+    "notes": []
+  },
+  "config": {
+    "defaultPreset": "release",
+    "presets": {
+      "release": {
+        "targets": [
+          { "platform": "ios", "formFactor": "small-phone", "device": "iPhone SE (3rd generation)", "os": "iOS 16.4" },
+          { "platform": "android", "formFactor": "large-phone", "device": "Pixel 8", "os": "Android 14 (API 34)" },
+          { "platform": "android", "formFactor": "foldable", "device": "Pixel Fold", "os": "Android 14 (API 34)" }
+        ],
+        "web": { "widths": [375, 1440] }
+      }
+    }
+  }
+}

@@ -1,13 +1,9 @@
-import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { hasCode, readOptionalJson, saveJson, withDirectoryLock } from "./files";
 import { assertRun, parseJson, runId, type Run } from "./report";
-
-function hasCode(error: unknown, code: string): boolean {
-  return (error as NodeJS.ErrnoException).code === code;
-}
+import { screenshotViewport } from "./screenshot";
 
 async function requireDirectory(path: string): Promise<void> {
   if (!(await lstat(path)).isDirectory()) throw new Error(`Expected a directory at ${path}.`);
@@ -27,17 +23,6 @@ async function save(directory: string, run: Run): Promise<void> {
   await saveJson(directory, "run.json", run);
 }
 
-async function saveJson(directory: string, name: string, value: unknown): Promise<void> {
-  const temporary = join(directory, `.${name}-${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    await rename(temporary, join(directory, name));
-  } catch (error) {
-    await rm(temporary, { force: true }).catch(() => {});
-    throw error;
-  }
-}
-
 type StoredRun = { path: string; run: Run };
 export type InvalidRun = { id: string; path: string; error: string };
 type ExhibitComment = { id: string; text: string; createdAt: string; updatedAt?: string };
@@ -54,25 +39,14 @@ function isComment(value: unknown): value is ExhibitComment {
 
 async function readComments(directory: string): Promise<Comments> {
   const path = join(directory, "comments.json");
-  try {
-    if (!(await lstat(path)).isFile()) throw new Error(`Expected a regular file at ${path}.`);
-    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      if (!(await file.stat()).isFile()) throw new Error(`Expected a regular file at ${path}.`);
-      const comments = parseJson(await file.readFile("utf8"), path);
-      if (!comments || typeof comments !== "object" || Array.isArray(comments) ||
-          !Object.entries(comments).every(([id, thread]) => id.length === 36 && runId.test(id) &&
-            Array.isArray(thread) && thread.every(isComment))) {
-        throw new Error(`Invalid comments in ${path}.`);
-      }
-      return comments as Comments;
-    } finally {
-      await file.close();
-    }
-  } catch (error) {
-    if (hasCode(error, "ENOENT")) return {};
-    throw error;
+  const comments = await readOptionalJson(path);
+  if (comments === undefined) return {};
+  if (!comments || typeof comments !== "object" || Array.isArray(comments) ||
+      !Object.entries(comments).every(([id, thread]) => id.length === 36 && runId.test(id) &&
+        Array.isArray(thread) && thread.every(isComment))) {
+    throw new Error(`Invalid comments in ${path}.`);
   }
+  return comments as Comments;
 }
 
 export class RunStore {
@@ -210,37 +184,15 @@ export class RunStore {
     });
   }
 
-  private async withRunLock<T>(directory: string, id: string, action: () => Promise<T>): Promise<T> {
-    const lock = join(directory, ".lock");
-    const deadline = Date.now() + 5000;
-    // shortcut: recover interrupted writers manually as lock age cannot prove that a writer has exited.
-    for (;;) {
-      try {
-        await mkdir(lock);
-        break;
-      } catch (error) {
-        if (!hasCode(error, "EEXIST")) throw error;
-        if (Date.now() >= deadline) {
-          const quotedLock = "'" + lock.replaceAll("'", "'\\''") + "'";
-          throw new Error(
-            `Run ${id} is locked. Wait for active or pending writers to finish. ` +
-            `If all writers for this run have exited, remove the empty lock with rmdir -- ${quotedLock} and retry.`,
-          );
-        }
-        await delay(25);
-      }
-    }
-
-    try {
-      return await action();
-    } finally {
-      await rmdir(lock).catch(() => {});
-    }
+  private withRunLock<T>(directory: string, id: string, action: () => Promise<T>): Promise<T> {
+    return withDirectoryLock(join(directory, ".lock"), `Run ${id}`, "this run", action);
   }
 
   async mutate(
     id: string,
-    edit: (run: Run, screenshot: (source: string, name: string) => Promise<string>) => Promise<void>,
+    edit: (run: Run, screenshot: (
+      source: string, name: string, inferViewport: boolean,
+    ) => Promise<{ path: string; viewport?: string }>) => Promise<void>,
   ): Promise<StoredRun> {
     if (!runId.test(id)) throw new Error("--run must be a run UUID.");
     const directory = await this.existingDirectory(id);
@@ -250,7 +202,7 @@ export class RunStore {
       try {
         const stored = await this.read(directory, id);
         if (stored.run.verdict !== undefined) throw new Error(`Run ${id} is already completed.`);
-        await edit(stored.run, async (source, name) => {
+        await edit(stored.run, async (source, name, inferViewport) => {
           const sourceStat = await stat(source).catch((error: unknown) => {
             if (!hasCode(error, "ENOENT")) throw error;
             throw new Error(`Screenshot was not found: ${source}`);
@@ -261,7 +213,7 @@ export class RunStore {
           const destination = join(directory, relative);
           await copyFile(source, destination, constants.COPYFILE_EXCL);
           copied.push(destination);
-          return relative;
+          return { path: relative, viewport: inferViewport ? await screenshotViewport(destination) : undefined };
         });
         await save(directory, stored.run);
         return stored;
