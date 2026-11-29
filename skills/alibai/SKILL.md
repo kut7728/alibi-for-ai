@@ -19,13 +19,17 @@ Build once per platform for each tested revision and reuse its build for the sel
 
 ## Start the run
 
+Use the user's original change request as `--title`, even if they later ask you to run Alibai. Shorten it only as needed and keep their voice. For multiple requests, choose one representative request and append `외 N건` in Korean or the equivalent in the user's language, with N counting the other requests. If the original wording is unavailable, describe the actual change in one line without inventing a quote. Omit or redact personal and secret values in titles and summaries, including in copied requests and commit subjects.
+
 ```sh
 base_sha=$(git merge-base HEAD origin/main) &&
 evidence_dir=$(mktemp -d "${TMPDIR:-/tmp}/alibai.XXXXXXXX") &&
 base_worktree="$evidence_dir/base" &&
-alibai run start --title "Cart rounding" --platform web --base "$base_sha" &&
+alibai run start --title "Round the cart subtotal to the nearest 10 cents (and 1 other request)" --platform web --base "$base_sha" &&
 git worktree add --detach "$base_worktree" "$base_sha"
 ```
+
+By default, the comparison covers all changes since the checkout branched from main, including multiple fixes.
 
 Run from the root of the checkout under test (head) and use a temporary directory outside it. For a known pre-change commit, replace the first assignment with `base_sha=$(git rev-parse --verify 'YOUR_REF^{commit}')`, substituting the actual local ref. Use that same SHA for both the run and the detached worktree. If the baseline is unavailable, report the gap and record what you can verify on head.
 
@@ -87,11 +91,13 @@ alibai check --target roundSubtotal --input '"invalid"' --before null \
 
 ## Finish and share the result
 
+Use `pass` for verified expectations, `fail` for observed mismatches, and `info` when an observation is inconclusive. Pass the result in `--verdict` and start `--summary` with a brief verdict. On the same non-empty line, list the original requests covered, each commit's short SHA and subject, and whether the tested checkout had uncommitted changes (`git.dirty`). Read the captured `git.baseSha` and `git.headSha` from `run.json` and, if both are available, run `git log --format='%h %s' "$base_sha..$head_sha"` with those SHAs. Say when there are no commits or the original requests are unavailable. Report unavailable Git metadata as unknown.
+
 ```sh
-alibai run end --verdict fail --summary "Cart rounding passes, but invalid input throws instead of returning null." &&
+alibai run end --verdict fail --summary "Fail: cart rounding passes, but invalid input throws. Requests: Round the cart subtotal to the nearest 10 cents / Return null for invalid input. Commits: 7ab12cd fix: round cart subtotal / 4ef56ab fix: handle invalid cart input. Uncommitted changes: no." &&
 git worktree remove "$base_worktree"
 ```
 
-Use `pass` for verified expectations, `fail` for observed mismatches, and `info` when an observation is inconclusive. Keep `--summary` to one non-empty line. Stop the base app before removing its clean worktree.
+Stop the base app before removing its clean worktree.
 
 Give the requester the run ID, verdict, and summary. From head, `alibai open` opens the default browser and serves the evidence until `Ctrl+C`.
