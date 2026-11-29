@@ -30,7 +30,9 @@ export async function listDevices(root: string, name: string | undefined, json: 
   for (const note of state.notes) console.log(note);
   for (const [preset, targets] of Object.entries(state.resolvedPresets)) {
     if (name !== undefined && name !== preset) continue;
-    console.log(`Preset ${preset}${preset === state.defaultPreset ? " (default)" : ""}`);
+    const screens = (["app", "web"] as const).filter((screen) => state.defaultPresets?.[screen] === preset);
+    const defaults = [preset === state.defaultPreset ? "default" : "", ...screens.map((screen) => `${screen} default`)].filter(Boolean);
+    console.log(`Preset ${preset}${defaults.length ? ` (${defaults.join(", ")})` : ""}`);
     for (const row of targets) {
       const { requested, status } = row;
       const description = requested.platform === "web" ? `${requested.width}px` : `${requested.device} · ${requested.os}`;

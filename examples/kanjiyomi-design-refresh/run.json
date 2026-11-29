@@ -157,6 +157,8 @@
     {
       "id": "8c20b078-ea5b-41e0-8a0c-a47804d272d5",
       "target": "xcodebuild test (KanjiyomiTests + KanjiyomiUITests)",
+      "device": "iPhone 17 Pro",
+      "os": "iOS 27.2",
       "createdAt": "2026-11-28T18:48:09.653Z",
       "input": {
         "scheme": "Kanjiyomi",

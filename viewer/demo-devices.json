@@ -45,7 +45,7 @@
     "notes": []
   },
   "config": {
-    "defaultPreset": "Phone baseline",
+    "defaultPresets": { "app": "Phone baseline", "web": "Responsive web" },
     "presets": {
       "Phone baseline": {
         "targets": [

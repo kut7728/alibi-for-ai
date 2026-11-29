@@ -13,7 +13,7 @@
   "platform": "web",
   "agent": "Example agent",
   "verdict": "fail",
-  "summary": "Basket subtotals round correctly at both widths. Applying SAVE10 to Grid Linen gives $18.00 on the 375px phone and the expected $17.99 on the 1440px desktop.",
+  "summary": "Basket subtotals round correctly at both widths. Applying SAVE10 to Grid Linen gives $18.00 at 375px and the expected $17.99 at 1440px.",
   "steps": [
     {
       "id": "52ce7fd4-f24a-4523-876a-c347f3568270",

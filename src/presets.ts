@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { discoverDevices } from "./devices";
 import {
-  applyPresetChange, compatibleAndroidTarget, deviceState, isConfig, isPresetChange,
+  applyPresetChange, compatibleAndroidTarget, defaultForScreen, deviceState, isConfig, isPresetChange,
   type Config, type Preset, type PresetChange, type Resolution,
 } from "./device-state";
 import { readOptionalFile, saveJson, withDirectoryLock } from "./files";
@@ -54,16 +54,28 @@ export async function loadDeviceState(root: string) {
 }
 
 export function selectPreset(state: ReturnType<typeof deviceState>, name?: string) {
-  const preset = name ?? state.defaultPreset;
-  if (preset !== undefined) {
-    if (!Object.hasOwn(state.resolvedPresets, preset)) throw new Error(`Unknown preset "${preset}".`);
-    return { source: name === undefined ? "default" : "named", preset, targets: state.resolvedPresets[preset] };
+  if (name !== undefined) {
+    if (!Object.hasOwn(state.resolvedPresets, name)) throw new Error(`Unknown preset "${name}".`);
+    return { source: "named", preset: name, targets: state.resolvedPresets[name] };
   }
+  const app = defaultForScreen(state, "app");
+  const web = defaultForScreen(state, "web");
+  if (app && app === web) return { source: "default", preset: app, targets: state.resolvedPresets[app] };
   const targets = state.targets.flatMap((target): Resolution[] => {
     if ((target.kind !== "simulator" && target.kind !== "android-emulator") || !target.booted) return [];
     if (!compatibleAndroidTarget(target, state.minimums.android)) return [];
     const { platform, formFactor, device, os } = target;
     return [{ status: "ok", requested: { platform, formFactor, device, os }, target }];
   });
+  if (app || web) {
+    return {
+      source: "default", preset: app && web ? null : app ?? web,
+      presets: { app, web },
+      targets: [
+        ...(app ? state.resolvedPresets[app].filter(({ requested }) => requested.platform !== "web") : targets),
+        ...(web ? state.resolvedPresets[web].filter(({ requested }) => requested.platform === "web") : []),
+      ],
+    };
+  }
   return { source: "booted", preset: null, targets };
 }
