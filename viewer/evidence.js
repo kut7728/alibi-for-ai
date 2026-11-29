@@ -411,18 +411,18 @@ function inlineReportStyles() {
   });
 }
 
-function renderGroupedReport(run, { sections, withoutTarget }, images, comments) {
+function renderGroupedReport(run, { columns, rows, withoutTarget }, images, comments) {
   const columnHeader = (...labels) => {
     const header = el("th", "", ...labels);
     header.scope = "col";
     return header;
   };
-  const renderCell = (cell, column, screen) => {
+  const renderCell = (cell, column) => {
     if (!cell) return el("td", "empty-cell", el("span", "muted", t("notRecorded")));
     const node = el("td", cell.result);
     for (const { kind, item } of cell.exhibits.toReversed()) {
       const content = el("div", "grouped-report-entry", badge(item.result, item.result));
-      const target = screen === "app" ? evidenceTargetLabel(run.platform, item) : "";
+      const target = run.platform === "web" ? "" : evidenceTargetLabel(run.platform, item);
       if (target && target !== columnLabel(column)) content.append(" ", targetChip(false, target));
       if (item === cell.latest.item && cell.differs) content.append(el("span", "grouped-report-difference", t("differentResult")));
       if (kind === "ui") content.append(renderScreenshots(run.id, item, images));
@@ -440,28 +440,26 @@ function renderGroupedReport(run, { sections, withoutTarget }, images, comments)
     return node;
   };
   const tables = [];
-  for (const { screen, columns, rows } of sections) {
-    if (sections.length > 1) tables.push(el("h3", "grouped-report-platform", platformBadge(screen)));
-    for (let start = 0; start < columns.length; start += 5) {
-      const shown = columns.slice(start, start + 5);
-      const headers = shown.map((column) => columnHeader(targetChip(screen === "web", columnLabel(column))));
-      const body = rows.flatMap(({ heading: { kind, item }, cells }) => {
-        const section = cells.slice(start, start + 5);
-        if (!section.some(Boolean)) return [];
-        const name = el("th", "", kind === "ui" ? item.action : item.target);
-        name.scope = "row";
-        if (kind === "logic") name.append(el("code", "grouped-report-input", JSON.stringify(item.input)));
-        if (section.some((cell) => cell?.differs)) name.append(el("span", "grouped-report-difference", t("differentResult")));
-        return [el("tr", "", name, ...section.map((cell, i) => renderCell(cell, shown[i], screen)))];
-      });
-      const table = el("table", "", el("thead", "", el("tr", "", columnHeader(t("action")), ...headers)), el("tbody", "", ...body));
-      table.setAttribute("aria-label", t("selectedEvidence"));
-      const container = el("div", "grouped-report", table);
-      container.tabIndex = 0;
-      container.setAttribute("role", "region");
-      container.setAttribute("aria-label", t("selectedEvidence"));
-      tables.push(container);
-    }
+  for (let start = 0; start < columns.length; start += 5) {
+    const shown = columns.slice(start, start + 5);
+    const headers = shown.map((column) =>
+      columnHeader(targetChip(run.platform === "web", columnLabel(column))));
+    const body = rows.flatMap(({ heading: { kind, item }, cells }) => {
+      const section = cells.slice(start, start + 5);
+      if (!section.some(Boolean)) return [];
+      const name = el("th", "", kind === "ui" ? item.action : item.target);
+      name.scope = "row";
+      if (kind === "logic") name.append(el("code", "grouped-report-input", JSON.stringify(item.input)));
+      if (section.some((cell) => cell?.differs)) name.append(el("span", "grouped-report-difference", t("differentResult")));
+      return [el("tr", "", name, ...section.map((cell, i) => renderCell(cell, shown[i])))];
+    });
+    const table = el("table", "", el("thead", "", el("tr", "", columnHeader(t("action")), ...headers)), el("tbody", "", ...body));
+    table.setAttribute("aria-label", t("selectedEvidence"));
+    const container = el("div", "grouped-report", table);
+    container.tabIndex = 0;
+    container.setAttribute("role", "region");
+    container.setAttribute("aria-label", t("selectedEvidence"));
+    tables.push(container);
   }
   if (withoutTarget.length) {
     const cards = withoutTarget.map((exhibit, index) => {
@@ -504,17 +502,16 @@ async function buildReport(run, exhibits, selected, groupBy) {
     const card = renderExhibit(run, exhibit, index, images);
     const thread = comments?.[exhibit.item.id];
     if (thread?.length) card.append(renderReportComments(thread));
-    return { exhibit, card };
+    return card;
   });
   const evidence = el("section", "report-evidence", el("h2", "", t("selectedEvidence")));
   if (comments === null) evidence.append(el("p", "warning", t("reportCommentsUnavailable")));
   if (grouped) {
-    const groups = grouped.sections.map(({ screen }) => t(screen === "web" ? "screenWidth" : groupBy === "os" ? "osLabel" : "deviceLabel"));
-    const count = t("selectedCount", { count: formats.count.format(included.length) });
-    evidence.append(el("p", "grouped-report-meta", groups.length ? `${t("reportGrouping", { group: groups.join(" · ") })} · ` : "",
-      count), ...renderGroupedReport(run, grouped, images, comments));
+    const groupLabel = exhibitGroups[run.platform === "web" ? "width" : groupBy];
+    evidence.append(el("p", "grouped-report-meta", t("reportGrouping", { group: t(groupLabel) }), " · ",
+      t("selectedCount", { count: formats.count.format(included.length) })), ...renderGroupedReport(run, grouped, images, comments));
   }
-  if (cards.length) evidence.append(...timelineSections(run, cards));
+  if (cards.length) evidence.append(el("ol", "timeline", ...cards));
   report.body.append(el("main", "case-report", summary, evidence));
   return "<!doctype html>\n" + report.documentElement.outerHTML;
 }

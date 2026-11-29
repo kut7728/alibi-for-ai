@@ -1229,10 +1229,7 @@ table.target-matrix {
 
 .grouped-evidence-head { padding-inline-start: 0; }
 .evidence-content { min-width: 0; }
-.grouped-collections, .platform-evidence { display: grid; gap: 12px; min-width: 0; }
-.platform-evidence + .platform-evidence { margin-block-start: 16px; }
-.platform-evidence > h3 { padding-inline-start: var(--timeline-indent, 0); }
-.grouped-report-platform { break-after: avoid; }
+.grouped-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
 .grouped-view > div { min-width: 0; }
 .grouped-view > div:empty { display: none; }
 .grouped-common {
@@ -1249,6 +1246,7 @@ table.target-matrix {
 .grouped-common summary code { font-size: var(--al-text-xs); }
 .grouped-scroll {
   --grouped-heading-width: 224px;
+  min-width: 0;
   overflow-x: auto;
   scroll-padding-inline-start: var(--grouped-heading-width);
   border: 1px solid var(--al-line);

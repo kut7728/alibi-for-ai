@@ -46,18 +46,12 @@ function bootedTargets() {
 }
 
 function initialPreset(state, screen) {
-  const preferred = targetModel.defaultForScreen(state, screen);
-  const names = Object.keys(state.presets).filter((name) => targetModel.presetOnScreen(state, name, screen));
-  if (names.includes(preferred)) return preferred;
-  return names.find((name) => {
-    const { targets, web } = state.presets[name];
-    return targets.length || web?.widths.length;
-  }) ?? names[0] ?? null;
+  return targetModel.defaultForScreen(state, screen) ?? Object.keys(state.presets)[0] ?? null;
 }
 
 function selectedPresetName(screen = targetScreen()) {
   const { preset } = targetScreens[screen];
-  return preset !== null && targetModel.presetOnScreen(targetState, preset, screen) ? preset : null;
+  return preset !== null && Object.hasOwn(targetState.presets, preset) ? preset : null;
 }
 
 function acceptTargetState(state) {
@@ -219,10 +213,7 @@ async function writeTargetPreset(change) {
       prefs.edits.delete(change.name);
       prefs.preset = change.newName;
     } else if (change.action === "delete") {
-      const { targets, web } = targetDraft(screen);
       prefs.edits.delete(change.name);
-      prefs.preset = initialPreset(config, screen);
-      if (prefs.preset === null) prefs.edits.set(null, edit ?? { fields: screen === "app" ? { targets } : { web }, revision });
     }
     // This write started from the accepted revision, so unrelated drafts are still current.
     for (const { edits } of Object.values(targetScreens)) {
@@ -280,7 +271,6 @@ function presetMenu(trigger, outlet) {
   const screen = targetScreen();
   const defaultName = targetModel.defaultForScreen(targetState, screen);
   for (const [name, all] of Object.entries(targetState.resolvedPresets)) {
-    if (!targetModel.presetOnScreen(targetState, name, screen)) continue;
     const resolutions = all.filter(({ requested }) => (requested.platform === "web") === (screen === "web"));
     const substitutions = resolutions.filter(({ status }) => status === "substituted").length;
     const choose = targetButton("", "preset-option", () => {
@@ -292,7 +282,8 @@ function presetMenu(trigger, outlet) {
     choose.append(el("span", "preset-check", name === prefs.preset ? "✓" : ""),
       el("span", "", name), ...(name === defaultName ? [presetTag()] : []),
       ...(substitutions ? [el("span", "target-substitute", t("substitutionCount", { count: substitutions }))] : []),
-      el("span", "preset-count mono", formats.count.format(resolutions.length)));
+      el("span", resolutions.length ? "preset-count mono" : "preset-count", resolutions.length ? formats.count.format(resolutions.length) :
+        t(screen === "web" ? "noPresetWidths" : "noPresetDevices")));
     menu.append(choose);
   }
   const actions = [

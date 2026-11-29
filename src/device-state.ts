@@ -155,23 +155,6 @@ function setDefault(config: Config, name: string | null, screen?: TargetScreen) 
   else delete config.defaultPresets;
 }
 
-function hasTargets(preset: Preset, screen: TargetScreen) {
-  return screen === "app" ? preset.targets.length > 0 : Boolean(preset.web?.widths.length);
-}
-
-function otherScreen(screen: TargetScreen): TargetScreen {
-  return screen === "app" ? "web" : "app";
-}
-
-export function presetOnScreen(config: Config, name: string, screen: TargetScreen) {
-  if (!Object.hasOwn(config.presets, name)) return false;
-  const preset = config.presets[name];
-  const other = otherScreen(screen);
-  if (hasTargets(preset, screen)) return true;
-  if (hasTargets(preset, other)) return false;
-  return config.defaultPresets?.[other] !== name || config.defaultPresets?.[screen] === name;
-}
-
 function withScreenTargets(screen: TargetScreen, scoped: Preset, other: Preset): Preset {
   const { web } = screen === "web" ? scoped : other;
   return { targets: (screen === "app" ? scoped : other).targets, ...(web ? { web } : {}) };
@@ -180,7 +163,6 @@ function withScreenTargets(screen: TargetScreen, scoped: Preset, other: Preset):
 export function applyPresetChange(config: Config, change: PresetChange): Config | null {
   const { action, name, screen } = change;
   const current = name !== null && Object.hasOwn(config.presets, name) ? config.presets[name] : undefined;
-  if (screen && name !== null && current && !presetOnScreen(config, name, screen)) return null;
   if (action === "save") {
     if (change.createOnly && current) return null;
     if (screen && !change.createOnly && !current) return null;
@@ -190,19 +172,8 @@ export function applyPresetChange(config: Config, change: PresetChange): Config 
     if (!current) return null;
     const replacement = action === "rename" ? change.newName : null;
     if (replacement !== null && Object.hasOwn(config.presets, replacement)) return null;
-    const other = otherScreen(screen);
-    const otherDefault = defaultForScreen(config, other);
     if (replacement !== null) config.presets[replacement] = withScreenTargets(screen, current, { targets: [] });
-    if (hasTargets(current, other) || otherDefault === name) {
-      config.presets[name] = withScreenTargets(screen, { targets: [] }, current);
-    } else delete config.presets[name];
-    const wasDefault = defaultForScreen(config, screen) === name;
-    // Preserve the opposite screen's effective default when splitting a shared one.
-    if (config.defaultPreset === name) {
-      delete config.defaultPreset;
-      if (otherDefault) setDefault(config, otherDefault, other);
-    }
-    if (wasDefault) setDefault(config, replacement, screen);
+    config.presets[name] = withScreenTargets(screen, { targets: [] }, current);
   } else if (action === "rename" || action === "delete") {
     if (!Object.hasOwn(config.presets, name)) return null;
     const replacement = action === "rename" ? change.newName : null;
