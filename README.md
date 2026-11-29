@@ -104,9 +104,11 @@ For manual setup, use `alibai skill path` to locate `SKILL.md` and copy its encl
 
 <a name="review-evidence-in-the-browser"></a>
 
-## Choose test targets
+## Pick test targets
 
-Run `alibai devices` to discover iOS simulators, Android devices and emulators, and web viewports. Use `alibai devices pick` to save a team-shared preset and optionally make it the default. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+Run `alibai open` and choose **Test targets**. Pick the device and OS combinations and web widths you want to test, then save them in a preset. Set a preset as the default to use it for future agent runs. From the terminal, use `alibai devices` to list targets and `alibai devices pick` to save a preset. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="Test targets tab with iOS and Android device grids, web widths, and preset controls" width="860">
 
 ## Share evidence
 
