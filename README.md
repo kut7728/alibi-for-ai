@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Demo of a failing cart test showing the before-and-after screenshot slider, a coupon calculation diff, and the viewer language switcher" width="860">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Grouped test results show a failure at phone width and a pass at desktop width. The demo then shows a before-and-after screenshot slider, an HTML report, and how to toggle an app test device." width="860">
 </p>
 
 <p align="center">
