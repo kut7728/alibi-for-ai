@@ -28,17 +28,21 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   assert.deepEqual(demo.discovery.targets.filter(({ width }) => width).map(({ width }) => width), [375, 768, 1440]);
   assert.equal(demo.config.defaultPreset, "Phone baseline");
   assert.match(await readFile(join(output, "device-state.js"), "utf8"), /export function deviceState/);
-  assert.equal(run.steps.length, 3);
+  assert.match(await readFile(join(output, "grouped-evidence.js"), "utf8"), /export function groupEvidence/);
+  assert.equal(run.steps.length, 6);
   assert.ok(run.steps.every(({ before, after }) => before && after));
-  assert.deepEqual(run.checks.map(({ result }) => result), ["pass", "fail", "info"]);
-  const expected = ["before", "after", "cart", "coupon"].map((name) => join("screenshots", run.id, `${name}.png`))
+  assert.deepEqual(run.steps.filter(({ result }) => result === "fail").map(({ formFactor, viewport }) => [formFactor, viewport]),
+    [["small-phone", "375x667"]]);
+  assert.deepEqual(run.checks.map(({ result }) => result), ["pass", "fail", "info", "pass"]);
+  const expected = ["phone", "desktop"].flatMap((target) => ["before", "after", "cart", "coupon"].map((state) =>
+    join("screenshots", run.id, `${target}-${state}.webp`)))
     .concat(ios.steps.flatMap(({ before, after }) => [before, after]).map((name) => join("screenshots", ios.id, name.split("/")[1])));
-  assert.equal(expected.length, 4 + 28);
+  assert.equal(expected.length, 8 + 28);
   const outputFiles = (await readdir(output, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));
   assert.deepEqual(outputFiles.filter((name) => name.startsWith("screenshots")).sort(), expected.sort());
-  assert.equal(outputFiles.length, 19 + expected.length);
+  assert.equal(outputFiles.length, 20 + expected.length);
 
   if (process.platform !== "win32") {
     const source = join(root, "examples/cart-rounding/screenshots");

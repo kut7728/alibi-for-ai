@@ -1,5 +1,6 @@
 export const formFactors = ["small-phone", "large-phone", "tablet", "foldable", "desktop", "custom"] as const;
 export type FormFactor = typeof formFactors[number];
+export type EvidenceTarget = { formFactor?: FormFactor; device?: string; os?: string; viewport?: string };
 export type MobilePlatform = "ios" | "android";
 export type PresetTarget = { platform: MobilePlatform; formFactor: FormFactor; device: string; os: string };
 export type MobileDevice = PresetTarget & {

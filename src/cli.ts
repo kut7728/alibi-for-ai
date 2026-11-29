@@ -10,10 +10,11 @@ import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
 import { openViewer } from "./viewer";
 
+const targetFlags = ["form-factor", "device", "os", "viewport"] as const;
 const flagNames = {
   "run start": ["title", "platform", "agent", "base", "preset"],
-  step: ["run", "action", "before", "after", "note", "result", "form-factor", "device", "os", "viewport"],
-  check: ["run", "target", "input", "before", "after", "expected", "error", "result"],
+  step: ["run", "action", "before", "after", "note", "result", ...targetFlags],
+  check: ["run", "target", "input", "before", "after", "expected", "error", "result", ...targetFlags],
   "run end": ["run", "verdict", "summary"],
   list: [],
   devices: ["preset"],
@@ -28,6 +29,7 @@ const usage = `Usage
               [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
   alibai check --target <target> --input <json> --before <json> [--after <json>]
                [--expected <json>] [--error <text>] [--result <result>] [--run <id>]
+               [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
   alibai run end --verdict <result> [--summary <text>] [--run <id>]
   alibai list
   alibai devices [--preset <name>] [--json]
@@ -134,6 +136,12 @@ async function main(): Promise<void> {
     return;
   }
   const flags = values as Record<string, string | undefined>;
+  const evidenceTarget = () => ({
+    formFactor: flags["form-factor"] === undefined ? undefined : choice(flags["form-factor"], "form-factor", formFactors),
+    device: flags.device === undefined ? undefined : textFlag(flags.device, "device"),
+    os: flags.os === undefined ? undefined : textFlag(flags.os, "os"),
+    viewport: flags.viewport === undefined ? undefined : textFlag(flags.viewport, "viewport"),
+  });
   if (command === "open") {
     const lang = flags.lang === undefined ? undefined : choice(flags.lang, "lang", ["en", "ko", "ja"]);
     await openViewer(gitRoot(), json, lang);
@@ -188,10 +196,8 @@ async function main(): Promise<void> {
     case "step": {
       const action = textFlag(flags.action, "action");
       const result = choice(flags.result ?? "info", "result", results);
-      const formFactor = flags["form-factor"] === undefined ? undefined : choice(flags["form-factor"], "form-factor", formFactors);
-      const device = flags.device === undefined ? undefined : textFlag(flags.device, "device");
-      const os = flags.os === undefined ? undefined : textFlag(flags.os, "os");
-      const viewport = flags.viewport === undefined ? undefined : textFlag(flags.viewport, "viewport");
+      const target = evidenceTarget();
+      const { viewport } = target;
       if (flags.before === undefined && flags.after === undefined) {
         throw new Error("Provide at least one screenshot with --before or --after.");
       }
@@ -203,7 +209,7 @@ async function main(): Promise<void> {
       printMutation(await store.mutate(await selectRun(), async (run, screenshot) => {
         const step: Step = {
           id: randomUUID(), order: run.steps.length + 1, action, createdAt: new Date().toISOString(),
-          note: flags.note ?? "", result, formFactor, device, os, viewport,
+          note: flags.note ?? "", result, ...target,
         };
         if (flags.before !== undefined) {
           const before = await screenshot(flags.before, `${step.id}-before`, viewport === undefined);
@@ -221,6 +227,7 @@ async function main(): Promise<void> {
     }
     case "check": {
       const target = textFlag(flags.target, "target");
+      const testTarget = evidenceTarget();
       const input = parseJson(textFlag(flags.input, "input"), "--input");
       const before = parseJson(textFlag(flags.before, "before"), "--before");
       const expected = flags.expected === undefined ? undefined : parseJson(flags.expected, "--expected");
@@ -233,7 +240,7 @@ async function main(): Promise<void> {
         : { after: parseJson(textFlag(flags.after, "after"), "--after"), error };
       const result = choice(flags.result ?? "info", "result", results);
       printMutation(await store.mutate(await selectRun(), async (run) => {
-        run.checks.push({ id: randomUUID(), target, createdAt: new Date().toISOString(), input, before, expected, result, ...outcome });
+        run.checks.push({ id: randomUUID(), target, createdAt: new Date().toISOString(), input, before, expected, result, ...outcome, ...testTarget });
       }));
       break;
     }

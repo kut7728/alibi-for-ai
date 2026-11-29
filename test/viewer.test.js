@@ -6,7 +6,6 @@ const { createServer, get } = require("node:http");
 const { tmpdir } = require("node:os");
 const { extname, join } = require("node:path");
 const { test } = require("node:test");
-const { pathToFileURL } = require("node:url");
 const { promisify } = require("node:util");
 const { runInNewContext } = require("node:vm");
 const { startViewer } = require("../dist/viewer");
@@ -100,7 +99,7 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
   const html = await response.text();
   assert.match(html, /<main id="app"/);
   assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="\.\/favicon\.svg">/);
-  for (const asset of ["tokens.css", "viewer.css", "viewer.js", "messages.js", "evidence.js", "devices.js", "targets.js", "device-state.js"]) {
+  for (const asset of ["tokens.css", "viewer.css", "viewer.js", "messages.js", "evidence.js", "devices.js", "targets.js", "device-state.js", "grouped-evidence.js"]) {
     assert.equal((await fetch(url + asset)).status, 200);
   }
   const icon = await fetch(url + "favicon.svg");
@@ -254,11 +253,11 @@ test("viewer serves only supported referenced images inside their owning run", a
     await writeFile(join(root, "outside.png"), "private");
     await symlink(join(root, "outside.png"), join(shots, "link.png"));
   }
-  const response = await fetch(url + `screenshots/${run.id}/after.png`);
+  const response = await fetch(url + `screenshots/${run.id}/phone-after.webp`);
   assert.equal(response.status, 200);
-  assert.equal(response.headers.get("content-type"), "image/png");
+  assert.equal(response.headers.get("content-type"), "image/webp");
   assert.equal(response.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(Buffer.from(await response.arrayBuffer()).subarray(1, 4).toString(), "PNG");
+  assert.equal(Buffer.from(await response.arrayBuffer()).subarray(8, 12).toString(), "WEBP");
   for (const path of [
     "package.json", "run.json", "src/viewer.ts",
     `screenshots/${run.id}/unreferenced.png`, `screenshots/${run.id}/file.svg`,
@@ -270,7 +269,7 @@ test("viewer serves only supported referenced images inside their owning run", a
   if (process.platform !== "win32") {
     await rm(shots, { recursive: true });
     await symlink(join(runs, otherId, "screenshots"), shots, "dir");
-    assert.equal((await fetch(url + `screenshots/${run.id}/after.png`)).status, 404);
+    assert.equal((await fetch(url + `screenshots/${run.id}/phone-after.webp`)).status, 404);
   }
 });
 
@@ -283,7 +282,7 @@ const dumpChromium = async (url, profile) => (await promisify(execFile)(chromium
 test("viewer renders case files and exhibits in Chromium", { skip: !chromium, timeout: 25000 }, async (t) => {
   const { url, root, runs, run, directory } = await fixture(t);
   delete run.steps[1].before;
-  run.checks.push({ ...run.checks.at(-1), id: otherId, target: "parseOptionalCoupon(code)", expected: null });
+  run.checks.push({ ...run.checks.find(({ result }) => result === "info"), id: otherId, target: "parseOptionalCoupon(code)", expected: null });
   await writeFile(join(directory, "run.json"), JSON.stringify(run));
   const localhostUrl = url.replace("127.0.0.1", "localhost");
   const dump = (path, profile) => dumpChromium(localhostUrl + path, join(root, profile));
@@ -297,8 +296,8 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.ok(caseHeader, "Expected the header band above the case title");
   assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
   assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><\/div><\/div>/);
-  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>3<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>7<\/b><span>Exhibits<\/span><\/div><\/div>$/);
-  assert.match(detail, /<\/h1><p class="note">[^<]+<\/p><dl class="meta">/);
+  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div>$/);
+  assert.match(detail, /<\/h1><p class="case-targets">[^<]+<\/p><p class="note">[^<]+<\/p><dl class="meta">/);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<\/figure><\/div><p class="note">The basket count increases and the confirmation appears\.<\/p><button class="icon-control compare-toggle" aria-label="Open full-screen slider"[^>]*aria-haspopup="dialog"><svg/);
   assert.match(detail, /class="screenshot-pair"[^>]*><figure><figcaption class="label">Before<\/figcaption>.*?<figcaption class="label">After<\/figcaption>/s);
@@ -306,8 +305,8 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.doesNotMatch(detail, /type="range"|<dialog/);
   assert.match(detail, /<time class="exhibit-time mono" datetime="2026-11-26T04:05:00.800Z" title="[^"]+">04:05:00<\/time><span class="badge pass">/);
   assert.match(detail, /class="screenshot-pair single"/);
-  assert.equal((detail.match(/class="icon-control compare-toggle"/g) ?? []).length, 2);
-  assert.equal((detail.match(/class="shot-open"/g) ?? []).length, 5);
+  assert.equal((detail.match(/class="icon-control compare-toggle"/g) ?? []).length, 5);
+  assert.equal((detail.match(/class="shot-open"/g) ?? []).length, 11);
   assert.match(detail, /No screenshot recorded/);
   assert.doesNotMatch(detail, /class="git-changes"/);
   assert.match(detail, /<pre>null<\/pre>/);
@@ -370,12 +369,17 @@ async function probeViewports(t, probe, viewports, locales, site) {
   const root = await mkdtemp(join(tmpdir(), "alibai-viewports-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = site ?? root;
+  if (!site) {
+    await cp(viewer, directory, { recursive: true });
+    await cp(join(__dirname, "../dist/browser"), directory, { recursive: true });
+    await writeFile(join(directory, "runs.json"), JSON.stringify({ project: "Probe", runs: [], invalidRuns: [] }));
+  }
   const script = join(directory, "measure.js");
   await writeFile(script, `(${probe})().catch((error) => parent.postMessage({ error: String(error) }, "*"));`);
-  const index = await readFile(join(site ?? viewer, "index.html"), "utf8");
-  const template = site ? index : index.replace("<head>", `<head><base href="${pathToFileURL(viewer + "/")}">`);
+  const index = await readFile(join(directory, "index.html"), "utf8");
+  const template = site ? index : index.replace('<html lang="en">', '<html lang="en" data-runs-url="./runs.json">');
   await writeFile(join(directory, "probe.html"), template
-    .replace("</head>", `<script defer src="${site ? "./measure.js" : pathToFileURL(script)}"></script></head>`));
+    .replace("</head>", '<script defer src="./measure.js"></script></head>'));
   const frames = viewports.flatMap(([width, height]) => locales.map((locale) =>
     `<iframe width="${width}" height="${height}" src="./probe.html?lang=${locale}"></iframe>`));
   const page = join(directory, "viewports.html");
@@ -384,15 +388,14 @@ async function probeViewports(t, probe, viewports, locales, site) {
       document.body.appendChild(document.createElement("output")).textContent = JSON.stringify(data);
     });
     </script><body>${frames.join("")}</body>`);
-  let url = pathToFileURL(page).href;
-  if (site) url = (await serveSite(t, site)) + "viewports.html";
+  const url = (await serveSite(t, directory)) + "viewports.html";
   const html = await dumpChromium(url, join(root, "profile"));
   return [...html.matchAll(/<output>(.*?)<\/output>/g)].map(([, result]) => JSON.parse(result));
 }
 
 async function serveSite(t, directory) {
   const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript",
-    ".css": "text/css", ".json": "application/json", ".png": "image/png", ".woff2": "font/woff2" };
+    ".css": "text/css", ".json": "application/json", ".png": "image/png", ".webp": "image/webp", ".woff2": "font/woff2" };
   const server = createServer(async (request, response) => {
     const pathname = new URL(request.url, "http://127.0.0.1").pathname;
     const path = pathname === "/" ? "index.html" : pathname;
@@ -597,6 +600,8 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     }
     const run = files.runs[0];
     run.preset = "Small phones";
+    run.steps = run.steps.slice(0, 3);
+    run.checks = run.checks.slice(0, 3).map(({ formFactor, viewport, ...check }) => check);
     const phone = { formFactor: "small-phone", device: "iPhone SE", os: "iOS 17.5", viewport: "375x667" };
     Object.assign(run.steps[0], phone);
     Object.assign(run.steps[1], phone, { result: "fail" });
@@ -918,6 +923,82 @@ test("static viewer persists comment edits and exports only selected evidence", 
     comments: true,
     dateCount: 2, noExternalAssets: true, language: "ja",
     metadata: [sample.git.headSha, sample.git.baseSha],
+  });
+});
+
+test("grouped report exports selected steps and checks in a light, printable table", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-grouped-report-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  async function measure() {
+    while (app.hasAttribute("aria-busy")) await new Promise((resolve) => setTimeout(resolve, 20));
+    const run = files.runs[0];
+    const comment = (text) => [{ text, createdAt: run.createdAt }];
+    localStorage.setItem(commentStorageKey(run.id), JSON.stringify({
+      [run.steps[2].id]: comment("Phone total differs."),
+      [run.checks[3].id]: comment("Desktop expectation holds."),
+      [run.steps[0].id]: comment("Unselected comment."),
+    }));
+    document.documentElement.dataset.theme = "dark";
+    history.replaceState(null, "", `#case/${run.id}?view=grouped&by=formFactor`);
+    render();
+    const exhibits = timeline(run);
+    const ids = new Set([run.steps[2], run.steps[5], run.checks[1], run.checks[3]].map(({ id }) => id));
+    [...app.querySelectorAll(".exhibit-select input")].forEach((input, index) => {
+      if (ids.has(exhibits[index].item.id)) input.click();
+    });
+    const parse = (html) => new DOMParser().parseFromString(html, "text/html");
+    const report = parse(await new Promise((resolve, reject) => {
+      const original = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () {
+        HTMLAnchorElement.prototype.click = original;
+        fetch(this.href).then((response) => response.text()).then(resolve, reject);
+      };
+      app.querySelector(".report-html").click();
+    }));
+    const table = report.querySelector(".grouped-report table");
+    const dataCells = [...table.querySelectorAll("td")];
+    const versions = [18, 12, 13, 14, 15, 16];
+    const wide = { ...run, steps: [], checks: versions.map((version, index) => ({ ...run.checks[0],
+      id: String(index), device: "Phone", os: `iOS ${version}`, result: index === 0 ? "fail" : "pass" })) };
+    const wideReport = parse(await buildReport(wide, timeline(wide), new Set(wide.checks.map(({ id }) => id)), "device+os"));
+    const frame = document.createElement("iframe");
+    frame.width = 320;
+    frame.srcdoc = report.documentElement.outerHTML;
+    await new Promise((resolve) => {
+      frame.onload = resolve;
+      document.body.append(frame);
+    });
+    const narrowLayout = ["thead", "tbody tr"].map((selector) => frame.contentWindow.getComputedStyle(
+      frame.contentDocument.querySelector(`.grouped-report ${selector}`)).display);
+    parent.postMessage({
+      theme: report.documentElement.dataset.theme,
+      paper: report.querySelector("style").textContent.includes("@page { size: A4 landscape; }"),
+      rowBreak: /\.grouped-report tr \{ break-inside: avoid/.test(report.querySelector("style").textContent),
+      headers: [...table.querySelectorAll("thead th")].map((header) => [header.scope, header.textContent]),
+      rows: [...table.querySelectorAll("tbody th")].map((header) => [header.scope, header.firstChild.textContent]),
+      results: dataCells.map((cell) => cell.querySelector(".badge").textContent),
+      values: dataCells.slice(2).map((cell) => [...cell.querySelectorAll(".grouped-report-values code")].map(({ textContent }) => textContent)),
+      comments: [...report.querySelectorAll(".comment-body")].map(({ textContent }) => textContent),
+      inlineImages: report.images.length === 4 && [...report.images].every(({ src }) => src.startsWith("data:image/webp;")),
+      noExternalAssets: !report.querySelector("link, script"),
+      narrowLayout,
+      splits: [...wideReport.querySelectorAll(".grouped-report table")].map((table) =>
+        [...table.querySelectorAll("thead .grouped-report-os")].map(({ textContent }) => textContent)),
+      outlier: wideReport.querySelectorAll("td .grouped-report-difference").length,
+    }, "*");
+  }
+  const [result] = await probeViewports(t, measure, [[1024, 768]], ["en"], await buildPages(root));
+  assert.deepEqual(result, {
+    theme: "light", paper: true, rowBreak: true,
+    headers: [["col", "Action"], ["col", "Small phone"], ["col", "Desktop"]],
+    rows: [["row", "Apply the SAVE10 coupon"], ["row", "applyCoupon(code, total)"]],
+    results: ["Fail", "Pass", "Fail", "Pass"], values: [["17.99", "18"], ["17.99", "17.99"]],
+    comments: ["Phone total differs.", "Desktop expectation holds."],
+    inlineImages: true, noExternalAssets: true, narrowLayout: ["table-header-group", "table-row"],
+    splits: [["iOS 12", "iOS 13", "iOS 14", "iOS 15", "iOS 16"], ["iOS 18"]], outlier: 1,
   });
 });
 
