@@ -413,32 +413,20 @@ async function serveSite(t, directory) {
   return `http://127.0.0.1:${server.address().port}/`;
 }
 
-test("viewer settings and target controls support keyboard use and preserve preferences", {
-  skip: !chromium, timeout: 15000,
-}, async (t) => {
-  const { root, url } = await fixture(t);
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
-    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
-  }
-  const site = await serveSite(t, await buildPages(root));
-  const config = join(root, "alibai.config.json");
-  await writeFile(config, JSON.stringify({ presets: { browsers: { targets: [], web: { widths: [375] } } }, defaultPreset: "browsers" }));
+async function connectChromium(t, root, onEvent) {
   const browser = spawn(chromium, ["--headless", "--no-first-run", "--remote-debugging-pipe",
-    `--user-data-dir=${join(root, "keyboard-profile")}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+    `--user-data-dir=${join(root, "chromium-profile")}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   t.after(() => browser.kill());
   let seq = 0;
   let buffer = "";
   let sessionId;
-  let devicesResponse;
   const pending = new Map();
   browser.stdio[4].setEncoding("utf8").on("data", (data) => {
     const packets = (buffer + data).split("\0");
     buffer = packets.pop();
     for (const packet of packets) {
       const { id, error, result, method, params } = JSON.parse(packet);
-      if (method === "Network.responseReceived" && params.response.url === url + "api/devices") {
-        devicesResponse = params.response.status;
-      }
+      if (method) onEvent?.(method, params);
       const request = pending.get(id);
       if (!request) continue;
       pending.delete(id);
@@ -456,7 +444,6 @@ test("viewer settings and target controls support keyboard use and preserve pref
   });
   const target = await send("Target.createTarget", { url: "about:blank" });
   ({ sessionId } = await send("Target.attachToTarget", { ...target, flatten: true }));
-  await send("Network.enable");
   const evaluate = async (expression) => {
     const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     assert.equal(result.exceptionDetails, undefined, JSON.stringify(result.exceptionDetails));
@@ -465,6 +452,26 @@ test("viewer settings and target controls support keyboard use and preserve pref
   const waitFor = (predicate) => evaluate(`new Promise((resolve) => {
     const timer = setInterval(() => { if (${predicate}) { clearInterval(timer); resolve(true); } }, 25);
   })`);
+  return { send, evaluate, waitFor };
+}
+
+test("viewer settings and target controls support keyboard use and preserve preferences", {
+  skip: !chromium, timeout: 15000,
+}, async (t) => {
+  const { root, url } = await fixture(t);
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  const site = await serveSite(t, await buildPages(root));
+  const config = join(root, "alibai.config.json");
+  await writeFile(config, JSON.stringify({ presets: { browsers: { targets: [], web: { widths: [375] } } }, defaultPreset: "browsers" }));
+  let devicesResponse;
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Network.responseReceived" && params.response.url === url + "api/devices") {
+      devicesResponse = params.response.status;
+    }
+  });
+  await send("Network.enable");
   const pressKey = async (key, code, windowsVirtualKeyCode, text) => {
     await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode, text });
     await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
@@ -1048,6 +1055,89 @@ test("grouped evidence keeps its filters and shares row selections across layout
       undotted: true,
       noColumns: true,
     });
+  }
+});
+
+test("grouped comparison survives layout changes and keeps an available capture", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-grouped-comparison-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  const site = await serveSite(t, await buildPages(root));
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const resize = async (width, height, selector) => {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
+    if (selector) await waitFor(`innerWidth === ${width} && document.querySelector(${JSON.stringify(selector)})`);
+  };
+  const coupon = (target) =>
+    `app.querySelector('.grouped-cell[aria-label^="Apply the SAVE10 coupon · ${target} ·"]')`;
+  const open = (target) => evaluate(`(() => {
+    const button = ${coupon(target)};
+    button.focus();
+    button.click();
+  })()`);
+  const close = async () => {
+    await evaluate('app.querySelector(".grouped-dialog .dialog-close").click()');
+    await waitFor('!app.querySelector(".grouped-dialog")');
+  };
+
+  await resize(390, 844);
+  await send("Page.navigate", { url: `${site}?lang=en#case/${sample.id}?view=grouped&by=formFactor` });
+  await waitFor('app.querySelector(".grouped-pager")');
+  await open("Small phone");
+  await evaluate(`window.mobileDialog = app.querySelector(".grouped-dialog");
+    window.focusedSlider = mobileDialog.querySelector("input[type=range]");
+    focusedSlider.value = "73";
+    focusedSlider.dispatchEvent(new Event("input"));
+    focusedSlider.focus();`);
+  await resize(844, 390, ".grouped-grid");
+  assert.equal(await evaluate(`mobileDialog.open && app.querySelector(".grouped-dialog") === mobileDialog &&
+    document.activeElement === focusedSlider && focusedSlider.value === "73"`), true);
+  await close();
+  assert.equal(await evaluate(`document.activeElement === ${coupon("Small phone")}`), true);
+
+  await open("Desktop");
+  await evaluate(`window.desktopDialog = app.querySelector(".grouped-dialog");
+    window.focusedArrow = desktopDialog.querySelector('button[aria-label="Previous target"]');
+    focusedArrow.focus();`);
+  await resize(390, 844, ".grouped-pager");
+  assert.equal(await evaluate(`desktopDialog.open && app.querySelector(".grouped-dialog") === desktopDialog &&
+    document.activeElement === focusedArrow`), true);
+  await close();
+  assert.equal(await evaluate(`document.activeElement === ${coupon("Desktop")}`), true);
+  assert.equal(await evaluate('app.querySelector(".grouped-pager-position b").textContent'), "Desktop");
+
+  await resize(844, 390, ".grouped-grid");
+  for (const [missing, surviving] of [["before", "After"], ["after", "Before"], ["both", null]]) {
+    await evaluate(`(() => {
+      const step = files.runs[0].steps[2];
+      Object.assign(step, ${JSON.stringify({ before: sample.steps[2].before, after: sample.steps[2].after })});
+      for (const key of ${JSON.stringify(missing === "both" ? ["before", "after"] : [missing])}) {
+        step[key] = "screenshots/unavailable-" + key + ".webp";
+      }
+      render();
+    })()`);
+    await open("Small phone");
+    const placeholders = surviving ? 1 : 2;
+    await waitFor(`app.querySelectorAll(".grouped-dialog-body .grouped-absent").length === ${placeholders}`);
+    if (surviving) await waitFor('app.querySelector(".grouped-dialog-body img").naturalWidth > 0');
+    const captures = await evaluate(`(() => {
+      const body = app.querySelector(".grouped-dialog-body");
+      return {
+        captions: [...body.querySelectorAll(".label")].map(({ textContent }) => textContent),
+        missing: [...body.querySelectorAll(".grouped-absent")].map(({ textContent }) => textContent),
+        surviving: [...body.querySelectorAll("img")].map(({ alt }) => alt),
+        slider: Boolean(body.querySelector("input[type=range]")),
+      };
+    })()`);
+    assert.deepEqual(captures, {
+      captions: ["Before", "After"],
+      missing: Array(placeholders).fill("Screenshot could not load"),
+      surviving: surviving ? [`${surviving} — Apply the SAVE10 coupon`] : [],
+      slider: false,
+    });
+    await close();
   }
 });
 

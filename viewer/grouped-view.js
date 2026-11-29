@@ -107,6 +107,7 @@ function groupedCell(run, row, index, names, open) {
     ]));
   const button = targetButton("", `grouped-cell ${cell.result}`, () => open(button));
   button.append(summary, content, ...(extra ? [el("span", "grouped-extra muted", t("additionalEvidence", { count: extra }))] : []));
+  button.dataset.exhibitId = item.id;
   button.setAttribute("aria-haspopup", "dialog");
   button.setAttribute("aria-label", t("openTargetEvidence", {
     action: groupedAction(row.heading), target: names[index], result: t(cell.result),
@@ -183,9 +184,18 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
     }
     const sides = ["before", "after"].filter((side) => item[side]);
     const images = sides.map((side) => groupedImage(run, item, side));
+    const unavailable = new Set();
     for (const image of images) {
       image.addEventListener("error", () => {
-        if (body.contains(image)) body.replaceChildren(el("p", "grouped-absent", t("screenshotError")));
+        if (!body.contains(image)) return;
+        unavailable.add(image);
+        const restoreFocus = body.contains(document.activeElement);
+        const stills = images.map((capture, index) => {
+          const content = unavailable.has(capture) ? el("p", "grouped-absent", t("screenshotError")) : capture;
+          return el("figure", "", el("figcaption", "label", t(sides[index])), el("div", "image-viewport", content));
+        });
+        body.replaceChildren(el("div", "grouped-stills", ...stills));
+        if (restoreFocus) dialog.querySelector(".dialog-close").focus();
       });
     }
     body.replaceChildren(...(images.length === 2 ? comparisonContent(action, images) : images.length === 1
@@ -197,9 +207,16 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
     if (next >= 0 && next < targets.length) show(next);
   }
   groupedArrowKeys(dialog, move);
-  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  const container = trigger.closest(".grouped-view");
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    if (!trigger.isConnected) {
+      const id = CSS.escape(trigger.dataset.exhibitId);
+      container.querySelector(`.grouped-cell[data-exhibit-id="${id}"]`)?.focus();
+    }
+  }, { once: true });
   show(current);
-  showScreenshotDialog(trigger.closest(".grouped-view"), dialog, trigger);
+  showScreenshotDialog(container, dialog, trigger);
 }
 
 function renderGroupedView(run, { columns, rows }, visible, selection) {
@@ -211,10 +228,14 @@ function renderGroupedView(run, { columns, rows }, visible, selection) {
   }
 
   const names = columns.map(columnLabel);
+  const outlet = el("div", "");
+  container.append(outlet);
   const header = (i) => groupedHeader(columns[i], rows.map(({ cells }) => cells[i]));
   const rowHeader = (row) => groupedRowHeader(row, visible, names, selection.selectRow);
-  const cell = (row, i) => groupedCell(run, row, i, names,
-    (trigger) => openGroupedCell(run, row, visible, names, i, trigger));
+  const cell = (row, i) => groupedCell(run, row, i, names, (trigger) => {
+    groupedPages.set(run.id, columns[i].key);
+    openGroupedCell(run, row, visible, names, i, trigger);
+  });
 
   function renderTable() {
     const th = (scope, className, content) => {
@@ -232,7 +253,7 @@ function renderGroupedView(run, { columns, rows }, visible, selection) {
     scroll.tabIndex = 0;
     scroll.setAttribute("role", "region");
     scroll.setAttribute("aria-label", t("groupedEvidence"));
-    container.replaceChildren(scroll);
+    outlet.replaceChildren(scroll);
   }
 
   function renderPager() {
@@ -285,7 +306,7 @@ function renderGroupedView(run, { columns, rows }, visible, selection) {
     layout.addEventListener("touchstart", track, { passive: true });
     layout.addEventListener("touchend", swipe);
     layout.addEventListener("touchcancel", () => { touch = undefined; });
-    container.replaceChildren(layout);
+    outlet.replaceChildren(layout);
     show();
   }
 
@@ -297,7 +318,7 @@ function renderGroupedView(run, { columns, rows }, visible, selection) {
       selection.updateSelection();
     }
   };
-  activeGroupedLayout = layout;
+  activeGroupedLayout = visible.length > 2 ? layout : undefined;
   layout();
   return container;
 }
