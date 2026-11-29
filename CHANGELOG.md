@@ -7,11 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
 ### Added
 
 - Discover installed test targets, select and share named presets, and resolve them for local test runs.
 - Record device, form factor, OS, and viewport on screenshot evidence and filter exhibits by test target.
 - Serve test target discovery and preset updates through the local viewer API, with sample targets and browser storage on the Pages demo.
+- Pick test targets in the viewer, manage presets, and copy setup commands for missing runtimes.
+- Group case evidence by form factor, device, OS, or device and OS, and see target details on each exhibit.
 
 ## [0.3.0] - 2026-11-29
 
@@ -59,7 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Accept loopback Host headers on the viewer port, show a browser tab icon, recognize regional language tags, and distinguish an omitted expectation from an explicit JSON `null` in exception evidence. [#6](https://github.com/kut7728/alibi-for-ai/pull/6)
 
-[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kut7728/alibi-for-ai/releases/tag/v0.1.0
