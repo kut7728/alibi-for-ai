@@ -422,12 +422,16 @@ test("target cells respond to Space and Enter and local preset saves preserve co
   let seq = 0;
   let buffer = "";
   let sessionId;
+  let devicesResponse;
   const pending = new Map();
   browser.stdio[4].setEncoding("utf8").on("data", (data) => {
     const packets = (buffer + data).split("\0");
     buffer = packets.pop();
     for (const packet of packets) {
-      const { id, error, result } = JSON.parse(packet);
+      const { id, error, result, method, params } = JSON.parse(packet);
+      if (method === "Network.responseReceived" && params.response.url === url + "api/devices") {
+        devicesResponse = params.response.status;
+      }
       const request = pending.get(id);
       if (!request) continue;
       pending.delete(id);
@@ -445,6 +449,7 @@ test("target cells respond to Space and Enter and local preset saves preserve co
   });
   const target = await send("Target.createTarget", { url: "about:blank" });
   ({ sessionId } = await send("Target.attachToTarget", { ...target, flatten: true }));
+  await send("Network.enable");
   const evaluate = async (expression) => {
     const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     assert.equal(result.exceptionDetails, undefined, JSON.stringify(result.exceptionDetails));
@@ -490,8 +495,15 @@ test("target cells respond to Space and Enter and local preset saves preserve co
   const alert = 'document.querySelector(".target-summary-bar [role=alert]")';
   await evaluate(`${widthButton(1440)}.click()`);
   await updateElsewhere({ action: "save", preset: { targets: [], web: { widths: [375, 768] } } });
+  const rescan = `document.querySelector('[data-target-focus="rescan"]')`;
+  await evaluate(`${rescan}.click()`);
+  await waitFor(`!${rescan}.disabled`);
+  const scanNotice = await evaluate(`${alert}?.textContent ?? ""`);
+  devicesResponse = undefined;
   await evaluate(clickSave);
-  await waitFor(alert);
+  await waitFor('!document.querySelector(".targets-view").inert');
+  assert.equal(devicesResponse, 409);
+  assert.match(scanNotice, /Presets changed elsewhere/);
   assert.match(await evaluate(`${alert}.textContent`), /Your change was not saved/);
   assert.equal(await evaluate(`${widthButton(1440)}.getAttribute("aria-pressed")`), "true");
   assert.equal(await evaluate('Boolean(document.querySelector(".target-dirty"))'), true);

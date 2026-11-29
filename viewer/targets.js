@@ -63,14 +63,17 @@ function savedDraft() {
 }
 
 function targetDraft() {
-  return targetEdits.get(targetPreset) ?? savedDraft();
+  return targetEdits.get(targetPreset)?.preset ?? savedDraft();
 }
 
 function setTargetDraft(next) {
   const signature = ({ targets, web }) =>
     JSON.stringify([targets.map((target) => JSON.stringify(nativeRequest(target))).sort(), (web?.widths ?? []).toSorted((a, b) => a - b)]);
   if (signature(next) === signature(savedDraft())) targetEdits.delete(targetPreset);
-  else targetEdits.set(targetPreset, next);
+  else targetEdits.set(targetPreset, {
+    preset: next,
+    revision: targetEdits.get(targetPreset)?.revision ?? targetState.revision,
+  });
   updateTargets();
 }
 
@@ -161,7 +164,15 @@ async function scanTestTargets() {
   try {
     const [state, model] = await Promise.all([loadTestTargets(), deviceModel()]);
     targetModel = model;
-    acceptTargetState(state);
+    const configChanged = targetEdits.size > 0 && state.revision !== targetState.revision;
+    if (configChanged) {
+      const { presets, defaultPreset, revision } = targetState;
+      acceptTargetState(model.deviceState(state, { presets, defaultPreset, revision }, state.host));
+    } else {
+      acceptTargetState(state);
+    }
+    const edit = targetEdits.get(targetPreset);
+    if (configChanged || (edit && edit.revision !== state.revision)) targetError = "presetChangedOnScan";
     targetScanTime = Date.now();
   } catch {
     targetError = "scanError";
@@ -175,8 +186,10 @@ async function writeTargetPreset(change) {
   targetSaving = true;
   const page = document.getElementById("targets-view");
   if (page) page.inert = true;
+  const edit = targetEdits.get(targetPreset);
+  const revision = (change.action === "save" ? edit?.revision : undefined) ?? targetState.revision;
   try {
-    const config = await saveTargetPreset(change, targetState.revision);
+    const config = await saveTargetPreset(change, revision);
     if (change.action === "save") {
       if (selectedPresetName() === null) targetEdits.delete(targetPreset);
       targetPreset = change.name;
@@ -186,10 +199,14 @@ async function writeTargetPreset(change) {
       targetEdits.delete(change.name);
       targetPreset = change.newName;
     } else if (change.action === "delete") {
-      const draft = targetDraft();
+      const draft = edit ?? { preset: targetDraft(), revision };
       targetEdits.delete(change.name);
       targetPreset = config.defaultPreset ?? Object.keys(config.presets)[0] ?? null;
       if (targetPreset === null) targetEdits.set(null, draft);
+    }
+    // The accepted revision proves this tab's write was the only change from that snapshot.
+    for (const draft of targetEdits.values()) {
+      if (draft.revision === revision) draft.revision = config.revision;
     }
     acceptTargetState(targetModel.deviceState(targetState, config, targetState.host));
     targetError = "";
@@ -198,6 +215,7 @@ async function writeTargetPreset(change) {
   } catch (error) {
     if (error.latest) {
       acceptTargetState(targetModel.deviceState(targetState, error.latest, targetState.host));
+      if (change.action === "save" && edit) edit.revision = error.latest.revision;
       return "presetChanged";
     }
     return error.message === "409" ? "presetConflict" : "presetError";
@@ -580,6 +598,7 @@ function renderTargets() {
   const choices = targetChoices(draft);
   const dirty = targetEdits.has(targetPreset);
   const selected = selectedPresetName();
+  const presetConflict = targetError === "presetChanged" || targetError === "presetChangedOnScan";
   const preset = targetButton("", "target-preset", () => presetMenu(preset, outlet), presetSelector);
   preset.setAttribute("aria-haspopup", "dialog");
   preset.disabled = targetScanning;
@@ -597,7 +616,7 @@ function renderTargets() {
     page.append(platform === "web" ? webPanel(choices.widths) :
       mobilePanel(platform, targetState.targets.filter((device) => device.platform === platform), choices, outlet));
   }
-  if (targetError && targetError !== "presetChanged") page.append(el("p", "error", t(targetError)));
+  if (targetError && !presetConflict) page.append(el("p", "error", t(targetError)));
   if (targetState.notes.length) {
     page.append(el("details", "target-notes", el("summary", "", t("discoveryNotes")),
       el("ul", "", ...targetState.notes.map((note) => el("li", "", note)))));
@@ -638,7 +657,7 @@ function renderTargets() {
     updateTargets("save");
   }, "save");
   save.disabled = targetScanning || (selected !== null && !dirty);
-  const notice = targetError === "presetChanged" ? el("p", "export-status", t(targetError)) : null;
+  const notice = presetConflict ? el("p", "export-status", t(targetError)) : null;
   if (notice) notice.setAttribute("role", "alert");
   page.append(el("div", "target-summary-bar", summary, el("div", "target-actions", revert, save), ...(notice ? [notice] : [])), outlet);
   return { page, title };
