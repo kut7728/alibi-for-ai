@@ -1,0 +1,47 @@
+{
+  "formatVersion": 1,
+  "id": "532a544f-2975-475f-8e83-a9e0dccfab40",
+  "title": "오프라인에서도 즐겨찾기 노선 열어줘",
+  "createdAt": "2026-11-29T09:06:16.484Z",
+  "platform": "flutter",
+  "git": {
+    "branch": "main",
+    "headSha": "970d1a4b70a4ddd7e9b4d3eab31a8adcb1571e9d",
+    "dirty": false,
+    "baseSha": "891aeb64f724b343d8e8ddd99227353acd966826"
+  },
+  "steps": [
+    {
+      "id": "b7b6e54e-6c13-4cfe-938b-40b3b2a46212",
+      "order": 1,
+      "action": "오프라인에서 푸른선 호수공원행 열기",
+      "createdAt": "2026-11-29T09:06:16.614Z",
+      "note": "Flutter 화면 모형의 브라우저 캡처입니다. 이전에는 오류가 표시됐고 변경 후에는 저장된 정류장 4개와 시간표가 표시됩니다.",
+      "result": "pass",
+      "formFactor": "large-phone",
+      "device": "iPhone 16",
+      "os": "iOS 18.2",
+      "viewport": "393x852",
+      "before": "screenshots/b7b6e54e-6c13-4cfe-938b-40b3b2a46212-before.webp",
+      "after": "screenshots/b7b6e54e-6c13-4cfe-938b-40b3b2a46212-after.webp"
+    },
+    {
+      "id": "712609d6-3293-47f4-b45d-9a1aa65caf2c",
+      "order": 2,
+      "action": "오프라인에서 푸른선 호수공원행 열기",
+      "createdAt": "2026-11-29T09:06:16.690Z",
+      "note": "Flutter 화면 모형의 브라우저 캡처입니다. 이전에는 오류가 표시됐고 변경 후에는 저장된 정류장 4개와 시간표가 표시됩니다.",
+      "result": "pass",
+      "formFactor": "large-phone",
+      "device": "Pixel 8",
+      "os": "Android 15 (API 35)",
+      "viewport": "412x915",
+      "before": "screenshots/712609d6-3293-47f4-b45d-9a1aa65caf2c-before.webp",
+      "after": "screenshots/712609d6-3293-47f4-b45d-9a1aa65caf2c-after.webp"
+    }
+  ],
+  "checks": [],
+  "verdict": "pass",
+  "summary": "통과 · iOS·Android용 Flutter 화면 모형에서 저장된 노선이 열립니다. 요청은 오프라인에서 즐겨찾기 노선과 시간표 표시입니다. 커밋 891aeb6..970d1a4 (970d1a4 fix: open favorite routes from the offline cache). 미커밋 변경 없음.",
+  "endedAt": "2026-11-29T09:06:16.784Z"
+}

@@ -1,0 +1,75 @@
+{
+  "formatVersion": 1,
+  "id": "818239e4-9246-4f43-969a-ea7cff8ca1d5",
+  "title": "묶음 배송비는 한 번만 계산해줘",
+  "createdAt": "2026-11-29T09:06:16.857Z",
+  "platform": "web",
+  "git": {
+    "branch": "main",
+    "headSha": "4e6d5a8dd9f1dbdfc1a580d354e265547286e39f",
+    "dirty": false,
+    "baseSha": "6b7ce940d609608cb1fabe7d9477b17e50cdf75f"
+  },
+  "steps": [],
+  "checks": [
+    {
+      "id": "617d8d32-6437-412c-aeb4-fa691aca43fe",
+      "target": "calculateShippingFee",
+      "createdAt": "2026-11-29T09:06:17.027Z",
+      "input": {
+        "items": [
+          {
+            "warehouse": "east"
+          },
+          {
+            "warehouse": "east"
+          }
+        ],
+        "feePerShipment": 3000
+      },
+      "before": 6000,
+      "expected": 3000,
+      "result": "pass",
+      "after": 3000
+    },
+    {
+      "id": "e7188145-5853-4b64-a5eb-7f8da52b97b6",
+      "target": "calculateShippingFee",
+      "createdAt": "2026-11-29T09:06:17.140Z",
+      "input": {
+        "items": [
+          {
+            "warehouse": "east"
+          },
+          {
+            "warehouse": "east"
+          },
+          {
+            "warehouse": "west"
+          }
+        ],
+        "feePerShipment": 3000
+      },
+      "before": 9000,
+      "expected": 6000,
+      "result": "pass",
+      "after": 6000
+    },
+    {
+      "id": "3c81184d-bbc2-40bd-84dc-2b43987aaaef",
+      "target": "calculateShippingFee",
+      "createdAt": "2026-11-29T09:06:17.254Z",
+      "input": {
+        "items": [],
+        "feePerShipment": 3000
+      },
+      "before": 0,
+      "expected": 0,
+      "result": "fail",
+      "error": "TypeError: Reduce of empty array with no initial value"
+    }
+  ],
+  "verdict": "fail",
+  "summary": "실패 · 창고별 배송비 합산은 통과했지만 빈 주문은 0원 대신 TypeError가 발생합니다. 요청은 창고별 배송비 한 번만 부과 및 빈 주문 0원 처리입니다. 커밋 6b7ce94..4e6d5a8 (4e6d5a8 fix: charge one shipping fee per warehouse). 미커밋 변경 없음.",
+  "endedAt": "2026-11-29T09:06:17.348Z"
+}
