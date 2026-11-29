@@ -25,7 +25,6 @@ let loadFailed = false;
 let query = "";
 let filter = "all";
 const selections = new Map();
-const exhibitTargetFilters = new Map();
 const exhibitGroups = { formFactor: "formFactor", device: "deviceLabel", os: "osLabel", deviceOs: "deviceOsLabel" };
 
 const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", open: "inProgress" };
@@ -327,7 +326,7 @@ function renderCaseSummary(run, exhibits, back) {
   return { summary, title };
 }
 
-function showCase(run, { view = "timeline", by } = {}) {
+function showCase(run, params = new URLSearchParams()) {
   const exhibits = timeline(run);
   const cases = visibleRuns();
   const position = cases.indexOf(run);
@@ -350,16 +349,14 @@ function showCase(run, { view = "timeline", by } = {}) {
   const { summary, title } = renderCaseSummary(run, exhibits, back);
   const evidence = el("section", "evidence");
   if (exhibits.length) {
-    const state = exhibitTargetFilters.get(run.id) ?? { groupBy: "formFactor", value: null, view, hiddenColumns: [] };
-    state.view = view;
-    if (Object.hasOwn(exhibitGroups, by) && by !== state.groupBy) {
-      state.groupBy = by;
-      state.value = null;
-    }
-    exhibitTargetFilters.set(run.id, state);
-    showEvidence(evidence, run, exhibits, state);
-  }
-  else evidence.append(el("h2", "", t("timeline")), el("p", "empty", t("noExhibits")));
+    const by = params.get("by") === "device+os" ? "deviceOs" : params.get("by");
+    showEvidence(evidence, run, exhibits, {
+      groupBy: Object.hasOwn(exhibitGroups, by) ? by : "formFactor",
+      value: params.get("value"),
+      view: params.get("view") === "grouped" ? "grouped" : "timeline",
+      hiddenColumns: new Set(params.getAll("hiddenColumns")),
+    });
+  } else evidence.append(el("h2", "", t("timeline")), el("p", "empty", t("noExhibits")));
   app.append(el("div", "case-detail", summary, navigation, evidence));
   return title;
 }
@@ -370,26 +367,40 @@ function showEvidence(evidence, run, exhibits, state) {
   const all = el("input", "");
   all.type = "checkbox";
   const headCount = el("span", "head-count");
-  const toolbar = el("div", "evidence-head", el("h2", "", t("timeline")),
+  const title = el("h2", "");
+  const toolbar = el("div", "evidence-head", title,
     el("div", "evidence-tools", headCount, el("label", "select-all", all, t("selectAll"))));
-  const comments = loadComments(run.id).catch(() => null);
+  const contents = el("div", "evidence-content");
+  let timelineList;
   const cards = [];
-  const list = el("ol", "timeline", ...exhibits.map((exhibit, index) => {
-    const { id } = exhibit.item;
-    const card = renderExhibit(run, exhibit, index);
+  let visible = [];
+  let rowSelections = [];
+  function renderTimeline() {
+    const comments = loadComments(run.id).catch(() => null);
+    return el("ol", "timeline", ...exhibits.map((exhibit, index) => {
+      const { id } = exhibit.item;
+      const card = renderExhibit(run, exhibit, index);
+      const tag = card.querySelector(".tag").textContent;
+      const label = selectionInput([id], t("selectExhibit", { exhibit: tag }));
+      cards.push({ id, card, box: label.firstChild });
+      card.querySelector(".exhibit-head").prepend(label);
+      card.append(renderCommentThread(run.id, id, comments));
+      return card;
+    }));
+  }
+  function selectionInput(ids, label) {
     const box = el("input", "");
     box.type = "checkbox";
-    box.setAttribute("aria-label", t("selectExhibit", { exhibit: card.querySelector(".tag").textContent }));
-    card.querySelector(".exhibit-head").prepend(el("label", "exhibit-select", box));
+    box.setAttribute("aria-label", label);
     box.addEventListener("change", () => {
-      if (box.checked) selected.add(id);
-      else selected.delete(id);
+      for (const id of ids) {
+        if (box.checked) selected.add(id);
+        else selected.delete(id);
+      }
       updateSelection();
     });
-    cards.push({ id, box, card, item: exhibit.item });
-    card.append(renderCommentThread(run.id, id, comments));
-    return card;
-  }));
+    return el("label", "exhibit-select", box);
+  }
   const count = el("span", "selection-count");
   count.setAttribute("aria-live", "polite");
   const clear = el("button", "clear-selection", t("clearSelection"));
@@ -405,17 +416,20 @@ function showEvidence(evidence, run, exhibits, state) {
   let exporting = false;
   function updateSelection() {
     for (const { id, box } of cards) box.checked = selected.has(id);
-    const visible = cards.filter(({ card }) => !card.hidden);
-    all.checked = visible.every(({ box }) => box.checked);
-    all.indeterminate = !all.checked && visible.some(({ box }) => box.checked);
+    for (const { ids, box } of rowSelections) {
+      box.checked = ids.every((id) => selected.has(id));
+      box.indeterminate = !box.checked && ids.some((id) => selected.has(id));
+    }
+    all.disabled = visible.length === 0;
+    all.checked = !all.disabled && visible.every((id) => selected.has(id));
+    all.indeterminate = !all.checked && visible.some((id) => selected.has(id));
     count.textContent = t("selectedCount", { count: formats.count.format(selected.size) });
     headCount.textContent = selected.size ? count.textContent : "";
     remote.hidden = selected.size === 0;
     html.disabled = pdf.disabled = exporting;
   }
   all.addEventListener("change", () => {
-    for (const { id, card } of cards) {
-      if (card.hidden) continue;
+    for (const id of visible) {
       if (all.checked) selected.add(id);
       else selected.delete(id);
     }
@@ -423,7 +437,7 @@ function showEvidence(evidence, run, exhibits, state) {
   });
   clear.addEventListener("click", () => {
     selected.clear();
-    all.focus({ preventScroll: true });
+    (all.disabled ? evidence.querySelector(".column-toggles button") : all)?.focus({ preventScroll: true });
     updateSelection();
   });
   for (const [button, print] of [[html, false], [pdf, true]]) {
@@ -443,11 +457,35 @@ function showEvidence(evidence, run, exhibits, state) {
       }
     });
   }
-  if (cards.some(({ item }) => item.formFactor || item.device || item.os || item.viewport)) {
-    evidence.append(renderExhibitTargetFilters(run, cards, updateSelection, state));
+  function showView(model, columns, ids) {
+    rowSelections = [];
+    toolbar.classList.toggle("grouped-evidence-head", Boolean(model));
+    title.textContent = t(model ? "groupedEvidence" : "timeline");
+    if (model) {
+      visible = columns.length ? exhibits.map(({ item }) => item.id) : [];
+      contents.replaceChildren(renderGroupedView(run, model, columns, {
+        startRows: () => { rowSelections = []; },
+        selectRow: (ids, action) => {
+          const label = selectionInput(ids, t("selectAction", { action }));
+          rowSelections.push({ ids, box: label.firstChild });
+          return label;
+        },
+        updateSelection,
+      }));
+    } else {
+      timelineList ??= renderTimeline();
+      visible = ids ?? exhibits.map(({ item }) => item.id);
+      const visibleIds = new Set(visible);
+      for (const { id, card } of cards) card.hidden = !visibleIds.has(id);
+      if (contents.firstChild !== timelineList) contents.replaceChildren(timelineList);
+      clearGroupedLayout();
+    }
+    updateSelection();
   }
-  updateSelection();
-  evidence.append(toolbar, list, remote);
+  if (state.view === "grouped" || exhibits.some(({ item }) => item.formFactor || item.device || item.os || item.viewport)) {
+    evidence.append(renderExhibitTargetFilters(run, exhibits, state, showView));
+  } else showView();
+  evidence.append(toolbar, contents, remote);
 }
 
 function targetGroupLabel([kind, label]) {
@@ -455,64 +493,94 @@ function targetGroupLabel([kind, label]) {
   return kind === "factor" ? factorName(label) : label;
 }
 
-function renderExhibitTargetFilters(run, cards, updateSelection, state) {
-  const groups = Object.entries(exhibitGroups);
-  const columnFor = (item) => groupColumn(run.platform, item, state.groupBy);
-  const valueFor = ({ key, target, os }) => target || os ? key : null;
+function columnLabel({ target, os }) {
+  return [target && targetGroupLabel(target), os].filter(Boolean).join(" · ") || t("unspecifiedTarget");
+}
+
+function renderExhibitTargetFilters(run, exhibits, state, showView) {
+  const groups = Object.entries(exhibitGroups).map(([value, label]) => [value, t(label)]);
+  const modes = [["timeline", t("timelineMode")], ["grouped", t("groupedMode")]];
   const values = el("div", "target-filter-values");
   values.setAttribute("role", "group");
-  values.setAttribute("aria-label", t("targetFilters"));
   const shown = el("span", "target-filter-shown");
   shown.setAttribute("aria-live", "polite");
-  const segment = targetSegment(t("groupTargetsBy"), groups.map(([value, label]) => [value, t(label)]), state.groupBy, (groupBy) => {
-    state.groupBy = groupBy;
+
+  function save() {
+    const params = new URLSearchParams({ view: state.view, by: state.groupBy });
+    if (state.value !== null) params.set("value", state.value);
+    for (const key of state.hiddenColumns) params.append("hiddenColumns", key);
+    history.replaceState(history.state, "", `#case/${run.id}?${params}`);
+  }
+
+  const groupBy = targetSegment(t("groupTargetsBy"), groups, state.groupBy, (value) => {
+    if (value === state.groupBy) return;
+    state.groupBy = value;
     state.value = null;
-    if (state.view === "grouped") {
-      history.replaceState(history.state, "", `#case/${run.id}?view=grouped&by=${groupBy}`);
-    }
-    [...segment.children].forEach((button, i) => button.setAttribute("aria-pressed", String(groups[i][0] === groupBy)));
+    state.hiddenColumns.clear();
+    save();
     renderValues();
   });
+  const view = targetSegment(t("evidenceView"), modes, state.view, (value) => {
+    if (value === state.view) return;
+    state.view = value;
+    save();
+    renderValues();
+  });
+
   function renderValues() {
-    const entries = new Map([[null, { label: t("all"), count: 0, fails: 0 }]]);
-    for (const { item } of cards) {
-      const column = columnFor(item);
-      const value = valueFor(column);
-      if (value !== null && !entries.has(value)) {
-        const label = [column.target && targetGroupLabel(column.target), column.os].filter(Boolean).join(" · ");
-        entries.set(value, { label, count: 0, fails: 0 });
-      }
-      for (const totals of value === null ? [entries.get(null)] : [entries.get(null), entries.get(value)]) {
-        totals.count++;
+    const model = state.view === "grouped" ? groupEvidence(run, state.groupBy) : null;
+    const entries = new Map();
+    const all = { label: t("all"), ids: [], fails: 0 };
+    if (!model) entries.set(null, all);
+    for (const { item } of exhibits) {
+      const column = groupColumn(run.platform, item, state.groupBy);
+      const value = column.target || column.os || model ? column.key : null;
+      if (!entries.has(value)) entries.set(value, { label: columnLabel(column), ids: [], fails: 0 });
+      for (const totals of value === null ? [all] : [all, entries.get(value)]) {
+        totals.ids.push(item.id);
         if (item.result === "fail") totals.fails++;
       }
     }
-    if (!entries.has(state.value)) state.value = null;
-    values.replaceChildren(...Array.from(entries, ([value, { label, count, fails }]) => {
+    if (!model && !entries.has(state.value)) state.value = null;
+    for (const [segment, options, active] of [[groupBy, groups, state.groupBy], [view, modes, state.view]]) {
+      [...segment.children].forEach((button, i) => button.setAttribute("aria-pressed", String(options[i][0] === active)));
+    }
+    values.classList.toggle("column-toggles", Boolean(model));
+    values.setAttribute("aria-label", t(model ? "targetColumns" : "targetFilters"));
+    const keys = model ? model.columns.map(({ key }) => key) : [...entries.keys()];
+    values.replaceChildren(...keys.map((key) => {
+      const { label, ids, fails } = entries.get(key);
       const chip = targetButton(label, "chip", () => {
-        state.value = value;
-        for (const button of values.children) button.setAttribute("aria-pressed", String(button === chip));
-        filterCards();
+        if (model) {
+          if (state.hiddenColumns.has(key)) state.hiddenColumns.delete(key);
+          else state.hiddenColumns.add(key);
+        } else state.value = key;
+        save();
+        apply();
       });
-      chip.setAttribute("aria-pressed", String(value === state.value));
-      chip.setAttribute("aria-label", `${label} · ${t("groupEvidenceCount", { count })}${fails ? ` · ${t("targetFailures", { count: fails })}` : ""}`);
-      chip.append(el("span", "target-filter-count mono", formats.count.format(count)));
+      chip.setAttribute("aria-label", `${label} · ${t("groupEvidenceCount", { count: ids.length })}${fails ? ` · ${t("targetFailures", { count: fails })}` : ""}`);
+      chip.append(el("span", "target-filter-count mono", formats.count.format(ids.length)));
       if (fails) chip.append(el("span", "target-filter-fails mono", formats.count.format(fails)));
       return chip;
     }));
-    filterCards();
-  }
-  function filterCards() {
-    let visible = 0;
-    for (const { card, item } of cards) {
-      card.hidden = state.value !== null && valueFor(columnFor(item)) !== state.value;
-      if (!card.hidden) visible++;
+    function apply() {
+      [...values.children].forEach((chip, i) => chip.setAttribute("aria-pressed",
+        String(model ? !state.hiddenColumns.has(keys[i]) : state.value === keys[i])));
+      if (model) {
+        const columns = model.columns.flatMap((column, index) => state.hiddenColumns.has(column.key) ? [] : [index]);
+        const fails = model.rows.reduce((count, { cells }) => count + columns.filter((i) => cells[i]?.result === "fail").length, 0);
+        shown.textContent = t("groupedEvidenceShown", { rows: model.rows.length, columns: columns.length, fails });
+        showView(model, columns);
+      } else {
+        const ids = entries.get(state.value).ids;
+        shown.textContent = t("targetEvidenceShown", { count: ids.length, total: exhibits.length });
+        showView(null, null, ids);
+      }
     }
-    shown.textContent = t("targetEvidenceShown", { count: visible, total: cards.length });
-    updateSelection();
+    apply();
   }
   renderValues();
-  return el("div", "target-filters", el("div", "target-filter-head", el("h2", "", t("target")), segment, shown), values);
+  return el("div", "target-filters", el("div", "target-filter-head", el("h2", "", t("target")), groupBy, view, shown), values);
 }
 
 function renderExhibit(run, { kind, item }, index, reportImages) {
@@ -714,6 +782,12 @@ function screenshotDialog(label, title, closeLabel, ...content) {
 }
 
 function renderComparison(action, images) {
+  const dialog = screenshotDialog(t("comparison", { action }), action, "closeComparison", ...comparisonContent(action, images));
+  dialog.classList.add("compare-dialog");
+  return dialog;
+}
+
+function comparisonContent(action, images) {
   const label = t("comparison", { action });
   const handle = el("span", "handle");
   handle.setAttribute("aria-hidden", "true");
@@ -726,10 +800,6 @@ function renderComparison(action, images) {
   const [before, after] = images;
   after.classList.add("after");
   const comparison = el("div", "comparison", ...images, handle, slider);
-  const dialog = screenshotDialog(label, action, "closeComparison",
-    el("div", "compare-captions label", el("span", "", t("before")), el("span", "", t("after"))),
-    el("div", "compare-viewport", comparison));
-  dialog.classList.add("compare-dialog");
   const update = () => {
     comparison.style.setProperty("--position", `${slider.value}%`);
     const position = Number(slider.value) / 100;
@@ -746,7 +816,10 @@ function renderComparison(action, images) {
   sizeFrame();
   slider.addEventListener("input", update);
   update();
-  return dialog;
+  return [
+    el("div", "compare-captions label", el("span", "", t("before")), el("span", "", t("after"))),
+    el("div", "compare-viewport", comparison),
+  ];
 }
 
 function renderCheck(check) {
@@ -774,6 +847,7 @@ function renderCheck(check) {
 
 function render(moveFocus = false) {
   copyStatus.textContent = "";
+  clearGroupedLayout();
   const targets = location.hash === "#targets";
   caseFilesTab.toggleAttribute("aria-current", !targets);
   targetsTab.toggleAttribute("aria-current", targets);
@@ -805,9 +879,7 @@ function render(moveFocus = false) {
   app.replaceChildren();
   let title;
   if (run) {
-    const view = caseParams.get("view") === "grouped" ? "grouped" : "timeline";
-    const by = caseParams.get("by");
-    title = showCase(run, { view, by: by === "device+os" ? "deviceOs" : by });
+    title = showCase(run, caseParams);
   }
   else if (id) {
     title = heading(t("unavailable"));

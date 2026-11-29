@@ -99,7 +99,7 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
   const html = await response.text();
   assert.match(html, /<main id="app"/);
   assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="\.\/favicon\.svg">/);
-  for (const asset of ["tokens.css", "viewer.css", "viewer.js", "messages.js", "evidence.js", "devices.js", "targets.js", "device-state.js", "grouped-evidence.js"]) {
+  for (const asset of ["tokens.css", "viewer.css", "viewer.js", "messages.js", "evidence.js", "devices.js", "targets.js", "grouped-view.js", "device-state.js", "grouped-evidence.js"]) {
     assert.equal((await fetch(url + asset)).status, 200);
   }
   const icon = await fetch(url + "favicon.svg");
@@ -926,6 +926,131 @@ test("static viewer persists comment edits and exports only selected evidence", 
   });
 });
 
+test("grouped evidence keeps its filters and shares row selections across layouts", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-grouped-view-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  async function measure() {
+    while (app.hasAttribute("aria-busy")) await new Promise((resolve) => setTimeout(resolve, 20));
+    const run = files.runs[0];
+    const coupon = "Apply the SAVE10 coupon";
+    const phone = { formFactor: "small-phone", device: "Phone SE", os: "iOS 16.4" };
+    const large = { formFactor: "large-phone", device: "Phone Pro", os: "iOS 18.2" };
+    const tablet = { formFactor: "tablet", device: "Tablet Mini", os: "iOS 18.2" };
+    Object.assign(run, { platform: "ios", steps: [
+      ...run.steps.map((step, i) => ({ ...step, ...(i < 3 ? phone : large) })),
+      { ...run.steps[2], id: crypto.randomUUID(), order: 7, ...tablet, before: undefined, result: "pass" },
+      { ...run.steps[2], id: crypto.randomUUID(), order: 8, ...phone },
+    ], checks: [
+      { ...run.checks[1], ...phone },
+      { ...run.checks[3], ...large },
+    ] });
+    const $ = (selector) => app.querySelector(selector);
+    const $$ = (selector) => [...app.querySelectorAll(selector)];
+    const chip = (i) => $$(".target-filter-values .chip")[i];
+    const mode = (name) => $(`[data-target-focus="segment:${name}"]`);
+    const params = () => new URLSearchParams(location.hash.split("?")[1]);
+    const current = () => $(".grouped-pager-position b")?.textContent;
+    const arrow = (where, key) => $(where).dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    const pageWidth = () => document.documentElement.scrollWidth;
+    history.replaceState(null, "", `#case/${run.id}`);
+    render();
+    chip(1).click();
+    const value = params().get("value");
+    mode("grouped").click();
+    const phoneLayout = innerWidth === 390;
+    const initial = {
+      width: pageWidth(),
+      titles: phoneLayout ? [current()] : $$(".grouped-column b").map(({ textContent }) => textContent),
+      result: Boolean($(".grouped-cell.fail .grouped-difference")),
+      rowBadge: $$(".grouped-row-info .grouped-difference").map(({ textContent }) => textContent),
+      repeated: $(".grouped-extra").textContent,
+      logic: $$(".grouped-values code.fail").map(({ textContent }) => textContent),
+    };
+    const couponInput = () => $(`input[aria-label="Select evidence for ${coupon}"]`);
+    const failed = $(".grouped-cell.fail");
+    failed.focus();
+    failed.click();
+    const dialog = $(".grouped-dialog");
+    const overlay = [dialog.querySelector(".grouped-dialog-meta b").textContent, dialog.querySelector("input[type=range]").value];
+    arrow(".grouped-dialog .dialog-close", "ArrowRight");
+    overlay.push(dialog.querySelector(".grouped-dialog-meta b").textContent);
+    arrow(".grouped-dialog .dialog-close", "ArrowRight");
+    overlay.push(dialog.querySelector(".grouped-dialog-meta b").textContent, dialog.querySelector(".compare-captions").textContent);
+    await new Promise((resolve) => {
+      dialog.addEventListener("close", resolve, { once: true });
+      dialog.querySelector(".dialog-close").click();
+    });
+    overlay.push(document.activeElement === failed);
+
+    let pager;
+    if (phoneLayout) {
+      arrow(".grouped-pager button", "ArrowRight");
+      const other = current();
+      const card = $(".grouped-card");
+      const touch = (x) => new Touch({ identifier: 1, target: card, clientX: x, clientY: 100 });
+      card.dispatchEvent(new TouchEvent("touchstart", { touches: [touch(290)], bubbles: true }));
+      card.dispatchEvent(new TouchEvent("touchend", { changedTouches: [touch(80)], bubbles: true, cancelable: true }));
+      const swiped = current();
+      const header = $(".grouped-pager");
+      window.scrollTo(0, header.getBoundingClientRect().top + scrollY + 40);
+      pager = [other, swiped, Math.round(header.getBoundingClientRect().top), $$(".grouped-card:first-child .grouped-other").length];
+    }
+    chip(2).click();
+    const hidden = params().getAll("hiddenColumns").length;
+    render();
+    const scroll = $(".grouped-scroll");
+    const row = $(".grouped-row-heading");
+    const pinned = row.getBoundingClientRect().left;
+    scroll.scrollLeft = 1000;
+    const narrowed = [scroll.scrollWidth > scroll.clientWidth, row.getBoundingClientRect().left === pinned,
+      $$(".grouped-column b").map(({ textContent }) => textContent), pageWidth(), chip(2).getAttribute("aria-pressed")];
+    couponInput().click();
+    const count = $(".export-remote .selection-count").textContent;
+    mode("timeline").click();
+    const filtered = $$(".exhibit:not([hidden])").length;
+    const focusedSelection = $$(".exhibit:not([hidden]) .exhibit-select input:checked").length;
+    const timeline = [value === params().get("value"), filtered, focusedSelection];
+    mode("grouped").click();
+    const restored = couponInput().checked;
+    $(".clear-selection").click();
+    const cleared = !couponInput().checked && $(".export-remote").hidden;
+
+    mode("deviceOs").click();
+    const regrouped = [params().get("by"), params().getAll("hiddenColumns").length,
+      $(".grouped-column b").textContent, $(".grouped-column .muted").textContent];
+    const missing = Boolean($(".grouped-no-record"));
+    const undotted = !missing || getComputedStyle($(".grouped-no-record")).borderStyle === "none";
+    $$(".target-filter-values .chip").forEach((button) => button.click());
+    parent.postMessage({ phoneLayout, initial, overlay, pager, hidden, narrowed, count, timeline, restored, cleared, regrouped,
+      undotted, noColumns: Boolean($(".grouped-view .empty")) && $(".select-all input").disabled }, "*");
+  }
+  const results = await probeViewports(t, measure, [[390, 844], [1280, 900]], ["en"], await buildPages(root));
+  assert.equal(results.length, 2, JSON.stringify(results));
+  for (const actual of results) {
+    const mobile = actual.phoneLayout;
+    const width = mobile ? 390 : 1280;
+    assert.deepEqual(actual, {
+      phoneLayout: mobile,
+      initial: { width, titles: mobile ? ["Small phone"] : ["Small phone", "Large phone", "Tablet"],
+        result: true, rowBadge: ["Differs only on Small phone"], repeated: "+1 more", logic: ["18"] },
+      overlay: ["Small phone", "50", "Large phone", "Tablet", "After", true],
+      ...(mobile ? { pager: ["Large phone", "Tablet", 0, 2] } : {}),
+      hidden: 1,
+      narrowed: [mobile, true, ["Small phone", "Large phone"], width, "false"],
+      count: "4 selected",
+      timeline: [true, 5, 2],
+      restored: true,
+      cleared: true,
+      regrouped: ["deviceOs", 0, "Phone Pro", "iOS 18.2"],
+      undotted: true,
+      noColumns: true,
+    });
+  }
+});
+
 test("grouped report exports selected steps and checks in a light, printable table", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-grouped-report-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -944,11 +1069,9 @@ test("grouped report exports selected steps and checks in a light, printable tab
     document.documentElement.dataset.theme = "dark";
     history.replaceState(null, "", `#case/${run.id}?view=grouped&by=formFactor`);
     render();
-    const exhibits = timeline(run);
-    const ids = new Set([run.steps[2], run.steps[5], run.checks[1], run.checks[3]].map(({ id }) => id));
-    [...app.querySelectorAll(".exhibit-select input")].forEach((input, index) => {
-      if (ids.has(exhibits[index].item.id)) input.click();
-    });
+    for (const action of ["Apply the SAVE10 coupon", "applyCoupon(code, total)"]) {
+      app.querySelector(`input[aria-label="Select evidence for ${action}"]`).click();
+    }
     const parse = (html) => new DOMParser().parseFromString(html, "text/html");
     const report = parse(await new Promise((resolve, reject) => {
       const original = HTMLAnchorElement.prototype.click;

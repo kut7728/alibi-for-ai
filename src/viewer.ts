@@ -19,6 +19,7 @@ const assets = new Map([
   ["/favicon.svg", ["favicon.svg", "image/svg+xml"]],
   ["/tokens.css", ["tokens.css", "text/css; charset=utf-8"]],
   ["/viewer.css", ["viewer.css", "text/css; charset=utf-8"]],
+  ["/grouped-view.js", ["grouped-view.js", "text/javascript; charset=utf-8"]],
   ["/viewer.js", ["viewer.js", "text/javascript; charset=utf-8"]],
   ["/messages.js", ["messages.js", "text/javascript; charset=utf-8"]],
   ["/evidence.js", ["evidence.js", "text/javascript; charset=utf-8"]],
