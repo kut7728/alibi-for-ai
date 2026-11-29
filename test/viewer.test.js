@@ -403,6 +403,64 @@ async function probeViewports(t, probe, viewports, locales, site) {
   return [...html.matchAll(/<output>(.*?)<\/output>/g)].map(([, result]) => JSON.parse(result));
 }
 
+test("Pages resolves edited presets and filters tagged evidence in Chromium", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-static-devices-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  const site = await buildPages(root);
+  async function probe() {
+    const initial = await loadTestTargets();
+    const preset = { targets: [initial.presets.release.targets[0]], web: { widths: [412] } };
+    await saveTargetPreset({ action: "save", name: "compact", preset, setDefault: true });
+    const updated = await loadTestTargets();
+    const saved = JSON.parse(localStorage.getItem(`alibai-presets:${location.pathname}`));
+    if (app.hasAttribute("aria-busy")) {
+      await new Promise((resolve) => {
+        const observer = new MutationObserver(() => {
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(app, { attributeFilter: ["aria-busy"] });
+      });
+    }
+    const run = files.runs[0];
+    const phone = { formFactor: "small-phone", device: "iPhone SE", os: "iOS 17.5", viewport: "375x667" };
+    Object.assign(run.steps[0], phone);
+    Object.assign(run.steps[1], phone, { result: "fail" });
+    Object.assign(run.steps[2], { formFactor: "desktop", viewport: "1440x900", result: "pass" });
+    app.replaceChildren();
+    showCase(run);
+    const chips = [...app.querySelectorAll(".target-filters .chip")];
+    const visible = () => app.querySelectorAll(".exhibit:not([hidden])").length;
+    const total = visible();
+    chips[1].click();
+    const filtered = visible();
+    const pressed = chips[1].getAttribute("aria-pressed");
+    app.querySelector(".select-all input").click();
+    const checked = app.querySelectorAll(".exhibit-select input:checked").length;
+    chips[0].click();
+    parent.postMessage({
+      initial: initial.resolvedPresets.release.map(({ status }) => status),
+      matches: updated.resolvedPresets.compact.map(({ status, target }) => [status, target.id]),
+      defaults: [updated.defaultPreset, saved.defaultPreset],
+      labels: chips.map((chip) => chip.textContent),
+      header: app.querySelector(".exhibit-target").textContent,
+      total, filtered, pressed, checked, reset: visible(),
+    }, "*");
+  }
+  const [result] = await probeViewports(t, probe, [[390, 844]], ["en"], site);
+  assert.deepEqual(result, {
+    initial: ["substituted", "ok", "missing", "ok", "ok"],
+    matches: [["substituted", "demo-iphone-se"], ["ok", "web:412"]],
+    defaults: ["compact", "compact"],
+    labels: ["All", "small-phone · iPhone SE · iOS 17.5 · 1 failed", "desktop · 0 failed"],
+    header: "small-phone · iPhone SE · iOS 17.5 · 375x667",
+    total: 6, filtered: 2, pressed: "true", checked: 2, reset: 6,
+  });
+});
+
 test("static viewer persists comment edits and exports only selected evidence", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-static-sharing-"));
   t.after(() => rm(root, { recursive: true, force: true }));

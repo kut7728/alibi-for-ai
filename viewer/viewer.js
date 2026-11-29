@@ -349,7 +349,8 @@ function showEvidence(evidence, run, exhibits) {
   const toolbar = el("div", "evidence-head", el("h2", "", t("timeline")),
     el("div", "evidence-tools", headCount, el("label", "select-all", all, t("selectAll"))));
   const comments = loadComments(run.id).catch(() => null);
-  const boxes = [];
+  const cards = [];
+  const targetGroups = new Map();
   const list = el("ol", "timeline", ...exhibits.map((exhibit, index) => {
     const { id } = exhibit.item;
     const card = renderExhibit(run, exhibit, index);
@@ -362,7 +363,13 @@ function showEvidence(evidence, run, exhibits) {
       else selected.delete(id);
       updateSelection();
     });
-    boxes.push([id, box]);
+    const target = [exhibit.item.formFactor, exhibit.item.device, exhibit.item.os];
+    const key = target.some(Boolean) ? JSON.stringify(target) : "";
+    if (key) {
+      if (!targetGroups.has(key)) targetGroups.set(key, { label: target.filter(Boolean).join(" · "), fails: 0 });
+      if (exhibit.item.result === "fail") targetGroups.get(key).fails++;
+    }
+    cards.push({ id, box, card, key });
     card.append(renderCommentThread(run.id, id, comments));
     return card;
   }));
@@ -380,17 +387,21 @@ function showEvidence(evidence, run, exhibits) {
   remote.setAttribute("aria-label", t("reportActions"));
   let exporting = false;
   function updateSelection() {
-    for (const [id, box] of boxes) box.checked = selected.has(id);
-    all.checked = selected.size === boxes.length;
-    all.indeterminate = selected.size > 0 && !all.checked;
+    for (const { id, box } of cards) box.checked = selected.has(id);
+    const visible = cards.filter(({ card }) => !card.hidden);
+    all.checked = visible.every(({ box }) => box.checked);
+    all.indeterminate = !all.checked && visible.some(({ box }) => box.checked);
     count.textContent = t("selectedCount", { count: formats.count.format(selected.size) });
     headCount.textContent = selected.size ? count.textContent : "";
     remote.hidden = selected.size === 0;
     html.disabled = pdf.disabled = exporting;
   }
   all.addEventListener("change", () => {
-    selected.clear();
-    if (all.checked) for (const [id] of boxes) selected.add(id);
+    for (const { id, card } of cards) {
+      if (card.hidden) continue;
+      if (all.checked) selected.add(id);
+      else selected.delete(id);
+    }
     updateSelection();
   });
   clear.addEventListener("click", () => {
@@ -414,8 +425,28 @@ function showEvidence(evidence, run, exhibits) {
       }
     });
   }
+  evidence.append(toolbar);
+  if (targetGroups.size) {
+    const filters = el("div", "filters target-filters");
+    filters.setAttribute("role", "group");
+    filters.setAttribute("aria-label", t("targetFilters"));
+    const choices = [["", t("all")], ...Array.from(targetGroups, ([key, { label, fails }]) =>
+      [key, `${label} · ${t("targetFailures", { count: formats.count.format(fails) })}`])];
+    for (const [key, label] of choices) {
+      const chip = el("button", "chip", label);
+      chip.type = "button";
+      chip.setAttribute("aria-pressed", String(!key));
+      chip.addEventListener("click", () => {
+        for (const button of filters.children) button.setAttribute("aria-pressed", String(button === chip));
+        for (const entry of cards) entry.card.hidden = Boolean(key && entry.key !== key);
+        updateSelection();
+      });
+      filters.append(chip);
+    }
+    evidence.append(filters);
+  }
   updateSelection();
-  evidence.append(toolbar, list, remote);
+  evidence.append(list, remote);
 }
 
 function renderExhibit(run, { kind, item }, index, reportImages) {
@@ -433,6 +464,8 @@ function renderExhibit(run, { kind, item }, index, reportImages) {
     header.append(time);
   }
   header.append(badge(item.result, item.result));
+  const target = [item.formFactor, item.device, item.os, item.viewport].filter(Boolean).join(" · ");
+  if (target) header.append(el("span", "exhibit-target mono", target));
   const content = isStep ? renderScreenshots(run.id, item, reportImages) : renderCheck(item);
   return el("li", `exhibit ${item.result}`, header, content);
 }
