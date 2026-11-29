@@ -73,6 +73,7 @@ test("minimums read the app configuration and ignore unrelated build settings", 
   assert.equal(parseIosMinimum("IPHONEOS_DEPLOYMENT_TARGET = 9.0;", ""), undefined);
   assert.equal(parseIosMinimum("", 'platform :ios, "16.4"'), "16.4");
   assert.equal(parseAndroidMinimum("val minSdk = 21\nandroid { defaultConfig { minSdk = 26 } }"), 26);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk(34) } }"), 34);
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion(26) } }"), 26);
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk 34 } }"), 34);
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion 34 } }"), 34);
