@@ -22,11 +22,11 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Grouped test results show a failure at phone width and a pass at desktop width. The demo then shows a before-and-after screenshot slider, an HTML report, and how to toggle an app test device." width="860">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="A booking button is clipped only at 375px and flagged “Only here.” The demo compares screenshots with a before-and-after slider, shows a comment on the evidence and an HTML report, then switches an app case from Device to OS." width="860">
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12">Live demo</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">Live demo</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">Download demo video (MP4)</a>
 </p>
 
