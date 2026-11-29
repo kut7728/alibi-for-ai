@@ -39,6 +39,9 @@
   --al-font-sans: "IBM Plex Sans", "Aptos", "Segoe UI", system-ui, sans-serif;
   --al-font-label: "IBM Plex Sans Condensed", "Aptos Narrow", "Arial Narrow", var(--al-font-sans);
   --al-muted: color-mix(in srgb, var(--al-ink-3) 75%, var(--al-ink));
+  --viewer-width: 1168px;
+  --viewer-gutter: 24px;
+  --appbar-height: 62px;
 }
 
 :root:lang(ko) { --al-font-cjk: "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR"; }
@@ -76,8 +79,8 @@ h1:focus { outline: none; }
 .label { color: var(--al-muted); }
 
 .appbar { border-bottom: 1px solid var(--al-line); background: var(--al-surface); }
-.appbar-inner, main { width: min(100%, 1168px); margin: auto; padding-inline: 24px; }
-.appbar-inner { display: flex; align-items: center; gap: 16px; min-height: 62px; }
+.appbar-inner, main { width: min(100%, var(--viewer-width)); margin: auto; padding-inline: var(--viewer-gutter); }
+.appbar-inner { display: flex; align-items: center; gap: 16px; min-height: var(--appbar-height); }
 .logo {
   text-decoration: none;
   flex: none;
@@ -95,10 +98,7 @@ h1:focus { outline: none; }
 }
 .appbar nav { color: var(--al-ink-2); font-size: var(--al-text-sm); }
 .appbar nav a { font-weight: 600; }
-.project { margin-left: auto; min-width: 0; color: var(--al-ink-2); font: var(--al-text-xs) var(--al-font-mono); }
-.preferences, .languages { display: flex; align-items: center; gap: 4px; }
-.preferences { gap: 8px; flex: none; flex-wrap: wrap; }
-.theme, .languages button, .chip, .search, .icon-control, .dialog-close {
+.chip, .search, .icon-control, .dialog-close {
   background: var(--al-surface);
   border: 1px solid var(--al-line);
   border-radius: var(--al-radius-md);
@@ -106,14 +106,7 @@ h1:focus { outline: none; }
   padding: 6px 12px;
   font-size: var(--al-text-sm);
 }
-.theme, .languages button { min-height: 32px; }
-.languages button { min-width: 32px; padding-inline: 5px; }
-.languages button[aria-pressed="true"] {
-  background: var(--al-tape);
-  color: var(--al-tape-ink);
-  border-color: var(--al-tape);
-}
-.theme:hover, .languages button:hover, .chip:hover, .icon-control:hover { border-color: var(--al-muted); }
+.chip:hover, .icon-control:hover { border-color: var(--al-muted); }
 .icon-control {
   display: inline-grid;
   place-items: center;
@@ -123,6 +116,25 @@ h1:focus { outline: none; }
 }
 .icon-control svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
 .icon-control:disabled { opacity: .45; border-color: var(--al-line); cursor: default; }
+.settings-toggle { flex: none; margin-left: auto; }
+.settings-toggle[aria-expanded="true"] { background: var(--al-surface-2); }
+.settings {
+  position: absolute;
+  inset: var(--appbar-height) max(var(--viewer-gutter), (100% - var(--viewer-width)) / 2 + var(--viewer-gutter)) auto auto;
+  width: min(240px, 100% - 2 * var(--viewer-gutter));
+  padding: 12px;
+}
+.settings-section + .settings-section { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--al-line); }
+.settings-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 6px; }
+.settings-options button {
+  min-height: 36px;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--al-radius-sm);
+  background: transparent;
+}
+.settings-options button:hover { background: var(--al-surface-2); }
+.settings-options button[aria-pressed="true"] { background: var(--al-tape); color: var(--al-tape-ink); }
 main { display: grid; gap: 20px; padding-block: 28px 48px; }
 
 .filters { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -695,10 +707,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .error.neutral { background: var(--al-surface-2); color: var(--al-ink-2); }
 
 @media (max-width: 760px) {
-  .appbar-inner, main { padding-inline: 16px; }
+  :root { --viewer-gutter: 16px; }
   .appbar-inner { gap: 6px 10px; flex-wrap: wrap; padding-block: 8px; }
   .appbar nav { flex: 1; }
-  .project { display: none; }
   main { gap: 16px; padding-block: 20px 36px; }
   .case-detail { grid-template-columns: minmax(0, 1fr); }
   .summary, .evidence { grid-column: 1; }
@@ -741,7 +752,6 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 
 @media (max-width: 480px) {
-  .preferences { flex-basis: 100%; }
   .case-header { column-gap: 6px; }
   .case-header .badge { padding-inline: 6px; }
   .counts { column-gap: 12px; }
@@ -1034,10 +1044,12 @@ table.target-matrix {
   position: fixed;
   inset: 12px auto auto 12px;
   width: min(360px, calc(100% - 24px));
+  padding: 0;
+}
+.settings, .target-popover {
   max-height: calc(100dvh - 24px);
   overflow: auto;
   margin: 0;
-  padding: 0;
   border: 1px solid var(--al-line);
   border-radius: 10px;
   background: var(--al-surface);

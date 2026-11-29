@@ -3,16 +3,17 @@
 const app = document.getElementById("app");
 const caseFilesTab = document.getElementById("case-files");
 const targetsTab = document.getElementById("test-targets");
-const theme = document.getElementById("theme");
-const languages = document.getElementById("languages");
-const languageButtons = languages.querySelectorAll("button");
+const settingsToggle = document.getElementById("settings-toggle");
+const settings = document.getElementById("settings");
+const languageButtons = settings.querySelectorAll("[data-lang]");
+const themeButtons = [...settings.querySelectorAll("[data-theme]")];
 const copyStatus = el("p", "copy-status");
 copyStatus.setAttribute("role", "status");
 document.body.append(copyStatus);
 let copying = false;
 let copyTimeout;
-const themes = ["System", "Light", "Dark"];
-let themeIndex = Math.max(0, themes.indexOf(readPreference("alibai-theme")));
+const storedTheme = readPreference("alibai-theme");
+let theme = themeButtons.some((button) => button.dataset.theme === storedTheme) ? storedTheme : "System";
 const url = new URL(location.href);
 let locale = resolveLocale(url.searchParams.get("lang"), readPreference("alibai-lang"), navigator.languages);
 let formats;
@@ -88,16 +89,23 @@ function branchChip(value) {
 }
 
 function applyTheme() {
-  const name = themes[themeIndex].toLowerCase();
-  document.documentElement.dataset.theme = name;
-  theme.textContent = t("theme", { name: t(name) });
+  document.documentElement.dataset.theme = theme.toLowerCase();
+  for (const button of themeButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.theme === theme));
+  }
 }
 
-theme.addEventListener("click", () => {
-  themeIndex = (themeIndex + 1) % themes.length;
-  savePreference("alibai-theme", themes[themeIndex]);
-  applyTheme();
+settings.addEventListener("beforetoggle", ({ newState }) => {
+  settingsToggle.setAttribute("aria-expanded", String(newState === "open"));
 });
+
+for (const button of themeButtons) {
+  button.addEventListener("click", () => {
+    theme = button.dataset.theme;
+    savePreference("alibai-theme", theme);
+    applyTheme();
+  });
+}
 
 function applyLocale() {
   const date = {
@@ -117,12 +125,15 @@ function applyLocale() {
   caseFilesTab.textContent = t("caseFiles");
   document.getElementById("target-tab-label").textContent = t("testTargets");
   updateTargetTab();
-  languages.setAttribute("aria-label", t("languageLabel"));
+  settingsToggle.setAttribute("aria-label", t("settings"));
+  settingsToggle.title = t("settings");
+  document.getElementById("settings-language").textContent = t("languageLabel");
+  document.getElementById("settings-theme").textContent = t("theme");
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
     button.setAttribute("aria-pressed", String(button.dataset.lang === locale));
   }
-  applyTheme();
+  for (const button of themeButtons) button.textContent = t(button.dataset.theme.toLowerCase());
   render();
 }
 
@@ -136,6 +147,7 @@ for (const button of languageButtons) {
     applyLocale();
   });
 }
+applyTheme();
 applyLocale();
 scanTestTargets();
 
@@ -828,7 +840,6 @@ fetch(document.documentElement.dataset.runsUrl ?? "./api/runs")
   })
   .then((data) => {
     files = data;
-    document.getElementById("project").textContent = data.project;
     if (location.hash !== "#targets") render();
   })
   .catch(() => {

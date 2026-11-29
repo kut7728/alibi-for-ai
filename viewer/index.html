@@ -21,14 +21,29 @@
         <a href="#" id="case-files"></a>
         <a href="#targets" id="test-targets"><span id="target-tab-label"></span><span id="target-count" class="tab-count mono" hidden></span></a>
       </nav>
-      <span class="project" id="project"></span>
-      <div class="preferences">
-        <div class="languages" id="languages" role="group">
-          <button type="button" data-lang="en" lang="en">EN</button>
-          <button type="button" data-lang="ko" lang="ko">한</button>
-          <button type="button" data-lang="ja" lang="ja">日</button>
+      <button type="button" class="icon-control settings-toggle" id="settings-toggle" popovertarget="settings" aria-controls="settings" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M10 2h4l.6 2.5 2.1 1.2 2.5-.7 2 3.5-1.9 1.8v2.4l1.9 1.8-2 3.5-2.5-.7-2.1 1.2L14 22h-4l-.6-2.5-2.1-1.2-2.5.7-2-3.5 1.9-1.8v-2.4L2.8 8.5l2-3.5 2.5.7 2.1-1.2L10 2Z"/>
+          <circle cx="12" cy="12" r="3"/>
+        </svg>
+      </button>
+      <div class="settings" id="settings" popover>
+        <div class="settings-section" role="group" aria-labelledby="settings-language">
+          <h2 class="label" id="settings-language"></h2>
+          <div class="settings-options">
+            <button type="button" data-lang="en" lang="en" autofocus>EN</button>
+            <button type="button" data-lang="ko" lang="ko">한</button>
+            <button type="button" data-lang="ja" lang="ja">日</button>
+          </div>
         </div>
-        <button type="button" class="theme" id="theme"></button>
+        <div class="settings-section" role="group" aria-labelledby="settings-theme">
+          <h2 class="label" id="settings-theme"></h2>
+          <div class="settings-options">
+            <button type="button" data-theme="Light"></button>
+            <button type="button" data-theme="Dark"></button>
+            <button type="button" data-theme="System"></button>
+          </div>
+        </div>
       </div>
     </div>
   </header>
