@@ -10,13 +10,17 @@
   <script src="./messages.js" defer></script>
   <script src="./evidence.js" defer></script>
   <script src="./devices.js" defer></script>
+  <script src="./targets.js" defer></script>
   <script src="./viewer.js" defer></script>
 </head>
 <body>
   <header class="appbar">
     <div class="appbar-inner">
       <a class="logo" href="#">alib<b>ai</b></a>
-      <nav><a href="#" id="case-files"></a><span id="breadcrumb" hidden></span></nav>
+      <nav class="app-tabs">
+        <a href="#" id="case-files"></a>
+        <a href="#targets" id="test-targets"><span id="target-tab-label"></span><span id="target-count" class="tab-count mono" hidden></span></a>
+      </nav>
       <span class="project" id="project"></span>
       <div class="preferences">
         <div class="languages" id="languages" role="group">

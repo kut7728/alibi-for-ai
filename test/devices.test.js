@@ -173,6 +173,7 @@ test("Android matching uses only the API level and uses 12L to label API 32", ()
 test("missing targets suggest compatible installed runtimes, images, and host prerequisites", () => {
   const discovery = {
     ...require("../viewer/demo-devices.json").discovery, targets: [],
+    iosRuntimes: [{ id: "com.apple.CoreSimulator.SimRuntime.iOS-17-5", version: "17.5" }],
     androidSystemImages: [{ id: "system-images;android-36;google_apis_playstore;arm64-v8a", api: 36, abi: "arm64-v8a" }],
   };
   const ios = { platform: "ios", formFactor: "foldable", device: "iPhone", os: "iOS 17.5" };
@@ -364,6 +365,12 @@ test("the loopback preset API validates, serializes writes, and protects existin
   const state = await (await fetch(endpoint)).json();
   assert.equal(state.defaultPreset, "release");
   assert.equal(state.resolvedPresets.release.length, 1);
+  assert.equal(state.host.platform, process.platform);
+  assert.equal((await put({ ...save, preset: { targets: [] }, createOnly: true })).status, 409);
+  assert.equal((await put({ action: "rename", name: "release", newName: "secondary" })).status, 409);
+  const renamed = await (await put({ action: "rename", name: "release", newName: "小型 폰 + 최신 OS" })).json();
+  assert.deepEqual(renamed, { defaultPreset: "小型 폰 + 최신 OS", presets: { "小型 폰 + 최신 OS": preset, secondary: preset } });
+  assert.equal((await put({ action: "rename", name: "小型 폰 + 최신 OS", newName: "release" })).status, 200);
   assert.equal((await put({ action: "set-default", name: "toString" })).status, 404);
   const updated = { targets: [], web: { widths: [375, 1440] } };
   assert.deepEqual((await (await put({ ...save, preset: updated, setDefault: false })).json()).presets.release, updated);
@@ -391,7 +398,7 @@ test("the loopback preset API validates, serializes writes, and protects existin
 test("step stores optional target fields and infers dimensions from PNG, WebP, and JPEG", (t) => {
   const root = repository(t);
   const run = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args, "--json"], { cwd: root, encoding: "utf8" }));
-  const { path } = run("run", "start", "--title", "Targets");
+  const { path } = run("run", "start", "--title", "Targets", "--preset", "Small phones");
   const examples = join(__dirname, "../examples");
   const png = join(examples, "cart-rounding/screenshots/after.png");
   const webp = join(examples, "kanjiyomi-design-refresh/screenshots/f8e083e2-2721-49bb-847e-44366d88726d-after.webp");
@@ -402,8 +409,9 @@ test("step stores optional target fields and infers dimensions from PNG, WebP, a
   run("step", "--action", "PNG", "--after", png);
   run("step", "--action", "JPEG", "--after", jpeg);
   run("step", "--action", "Explicit", "--after", png, "--viewport", "mobile layout");
-  const { formatVersion, steps } = JSON.parse(readFileSync(path, "utf8"));
+  const { formatVersion, preset, steps } = JSON.parse(readFileSync(path, "utf8"));
   assert.equal(formatVersion, 1);
+  assert.equal(preset, "Small phones");
   assert.deepEqual(steps.map(({ viewport }) => viewport), ["600x1304", "800x500", "1200x800", "mobile layout"]);
   assert.deepEqual([steps[0].formFactor, steps[0].device, steps[0].os], ["small-phone", "iPhone SE", "iOS 17.5"]);
   const invalid = spawnSync(process.execPath, [cli, "step", "--action", "invalid", "--after", png, "--form-factor", "tv"], { cwd: root });

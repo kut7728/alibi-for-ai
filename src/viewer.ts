@@ -23,6 +23,7 @@ const assets = new Map([
   ["/messages.js", ["messages.js", "text/javascript; charset=utf-8"]],
   ["/evidence.js", ["evidence.js", "text/javascript; charset=utf-8"]],
   ["/devices.js", ["devices.js", "text/javascript; charset=utf-8"]],
+  ["/targets.js", ["targets.js", "text/javascript; charset=utf-8"]],
   ...fonts.map((file): [string, string[]] => [`/fonts/${file}`, [`fonts/${file}`, "font/woff2"]]),
 ]);
 const imageTypes = new Map([
@@ -99,7 +100,11 @@ export async function startViewer(root: string) {
           }
           if (!isPresetChange(body.value)) return text(400, "Invalid preset change.");
           const config = await changeConfig(root, body.value);
-          return config === null ? text(404, "Preset not found.") : json(config);
+          if (config !== null) return json(config);
+          if (body.value.action === "rename" || (body.value.action === "save" && body.value.createOnly)) {
+            return text(409, "Preset name conflicts with the current config.");
+          }
+          return text(404, "Preset not found.");
         }
         response.setHeader("Allow", "GET, PUT");
         return text(405, "Method not allowed.");
@@ -132,6 +137,9 @@ export async function startViewer(root: string) {
       if (request.method !== "GET") {
         response.setHeader("Allow", "GET");
         return text(405, "Method not allowed.");
+      }
+      if (path === "/device-state.js") {
+        return send(200, "text/javascript; charset=utf-8", await readFile(join(__dirname, "browser", "device-state.js")));
       }
       const asset = assets.get(path);
       if (asset) {

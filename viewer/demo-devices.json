@@ -1,67 +1,150 @@
 {
   "discovery": {
     "targets": [
-      {
-        "id": "demo-iphone-se",
-        "platform": "ios",
-        "kind": "simulator",
-        "formFactor": "small-phone",
-        "device": "iPhone SE (3rd generation)",
-        "os": "iOS 17.5",
-        "version": "17.5",
-        "osBuild": "21F79",
-        "screen": "375×667",
-        "available": true,
-        "booted": true
-      },
-      {
-        "id": "demo-iphone-16",
-        "platform": "ios",
-        "kind": "simulator",
-        "formFactor": "large-phone",
-        "device": "iPhone 16",
-        "os": "iOS 18.2",
-        "version": "18.2",
-        "screen": "393×852",
-        "available": true,
-        "booted": false
-      },
-      {
-        "id": "Pixel_8",
-        "platform": "android",
-        "kind": "avd",
-        "avd": "Pixel_8",
-        "formFactor": "large-phone",
-        "device": "Pixel 8",
-        "os": "Android 14 (API 34)",
-        "version": "14",
-        "api": 34,
-        "abi": "arm64-v8a",
-        "available": true,
-        "booted": false
-      },
-      { "id": "web:375", "platform": "web", "kind": "viewport", "width": 375, "formFactor": "small-phone", "available": true },
-      { "id": "web:768", "platform": "web", "kind": "viewport", "width": 768, "formFactor": "tablet", "available": true },
-      { "id": "web:1440", "platform": "web", "kind": "viewport", "width": 1440, "formFactor": "desktop", "available": true }
+      {"id": "demo-iphone-se-16.4", "platform": "ios", "kind": "simulator", "formFactor": "small-phone", "device": "iPhone SE (3rd generation)", "os": "iOS 16.4", "version": "16.4", "osBuild": "20E247", "screen": "375×667", "available": true, "booted": false},
+      {"id": "demo-iphone-se", "platform": "ios", "kind": "simulator", "formFactor": "small-phone", "device": "iPhone SE (3rd generation)", "os": "iOS 17.5", "version": "17.5", "osBuild": "21F79", "screen": "375×667", "available": true, "booted": true},
+      {"id": "demo-iphone-se-18.2", "platform": "ios", "kind": "simulator", "formFactor": "small-phone", "device": "iPhone SE (3rd generation)", "os": "iOS 18.2", "version": "18.2", "osBuild": "22C150", "screen": "375×667", "available": true, "booted": false},
+      {"id": "demo-iphone-se-26.1", "platform": "ios", "kind": "simulator", "formFactor": "small-phone", "device": "iPhone SE (3rd generation)", "os": "iOS 26.1", "version": "26.1", "osBuild": "23B80", "screen": "375×667", "available": true, "booted": false},
+      {"id": "demo-13-mini-17.5", "platform": "ios", "kind": "simulator", "formFactor": "small-phone", "device": "iPhone 13 mini", "os": "iOS 17.5", "version": "17.5", "osBuild": "21F79", "screen": "375×812", "available": true, "booted": false},
+      {"id": "demo-13-mini-18.2", "platform": "ios", "kind": "simulator", "formFactor": "small-phone", "device": "iPhone 13 mini", "os": "iOS 18.2", "version": "18.2", "osBuild": "22C150", "screen": "375×812", "available": true, "booted": false},
+      {"id": "demo-13-mini-26.1", "platform": "ios", "kind": "simulator", "formFactor": "small-phone", "device": "iPhone 13 mini", "os": "iOS 26.1", "version": "26.1", "osBuild": "23B80", "screen": "375×812", "available": true, "booted": false},
+      {"id": "demo-iphone-16", "platform": "ios", "kind": "simulator", "formFactor": "large-phone", "device": "iPhone 16", "os": "iOS 18.2", "version": "18.2", "osBuild": "22C150", "screen": "393×852", "available": true, "booted": false},
+      {"id": "demo-iphone-16-26.1", "platform": "ios", "kind": "simulator", "formFactor": "large-phone", "device": "iPhone 16", "os": "iOS 26.1", "version": "26.1", "osBuild": "23B80", "screen": "393×852", "available": true, "booted": false},
+      {"id": "demo-iphone-16-pro-max-18.2", "platform": "ios", "kind": "simulator", "formFactor": "large-phone", "device": "iPhone 16 Pro Max", "os": "iOS 18.2", "version": "18.2", "osBuild": "22C150", "screen": "440×956", "available": true, "booted": false},
+      {"id": "demo-iphone-16-pro-max-26.1", "platform": "ios", "kind": "simulator", "formFactor": "large-phone", "device": "iPhone 16 Pro Max", "os": "iOS 26.1", "version": "26.1", "osBuild": "23B80", "screen": "440×956", "available": true, "booted": false},
+      {"id": "demo-ipad-mini-18.2", "platform": "ios", "kind": "simulator", "formFactor": "tablet", "device": "iPad mini (A17 Pro)", "os": "iOS 18.2", "version": "18.2", "osBuild": "22C150", "screen": "744×1133", "available": true, "booted": false},
+      {"id": "demo-ipad-mini-26.1", "platform": "ios", "kind": "simulator", "formFactor": "tablet", "device": "iPad mini (A17 Pro)", "os": "iOS 26.1", "version": "26.1", "osBuild": "23B80", "screen": "744×1133", "available": true, "booted": false},
+      {"id": "demo-ipad-pro-17.5", "platform": "ios", "kind": "simulator", "formFactor": "tablet", "device": "iPad Pro 13-inch (M4)", "os": "iOS 17.5", "version": "17.5", "osBuild": "21F79", "screen": "1032×1376", "available": true, "booted": false},
+      {"id": "demo-ipad-pro-18.2", "platform": "ios", "kind": "simulator", "formFactor": "tablet", "device": "iPad Pro 13-inch (M4)", "os": "iOS 18.2", "version": "18.2", "osBuild": "22C150", "screen": "1032×1376", "available": true, "booted": false},
+      {"id": "demo-ipad-pro-26.1", "platform": "ios", "kind": "simulator", "formFactor": "tablet", "device": "iPad Pro 13-inch (M4)", "os": "iOS 26.1", "version": "26.1", "osBuild": "23B80", "screen": "1032×1376", "available": true, "booted": false},
+      {"id": "Pixel_4a_API_33", "platform": "android", "kind": "avd", "avd": "Pixel_4a_API_33", "formFactor": "small-phone", "device": "Pixel 4a", "os": "Android 13 (API 33)", "version": "13", "api": 33, "abi": "arm64-v8a", "screen": "393×851 dp", "available": true, "booted": false},
+      {"id": "Pixel_4a", "platform": "android", "kind": "avd", "avd": "Pixel_4a", "formFactor": "small-phone", "device": "Pixel 4a", "os": "Android 14 (API 34)", "version": "14", "api": 34, "abi": "arm64-v8a", "screen": "393×851 dp", "available": true, "booted": false},
+      {"id": "Pixel_8", "platform": "android", "kind": "avd", "avd": "Pixel_8", "formFactor": "large-phone", "device": "Pixel 8", "os": "Android 14 (API 34)", "version": "14", "api": 34, "abi": "arm64-v8a", "screen": "412×915 dp", "available": true, "booted": false},
+      {"id": "Pixel_8_API_35", "platform": "android", "kind": "avd", "avd": "Pixel_8_API_35", "formFactor": "large-phone", "device": "Pixel 8", "os": "Android 15 (API 35)", "version": "15", "api": 35, "abi": "arm64-v8a", "screen": "412×915 dp", "available": true, "booted": false},
+      {"id": "Pixel_9_Pro_Fold", "platform": "android", "kind": "avd", "avd": "Pixel_9_Pro_Fold", "formFactor": "foldable", "device": "Pixel 9 Pro Fold", "os": "Android 14 (API 34)", "version": "14", "api": 34, "abi": "arm64-v8a", "screen": "841×728 dp", "available": true, "booted": false},
+      {"id": "Pixel_9_Pro_Fold_API_35", "platform": "android", "kind": "avd", "avd": "Pixel_9_Pro_Fold_API_35", "formFactor": "foldable", "device": "Pixel 9 Pro Fold", "os": "Android 15 (API 35)", "version": "15", "api": 35, "abi": "arm64-v8a", "screen": "841×728 dp", "available": true, "booted": false},
+      {"id": "web:375", "platform": "web", "kind": "viewport", "width": 375, "formFactor": "small-phone", "available": true},
+      {"id": "web:768", "platform": "web", "kind": "viewport", "width": 768, "formFactor": "tablet", "available": true},
+      {"id": "web:1440", "platform": "web", "kind": "viewport", "width": 1440, "formFactor": "desktop", "available": true}
     ],
     "iosRuntimes": [
-      { "id": "com.apple.CoreSimulator.SimRuntime.iOS-17-5", "version": "17.5" },
-      { "id": "com.apple.CoreSimulator.SimRuntime.iOS-18-2", "version": "18.2" }
+      {"id": "com.apple.CoreSimulator.SimRuntime.iOS-16-4", "version": "16.4", "osBuild": "20E247"},
+      {"id": "com.apple.CoreSimulator.SimRuntime.iOS-17-5", "version": "17.5", "osBuild": "21F79"},
+      {"id": "com.apple.CoreSimulator.SimRuntime.iOS-18-2", "version": "18.2", "osBuild": "22C150"},
+      {"id": "com.apple.CoreSimulator.SimRuntime.iOS-26-1", "version": "26.1", "osBuild": "23B80"}
     ],
-    "androidSystemImages": [{ "id": "system-images;android-34;google_apis;arm64-v8a", "api": 34, "abi": "arm64-v8a" }],
-    "minimums": { "ios": "16.4", "android": 26 },
+    "androidSystemImages": [
+      {"id": "system-images;android-33;google_apis;arm64-v8a", "api": 33, "abi": "arm64-v8a"},
+      {"id": "system-images;android-34;google_apis;arm64-v8a", "api": 34, "abi": "arm64-v8a"},
+      {"id": "system-images;android-35;google_apis;arm64-v8a", "api": 35, "abi": "arm64-v8a"}
+    ],
+    "minimums": {
+      "ios": "16.4",
+      "android": 26
+    },
     "notes": []
   },
   "config": {
-    "defaultPreset": "release",
+    "defaultPreset": "Phone baseline",
     "presets": {
+      "Phone baseline": {
+        "targets": [
+          {
+            "platform": "ios",
+            "formFactor": "small-phone",
+            "device": "iPhone SE (3rd generation)",
+            "os": "iOS 16.4"
+          },
+          {
+            "platform": "ios",
+            "formFactor": "small-phone",
+            "device": "iPhone 12 mini",
+            "os": "iOS 18.2"
+          },
+          {
+            "platform": "ios",
+            "formFactor": "large-phone",
+            "device": "iPhone 16",
+            "os": "iOS 18.2"
+          },
+          {
+            "platform": "android",
+            "formFactor": "small-phone",
+            "device": "Pixel 4a",
+            "os": "Android 11 (API 30)"
+          },
+          {
+            "platform": "android",
+            "formFactor": "large-phone",
+            "device": "Pixel 8",
+            "os": "Android 15 (API 35)"
+          }
+        ],
+        "web": {
+          "widths": [
+            375,
+            768
+          ]
+        }
+      },
+      "Tablet regression": {
+        "targets": [
+          {
+            "platform": "ios",
+            "formFactor": "tablet",
+            "device": "iPad mini (A17 Pro)",
+            "os": "iOS 18.2"
+          },
+          {
+            "platform": "ios",
+            "formFactor": "tablet",
+            "device": "iPad Pro 13-inch (M4)",
+            "os": "iOS 26.1"
+          }
+        ],
+        "web": {
+          "widths": [
+            768
+          ]
+        }
+      },
+      "Responsive web": {
+        "targets": [],
+        "web": {
+          "widths": [
+            375,
+            768,
+            1440
+          ]
+        }
+      },
       "release": {
         "targets": [
-          { "platform": "ios", "formFactor": "small-phone", "device": "iPhone SE (3rd generation)", "os": "iOS 16.4" },
-          { "platform": "android", "formFactor": "large-phone", "device": "Pixel 8", "os": "Android 14 (API 34)" },
-          { "platform": "android", "formFactor": "foldable", "device": "Pixel Fold", "os": "Android 14 (API 34)" }
+          {
+            "platform": "ios",
+            "formFactor": "small-phone",
+            "device": "iPhone SE (3rd generation)",
+            "os": "iOS 17.2"
+          },
+          {
+            "platform": "android",
+            "formFactor": "large-phone",
+            "device": "Pixel 8",
+            "os": "Android 14 (API 34)"
+          },
+          {
+            "platform": "android",
+            "formFactor": "foldable",
+            "device": "Pixel Fold",
+            "os": "Android 14 (API 34)"
+          }
         ],
-        "web": { "widths": [375, 1440] }
+        "web": {
+          "widths": [
+            375,
+            1440
+          ]
+        }
       }
     }
   }

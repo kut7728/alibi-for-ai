@@ -16,7 +16,7 @@ export type MobileDevice = PresetTarget & {
 };
 export type WebDevice = { platform: "web"; formFactor: FormFactor; kind: "viewport"; id: string; width: number; available: true };
 export type Device = MobileDevice | WebDevice;
-export type Runtime = { id: string; version: string };
+export type Runtime = { id: string; version: string; osBuild?: string };
 export type SystemImage = { id: string; api: number; abi: string };
 export type Minimums = { ios?: string; android?: number | null };
 export type Discovery = {
@@ -62,7 +62,8 @@ export function compatibleAndroidTarget(target: Device, minimum?: number | null)
 export type Preset = { targets: PresetTarget[]; web?: { widths: number[] } };
 export type Config = { presets: Record<string, Preset>; defaultPreset?: string };
 export type PresetChange =
-  | { action: "save"; name: string; preset: Preset; setDefault?: boolean }
+  | { action: "save"; name: string; preset: Preset; setDefault?: boolean; createOnly?: boolean }
+  | { action: "rename"; name: string; newName: string }
   | { action: "delete"; name: string }
   | { action: "set-default"; name: string | null };
 
@@ -83,7 +84,8 @@ function keys(value: Record<string, unknown>, allowed: string[]) {
 }
 
 export function isPresetName(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value);
+  return typeof value === "string" && value.length <= 64 && value.trim() === value &&
+    /^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._+-]*$/u.test(value);
 }
 
 function isTarget(value: unknown): value is PresetTarget {
@@ -110,12 +112,14 @@ function isPreset(value: unknown): value is Preset {
 
 export function isPresetChange(value: unknown): value is PresetChange {
   if (!object(value)) return false;
-  const { action, name, preset, setDefault } = value;
+  const { action, name, preset, setDefault, createOnly } = value;
   if (action === "set-default") return keys(value, ["action", "name"]) && (name === null || isPresetName(name));
   if (!isPresetName(name)) return false;
+  if (action === "rename") return keys(value, ["action", "name", "newName"]) && isPresetName(value.newName);
   if (action === "delete") return keys(value, ["action", "name"]);
-  return action === "save" && keys(value, ["action", "name", "preset", "setDefault"]) &&
-    isPreset(preset) && (setDefault === undefined || typeof setDefault === "boolean");
+  return action === "save" && keys(value, ["action", "name", "preset", "setDefault", "createOnly"]) &&
+    isPreset(preset) && (setDefault === undefined || typeof setDefault === "boolean") &&
+    (createOnly === undefined || typeof createOnly === "boolean");
 }
 
 export function isConfig(value: unknown): value is Config {
@@ -127,8 +131,14 @@ export function isConfig(value: unknown): value is Config {
 export function applyPresetChange(config: Config, change: PresetChange): Config | null {
   const { action, name } = change;
   if (action === "save") {
+    if (change.createOnly && Object.hasOwn(config.presets, name)) return null;
     config.presets[name] = change.preset;
     if (change.setDefault) config.defaultPreset = name;
+  } else if (action === "rename") {
+    if (!Object.hasOwn(config.presets, name) || Object.hasOwn(config.presets, change.newName)) return null;
+    config.presets[change.newName] = config.presets[name];
+    delete config.presets[name];
+    if (config.defaultPreset === name) config.defaultPreset = change.newName;
   } else if (action === "delete") {
     if (!Object.hasOwn(config.presets, name)) return null;
     delete config.presets[name];
@@ -156,7 +166,7 @@ function distance(a: string | undefined, b: string | undefined) {
 
 type Host = { platform: string; abi?: string };
 
-function installHint(discovery: Discovery, requested: PresetTarget, host: Host) {
+export function installHint(discovery: Discovery, requested: Pick<PresetTarget, "platform" | "os">, host: Host) {
   const { os } = requested;
   if (requested.platform === "ios") {
     const minimum = discovery.minimums.ios;
@@ -234,7 +244,9 @@ function resolveTarget(discovery: Discovery, requested: PresetTarget, host: Host
     installCommand: installHint(discovery, requested, host) };
 }
 
-export function resolvePreset(discovery: Discovery, preset: Preset, host: Host = { platform: "darwin", abi: "arm64-v8a" }): Resolution[] {
+const demoHost = { platform: "darwin", abi: "arm64-v8a" };
+
+export function resolvePreset(discovery: Discovery, preset: Preset, host: Host = demoHost): Resolution[] {
   return [
     ...preset.targets.map((requested) => resolveTarget(discovery, requested, host)),
     ...(preset.web?.widths ?? []).map((width): Resolution => ({
@@ -243,8 +255,11 @@ export function resolvePreset(discovery: Discovery, preset: Preset, host: Host =
   ];
 }
 
-export function deviceState(discovery: Discovery, config: Config, host?: Host) {
+export function deviceState(
+  { targets, iosRuntimes, androidSystemImages, minimums, notes }: Discovery, config: Config, host: Host = demoHost,
+) {
+  const discovery = { targets, iosRuntimes, androidSystemImages, minimums, notes };
   const resolvedPresets = Object.fromEntries(Object.entries(config.presets)
     .map(([name, preset]) => [name, resolvePreset(discovery, preset, host)]));
-  return { ...discovery, ...config, resolvedPresets };
+  return { ...discovery, ...config, host, resolvedPresets };
 }

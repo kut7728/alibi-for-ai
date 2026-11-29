@@ -11,7 +11,7 @@ import { RunStore, type InvalidRun } from "./store";
 import { openViewer } from "./viewer";
 
 const flagNames = {
-  "run start": ["title", "platform", "agent", "base"],
+  "run start": ["title", "platform", "agent", "base", "preset"],
   step: ["run", "action", "before", "after", "note", "result", "form-factor", "device", "os", "viewport"],
   check: ["run", "target", "input", "before", "after", "expected", "error", "result"],
   "run end": ["run", "verdict", "summary"],
@@ -23,7 +23,7 @@ const flagNames = {
   "skill path": [],
 } as const;
 const usage = `Usage
-  alibai run start --title <title> [--platform <platform>] [--agent <name>] [--base <ref>]
+  alibai run start --title <title> [--platform <platform>] [--agent <name>] [--base <ref>] [--preset <name>]
   alibai step --action <action> [--before <file>] [--after <file>] [--note <text>] [--result <result>] [--run <id>]
               [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
   alibai check --target <target> --input <json> --before <json> [--after <json>]
@@ -170,6 +170,7 @@ async function main(): Promise<void> {
       const platform = choice(flags.platform ?? "web", "platform", platforms);
       const agent = typeof runAgent === "string" ? textFlag(runAgent, "agent") : undefined;
       const base = flags.base === undefined ? undefined : textFlag(flags.base, "base");
+      const preset = flags.preset === undefined ? undefined : textFlag(flags.preset, "preset");
       printMutation(await store.start({
         formatVersion: 1,
         id: randomUUID(),
@@ -178,6 +179,7 @@ async function main(): Promise<void> {
         platform,
         git: gitMetadata(root, base),
         agent,
+        preset,
         steps: [],
         checks: [],
       }));

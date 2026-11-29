@@ -2,10 +2,11 @@
 
 let demoDeviceData;
 let demoDeviceConfig;
+const deviceModel = () => import("./device-state.js");
 
 async function getDemoDeviceData() {
   demoDeviceData ??= Promise.all([
-    import("./device-state.js"),
+    deviceModel(),
     fetch("./devices.json").then((response) => {
       if (!response.ok) throw new Error(String(response.status));
       return response.json();
@@ -47,7 +48,7 @@ async function saveTargetPreset(change) {
     const [{ applyPresetChange, isConfig, isPresetChange }, { config }] = await getDemoDeviceData();
     if (!isPresetChange(change)) throw new Error("400");
     const updated = applyPresetChange(readDemoConfig(isConfig, config), change);
-    if (!updated) throw new Error("404");
+    if (!updated) throw new Error(change.action === "rename" || change.createOnly ? "409" : "404");
     try {
       localStorage.setItem(presetStorageKey(), JSON.stringify(updated));
       demoDeviceConfig = undefined;
