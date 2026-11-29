@@ -1,0 +1,61 @@
+{
+  "formatVersion": 1,
+  "id": "ed073185-0276-4b23-b574-bc89c0f1d33f",
+  "title": "날짜 고르면 예약 버튼 활성화해줘",
+  "createdAt": "2026-11-29T09:06:16.017Z",
+  "platform": "web",
+  "git": {
+    "branch": "main",
+    "headSha": "19b1a1335149b98bdfb06423419f4c356112bf6f",
+    "dirty": false,
+    "baseSha": "a7410b6c8add526e3bfb23c0b15b064317cff515"
+  },
+  "steps": [
+    {
+      "id": "0ac54987-0ee2-4697-9c2d-94804d1c0c51",
+      "order": 1,
+      "action": "12월 5일 토요일 10:30 회차 선택",
+      "createdAt": "2026-11-29T09:06:16.160Z",
+      "note": "선택하면 버튼이 활성화되지만 오른쪽 31px과 화살표가 화면 밖으로 잘립니다.",
+      "result": "fail",
+      "formFactor": "small-phone",
+      "device": "Chrome",
+      "os": "macOS 27.2.1",
+      "viewport": "375x820",
+      "before": "screenshots/0ac54987-0ee2-4697-9c2d-94804d1c0c51-before.webp",
+      "after": "screenshots/0ac54987-0ee2-4697-9c2d-94804d1c0c51-after.webp"
+    },
+    {
+      "id": "b725557c-2234-49b0-bea9-f7b077efb38a",
+      "order": 2,
+      "action": "12월 5일 토요일 10:30 회차 선택",
+      "createdAt": "2026-11-29T09:06:16.236Z",
+      "note": "선택하면 예약 버튼이 활성화되고 화살표까지 화면에 들어옵니다.",
+      "result": "pass",
+      "formFactor": "tablet",
+      "device": "Chrome",
+      "os": "macOS 27.2.1",
+      "viewport": "768x900",
+      "before": "screenshots/b725557c-2234-49b0-bea9-f7b077efb38a-before.webp",
+      "after": "screenshots/b725557c-2234-49b0-bea9-f7b077efb38a-after.webp"
+    },
+    {
+      "id": "90882770-4c86-4a01-92f4-e7d9c996457c",
+      "order": 3,
+      "action": "12월 5일 토요일 10:30 회차 선택",
+      "createdAt": "2026-11-29T09:06:16.310Z",
+      "note": "선택하면 예약 버튼이 활성화되고 화살표까지 화면에 들어옵니다.",
+      "result": "pass",
+      "formFactor": "desktop",
+      "device": "Chrome",
+      "os": "macOS 27.2.1",
+      "viewport": "1440x900",
+      "before": "screenshots/90882770-4c86-4a01-92f4-e7d9c996457c-before.webp",
+      "after": "screenshots/90882770-4c86-4a01-92f4-e7d9c996457c-after.webp"
+    }
+  ],
+  "checks": [],
+  "verdict": "fail",
+  "summary": "실패 · 375px에서만 예약 버튼 오른쪽이 잘립니다. 768px·1440px은 통과했습니다. 요청은 날짜 선택 시 예약 버튼 활성화 및 버튼 전체 표시입니다. 커밋 a7410b6..19b1a13 (19b1a13 fix: enable reservations after choosing a time). 미커밋 변경 없음.",
+  "endedAt": "2026-11-29T09:06:16.411Z"
+}

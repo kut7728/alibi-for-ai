@@ -6,11 +6,14 @@ const { test } = require("node:test");
 const { buildPages } = require("../scripts/build-pages");
 const run = require("../examples/cart-rounding/run.json");
 const ios = require("../examples/kanjiyomi-design-refresh/run.json");
+const booking = require("../examples/workshop-booking/run.json");
+const routes = require("../examples/offline-favorite-routes/run.json");
+const shipping = require("../examples/warehouse-shipping-fee/run.json");
 
 test("Pages builds the public run and only its referenced evidence", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-pages-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   for (const path of [".alibai", "_site"]) await mkdir(join(root, path));
@@ -23,7 +26,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   assert.match(html, /data-runs-url="\.\/runs\.json"/);
   assert.match(html, /<script src="\.\/evidence.js" defer>/);
   const data = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
-  assert.deepEqual(data, { project: "alibai demo", runs: [run, ios], invalidRuns: [] });
+  assert.deepEqual(data, { project: "alibai demo", runs: [run, ios, booking, routes, shipping], invalidRuns: [] });
   const demo = JSON.parse(await readFile(join(output, "devices.json"), "utf8"));
   assert.deepEqual(demo.discovery.targets.filter(({ width }) => width).map(({ width }) => width), [375, 768, 1440]);
   assert.deepEqual(demo.config.defaultPresets, { app: "Phone baseline", web: "Responsive web" });
@@ -34,10 +37,12 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   assert.deepEqual(run.steps.filter(({ result }) => result === "fail").map(({ formFactor, viewport }) => [formFactor, viewport]),
     [["small-phone", "375x667"]]);
   assert.deepEqual(run.checks.map(({ result }) => result), ["pass", "fail", "info", "pass"]);
-  const expected = ["phone", "desktop"].flatMap((target) => ["before", "after", "cart", "coupon"].map((state) =>
+  const existing = ["phone", "desktop"].flatMap((target) => ["before", "after", "cart", "coupon"].map((state) =>
     join("screenshots", run.id, `${target}-${state}.webp`)))
     .concat(ios.steps.flatMap(({ before, after }) => [before, after]).map((name) => join("screenshots", ios.id, name.split("/")[1])));
-  assert.equal(expected.length, 8 + 28);
+  assert.equal(existing.length, 8 + 28);
+  const expected = existing.concat([booking, routes, shipping].flatMap(({ id, steps }) =>
+    steps.flatMap(({ before, after }) => [before, after].map((name) => join("screenshots", id, name.split("/")[1])))));
   const outputFiles = (await readdir(output, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));
@@ -55,7 +60,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
 test("Pages rejects a viewer template without the expected HTML marker", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-pages-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   const index = join(root, "viewer/index.html");

@@ -459,7 +459,7 @@ test("viewer settings and target controls support keyboard use and preserve pref
   skip: !chromium, timeout: 15000,
 }, async (t) => {
   const { root, url } = await fixture(t);
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   const site = await serveSite(t, await buildPages(root));
@@ -585,7 +585,7 @@ test("viewer settings and target controls support keyboard use and preserve pref
 test("Pages resolves edited presets and filters tagged evidence in Chromium", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-static-devices-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   const site = await buildPages(root);
@@ -744,7 +744,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
 test("static viewer persists comment edits and exports only selected evidence", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-static-sharing-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   async function measure() {
@@ -982,7 +982,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
 test("grouped evidence keeps its filters and shares row selections across layouts", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-grouped-view-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   async function measure() {
@@ -1106,7 +1106,7 @@ test("grouped evidence keeps its filters and shares row selections across layout
 test("grouped comparison survives layout changes and keeps an available capture", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-grouped-comparison-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   const site = await serveSite(t, await buildPages(root));
@@ -1207,7 +1207,7 @@ test("grouped comparison survives layout changes and keeps an available capture"
 test("a web case keeps stored viewport labels even when exhibits have device metadata", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-web-evidence-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   async function measure() {
@@ -1251,7 +1251,7 @@ test("a web case keeps stored viewport labels even when exhibits have device met
 
 test("two iPhone columns fit the 390px page and scroll inside their grid", { skip: !chromium, timeout: 15000 }, async (t) => {
   const { url, root, run, directory } = await fixture(t);
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   run.platform = "ios";
@@ -1287,7 +1287,7 @@ test("two iPhone columns fit the 390px page and scroll inside their grid", { ski
 test("grouped report exports selected steps and checks in a light, printable table", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-grouped-report-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+  for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   async function measure() {

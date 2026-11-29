@@ -2,7 +2,13 @@ const { lstat, mkdir, readFile, realpath, rm, writeFile } = require("node:fs/pro
 const { dirname, join } = require("node:path");
 const { assertRun, parseJson } = require("../dist/report");
 
-const examples = ["examples/cart-rounding", "examples/kanjiyomi-design-refresh"];
+const examples = [
+  "examples/cart-rounding",
+  "examples/kanjiyomi-design-refresh",
+  "examples/workshop-booking",
+  "examples/offline-favorite-routes",
+  "examples/warehouse-shipping-fee",
+];
 const assets = [
   "index.html", "favicon.svg", "tokens.css", "viewer.css", "messages.js", "evidence.js", "devices.js", "targets.js", "grouped-view.js", "viewer.js",
   "fonts/OFL.txt",
