@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="실패한 장바구니 테스트를 열어 UI 전후 슬라이더와 쿠폰 계산 diff를 확인하고 뷰어 언어를 바꾸는 과정" width="860">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="그룹 보기에서 휴대폰 너비에서는 실패하고 데스크톱 너비에서는 통과한 테스트 결과를 확인합니다. 이어서 슬라이더로 변경 전후 화면을 비교하고, HTML 보고서를 열고, 앱 테스트 기기 선택을 전환합니다." width="860">
 </p>
 
 <p align="center">
