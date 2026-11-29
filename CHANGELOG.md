@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-29
+
 ### Added
 
-- Compare screenshots and logic checks by action and target in grouped HTML and PDF reports with the `view=grouped` case URL option.
+- Compare the same action across test targets in the viewer's grouped view. Hide individual columns, page through targets on phones, and open the before-and-after slider from a result cell.
+- Select entire action rows and export their screenshots and logic checks to grouped HTML and PDF reports.
+- Share case URLs that remember the grouping criterion, timeline filter, view, and hidden columns.
 - Record an optional form factor, device, OS, and viewport on logic checks.
 - Replay the basket demo at phone and desktop widths to show a coupon rounding failure on the phone.
 
@@ -69,7 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Accept loopback Host headers on the viewer port, show a browser tab icon, recognize regional language tags, and distinguish an omitted expectation from an explicit JSON `null` in exception evidence. [#6](https://github.com/kut7728/alibi-for-ai/pull/6)
 
-[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.1.0...v0.2.0

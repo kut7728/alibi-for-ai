@@ -112,6 +112,12 @@ Node.js 22 이상과 Git이 필요합니다.
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS·Android 기기와 웹 폭을 고르고 프리셋에 저장하는 테스트 대상 탭" width="860">
 
+## 대상별 증거 비교
+
+사건을 열고 **대상** 카드에서 **묶어 보기**를 선택하세요. 스크린샷과 로직 검사를 폼팩터, 기기, OS 또는 기기 + OS별로 비교할 수 있습니다. 대상 칩으로 열을 숨기고, 칸을 눌러 상세 증거를 보거나, 액션을 선택해 해당 증거를 HTML 또는 PDF 보고서에 담을 수 있습니다. [묶어 보기 데모](https://kut7728.github.io/alibi-for-ai/?lang=ko#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped&by=formFactor)
+
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="장바구니 반올림 테스트의 모바일과 데스크톱 결과를 비교하는 화면" width="860">
+
 ## 증거 공유
 
 1. **증거에 댓글을 답니다.** **댓글 달기** 버튼이나 **⌘/Ctrl+Enter**로 등록하고, **⋯** 메뉴로 수정하거나 삭제합니다. 댓글에는 **굵은 글씨**, 코드, 링크를 넣을 수 있습니다.
