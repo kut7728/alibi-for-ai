@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Use the original change request in Alibai case titles and put the verdict, requests, commits, and uncommitted changes in one-line summaries.
+
 ## [0.6.0] - 2026-11-29
 
 ### Changed
