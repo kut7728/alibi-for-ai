@@ -323,12 +323,16 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
     dump("?lang=ja-JP#case/" + sample.id, "japanese-profile"),
   ]);
   assert.match(ko, /<html lang="ko"/);
+  assert.match(ko, /aria-expanded="false" aria-label="설정"/);
+  assert.match(ko, /id="settings-language">언어<\/h2>/);
   assert.match(ko, /한국어" aria-pressed="true"/);
   assert.match(ko, /aria-label="전체 화면에서 슬라이더 열기"/);
   assert.match(ko, /aria-label="사건 기록으로 돌아가기"/);
   assert.match(ko, /증거 타임라인/);
   assert.match(ko, /기댓값이 설정되지 않음/);
   assert.match(ja, /<html lang="ja"/);
+  assert.match(ja, /aria-expanded="false" aria-label="設定"/);
+  assert.match(ja, /id="settings-theme">テーマ<\/h2>/);
   assert.match(ja, /日本語" aria-pressed="true"/);
   assert.match(ja, /aria-label="全画面でスライダーを開く"/);
   assert.match(ja, /aria-label="事件記録に戻る"/);
@@ -406,7 +410,7 @@ async function serveSite(t, directory) {
   return `http://127.0.0.1:${server.address().port}/`;
 }
 
-test("target cells respond to Space and Enter and local preset saves preserve conflicted drafts", {
+test("viewer settings and target controls support keyboard use and preserve preferences", {
   skip: !chromium, timeout: 15000,
 }, async (t) => {
   const { root, url } = await fixture(t);
@@ -458,19 +462,57 @@ test("target cells respond to Space and Enter and local preset saves preserve co
   const waitFor = (predicate) => evaluate(`new Promise((resolve) => {
     const timer = setInterval(() => { if (${predicate}) { clearInterval(timer); resolve(true); } }, 25);
   })`);
+  const pressKey = async (key, code, windowsVirtualKeyCode, text) => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode, text });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
+  };
   await send("Page.navigate", { url: site + "?lang=en#targets" });
   await waitFor('document.querySelector(".target-toggle")');
   const checked = 'document.querySelector(".target-toggle").getAttribute("aria-checked")';
   const before = await evaluate(`document.querySelector(".target-toggle").focus(); ${checked}`);
-  for (const [key, code, windowsVirtualKeyCode] of [[" ", "Space", 32], ["Enter", "Enter", 13]]) {
-    for (const type of ["keyDown", "keyUp"]) {
-      await send("Input.dispatchKeyEvent", {
-        type, key, code, windowsVirtualKeyCode, ...(type === "keyDown" ? { text: key === "Enter" ? "\r" : key } : {}),
-      });
-    }
+  for (const [key, code, keyCode, text] of [[" ", "Space", 32, " "], ["Enter", "Enter", 13, "\r"]]) {
+    await pressKey(key, code, keyCode, text);
     assert.equal(await evaluate(checked), key === " " ? String(before !== "true") : before);
     assert.equal(await evaluate('document.activeElement.getAttribute("role")'), "checkbox");
   }
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  const expanded = 'settingsToggle.getAttribute("aria-expanded")';
+  assert.equal(await evaluate(`settingsToggle.focus(); ${expanded}`), "false");
+  await pressKey("Enter", "Enter", 13, "\r");
+  assert.equal(await evaluate(expanded), "true");
+  assert.equal(await evaluate('document.activeElement.dataset.lang'), "en");
+  await pressKey("Tab", "Tab", 9);
+  await pressKey("Enter", "Enter", 13, "\r");
+  assert.equal(await evaluate("location.search + location.hash"), "?lang=ko#targets");
+  assert.equal(await evaluate("settingsToggle.getAttribute('aria-label')"), "설정");
+  for (const name of ["Light", "Dark"]) {
+    const layout = await evaluate(`(() => {
+      settings.querySelector('[data-theme="${name}"]').click();
+      const panel = settings.getBoundingClientRect();
+      const trigger = settingsToggle.getBoundingClientRect();
+      return { fits: panel.left >= 0 && panel.right <= innerWidth && panel.right === trigger.right,
+        oneRow: document.querySelector(".appbar").offsetHeight <= 64,
+        theme: document.documentElement.dataset.theme,
+        selected: settings.querySelector('[data-theme][aria-pressed="true"]').dataset.theme };
+    })()`);
+    assert.deepEqual(layout, { fits: true, oneRow: true, theme: name.toLowerCase(), selected: name });
+  }
+  await pressKey("Escape", "Escape", 27);
+  assert.equal(await evaluate(expanded), "false");
+  assert.equal(await evaluate("document.activeElement === settingsToggle"), true);
+  await pressKey("Enter", "Enter", 13, "\r");
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await send("Input.dispatchMouseEvent", { type, x: 8, y: 80, button: "left", clickCount: 1 });
+  }
+  assert.equal(await evaluate(expanded), "false");
+  await send("Page.navigate", { url: site + "#targets" });
+  await waitFor('location.search === "" && document.querySelector(".target-toggle")');
+  assert.equal(await evaluate("document.documentElement.lang + '/' + document.documentElement.dataset.theme"), "ko/dark");
+  await send("Page.navigate", { url: site + "?lang=ja#targets" });
+  await waitFor('document.documentElement.lang === "ja" && document.querySelector(".target-toggle")');
+  assert.equal(await evaluate('localStorage.getItem("alibai-lang")'), "ko");
+  await send("Emulation.clearDeviceMetricsOverride");
 
   await send("Page.navigate", { url: url + "?lang=en#targets" });
   await waitFor('document.querySelector(".target-width-input")');
