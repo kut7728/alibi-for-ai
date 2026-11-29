@@ -1,0 +1,24 @@
+{
+  "b7b6e54e-6c13-4cfe-938b-40b3b2a46212": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000009",
+      "createdAt": "2026-11-29T09:06:16.784Z",
+      "text": "The iOS mockup opens the saved Lakeside Park route while the offline banner is still visible. Before, this tap landed on the error card.",
+      "translations": {
+        "ko": "iOS 화면 모형에서는 오프라인 표시가 켜진 상태에서도 저장된 호수공원행 노선이 열려요. 이전에 같은 곳을 누르면 오류 카드가 나왔습니다.",
+        "ja": "iOSのモック画面では、オフラインの表示が出たまま保存済みの湖公園行きが開きます。以前は同じところをタップするとエラーが表示されていました。"
+      }
+    }
+  ],
+  "712609d6-3293-47f4-b45d-9a1aa65caf2c": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000010",
+      "createdAt": "2026-11-29T09:06:16.784Z",
+      "text": "The Android mockup shows all four saved stops, from the 08:10 departure to the 08:24 arrival at Lakeside Park.",
+      "translations": {
+        "ko": "Android 화면 모형에서도 08:10 출발부터 08:24 호수공원 도착까지 저장된 정류장 네 곳이 나와요.",
+        "ja": "Androidのモック画面にも、08:10の出発から08:24の湖公園到着まで、保存された4つの停留所が表示されています。"
+      }
+    }
+  ]
+}

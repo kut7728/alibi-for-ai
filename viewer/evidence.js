@@ -1,13 +1,13 @@
 "use strict";
 
-const demoComments = new Map();
+const demoCommentChanges = new Map();
 
 function commentStorageKey(runId) {
-  return `alibai-comments:${location.pathname}:${runId}`;
+  return `alibai-comments-v2:${location.pathname}:${runId}`;
 }
 
-function readDemoComments(runId) {
-  if (demoComments.has(runId)) return demoComments.get(runId);
+function readDemoCommentChanges(runId) {
+  if (demoCommentChanges.has(runId)) return demoCommentChanges.get(runId);
   try {
     const data = JSON.parse(localStorage.getItem(commentStorageKey(runId)));
     return data && typeof data === "object" && !Array.isArray(data) ? data : {};
@@ -15,8 +15,23 @@ function readDemoComments(runId) {
   catch { return {}; }
 }
 
+function demoCommentThread(seeds, changes) {
+  const thread = new Map(seeds.map(({ id, createdAt, text, translations }) =>
+    [id, { id, createdAt, text: translations[locale] ?? text }]));
+  for (const comment of changes) {
+    if (comment.deleted) thread.delete(comment.id);
+    else thread.set(comment.id, comment);
+  }
+  return [...thread.values()];
+}
+
 async function loadComments(runId) {
-  if (document.documentElement.dataset.runsUrl) return readDemoComments(runId);
+  if (document.documentElement.dataset.runsUrl) {
+    const seeds = files?.comments?.[runId] ?? {};
+    const changes = readDemoCommentChanges(runId);
+    const exhibits = new Set([...Object.keys(seeds), ...Object.keys(changes)]);
+    return Object.fromEntries([...exhibits].map((id) => [id, demoCommentThread(seeds[id] ?? [], changes[id] ?? [])]));
+  }
   const response = await fetch(`./api/comments/${runId}`);
   if (!response.ok) throw new Error(String(response.status));
   return response.json();
@@ -34,30 +49,36 @@ async function saveComment(runId, exhibitId, change) {
     return response.json();
   }
 
-  const comments = readDemoComments(runId);
-  const thread = [...(comments[exhibitId] ?? [])];
+  const comments = readDemoCommentChanges(runId);
+  const changes = [...(comments[exhibitId] ?? [])];
+  const seeds = files?.comments?.[runId]?.[exhibitId] ?? [];
+  const thread = demoCommentThread(seeds, changes);
   const { id, action, text } = change;
-  const index = thread.findIndex((comment) => comment.id === id);
+  const comment = thread.find((item) => item.id === id);
+  let entry;
   if (action === "delete") {
-    if (index === -1) return thread;
-    thread.splice(index, 1);
+    if (!comment) return thread;
+    if (seeds.some((seed) => seed.id === id)) entry = { id, deleted: true };
   } else if (action === "add") {
-    if (index >= 0) return thread[index].text === text ? thread : null;
-    thread.push({ id, text, createdAt: new Date().toISOString() });
+    if (comment) return comment.text === text ? thread : null;
+    entry = { id, text, createdAt: new Date().toISOString() };
   } else {
-    if (index === -1) return null;
-    if (thread[index].text === text) return thread;
-    thread[index] = { ...thread[index], text, updatedAt: new Date().toISOString() };
+    if (!comment) return null;
+    if (comment.text === text) return thread;
+    entry = { ...comment, text, updatedAt: new Date().toISOString() };
   }
-  if (thread.length) comments[exhibitId] = thread;
+  const index = changes.findIndex((item) => item.id === id);
+  if (index >= 0) changes.splice(index, 1, ...(entry ? [entry] : []));
+  else if (entry) changes.push(entry);
+  if (changes.length) comments[exhibitId] = changes;
   else delete comments[exhibitId];
   try {
     localStorage.setItem(commentStorageKey(runId), JSON.stringify(comments));
-    demoComments.delete(runId);
+    demoCommentChanges.delete(runId);
   } catch {
-    demoComments.set(runId, comments);
+    demoCommentChanges.set(runId, comments);
   }
-  return thread;
+  return demoCommentThread(seeds, changes);
 }
 
 function escapeHtml(text) {

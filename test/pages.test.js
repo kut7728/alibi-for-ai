@@ -9,6 +9,7 @@ const ios = require("../examples/kanjiyomi-design-refresh/run.json");
 const booking = require("../examples/workshop-booking/run.json");
 const routes = require("../examples/offline-favorite-routes/run.json");
 const shipping = require("../examples/warehouse-shipping-fee/run.json");
+const exampleNames = ["cart-rounding", "kanjiyomi-design-refresh", "workshop-booking", "offline-favorite-routes", "warehouse-shipping-fee"];
 
 test("Pages builds the public run and only its referenced evidence", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-pages-"));
@@ -26,7 +27,13 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   assert.match(html, /data-runs-url="\.\/runs\.json"/);
   assert.match(html, /<script src="\.\/evidence.js" defer>/);
   const data = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
-  assert.deepEqual(data, { project: "alibai demo", runs: [run, ios, booking, routes, shipping], invalidRuns: [] });
+  const runs = [run, ios, booking, routes, shipping];
+  const comments = Object.fromEntries(runs.map(({ id }, i) => [id, require(`../examples/${exampleNames[i]}/comments.json`)]));
+  assert.deepEqual(data, { project: "alibai demo", runs, comments, invalidRuns: [] });
+  for (const threads of Object.values(comments)) {
+    const count = Object.values(threads).flat().length;
+    assert.ok(count >= 2 && count <= 3);
+  }
   const demo = JSON.parse(await readFile(join(output, "devices.json"), "utf8"));
   assert.deepEqual(demo.discovery.targets.filter(({ width }) => width).map(({ width }) => width), [375, 768, 1440]);
   assert.deepEqual(demo.config.defaultPresets, { app: "Phone baseline", web: "Responsive web" });
@@ -48,6 +55,11 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));
   assert.deepEqual(outputFiles.filter((name) => name.startsWith("screenshots")).sort(), expected.sort());
   assert.equal(outputFiles.length, 21 + expected.length);
+
+  const sidecar = join(root, "examples/workshop-booking/comments.json");
+  await writeFile(sidecar, JSON.stringify({ unknown: [] }));
+  await assert.rejects(buildPages(root), /Invalid comment thread for exhibit unknown/);
+  await writeFile(sidecar, JSON.stringify(comments[booking.id]));
 
   if (process.platform !== "win32") {
     const source = join(root, "examples/cart-rounding/screenshots");

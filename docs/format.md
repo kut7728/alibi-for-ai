@@ -2,7 +2,7 @@
 
 ## Files and versions
 
-Alibai stores [version 1 records](../src/run.schema.json) at `.alibai/runs/<run-id>/run.json` in the Git working tree root. It copies screenshots into the run’s `screenshots/` directory and stores their paths relative to the run directory. The local viewer saves comments in `comments.json` alongside the evidence. The public demo saves its comments in the browser’s local storage.
+Alibai stores [version 1 records](../src/run.schema.json) at `.alibai/runs/<run-id>/run.json` in the Git working tree root. It copies screenshots into the run’s `screenshots/` directory and stores their paths relative to the run directory. The local viewer saves comments in `comments.json` alongside the evidence. The public demo ships localized sample comments with the cases and stores visitor additions, edits, and deletions in the browser’s local storage.
 
 On the first run, Alibai creates `.alibai/.gitignore` to keep evidence out of Git. To share a run another person can open locally, send its entire directory, including the screenshots and any comments.
 

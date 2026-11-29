@@ -1,0 +1,24 @@
+{
+  "617d8d32-6437-412c-aeb4-fa691aca43fe": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000011",
+      "createdAt": "2026-11-29T09:06:17.348Z",
+      "text": "Both items ship from the east warehouse. The new total is ₩3,000, so that warehouse is charged once instead of twice.",
+      "translations": {
+        "ko": "두 상품 모두 동쪽 창고에서 나가요. 배송비가 6,000원에서 3,000원으로 줄어서 창고 한 곳에 한 번만 부과됐습니다.",
+        "ja": "2点とも東の倉庫から発送されます。送料は6,000ウォンから3,000ウォンに下がり、同じ倉庫には1回だけ課金されています。"
+      }
+    }
+  ],
+  "3c81184d-bbc2-40bd-84dc-2b43987aaaef": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000012",
+      "createdAt": "2026-11-29T09:06:17.348Z",
+      "text": "An empty order should still return ₩0. The new calculation throws a TypeError when it tries to reduce the empty array.",
+      "translations": {
+        "ko": "빈 주문의 배송비는 0원이어야 해요. 변경 후에는 빈 배열을 `reduce`하는 단계에서 `TypeError`가 발생합니다.",
+        "ja": "空の注文なら送料は0ウォンのはずです。変更後は空の配列を `reduce` するところで `TypeError` が発生しています。"
+      }
+    }
+  ]
+}

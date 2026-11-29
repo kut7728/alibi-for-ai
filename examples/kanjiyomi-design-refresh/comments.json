@@ -1,0 +1,35 @@
+{
+  "f8e083e2-2721-49bb-847e-44366d88726d": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000004",
+      "createdAt": "2026-11-28T18:48:09.727Z",
+      "text": "Camera and album now fit side by side. That brings the first scan history entry closer to the top in light mode.",
+      "translations": {
+        "ko": "카메라와 앨범 버튼이 한 줄에 들어가면서 라이트 모드에서 첫 인식 기록도 위로 올라왔어요.",
+        "ja": "カメラとアルバムのボタンが横並びになり、ライトモードでは最初の認識履歴が上に詰まりました。"
+      }
+    }
+  ],
+  "37c33399-835e-4ed5-953b-d366b1bfd54d": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000005",
+      "createdAt": "2026-11-28T18:48:09.727Z",
+      "text": "The scan screen used to stay light with system dark mode on. In the new capture, both the background and the photo recognition card use the dark palette.",
+      "translations": {
+        "ko": "시스템이 다크 모드여도 이전 스캔 화면은 밝았어요. 변경 후에는 배경과 ‘사진으로 인식’ 카드가 모두 어둡게 표시됩니다.",
+        "ja": "システムをダークモードにしても、以前のスキャン画面は明るいままでした。変更後は背景と「写真で認識」のカードの両方にダーク配色が反映されています。"
+      }
+    }
+  ],
+  "8c20b078-ea5b-41e0-8a0c-a47804d272d5": [
+    {
+      "id": "d2a030e1-a7f2-4c9b-8432-000000000006",
+      "createdAt": "2026-11-28T18:48:09.727Z",
+      "text": "The test record shows 59 of 59 passing before and after the refresh, with zero skips on the recorded iPhone 17 Pro simulator.",
+      "translations": {
+        "ko": "기록된 iPhone 17 Pro 시뮬레이터에서는 변경 전후 모두 59개 중 59개가 통과했고 건너뛴 테스트는 없어요.",
+        "ja": "記録されたiPhone 17 Proシミュレーターでは、変更の前後ともに59件すべてが通り、スキップは0件でした。"
+      }
+    }
+  ]
+}
