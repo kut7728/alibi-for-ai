@@ -8,7 +8,7 @@ On the first run, Alibai creates `.alibai/.gitignore` to keep evidence out of Gi
 
 New UI steps and checks have a UTC `createdAt` timestamp. Completed runs also have a UTC `endedAt` timestamp. The viewer accepts older version 1 records that omit these timestamps, `git.dirty`, and the snapshot fields.
 
-UI steps may include `formFactor`, `device`, `os`, and `viewport`. See the [step flags and viewport inference rules](cli.md#record-a-case).
+UI steps may include `formFactor`, `device`, `os`, and `viewport`. Runs started with `--preset <name>` record the preset name in `preset`. See the [case recording flags and viewport inference rules](cli.md#record-a-case).
 
 The viewer orders UI steps by `order` and logic checks by recording order. It merges the two sequences by comparing the timestamps of their next entries. A UI step comes first when the timestamps match or either timestamp is missing. The case list also reports unreadable runs.
 

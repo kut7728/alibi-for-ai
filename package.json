@@ -1,6 +1,6 @@
 {
   "name": "alibai",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Record local test evidence for AI coding agents",
   "license": "MIT",
   "repository": {
@@ -15,7 +15,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && tsc src/device-state.ts --strict --target ES2022 --module ES2022 --moduleResolution bundler --outDir dist/browser",
     "build:pages": "npm run build && node scripts/build-pages.js",
     "test": "npm run build && node --test",
     "prepack": "npm run build"

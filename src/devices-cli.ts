@@ -109,7 +109,7 @@ export async function pickDevices(root: string, json: boolean) {
   const input = createInterface({ input: process.stdin, output: process.stderr, terminal: true });
   try {
     const name = (await input.question("Preset name: ")).trim();
-    if (!isPresetName(name)) throw new Error("Use a preset name of 1–64 letters, digits, dots, underscores or hyphens, starting with a letter or digit.");
+    if (!isPresetName(name)) throw new Error("Use a preset name of 1–64 letters, digits, spaces, dots, underscores, plus signs or hyphens, starting with a letter or digit.");
     const setDefault = /^y(?:es)?$/i.test((await input.question("Use as the default preset? [y/N] ")).trim());
     const targets: PresetTarget[] = [];
     const widths: number[] = [];

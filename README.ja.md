@@ -108,7 +108,9 @@ Node.js 22 以降と Git が必要です。
 
 ## テスト対象を選ぶ
 
-`alibai devices` で iOS シミュレータ、Android の実機とエミュレータ、Web のビューポートを確認できます。`alibai devices pick` でチーム共有のプリセットを保存し、必要に応じて既定に設定できます。[テスト対象のコマンド](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+`alibai open` を実行し、**テスト対象**タブを開きます。テストするデバイスと OS の組み合わせ、Web の表示幅を選び、プリセットに保存します。既定のプリセットは次回以降のエージェントによるテストで使われます。ターミナルでは `alibai devices` で対象を確認し、`alibai devices pick` でプリセットを保存できます。[テスト対象のコマンド](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS と Android のデバイス、Web の表示幅、プリセットの操作を表示したテスト対象タブ" width="860">
 
 ## 証拠を共有する
 

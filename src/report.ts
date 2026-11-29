@@ -47,6 +47,7 @@ export type Run = {
   createdAt: string;
   git: GitMetadata;
   agent?: string;
+  preset?: string;
   platform: Platform;
   steps: Step[];
   checks: Check[];

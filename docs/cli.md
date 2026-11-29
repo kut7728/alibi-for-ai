@@ -34,7 +34,7 @@ alibai run end --verdict pass --summary "Login succeeds with a valid email."
 
 | Command | Required | Optional |
 | --- | --- | --- |
-| `alibai run start` | `--title <title>` | `--platform <flutter\|ios\|android\|web>` (default `web`), `--agent <name>`, `--base <ref>` |
+| `alibai run start` | `--title <title>` | `--platform <flutter\|ios\|android\|web>` (default `web`), `--agent <name>`, `--base <ref>`, `--preset <name>` to record the preset used |
 | `alibai step` | `--action <action>` and at least one of `--before <file>` and `--after <file>` | `--note <text>`, `--result <result>`, `--run <id>` |
 | `alibai check` | `--target <target>`, `--input <json>`, `--before <json>`, and at least one of `--after <json>` and `--error <text>` | `--expected <json>`, `--result <result>`, `--run <id>` |
 | `alibai run end` | `--verdict <result>` | `--summary <text>`, `--run <id>` |
@@ -97,13 +97,15 @@ Pass `--preset <name>` to select a named preset. With no name, the CLI uses `def
 
 ### Viewer API
 
-The loopback viewer serves `GET /api/devices` with `targets`, `iosRuntimes`, `androidSystemImages`, `minimums`, `notes`, `presets`, optional `defaultPreset`, and `resolvedPresets` keyed by preset name. The browser helpers are `loadTestTargets()` and `saveTargetPreset(change)`.
+The loopback viewer serves `GET /api/devices` with `targets`, `iosRuntimes`, `androidSystemImages`, `minimums`, `notes`, `presets`, optional `defaultPreset`, host platform and ABI in `host`, and `resolvedPresets` keyed by preset name. Its `revision` is the SHA-256 digest of `alibai.config.json`, or of an empty string if the file is absent.
 
-Send same-origin JSON to `PUT /api/devices`. It returns the updated config. A missing preset returns 404 and invalid data returns 400.
+Send same-origin JSON to `PUT /api/devices` with the quoted revision in the `If-Match` header. It returns the updated config and revision. A stale revision returns 409 with the current config and revision. A rename or create-only conflict returns 409 with a text message. A missing preset returns 404, and invalid data or an invalid or missing `If-Match` returns 400.
 
 | Operation | Request body |
 | --- | --- |
 | Create/update | `{"action":"save","name":"release","preset":{"targets":[],"web":{"widths":[375]}},"setDefault":true}` |
+| Create only | Use `"createOnly":true` with `save` |
+| Rename | `{"action":"rename","name":"release","newName":"release-check"}` |
 | Delete | `{"action":"delete","name":"release"}` |
 | Set default | `{"action":"set-default","name":"release"}` |
 | Clear default | `{"action":"set-default","name":null}` |

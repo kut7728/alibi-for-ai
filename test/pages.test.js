@@ -26,7 +26,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   assert.deepEqual(data, { project: "alibai demo", runs: [run, ios], invalidRuns: [] });
   const demo = JSON.parse(await readFile(join(output, "devices.json"), "utf8"));
   assert.deepEqual(demo.discovery.targets.filter(({ width }) => width).map(({ width }) => width), [375, 768, 1440]);
-  assert.equal(demo.config.defaultPreset, "release");
+  assert.equal(demo.config.defaultPreset, "Phone baseline");
   assert.match(await readFile(join(output, "device-state.js"), "utf8"), /export function deviceState/);
   assert.equal(run.steps.length, 3);
   assert.ok(run.steps.every(({ before, after }) => before && after));
@@ -38,7 +38,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
     .filter((entry) => entry.isFile())
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));
   assert.deepEqual(outputFiles.filter((name) => name.startsWith("screenshots")).sort(), expected.sort());
-  assert.equal(outputFiles.length, 18 + expected.length);
+  assert.equal(outputFiles.length, 19 + expected.length);
 
   if (process.platform !== "win32") {
     const source = join(root, "examples/cart-rounding/screenshots");

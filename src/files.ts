@@ -9,13 +9,13 @@ export function hasCode(error: unknown, code: string): boolean {
   return (error as NodeJS.ErrnoException).code === code;
 }
 
-export async function readOptionalJson(path: string): Promise<unknown> {
+export async function readOptionalFile(path: string): Promise<Buffer | undefined> {
   try {
     if (!(await lstat(path)).isFile()) throw new Error(`Expected a regular file at ${path}.`);
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       if (!(await file.stat()).isFile()) throw new Error(`Expected a regular file at ${path}.`);
-      return parseJson(await file.readFile("utf8"), path);
+      return await file.readFile();
     } finally {
       await file.close();
     }
@@ -25,11 +25,18 @@ export async function readOptionalJson(path: string): Promise<unknown> {
   }
 }
 
-export async function saveJson(directory: string, name: string, value: unknown): Promise<void> {
+export async function readOptionalJson(path: string): Promise<unknown> {
+  const contents = await readOptionalFile(path);
+  return contents === undefined ? undefined : parseJson(contents.toString("utf8"), path);
+}
+
+export async function saveJson(directory: string, name: string, value: unknown): Promise<string> {
   const temporary = join(directory, `.${name}-${randomUUID()}.tmp`);
+  const contents = JSON.stringify(value, null, 2) + "\n";
   try {
-    await writeFile(temporary, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    await writeFile(temporary, contents, { flag: "wx", mode: 0o600 });
     await rename(temporary, join(directory, name));
+    return contents;
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});
     throw error;

@@ -108,7 +108,9 @@ Node.js 22 이상과 Git이 필요합니다.
 
 ## 테스트 대상 선택
 
-`alibai devices`로 iOS 시뮬레이터, Android 기기와 에뮬레이터, 웹 뷰포트를 확인할 수 있어요. `alibai devices pick`으로 팀과 공유할 프리셋을 저장하고 기본 프리셋으로 지정할 수 있어요. [테스트 대상 명령어](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+`alibai open`을 실행하고 **테스트 대상** 탭을 선택하세요. 테스트할 기기와 OS 조합, 웹 폭을 고른 다음 프리셋에 저장할 수 있습니다. 기본 프리셋을 지정하면 에이전트가 이후 테스트에서 사용합니다. 터미널에서는 `alibai devices`로 대상을 확인하고 `alibai devices pick`으로 프리셋을 저장할 수 있습니다. [테스트 대상 명령어](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS·Android 기기와 웹 폭을 고르고 프리셋에 저장하는 테스트 대상 탭" width="860">
 
 ## 증거 공유
 

@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFile, execFileSync, spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const { once } = require("node:events");
 const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
 const { createServer } = require("node:net");
@@ -173,6 +174,7 @@ test("Android matching uses only the API level and uses 12L to label API 32", ()
 test("missing targets suggest compatible installed runtimes, images, and host prerequisites", () => {
   const discovery = {
     ...require("../viewer/demo-devices.json").discovery, targets: [],
+    iosRuntimes: [{ id: "com.apple.CoreSimulator.SimRuntime.iOS-17-5", version: "17.5" }],
     androidSystemImages: [{ id: "system-images;android-36;google_apis_playstore;arm64-v8a", api: 36, abi: "arm64-v8a" }],
   };
   const ios = { platform: "ios", formFactor: "foldable", device: "iPhone", os: "iOS 17.5" };
@@ -203,9 +205,9 @@ test("the picker write checks for concurrent creates and asks again for changed 
   });
   assert.deepEqual(seen, [412, 768]);
   assert.equal(cancelled, null);
-  assert.deepEqual(await readConfig(root), { presets: { release: save(768).preset } });
+  assert.deepEqual((await readConfig(root)).config, { presets: { release: save(768).preset } });
   const saved = await changeConfig(root, { ...save(375), setDefault: true }, async (current) => widths(current) === 768);
-  assert.deepEqual(saved, { defaultPreset: "release", presets: { release: save(375).preset } });
+  assert.deepEqual(saved.config, { defaultPreset: "release", presets: { release: save(375).preset } });
 });
 
 test("discovery kills a tool that ignores SIGTERM at the timeout", { skip: process.platform === "win32", timeout: 12000 }, async (t) => {
@@ -340,9 +342,16 @@ test("the loopback preset API validates, serializes writes, and protects existin
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const endpoint = url + "api/devices";
   const configPath = join(root, "alibai.config.json");
-  const put = (value, headers = {}) => fetch(endpoint, {
-    method: "PUT", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(value),
-  });
+  const get = async () => (await fetch(endpoint)).json();
+  let { revision } = await get();
+  const put = async (value, headers = {}) => {
+    const response = await fetch(endpoint, {
+      method: "PUT", headers: { "Content-Type": "application/json", "If-Match": `"${revision}"`, ...headers },
+      body: JSON.stringify(value),
+    });
+    if (response.ok) ({ revision } = await response.clone().json());
+    return response;
+  };
   const preset = { targets: [{ platform: "ios", formFactor: "small-phone", device: "iPhone SE", os: "min" }] };
   const save = { action: "save", name: "release", preset, setDefault: true };
   const invalid = [
@@ -354,24 +363,45 @@ test("the loopback preset API validates, serializes writes, and protects existin
   for (const input of invalid) assert.equal((await put(input)).status, 400);
   assert.equal((await put(save, { Origin: "https://example.com" })).status, 403);
   assert.equal((await put(save, { "Content-Type": "text/plain" })).status, 415);
+  assert.equal((await put(save, { "If-Match": "" })).status, 400);
   assert.equal((await put({ ...save, name: "x".repeat(32768) })).status, 413);
   assert.throws(() => readFileSync(configPath), { code: "ENOENT" });
-  const saved = await Promise.all([put(save), put({ ...save, name: "secondary", setDefault: false })]);
-  assert.deepEqual(saved.map(({ status }) => status), [200, 200]);
+  const initialRevision = revision;
+  const simultaneous = await Promise.all([put(save), put(save)]);
+  const accepted = simultaneous.find(({ status }) => status === 200);
+  const rejected = simultaneous.find(({ status }) => status === 409);
+  assert.ok(accepted && rejected);
+  assert.deepEqual(await accepted.json(), await rejected.json());
+  assert.notEqual(revision, initialRevision);
+  assert.equal((await put({ ...save, name: "secondary", setDefault: false })).status, 200);
   assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
     defaultPreset: "release", presets: { release: preset, secondary: preset },
   });
-  const state = await (await fetch(endpoint)).json();
+  const state = await get();
   assert.equal(state.defaultPreset, "release");
   assert.equal(state.resolvedPresets.release.length, 1);
+  assert.equal(state.host.platform, process.platform);
+  assert.equal(state.revision, createHash("sha256").update(readFileSync(configPath)).digest("hex"));
+  assert.equal((await put({ ...save, preset: { targets: [] }, createOnly: true })).status, 409);
+  assert.equal((await put({ action: "rename", name: "release", newName: "secondary" })).status, 409);
+  const { revision: renamedRevision, ...renamed } =
+    await (await put({ action: "rename", name: "release", newName: "小型 폰 + 최신 OS" })).json();
+  assert.deepEqual(renamed, { defaultPreset: "小型 폰 + 최신 OS", presets: { "小型 폰 + 최신 OS": preset, secondary: preset } });
+  assert.equal(renamedRevision, revision);
+  assert.equal((await put({ action: "rename", name: "小型 폰 + 최신 OS", newName: "release" })).status, 200);
   assert.equal((await put({ action: "set-default", name: "toString" })).status, 404);
   const updated = { targets: [], web: { widths: [375, 1440] } };
   assert.deepEqual((await (await put({ ...save, preset: updated, setDefault: false })).json()).presets.release, updated);
   assert.equal((await (await put({ action: "set-default", name: "secondary" })).json()).defaultPreset, "secondary");
   assert.equal((await (await put({ action: "set-default", name: null })).json()).defaultPreset, undefined);
   await put(save);
+  const beforeDelete = revision;
   const withoutDefault = await (await put({ action: "delete", name: "release" })).json();
-  assert.deepEqual(withoutDefault, { presets: { secondary: preset } });
+  assert.deepEqual(withoutDefault, { revision, presets: { secondary: preset } });
+  const staleSave = await put(save, { "If-Match": `"${beforeDelete}"` });
+  assert.equal(staleSave.status, 409);
+  assert.deepEqual(await staleSave.json(), withoutDefault);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), { presets: { secondary: preset } });
   writeFileSync(configPath, "{bad json");
   assert.equal((await put(save)).status, 500);
   assert.equal(readFileSync(configPath, "utf8"), "{bad json");
@@ -391,7 +421,7 @@ test("the loopback preset API validates, serializes writes, and protects existin
 test("step stores optional target fields and infers dimensions from PNG, WebP, and JPEG", (t) => {
   const root = repository(t);
   const run = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args, "--json"], { cwd: root, encoding: "utf8" }));
-  const { path } = run("run", "start", "--title", "Targets");
+  const { path } = run("run", "start", "--title", "Targets", "--preset", "Small phones");
   const examples = join(__dirname, "../examples");
   const png = join(examples, "cart-rounding/screenshots/after.png");
   const webp = join(examples, "kanjiyomi-design-refresh/screenshots/f8e083e2-2721-49bb-847e-44366d88726d-after.webp");
@@ -402,8 +432,9 @@ test("step stores optional target fields and infers dimensions from PNG, WebP, a
   run("step", "--action", "PNG", "--after", png);
   run("step", "--action", "JPEG", "--after", jpeg);
   run("step", "--action", "Explicit", "--after", png, "--viewport", "mobile layout");
-  const { formatVersion, steps } = JSON.parse(readFileSync(path, "utf8"));
+  const { formatVersion, preset, steps } = JSON.parse(readFileSync(path, "utf8"));
   assert.equal(formatVersion, 1);
+  assert.equal(preset, "Small phones");
   assert.deepEqual(steps.map(({ viewport }) => viewport), ["600x1304", "800x500", "1200x800", "mobile layout"]);
   assert.deepEqual([steps[0].formFactor, steps[0].device, steps[0].os], ["small-phone", "iPhone SE", "iOS 17.5"]);
   const invalid = spawnSync(process.execPath, [cli, "step", "--action", "invalid", "--after", png, "--form-factor", "tv"], { cwd: root });

@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { execFile } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require("node:fs/promises");
 const { once } = require("node:events");
 const { createServer, get } = require("node:http");
@@ -100,7 +100,7 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
   const html = await response.text();
   assert.match(html, /<main id="app"/);
   assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="\.\/favicon\.svg">/);
-  for (const asset of ["tokens.css", "viewer.css", "viewer.js", "messages.js", "evidence.js"]) {
+  for (const asset of ["tokens.css", "viewer.css", "viewer.js", "messages.js", "evidence.js", "devices.js", "targets.js", "device-state.js"]) {
     assert.equal((await fetch(url + asset)).status, 200);
   }
   const icon = await fetch(url + "favicon.svg");
@@ -381,27 +381,154 @@ async function probeViewports(t, probe, viewports, locales, site) {
     });
     </script><body>${frames.join("")}</body>`);
   let url = pathToFileURL(page).href;
-  if (site) {
-    const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript",
-      ".css": "text/css", ".json": "application/json", ".png": "image/png", ".woff2": "font/woff2" };
-    const server = createServer(async (request, response) => {
-      const path = new URL(request.url, "http://127.0.0.1").pathname;
-      try {
-        const data = await readFile(join(directory, path));
-        response.setHeader("Content-Type", types[extname(path)] ?? "application/octet-stream");
-        response.end(data);
-      } catch {
-        response.writeHead(404).end();
-      }
-    });
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    t.after(() => new Promise((resolve) => server.close(resolve)));
-    url = `http://127.0.0.1:${server.address().port}/viewports.html`;
-  }
+  if (site) url = (await serveSite(t, site)) + "viewports.html";
   const html = await dumpChromium(url, join(root, "profile"));
   return [...html.matchAll(/<output>(.*?)<\/output>/g)].map(([, result]) => JSON.parse(result));
 }
+
+async function serveSite(t, directory) {
+  const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript",
+    ".css": "text/css", ".json": "application/json", ".png": "image/png", ".woff2": "font/woff2" };
+  const server = createServer(async (request, response) => {
+    const pathname = new URL(request.url, "http://127.0.0.1").pathname;
+    const path = pathname === "/" ? "index.html" : pathname;
+    try {
+      const data = await readFile(join(directory, path));
+      response.setHeader("Content-Type", types[extname(path)] ?? "application/octet-stream");
+      response.end(data);
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return `http://127.0.0.1:${server.address().port}/`;
+}
+
+test("target cells respond to Space and Enter and local preset saves preserve conflicted drafts", {
+  skip: !chromium, timeout: 15000,
+}, async (t) => {
+  const { root, url } = await fixture(t);
+  for (const name of ["viewer", "examples/cart-rounding", "examples/kanjiyomi-design-refresh"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  const site = await serveSite(t, await buildPages(root));
+  const config = join(root, "alibai.config.json");
+  await writeFile(config, JSON.stringify({ presets: { browsers: { targets: [], web: { widths: [375] } } }, defaultPreset: "browsers" }));
+  const browser = spawn(chromium, ["--headless", "--no-first-run", "--remote-debugging-pipe",
+    `--user-data-dir=${join(root, "keyboard-profile")}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+  t.after(() => browser.kill());
+  let seq = 0;
+  let buffer = "";
+  let sessionId;
+  let devicesResponse;
+  const pending = new Map();
+  browser.stdio[4].setEncoding("utf8").on("data", (data) => {
+    const packets = (buffer + data).split("\0");
+    buffer = packets.pop();
+    for (const packet of packets) {
+      const { id, error, result, method, params } = JSON.parse(packet);
+      if (method === "Network.responseReceived" && params.response.url === url + "api/devices") {
+        devicesResponse = params.response.status;
+      }
+      const request = pending.get(id);
+      if (!request) continue;
+      pending.delete(id);
+      if (error) request.reject(new Error(error.message));
+      else request.resolve(result);
+    }
+  });
+  browser.once("exit", (code) => {
+    for (const { reject } of pending.values()) reject(new Error(`Chromium exited (${code})`));
+  });
+  const send = (method, params) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0");
+  });
+  const target = await send("Target.createTarget", { url: "about:blank" });
+  ({ sessionId } = await send("Target.attachToTarget", { ...target, flatten: true }));
+  await send("Network.enable");
+  const evaluate = async (expression) => {
+    const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    assert.equal(result.exceptionDetails, undefined, JSON.stringify(result.exceptionDetails));
+    return result.result.value;
+  };
+  const waitFor = (predicate) => evaluate(`new Promise((resolve) => {
+    const timer = setInterval(() => { if (${predicate}) { clearInterval(timer); resolve(true); } }, 25);
+  })`);
+  await send("Page.navigate", { url: site + "?lang=en#targets" });
+  await waitFor('document.querySelector(".target-toggle")');
+  const checked = 'document.querySelector(".target-toggle").getAttribute("aria-checked")';
+  const before = await evaluate(`document.querySelector(".target-toggle").focus(); ${checked}`);
+  for (const [key, code, windowsVirtualKeyCode] of [[" ", "Space", 32], ["Enter", "Enter", 13]]) {
+    for (const type of ["keyDown", "keyUp"]) {
+      await send("Input.dispatchKeyEvent", {
+        type, key, code, windowsVirtualKeyCode, ...(type === "keyDown" ? { text: key === "Enter" ? "\r" : key } : {}),
+      });
+    }
+    assert.equal(await evaluate(checked), key === " " ? String(before !== "true") : before);
+    assert.equal(await evaluate('document.activeElement.getAttribute("role")'), "checkbox");
+  }
+
+  await send("Page.navigate", { url: url + "?lang=en#targets" });
+  await waitFor('document.querySelector(".target-width-input")');
+  await evaluate(`document.querySelector(".target-width-input input").value = "1024";
+    document.querySelector(".target-width-input").requestSubmit();
+    document.querySelector('[data-target-focus="save"]').click();`);
+  await waitFor('!document.querySelector(".target-dirty") && !document.querySelector(".targets-view").inert');
+  const saved = JSON.parse(await readFile(config, "utf8"));
+  assert.deepEqual(saved.presets.browsers.web.widths, [375, 1024]);
+
+  const updateElsewhere = async (change) => {
+    const endpoint = url + "api/devices";
+    const { revision } = await (await fetch(endpoint)).json();
+    const response = await fetch(endpoint, {
+      method: "PUT", headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+      body: JSON.stringify({ name: "browsers", ...change }),
+    });
+    assert.equal(response.status, 200);
+  };
+  const clickSave = `document.querySelector('[data-target-focus="save"]').click()`;
+  const widthButton = (width) => `document.querySelector('[data-target-focus="width:${width}"]')`;
+  const alert = 'document.querySelector(".target-summary-bar [role=alert]")';
+  await evaluate(`${widthButton(1440)}.click()`);
+  await updateElsewhere({ action: "save", preset: { targets: [], web: { widths: [375, 768] } } });
+  const rescan = `document.querySelector('[data-target-focus="rescan"]')`;
+  await evaluate(`${rescan}.click()`);
+  await waitFor(`!${rescan}.disabled`);
+  const scanNotice = await evaluate(`${alert}?.textContent ?? ""`);
+  devicesResponse = undefined;
+  await evaluate(clickSave);
+  await waitFor('!document.querySelector(".targets-view").inert');
+  assert.equal(devicesResponse, 409);
+  assert.match(scanNotice, /Presets changed elsewhere/);
+  assert.match(await evaluate(`${alert}.textContent`), /Your change was not saved/);
+  assert.equal(await evaluate(`${widthButton(1440)}.getAttribute("aria-pressed")`), "true");
+  assert.equal(await evaluate('Boolean(document.querySelector(".target-dirty"))'), true);
+  assert.deepEqual(JSON.parse(await readFile(config, "utf8")).presets.browsers.web.widths, [375, 768]);
+  await evaluate(clickSave);
+  await waitFor('!document.querySelector(".target-dirty") && !document.querySelector(".targets-view").inert');
+  assert.deepEqual(JSON.parse(await readFile(config, "utf8")).presets.browsers.web.widths, [375, 1024, 1440]);
+
+  await evaluate(`${widthButton(768)}.click()`);
+  await updateElsewhere({ action: "delete" });
+  await evaluate(clickSave);
+  await waitFor(alert);
+  assert.match(await evaluate('document.querySelector(".target-preset").textContent'), /No preset/);
+  assert.equal(await evaluate('Boolean(document.querySelector(".target-dirty"))'), true);
+  assert.equal(await evaluate(`${widthButton(768)}.getAttribute("aria-pressed")`), "true");
+  await evaluate(clickSave);
+  assert.match(await evaluate('document.querySelector(".preset-editor h2").textContent'), /New preset/);
+  assert.deepEqual(JSON.parse(await readFile(config, "utf8")).presets, {});
+  await evaluate(`document.querySelector(".preset-editor input[type=text]").value = "recovered";
+    document.querySelector(".preset-editor").requestSubmit();`);
+  await waitFor('document.querySelector(".target-preset b").textContent === "recovered" && !document.querySelector(".targets-view").inert');
+  assert.equal(await evaluate(`Boolean(${alert})`), false);
+  const recovered = JSON.parse(await readFile(config, "utf8"));
+  assert.deepEqual(recovered.presets, { recovered: { targets: [], web: { widths: [375, 768, 1024, 1440] } } });
+});
 
 test("Pages resolves edited presets and filters tagged evidence in Chromium", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-static-devices-"));
@@ -413,7 +540,8 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
   async function probe() {
     const initial = await loadTestTargets();
     const preset = { targets: [initial.presets.release.targets[0]], web: { widths: [412] } };
-    await saveTargetPreset({ action: "save", name: "compact", preset, setDefault: true });
+    await saveTargetPreset({ action: "save", name: "compact", preset, setDefault: true, createOnly: true });
+    await saveTargetPreset({ action: "rename", name: "compact", newName: "Small phones" });
     const updated = await loadTestTargets();
     const saved = JSON.parse(localStorage.getItem(`alibai-presets:${location.pathname}`));
     if (app.hasAttribute("aria-busy")) {
@@ -426,6 +554,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
       });
     }
     const run = files.runs[0];
+    run.preset = "Small phones";
     const phone = { formFactor: "small-phone", device: "iPhone SE", os: "iOS 17.5", viewport: "375x667" };
     Object.assign(run.steps[0], phone);
     Object.assign(run.steps[1], phone, { result: "fail" });
@@ -441,23 +570,74 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     app.querySelector(".select-all input").click();
     const checked = app.querySelectorAll(".exhibit-select input:checked").length;
     chips[0].click();
+    const reset = visible();
+    app.querySelector('.target-filters [aria-label="Group targets by"]').lastElementChild.click();
+    const combined = [...app.querySelectorAll(".target-filter-values .chip")].map((chip) => chip.getAttribute("aria-label"));
+    const header = app.querySelector(".exhibit-target").textContent;
+    const used = app.querySelector(".case-targets").textContent;
+    const viewports = ["extra-small", "extra-large", "mobile 375px", "375x667", "375x812"];
+    const showTargetCase = (platform, steps) => {
+      app.replaceChildren();
+      showCase({ ...run, id: crypto.randomUUID(), preset: undefined, platform, steps, checks: [] });
+    };
+    showTargetCase("web", viewports.map((viewport, order) =>
+      ({ ...run.steps[0], id: crypto.randomUUID(), order, device: undefined, formFactor: undefined, os: undefined, viewport })));
+    app.querySelector('.target-filters [aria-label="Group targets by"]').lastElementChild.click();
+    const viewportChips = [...app.querySelectorAll(".target-filter-values .chip")];
+    const viewportLabels = viewportChips.map((chip) => chip.getAttribute("aria-label"));
+    viewportChips[2].click();
+    const viewportFiltered = [...app.querySelectorAll(".exhibit:not([hidden]) .exhibit-target")].map((target) => target.textContent);
+
+    showTargetCase("flutter", [
+      { ...run.steps[0] },
+      { ...run.steps[1], viewport: "667x375" },
+    ]);
+    const orientationSummary = app.querySelector(".case-targets").textContent;
+    document.getElementById("test-targets").click();
+    await new Promise((resolve) => addEventListener("hashchange", resolve, { once: true }));
+    while (!targetState) await new Promise((resolve) => setTimeout(resolve, 20));
+    await scanTestTargets();
+    const presetSelector = app.querySelector(".target-preset");
+    presetSelector.click();
+    const menu = [...app.querySelectorAll(".preset-option")].map((button) => button.textContent.replace(/^✓/, ""));
+    [...app.querySelectorAll(".preset-option")].find((button) => button.textContent.includes("Small phones")).click();
+    const install = app.querySelector(".target-unavailable button");
+    install.click();
+    const hasInstall = Boolean(app.querySelector(".target-install code"));
+    app.querySelector(".target-popover").hidePopover();
+    app.querySelector('.target-width-input input').value = "1024";
+    app.querySelector(".target-width-input").requestSubmit();
+    const dirty = Boolean(app.querySelector(".target-dirty") && app.querySelector('[aria-label="Remove 1024 px"]'));
+    app.querySelector('[data-target-focus="revert"]').click();
+    const reverted = !app.querySelector(".target-dirty") && !app.querySelector('[aria-label="Remove 1024 px"]');
     parent.postMessage({
       initial: initial.resolvedPresets.release.map(({ status }) => status),
-      matches: updated.resolvedPresets.compact.map(({ status, target }) => [status, target.id]),
+      matches: updated.resolvedPresets["Small phones"].map(({ status, target }) => [status, target.id]),
       defaults: [updated.defaultPreset, saved.defaultPreset],
-      labels: chips.map((chip) => chip.textContent),
-      header: app.querySelector(".exhibit-target").textContent,
-      total, filtered, pressed, checked, reset: visible(),
+      labels: chips.map((chip) => chip.getAttribute("aria-label")),
+      header, used, combined, total, filtered, pressed, checked, reset, viewportLabels, viewportFiltered, orientationSummary,
+      route: location.hash, menu, hasInstall, dirty, reverted,
+      widths: [innerWidth, document.documentElement.scrollWidth],
     }, "*");
   }
   const [result] = await probeViewports(t, probe, [[390, 844]], ["en"], site);
   assert.deepEqual(result, {
-    initial: ["substituted", "ok", "missing", "ok", "ok"],
+    initial: ["substituted", "ok", "substituted", "ok", "ok"],
     matches: [["substituted", "demo-iphone-se"], ["ok", "web:412"]],
-    defaults: ["compact", "compact"],
-    labels: ["All", "small-phone · iPhone SE · iOS 17.5 · 1 failed", "desktop · 0 failed"],
-    header: "small-phone · iPhone SE · iOS 17.5 · 375x667",
+    defaults: ["Small phones", "Small phones"],
+    labels: ["All · Exhibits 6 · 2 failed", "Small phone · Exhibits 2 · 1 failed", "Desktop · Exhibits 1"],
+    header: "Small phoneiPhone SE·iOS 17.5·375×667",
+    used: "Preset Small phones · Targets 2 × Steps 3",
+    combined: ["All · Exhibits 6 · 2 failed", "iPhone SE · iOS 17.5 · Exhibits 2 · 1 failed", "Web 1440x900 · Exhibits 1"],
+    viewportLabels: ["All · Exhibits 5", "Web extra-small · Exhibits 1", "Web extra-large · Exhibits 1",
+      "Web mobile 375px · Exhibits 1", "Web 375x667 · Exhibits 1", "Web 375x812 · Exhibits 1"],
+    viewportFiltered: ["extra-large"], orientationSummary: "Targets 1 × Steps 2",
     total: 6, filtered: 2, pressed: "true", checked: 2, reset: 6,
+    route: "#targets",
+    menu: ["Phone baselineSubstituted 27", "Tablet regression3", "Responsive web3",
+      "releaseSubstituted 25", "Small phonesDefaultSubstituted 12", "Save selection as a new preset…", "Rename…", "Set as default", "Delete"],
+    hasInstall: true, dirty: true, reverted: true,
+    widths: [390, 390],
   });
 });
 

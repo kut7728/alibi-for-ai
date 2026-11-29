@@ -1,7 +1,8 @@
 "use strict";
 
 const app = document.getElementById("app");
-const breadcrumb = document.getElementById("breadcrumb");
+const caseFilesTab = document.getElementById("case-files");
+const targetsTab = document.getElementById("test-targets");
 const theme = document.getElementById("theme");
 const languages = document.getElementById("languages");
 const languageButtons = languages.querySelectorAll("button");
@@ -20,6 +21,7 @@ let loadFailed = false;
 let query = "";
 let filter = "all";
 const selections = new Map();
+const exhibitTargetFilters = new Map();
 
 const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", open: "inProgress" };
 const t = (key, values) => translate(locale, key, values);
@@ -111,8 +113,10 @@ function applyLocale() {
   };
   document.documentElement.lang = locale;
   document.querySelector(".logo").setAttribute("aria-label", t("homeLabel"));
-  document.querySelector(".appbar nav").setAttribute("aria-label", t("breadcrumbLabel"));
-  document.getElementById("case-files").textContent = t("caseFiles");
+  document.querySelector(".appbar nav").setAttribute("aria-label", t("viewerNavigation"));
+  caseFilesTab.textContent = t("caseFiles");
+  document.getElementById("target-tab-label").textContent = t("testTargets");
+  updateTargetTab();
   languages.setAttribute("aria-label", t("languageLabel"));
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
@@ -133,6 +137,7 @@ for (const button of languageButtons) {
   });
 }
 applyLocale();
+scanTestTargets();
 
 function visibleRuns() {
   const term = query.trim().toLowerCase();
@@ -307,6 +312,20 @@ function renderCaseSummary(run, exhibits, back) {
   const caseHeader = el("header", "case-header", el("div", "case-heading", ...(back ? [back] : []), caseIdentity),
     el("div", "counts", badge(result, verdicts[result]), ...counts));
   const summary = el("section", "summary", caseHeader, title);
+  const targeted = exhibits.filter(({ item }) => item.formFactor || item.device || item.os || item.viewport);
+  if (targeted.length || run.preset) {
+    const targets = new Set(targeted.map(({ item: { formFactor, device, os, viewport } }) => {
+      const native = run.platform !== "web" &&
+        (["ios", "android"].includes(run.platform) || /^(?:iOS|Android)(?:\s|$)/i.test(os ?? ""));
+      return JSON.stringify([formFactor, device, os, native && device ? undefined : viewport]);
+    }));
+    const stages = new Set(targeted.map(({ kind, item }) => JSON.stringify([kind, item.action ?? item.target])));
+    const used = el("p", "case-targets");
+    if (run.preset) used.append(t("casePreset", { name: run.preset }));
+    if (run.preset && targeted.length) used.append(" · ");
+    if (targeted.length) used.append(t("caseTargetStages", { targets: targets.size, stages: stages.size }));
+    summary.append(used);
+  }
   if (run.summary) summary.append(el("p", "note", run.summary));
   summary.append(meta);
   return { summary, title };
@@ -350,7 +369,6 @@ function showEvidence(evidence, run, exhibits) {
     el("div", "evidence-tools", headCount, el("label", "select-all", all, t("selectAll"))));
   const comments = loadComments(run.id).catch(() => null);
   const cards = [];
-  const targetGroups = new Map();
   const list = el("ol", "timeline", ...exhibits.map((exhibit, index) => {
     const { id } = exhibit.item;
     const card = renderExhibit(run, exhibit, index);
@@ -363,13 +381,7 @@ function showEvidence(evidence, run, exhibits) {
       else selected.delete(id);
       updateSelection();
     });
-    const target = [exhibit.item.formFactor, exhibit.item.device, exhibit.item.os];
-    const key = target.some(Boolean) ? JSON.stringify(target) : "";
-    if (key) {
-      if (!targetGroups.has(key)) targetGroups.set(key, { label: target.filter(Boolean).join(" · "), fails: 0 });
-      if (exhibit.item.result === "fail") targetGroups.get(key).fails++;
-    }
-    cards.push({ id, box, card, key });
+    cards.push({ id, box, card, item: exhibit.item });
     card.append(renderCommentThread(run.id, id, comments));
     return card;
   }));
@@ -425,28 +437,88 @@ function showEvidence(evidence, run, exhibits) {
       }
     });
   }
-  evidence.append(toolbar);
-  if (targetGroups.size) {
-    const filters = el("div", "filters target-filters");
-    filters.setAttribute("role", "group");
-    filters.setAttribute("aria-label", t("targetFilters"));
-    const choices = [["", t("all")], ...Array.from(targetGroups, ([key, { label, fails }]) =>
-      [key, `${label} · ${t("targetFailures", { count: formats.count.format(fails) })}`])];
-    for (const [key, label] of choices) {
-      const chip = el("button", "chip", label);
-      chip.type = "button";
-      chip.setAttribute("aria-pressed", String(!key));
-      chip.addEventListener("click", () => {
-        for (const button of filters.children) button.setAttribute("aria-pressed", String(button === chip));
-        for (const entry of cards) entry.card.hidden = Boolean(key && entry.key !== key);
-        updateSelection();
-      });
-      filters.append(chip);
-    }
-    evidence.append(filters);
+  if (cards.some(({ item }) => item.formFactor || item.device || item.os || item.viewport)) {
+    evidence.append(renderExhibitTargetFilters(run, cards, updateSelection));
   }
   updateSelection();
-  evidence.append(list, remote);
+  evidence.append(toolbar, list, remote);
+}
+
+function renderExhibitTargetFilters(run, cards, updateSelection) {
+  const state = exhibitTargetFilters.get(run.id) ?? { groupBy: "formFactor", value: null };
+  exhibitTargetFilters.set(run.id, state);
+  const groups = Object.entries({ formFactor: "formFactor", device: "deviceLabel", os: "osLabel", deviceOs: "deviceOsLabel" });
+  const valueFor = (item) => {
+    const viewport = run.platform === "web" && item.viewport ? ["viewport", item.viewport] : null;
+    const device = item.device ? ["device", item.device] : viewport;
+    if (state.groupBy === "formFactor") {
+      return item.formFactor ? JSON.stringify(["factor", item.formFactor]) : viewport && JSON.stringify(viewport);
+    }
+    if (state.groupBy === "deviceOs") return device || item.os ? JSON.stringify([device, item.os]) : null;
+    if (state.groupBy === "device") return device && JSON.stringify(device);
+    return item.os ?? null;
+  };
+  const targetLabel = ([kind, label]) => {
+    if (kind === "viewport") return t("webTarget", { viewport: label });
+    return kind === "factor" ? factorName(label) : label;
+  };
+  const labelFor = (value) => {
+    if (value === null) return t("all");
+    if (state.groupBy === "os") return value;
+    if (state.groupBy === "deviceOs") {
+      const [device, os] = JSON.parse(value);
+      return [device && targetLabel(device), os].filter(Boolean).join(" · ");
+    }
+    return targetLabel(JSON.parse(value));
+  };
+  const values = el("div", "target-filter-values");
+  values.setAttribute("role", "group");
+  values.setAttribute("aria-label", t("targetFilters"));
+  const shown = el("span", "target-filter-shown");
+  shown.setAttribute("aria-live", "polite");
+  const segment = targetSegment(t("groupTargetsBy"), groups.map(([value, label]) => [value, t(label)]), state.groupBy, (groupBy) => {
+    state.groupBy = groupBy;
+    state.value = null;
+    [...segment.children].forEach((button, i) => button.setAttribute("aria-pressed", String(groups[i][0] === groupBy)));
+    renderValues();
+  });
+  function renderValues() {
+    const entries = new Map([[null, { count: 0, fails: 0 }]]);
+    for (const { item } of cards) {
+      const value = valueFor(item);
+      if (value !== null && !entries.has(value)) entries.set(value, { count: 0, fails: 0 });
+      for (const totals of value === null ? [entries.get(null)] : [entries.get(null), entries.get(value)]) {
+        totals.count++;
+        if (item.result === "fail") totals.fails++;
+      }
+    }
+    if (!entries.has(state.value)) state.value = null;
+    values.replaceChildren(...Array.from(entries, ([value, { count, fails }]) => {
+      const label = labelFor(value);
+      const chip = targetButton(label, "chip", () => {
+        state.value = value;
+        for (const button of values.children) button.setAttribute("aria-pressed", String(button === chip));
+        filterCards();
+      });
+      chip.setAttribute("aria-pressed", String(value === state.value));
+      chip.setAttribute("aria-label", `${label} · ${t("groupEvidenceCount", { count })}${fails ? ` · ${t("targetFailures", { count: fails })}` : ""}`);
+      chip.append(el("span", "target-filter-count mono", formats.count.format(count)));
+      if (fails) chip.append(el("span", "target-filter-fails mono", formats.count.format(fails)));
+      return chip;
+    }));
+    filterCards();
+  }
+  function filterCards() {
+    let visible = 0;
+    for (const { card, item } of cards) {
+      card.hidden = state.value !== null && valueFor(item) !== state.value;
+      if (!card.hidden) visible++;
+    }
+    shown.textContent = t("targetEvidenceShown", { count: visible, total: cards.length });
+    updateSelection();
+  }
+  renderValues();
+  return el("div", "target-filters", el("div", "target-filter-head", el("h2", "", t("target")), segment, shown), values);
 }
 
 function renderExhibit(run, { kind, item }, index, reportImages) {
@@ -464,8 +536,20 @@ function renderExhibit(run, { kind, item }, index, reportImages) {
     header.append(time);
   }
   header.append(badge(item.result, item.result));
-  const target = [item.formFactor, item.device, item.os, item.viewport].filter(Boolean).join(" · ");
-  if (target) header.append(el("span", "exhibit-target mono", target));
+  const details = [
+    item.device && el("span", "", item.device),
+    item.os && el("span", "mono", item.os),
+    item.viewport && el("span", "mono muted", item.viewport.replace(/(\d)\s*x\s*(?=\d)/i, "$1×")),
+  ].filter(Boolean);
+  if (item.formFactor || details.length) {
+    const target = el("div", "exhibit-target");
+    if (item.formFactor) target.append(el("span", "target-platform", factorName(item.formFactor)));
+    for (const [i, detail] of details.entries()) {
+      if (i) target.append(el("span", "muted", "·"));
+      target.append(detail);
+    }
+    header.append(target);
+  }
   const content = isStep ? renderScreenshots(run.id, item, reportImages) : renderCheck(item);
   return el("li", `exhibit ${item.result}`, header, content);
 }
@@ -696,19 +780,32 @@ function renderCheck(check) {
 
 function render(moveFocus = false) {
   copyStatus.textContent = "";
-  document.title = `${t("caseFiles")} · alibai`;
+  const targets = location.hash === "#targets";
+  caseFilesTab.toggleAttribute("aria-current", !targets);
+  targetsTab.toggleAttribute("aria-current", targets);
+  (targets ? targetsTab : caseFilesTab).setAttribute("aria-current", "page");
+  document.title = `${t(targets ? "testTargets" : "caseFiles")} · alibai`;
+  if (targets) {
+    const { page, title } = renderTargets();
+    app.replaceChildren(page);
+    if (moveFocus) {
+      title.focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    }
+    return;
+  }
   if (loadFailed) {
     app.replaceChildren(heading(t("caseFiles")), el("p", "error", t("loadError")));
     return;
   }
   if (!files) {
-    app.firstElementChild.textContent = t("loading");
+    const status = el("p", "", t("loading"));
+    status.setAttribute("role", "status");
+    app.replaceChildren(status);
     return;
   }
   const id = location.hash.startsWith("#case/") ? location.hash.slice(6) : "";
   const run = files.runs.find((item) => item.id === id);
-  breadcrumb.hidden = !id;
-  breadcrumb.textContent = id ? ` / ${run ? run.id.slice(0, 8) : t("unavailable")}` : "";
   if (run) document.title = `${run.title} · alibai`;
   app.replaceChildren();
   let title;
@@ -732,10 +829,10 @@ fetch(document.documentElement.dataset.runsUrl ?? "./api/runs")
   .then((data) => {
     files = data;
     document.getElementById("project").textContent = data.project;
-    render();
+    if (location.hash !== "#targets") render();
   })
   .catch(() => {
     loadFailed = true;
-    render();
+    if (location.hash !== "#targets") render();
   })
   .finally(() => app.removeAttribute("aria-busy"));

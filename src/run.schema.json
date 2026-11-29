@@ -29,6 +29,7 @@
       }
     },
     "agent": { "$ref": "#/$defs/text" },
+    "preset": { "$ref": "#/$defs/text" },
     "platform": { "enum": ["flutter", "ios", "android", "web"] },
     "steps": {
       "type": "array",
