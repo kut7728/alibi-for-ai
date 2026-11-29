@@ -185,7 +185,7 @@ export function parseAndroidMinimum(gradle: string): number | undefined {
   const android = gradleBlock(code, "android");
   if ([...android.matchAll(/\bminSdk(?:Version)?\b/g)].length !== 1) return;
   const defaults = gradleBlock(android, "defaultConfig");
-  const setting = /(?:^|[;\r\n])\s*(?:minSdk\s*=\s*([1-9]\d*)|minSdkVersion(?:[ \t]+([1-9]\d*)|\s*\(\s*([1-9]\d*)\s*\)))[ \t]*(?=$|[;\r\n])/.exec(defaults);
+  const setting = /(?:^|[;\r\n])\s*(?:minSdk\s*=\s*([1-9]\d*)|minSdk(?:Version)?[ \t]+([1-9]\d*)|minSdkVersion\s*\(\s*([1-9]\d*)\s*\))[ \t]*(?=$|[;\r\n])/.exec(defaults);
   if (!setting) return;
   const braces = defaults.slice(0, setting.index).match(/[{}]/g) ?? [];
   if (braces.reduce((depth, brace) => depth + (brace === "{" ? 1 : -1), 0) !== 0) return;

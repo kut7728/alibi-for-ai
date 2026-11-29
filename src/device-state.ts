@@ -32,7 +32,7 @@ export function webDevice(width: number): WebDevice {
   return { id: `web:${width}`, platform: "web", formFactor, kind: "viewport", width, available: true };
 }
 
-export const releases = ["5.0", "5.1", "6", "7.0", "7.1", "8.0", "8.1", "9", "10", "11", "12", "12L", "13", "14", "15", "16"];
+export const releases = ["5.0", "5.1", "6", "7.0", "7.1", "8.0", "8.1", "9", "10", "11", "12", "12L", "13", "14", "15", "16", "17"];
 export function androidApi(release: string): number | undefined {
   const explicit = /\bAPI\s+(\d+)\b/i.exec(release)?.[1];
   if (explicit) return Number(explicit);

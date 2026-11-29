@@ -74,7 +74,8 @@ test("minimums read the app configuration and ignore unrelated build settings", 
   assert.equal(parseIosMinimum("", 'platform :ios, "16.4"'), "16.4");
   assert.equal(parseAndroidMinimum("val minSdk = 21\nandroid { defaultConfig { minSdk = 26 } }"), 26);
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion(26) } }"), 26);
-  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion 24 } }"), 24);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk 34 } }"), 34);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion 34 } }"), 34);
   assert.equal(parseAndroidMinimum("android { defaultConfig { // minSdk = 29\nminSdk = 23 } }"), 23);
   assert.equal(parseAndroidMinimum('android { defaultConfig { applicationId = "inside{ }"; minSdk =\n 35 } }'), 35);
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = flutter.minSdkVersion } }"), undefined);
@@ -82,6 +83,7 @@ test("minimums read the app configuration and ignore unrelated build settings", 
   assert.equal(parseAndroidMinimum("android { defaultConfig { if (flag) {\nminSdk = 23\n} } }"), undefined);
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = 23\n + 2 } }"), undefined);
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = 035 } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk 34 + 1 } }"), undefined);
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = 23 }; productFlavors { demo { minSdk = 26 } } }"), undefined);
 });
 
@@ -145,6 +147,15 @@ test("Android matching uses only the API level and uses 12L to label API 32", ()
     targets: ["Android 12L", "Android 12.1.0", "Android 12", "Android API 31"].map((os) => ({ platform, formFactor, device, os })),
   });
   assert.deepEqual(api32.map(({ status }) => status), ["ok", "ok", "substituted", "substituted"]);
+  const android17 = parseAvd("Pixel_Fold", sample("avd-config.ini").replace("android-34", "android-37"));
+  const [release17, wrongApi] = resolvePreset({ ...discovery, targets: [android17] }, {
+    targets: ["Android 17", "Android 17 (API 36)"].map((os) => ({
+      platform, formFactor: android17.formFactor, device: android17.device, os,
+    })),
+  });
+  assert.equal(release17.status, "ok");
+  assert.equal(release17.target.api, 37);
+  assert.equal(wrongApi.status, "substituted");
   const sameApi = resolvePreset({ ...discovery, targets: [
     { ...target, id: "a", version: "14.0.1" }, { ...target, id: "b", version: "14.0.4" },
   ] }, { targets: [{ platform, formFactor: target.formFactor, device: target.device, os: "Android 14.0.2" }] });
