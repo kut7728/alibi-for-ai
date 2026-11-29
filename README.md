@@ -112,7 +112,7 @@ Run `alibai open` and choose **Test targets**. Pick the device and OS combinatio
 
 ## Compare evidence by target
 
-Open a case and select **Grouped** in the **Target** card. Group screenshots and logic checks by form factor, device, OS, or device + OS. Use the target chips to hide columns, open a cell for details, or select an action to add its evidence to an HTML or PDF report. [Try the grouped demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped&by=formFactor)
+Open a case with recorded test targets and select **Grouped** in the **Target** card. Group screenshots and logic checks by form factor, device, OS, or device + OS. Use the target chips to hide columns, open a cell for details, or select an action to add its evidence to an HTML or PDF report. [Try the grouped demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped&by=formFactor)
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="Grouped evidence showing phone and desktop results for the basket rounding test" width="860">
 

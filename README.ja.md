@@ -114,7 +114,7 @@ Node.js 22 以降と Git が必要です。
 
 ## 対象ごとに証拠を比較する
 
-ケースを開き、**対象**カードの**グループ表示**を選びます。スクリーンショットやロジック検証をフォームファクター、デバイス、OS、またはデバイス + OS ごとに比較できます。対象のチップで列を非表示にしたり、セルを開いて詳細を見たり、操作を選んでその証拠を HTML または PDF のレポートにまとめたりできます。 [グループ表示のデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped&by=formFactor)
+テスト対象が記録されたケースを開き、**対象**カードの**グループ表示**を選びます。スクリーンショットやロジック検証をフォームファクター、デバイス、OS、またはデバイス + OS ごとに比較できます。対象のチップで列を非表示にしたり、セルを開いて詳細を見たり、操作を選んでその証拠を HTML または PDF のレポートにまとめたりできます。 [グループ表示のデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped&by=formFactor)
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="カートの丸め処理をスマートフォンとデスクトップで比較するグループ表示" width="860">
 
