@@ -1,0 +1,59 @@
+// !$*UTF8*$!
+{
+  objects = {
+    AAAAAAAAAAAAAAAAAAAAAAAA /* Project object */ = {
+      isa = PBXProject;
+      buildConfigurationList = AAAAAAAAAAAAAAAAAAAAAAA1 /* Project configurations */;
+    };
+    BBBBBBBBBBBBBBBBBBBBBBBB /* Runner */ = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = BBBBBBBBBBBBBBBBBBBBBBB1 /* Runner configurations */;
+      productType = "com.apple.product-type.application";
+    };
+    CCCCCCCCCCCCCCCCCCCCCCCC /* RunnerTests */ = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = CCCCCCCCCCCCCCCCCCCCCCC1 /* Test configurations */;
+      productType = "com.apple.product-type.bundle.unit-test";
+    };
+    AAAAAAAAAAAAAAAAAAAAAAA1 = {
+      isa = XCConfigurationList;
+      buildConfigurations = (
+        AAAAAAAAAAAAAAAAAAAAAAA2 /* Release */,
+      );
+    };
+    BBBBBBBBBBBBBBBBBBBBBBB1 = {
+      isa = XCConfigurationList;
+      buildConfigurations = (
+        BBBBBBBBBBBBBBBBBBBBBBB2 /* Release */,
+      );
+    };
+    CCCCCCCCCCCCCCCCCCCCCCC1 = {
+      isa = XCConfigurationList;
+      buildConfigurations = (
+        CCCCCCCCCCCCCCCCCCCCCCC2 /* Release */,
+      );
+    };
+    AAAAAAAAAAAAAAAAAAAAAAA2 = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+      };
+      name = Release;
+    };
+    BBBBBBBBBBBBBBBBBBBBBBB2 = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+      };
+      name = Release;
+    };
+    CCCCCCCCCCCCCCCCCCCCCCC2 = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        IPHONEOS_DEPLOYMENT_TARGET = 12.0;
+      };
+      name = Release;
+    };
+  };
+  rootObject = AAAAAAAAAAAAAAAAAAAAAAAA;
+}

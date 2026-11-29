@@ -106,6 +106,10 @@ Node.js 22 이상과 Git이 필요합니다.
 
 <a name="브라우저에서-증거-보기"></a>
 
+## 테스트 대상 선택
+
+`alibai devices`로 iOS 시뮬레이터, Android 기기와 에뮬레이터, 웹 뷰포트를 확인할 수 있어요. `alibai devices pick`으로 팀과 공유할 프리셋을 저장하고 기본 프리셋으로 지정할 수 있어요. [테스트 대상 명령어](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
 ## 증거 공유
 
 1. **증거에 댓글을 답니다.** **댓글 달기** 버튼이나 **⌘/Ctrl+Enter**로 등록하고, **⋯** 메뉴로 수정하거나 삭제합니다. 댓글에는 **굵은 글씨**, 코드, 링크를 넣을 수 있습니다.

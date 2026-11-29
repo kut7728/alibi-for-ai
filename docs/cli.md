@@ -50,7 +50,65 @@ For a check that threw an exception, record the error code, name, or message.
 alibai check --target parseAge --input '"invalid"' --before null --error TypeError --result fail
 ```
 
+Use `--form-factor`, `--device`, `--os`, and `--viewport` to record the target beside a screenshot. Form factors are `small-phone`, `large-phone`, `tablet`, `foldable`, `desktop`, and `custom`. Use an OS label such as `"iOS 17.5"` or `"Android 14 (API 34)"`. The viewport can be dimensions such as `375x667` or a label such as `"mobile 375px"`. If you omit it, Alibai uses the after screenshot's pixel dimensions when readable, then the before screenshot's. The viewer groups tagged exhibits by form factor, device, and OS. Select All applies to the visible exhibits when a filter is active.
+
 See the [run format](format.md#git-baseline-and-snapshots) for baseline selection and the Git data captured at run start and end.
+
+## Discover and save test targets
+
+```sh
+alibai devices
+alibai devices pick
+alibai devices --preset release --json
+```
+
+`alibai devices` lists available iOS simulators on macOS, installed iOS runtimes and Android system images, Android AVDs, and devices visible to a running ADB server. It includes web widths of 375, 768, and 1440 CSS pixels. Discovery leaves simulators and emulators in their current state. Missing tools are reported in `notes`. Installed runtimes and system images indicate available OS packages. Create a simulator or AVD with the platform tools to make one available for a preset.
+
+In a terminal, `alibai devices pick` uses Up/Down to move, Space to toggle, and Enter to save. Choose a name and optionally make it the default. Share the preset by committing `alibai.config.json` at the Git root.
+
+```json
+{
+  "defaultPreset": "release",
+  "presets": {
+    "release": {
+      "targets": [
+        {
+          "platform": "ios",
+          "formFactor": "small-phone",
+          "device": "iPhone SE (3rd generation)",
+          "os": "iOS 16.4"
+        }
+      ],
+      "web": { "widths": [375, 1440] }
+    }
+  }
+}
+```
+
+The config accepts `presets` and an optional `defaultPreset` at the top level. Each preset accepts `targets` and optional `web.widths`. Extra keys make the config invalid. Fix the file at the Git root to resume discovery and editing.
+
+Alibai prefers an exact device and OS match. Substitutions keep the platform and form factor. iOS prefers the same OS major and the nearest version. Android matches and ranks by API level, using the release name as a display label. `min` selects the lowest available compatible version and reports a substitution if it exceeds the project minimum. `latest` selects the highest available version for the form factor.
+
+Discovery reads literal iOS app-target deployment settings and inherited project defaults when they can be determined, or a top-level Podfile platform when no Xcode project exists. For Android, it reads a simple integer `minSdk` or `minSdkVersion` in the app's `android.defaultConfig`. When the Android app has a computed or ambiguous minimum, including `flutter.minSdkVersion`, Alibai reports it as unknown (`minimums.android: null`) and skips Android target selection until it can verify the minimum.
+
+Form factors use device names and available Android logical screen dimensions. Foldable and tablet model names take precedence. A shortest side of at least 600 dp is tablet and 375 dp or less is small phone. Web form factors use the viewport width. Unknown device models with no dimensions use `custom`.
+
+Pass `--preset <name>` to select a named preset. With no name, the CLI uses `defaultPreset`, then currently booted iOS simulators and Android emulators. `selection.targets` lists rows with `requested` and `status`. The `ok` and `substituted` rows contain a runnable `target`. The `missing` rows contain `reason` and `installCommand`, which contains an install command or guidance for creating the target on a compatible host. Native target IDs are a simulator UDID, an AVD name, or an ADB serial, according to `kind`. Web targets provide a `width`.
+
+### Viewer API
+
+The loopback viewer serves `GET /api/devices` with `targets`, `iosRuntimes`, `androidSystemImages`, `minimums`, `notes`, `presets`, optional `defaultPreset`, and `resolvedPresets` keyed by preset name. The browser helpers are `loadTestTargets()` and `saveTargetPreset(change)`.
+
+Send same-origin JSON to `PUT /api/devices`. It returns the updated config. A missing preset returns 404 and invalid data returns 400.
+
+| Operation | Request body |
+| --- | --- |
+| Create/update | `{"action":"save","name":"release","preset":{"targets":[],"web":{"widths":[375]}},"setDefault":true}` |
+| Delete | `{"action":"delete","name":"release"}` |
+| Set default | `{"action":"set-default","name":"release"}` |
+| Clear default | `{"action":"set-default","name":null}` |
+
+The Pages demo feeds the same helpers sample discovery data and stores preset edits in the browser's localStorage.
 
 ## List cases and open the viewer
 
@@ -68,6 +126,8 @@ Add `--json` to any command for machine-readable output. `alibai --help` lists a
 | --- | --- |
 | `run start`, `step`, `check`, `run end` | `{"id":"…","path":"…"}` with the run ID and absolute path to `run.json` |
 | `list` | `{"runs":[…],"invalidRuns":[…]}` |
+| `devices` | The same fields as `GET /api/devices` plus `selection: { source, preset, targets }`. Source is `named`, `default`, or `booted`. |
+| `devices pick` | `{"name":"…","preset":{…},"setDefault":true}` after saving in a TTY |
 | `open` | `{"url":"…"}` |
 | `skill install` | `{"installed":[{"agent":"…","path":"…","status":"…"}]}` with status `installed`, `up to date`, or `replaced`. Reports install warnings in a `warnings` array when present. If a destination fails, adds `"failed":[{"agent":"…","path":"…","error":"…"}]` and exits with code 1 after trying all destinations. |
 | `skill path` | `{"path":"…"}` with the absolute path to the bundled `SKILL.md` |

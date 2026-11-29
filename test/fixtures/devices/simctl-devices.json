@@ -1,0 +1,18 @@
+{
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-17-5": [
+      { "name": "QA phone", "udid": "fixture-se", "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation", "state": "Booted" },
+      { "name": "iPad mini", "udid": "fixture-ipad", "state": "Shutdown" },
+      { "name": "Unavailable", "udid": "fixture-hidden", "isAvailable": false, "state": "Booted" }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-18-2-iPhone19-4": [
+      { "name": "iPhone Duo", "udid": "fixture-fold", "state": "Shutdown" }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-16-4": [
+      { "name": "Old", "udid": "fixture-old", "state": "Shutdown" }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.watchOS-11-2": [
+      { "name": "Apple Watch", "udid": "fixture-watch", "state": "Booted" }
+    ]
+  }
+}

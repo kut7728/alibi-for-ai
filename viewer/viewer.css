@@ -307,6 +307,8 @@ tbody tr:hover td:first-child, tbody tr:focus-within td:first-child { box-shadow
 
 .evidence { grid-row: 2; min-width: 0; display: grid; gap: 12px; }
 .evidence-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px; padding-inline-start: var(--timeline-indent); }
+.target-filters { padding-inline-start: var(--timeline-indent); }
+.target-filters .chip { max-width: 100%; overflow-wrap: anywhere; }
 .evidence-tools { display: flex; align-items: center; gap: 12px; margin-inline-start: auto; }
 .head-count { color: var(--al-ink-2); font: 600 var(--al-text-sm) var(--al-font-mono); }
 .select-all, .exhibit-select { display: inline-flex; align-items: center; gap: 8px; min-height: 28px; cursor: pointer; }
@@ -375,13 +377,13 @@ tbody tr:hover td:first-child, tbody tr:focus-within td:first-child { box-shadow
 }
 .evidence, .report-evidence { --timeline-indent: 29px; }
 .exhibit { position: relative; border: 1px solid var(--al-line); border-radius: var(--al-radius-md); background: var(--al-surface); min-width: 0; }
-.exhibit::before, .exhibit:not(:last-child)::after {
+.exhibit::before, .exhibit:has(~ .exhibit:not([hidden]))::after {
   content: "";
   position: absolute;
   left: calc(var(--track-x) - var(--timeline-indent) - 1px);
   top: 26px;
 }
-.exhibit:not(:last-child)::after {
+.exhibit:has(~ .exhibit:not([hidden]))::after {
   width: 2px;
   height: calc(100% + var(--timeline-gap) + 2px);
   transform: translateX(-50%);
@@ -403,6 +405,7 @@ tbody tr:hover td:first-child, tbody tr:focus-within td:first-child { box-shadow
 .exhibit-head h3 { flex: 1 1 220px; min-width: 0; font-size: var(--al-text-md); font-weight: 600; line-height: 1.4; }
 .exhibit-head .logic-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--al-font-mono); font-size: var(--al-text-sm); }
 .exhibit-time { color: var(--al-muted); font-size: var(--al-text-xs); }
+.exhibit-target { flex-basis: 100%; order: 2; color: var(--al-ink-2); font-size: var(--al-text-xs); overflow-wrap: anywhere; }
 .tag {
   padding: 4px 7px;
   border-radius: 2px;

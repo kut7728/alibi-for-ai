@@ -106,6 +106,10 @@ Node.js 22 以降と Git が必要です。
 
 <a name="ブラウザーで証拠を確認する"></a>
 
+## テスト対象を選ぶ
+
+`alibai devices` で iOS シミュレータ、Android の実機とエミュレータ、Web のビューポートを確認できます。`alibai devices pick` でチーム共有のプリセットを保存し、必要に応じて既定に設定できます。[テスト対象のコマンド](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
 ## 証拠を共有する
 
 1. **証拠にコメントを書きます。** **コメントする** または **⌘/Ctrl+Enter** で投稿し、**⋯** メニューから編集・削除できます。コメントには**太字**、コード、リンクを使えます。

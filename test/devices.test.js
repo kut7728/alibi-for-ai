@@ -1,0 +1,412 @@
+const assert = require("node:assert/strict");
+const { execFile, execFileSync, spawnSync } = require("node:child_process");
+const { once } = require("node:events");
+const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
+const { createServer } = require("node:net");
+const { tmpdir } = require("node:os");
+const { dirname, join } = require("node:path");
+const { test } = require("node:test");
+const { promisify } = require("node:util");
+const { parseSimctl, parseAvd, parseAdbDevices, parseAdbTarget, classify, parseIosMinimum, parseAndroidMinimum } =
+  require("../dist/devices");
+const { resolvePreset } = require("../dist/device-state");
+const { changeConfig, readConfig } = require("../dist/presets");
+const { startViewer } = require("../dist/viewer");
+
+const fixtures = join(__dirname, "fixtures/devices");
+const sample = (name) => readFileSync(join(fixtures, name), "utf8");
+const simctl = () => parseSimctl(sample("simctl-devices.json"), sample("simctl-runtimes.json"));
+const cli = join(__dirname, "../dist/cli.js");
+
+function repository(t) {
+  const root = mkdtempSync(join(tmpdir(), "alibai-devices-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", root]);
+  return root;
+}
+
+function write(path, body) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, body);
+}
+
+test("discovery parses simulator runtimes, AVD config, and ADB device metadata", () => {
+  const { targets, iosRuntimes } = simctl();
+  assert.deepEqual(iosRuntimes.map(({ version }) => version), ["17.5", "18.2"]);
+  assert.deepEqual(targets.map(({ device, os, formFactor, booted }) => [device, os, formFactor, booted]), [
+    ["QA phone", "iOS 17.5", "small-phone", true],
+    ["iPad mini", "iOS 17.5", "tablet", false],
+    ["iPhone Duo", "iOS 18.2", "foldable", false],
+  ]);
+  assert.equal(targets[0].osBuild, "21F79");
+  const avd = parseAvd("Pixel_Fold", sample("avd-config.ini"));
+  assert.deepEqual([avd.kind, avd.os, avd.abi, avd.screen, avd.formFactor, avd.available],
+    ["avd", "Android 14 (API 34)", "arm64-v8a", "1080×2092", "foldable", true]);
+  const [emulator, phone] = parseAdbDevices(sample("adb-devices.txt"));
+  assert.equal(phone.model, "Pixel 8");
+  const booted = parseAdbTarget(emulator.serial, emulator.model, sample("getprop.txt"));
+  assert.deepEqual([booted.avd, booted.booted, booted.kind, booted.screen, booted.osBuild],
+    ["Pixel_Fold", true, "android-emulator", "1000×2000", "UE1A.230829.036"]);
+  assert.equal(parseAdbDevices(sample("adb-devices.txt")).length, 2);
+});
+
+test("form factors use known models and logical screen width", () => {
+  assert.equal(classify("iPhone 13 mini"), "small-phone");
+  assert.equal(classify("iPhone 15 Pro Max"), "large-phone");
+  assert.equal(classify("iPad mini"), "tablet");
+  assert.equal(classify("Galaxy Z Flip"), "foldable");
+  assert.equal(classify("Generic device", 375), "small-phone");
+  assert.equal(classify("Generic device", 376), "large-phone");
+  assert.equal(classify("Generic device", 600), "tablet");
+  assert.equal(classify("Desktop", 1440), "desktop");
+  assert.equal(classify("Watching"), "custom");
+});
+
+test("minimums read the app configuration and ignore unrelated build settings", () => {
+  const project = sample("project.pbxproj");
+  const inherited = project.replace('IPHONEOS_DEPLOYMENT_TARGET = "17.0";', "");
+  assert.equal(parseIosMinimum(project, "platform :ios, '8.1'"), "17.0");
+  assert.equal(parseIosMinimum(inherited, ""), "13.0");
+  assert.equal(parseIosMinimum(inherited.replace(
+    "BBBBBBBBBBBBBBBBBBBBBBB2 = {", "BBBBBBBBBBBBBBBBBBBBBBB2 = {\n  baseConfigurationReference = OTHER;",
+  ), "platform :ios, '8.1'"), undefined);
+  assert.equal(parseIosMinimum("IPHONEOS_DEPLOYMENT_TARGET = 9.0;", ""), undefined);
+  assert.equal(parseIosMinimum("", 'platform :ios, "16.4"'), "16.4");
+  assert.equal(parseAndroidMinimum("val minSdk = 21\nandroid { defaultConfig { minSdk = 26 } }"), 26);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk(34) } }"), 34);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion(26) } }"), 26);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk 34 } }"), 34);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion 34 } }"), 34);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { // minSdk = 29\nminSdk = 23 } }"), 23);
+  assert.equal(parseAndroidMinimum('android { defaultConfig { applicationId = "inside{ }"; minSdk =\n 35 } }'), 35);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = flutter.minSdkVersion } }"), undefined);
+  assert.equal(parseAndroidMinimum("val minSdk = 21\nandroid { defaultConfig { minSdk = libs.versions.sdk } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { if (flag) {\nminSdk = 23\n} } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = 23\n + 2 } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = 035 } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk 34 + 1 } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = 23 }; productFlavors { demo { minSdk = 26 } } }"), undefined);
+});
+
+test("preset resolution preserves form factor and ranks exact, same-major, nearest, min, and latest matches", () => {
+  const requested = { platform: "ios", formFactor: "small-phone", device: "QA phone", os: "iOS 17.5" };
+  const { targets, iosRuntimes } = simctl();
+  targets.push(
+    { ...targets[0], version: "16.4", os: "iOS 16.4", id: "ios-16", booted: false },
+    { ...targets[0], version: "18.1", os: "iOS 18.1", id: "ios-18", device: "Local phone", booted: false },
+    { ...targets[0], version: "25.1", os: "iOS 25.1", id: "ios-25", device: "Old Mac naming", booted: false },
+  );
+  const discovery = { ...require("../viewer/demo-devices.json").discovery, targets, iosRuntimes };
+  const rows = resolvePreset(discovery, {
+    targets: [
+      requested,
+      { ...requested, os: "iOS 17.0", device: "Team phone" },
+      { ...requested, os: "iOS 23.4" },
+      { ...requested, os: "min" },
+      { ...requested, os: "latest" },
+      { ...requested, platform: "android", os: "Android 14 (API 34)" },
+      { ...requested, formFactor: "desktop" },
+    ],
+    web: { widths: [412, 1440] },
+  });
+  assert.deepEqual(rows.map((row) => [row.status, row.target?.id]), [
+    ["ok", "fixture-se"], ["substituted", "fixture-se"], ["substituted", "ios-25"],
+    ["ok", "ios-16"], ["substituted", "ios-25"], ["missing", undefined], ["missing", undefined],
+    ["ok", "web:412"], ["ok", "web:1440"],
+  ]);
+  assert.match(rows[5].installCommand, /Create an AVD.*system-images;android-34;google_apis;arm64-v8a/);
+  assert.match(rows[6].installCommand, /Create a matching simulator.*installed iOS 17\.5/);
+  discovery.minimums = { ios: "17.4" };
+  const [minimum] = resolvePreset(discovery, { targets: [{ ...requested, os: "min" }] });
+  assert.equal(minimum.target.id, "fixture-se");
+  assert.equal(minimum.status, "substituted");
+  discovery.minimums = { ios: "18.0" };
+  const [compatible] = resolvePreset(discovery, { targets: [requested] });
+  assert.equal(compatible.target.id, "ios-18");
+  const android = parseAvd("Pixel_Fold", sample("avd-config.ini"));
+  discovery.targets = [{ ...android, available: false }, { ...android, id: "ready" }];
+  const [fold] = resolvePreset(discovery, { targets: [{
+    platform: "android", formFactor: "foldable", device: android.device, os: "Android 14",
+  }] });
+  assert.equal(fold.target.id, "ready");
+  assert.equal(fold.status, "ok");
+});
+
+test("Android matching uses only the API level and uses 12L to label API 32", () => {
+  const target = parseAvd("Pixel_Fold", sample("avd-config.ini"));
+  const discovery = { targets: [target], minimums: {} };
+  const rows = resolvePreset(discovery, { targets: [
+    "Android 14", "Android 14.0.0 (API 34)", "Android 14.0.1", "Android 14.0.1 (API 34)",
+    "Android 14 (API 35)", "Android API 34",
+  ].map((os) => ({ platform: target.platform, formFactor: target.formFactor, device: target.device, os })) });
+  assert.deepEqual(rows.map(({ status }) => status), ["ok", "ok", "ok", "ok", "substituted", "ok"]);
+  const booted = parseAdbTarget("emulator-5554", "_", sample("getprop.txt").replace(/^14\n34/, "12\n32"));
+  const avd = parseAvd("Pixel_Fold", sample("avd-config.ini").replace("android-34", "android-32"));
+  assert.equal(booted.os, avd.os);
+  const { platform, formFactor, device } = booted;
+  const api32 = resolvePreset({ ...discovery, targets: [booted] }, {
+    targets: ["Android 12L", "Android 12.1.0", "Android 12", "Android API 31"].map((os) => ({ platform, formFactor, device, os })),
+  });
+  assert.deepEqual(api32.map(({ status }) => status), ["ok", "ok", "substituted", "substituted"]);
+  const android17 = parseAvd("Pixel_Fold", sample("avd-config.ini").replace("android-34", "android-37"));
+  const [release17, wrongApi] = resolvePreset({ ...discovery, targets: [android17] }, {
+    targets: ["Android 17", "Android 17 (API 36)"].map((os) => ({
+      platform, formFactor: android17.formFactor, device: android17.device, os,
+    })),
+  });
+  assert.equal(release17.status, "ok");
+  assert.equal(release17.target.api, 37);
+  assert.equal(wrongApi.status, "substituted");
+  const sameApi = resolvePreset({ ...discovery, targets: [
+    { ...target, id: "a", version: "14.0.1" }, { ...target, id: "b", version: "14.0.4" },
+  ] }, { targets: [{ platform, formFactor: target.formFactor, device: target.device, os: "Android 14.0.2" }] });
+  assert.equal(sameApi[0].status, "ok");
+  assert.equal(sameApi[0].target.id, "a");
+  const preview = parseAdbTarget("emulator-5554", "_", sample("getprop.txt").replace(/^14/, "Preview"));
+  const [unknownRelease, knownApi] = resolvePreset({ ...discovery, targets: [preview] }, { targets: [
+    { ...preview, os: "Android 14" },
+    { ...preview, os: "Android API 34" },
+  ] });
+  assert.deepEqual([unknownRelease.status, knownApi.status], ["ok", "ok"]);
+});
+
+test("missing targets suggest compatible installed runtimes, images, and host prerequisites", () => {
+  const discovery = {
+    ...require("../viewer/demo-devices.json").discovery, targets: [],
+    androidSystemImages: [{ id: "system-images;android-36;google_apis_playstore;arm64-v8a", api: 36, abi: "arm64-v8a" }],
+  };
+  const ios = { platform: "ios", formFactor: "foldable", device: "iPhone", os: "iOS 17.5" };
+  const android = { platform: "android", formFactor: "foldable", device: "Pixel Fold", os: "latest" };
+  const hints = (targets, host) => resolvePreset(discovery, { targets }, host).map(({ installCommand }) => installCommand);
+  assert.deepEqual(hints([ios, { ...ios, os: "iOS 16.4" }, android]), [
+    "Create a matching simulator in Xcode using the installed iOS 17.5 runtime.",
+    "xcodebuild -downloadPlatform iOS -buildVersion 16.4",
+    "Create an AVD in Android Studio Device Manager using the installed system-images;android-36;google_apis_playstore;arm64-v8a image.",
+  ]);
+  assert.deepEqual(hints([ios, { ...android, os: "Android API 36" }], { platform: "linux", abi: "x86_64" }), [
+    "Use a macOS host with Xcode to create an iOS 17.5 simulator.",
+    'sdkmanager "system-images;android-36;google_apis;x86_64"',
+  ]);
+});
+
+test("the picker write checks for concurrent creates and asks again for changed presets", async (t) => {
+  const root = repository(t);
+  const save = (width) => ({ action: "save", name: "release", preset: { targets: [], web: { widths: [width] } } });
+  const widths = (preset) => preset.web.widths[0];
+  await changeConfig(root, save(412));
+  const seen = [];
+  const cancelled = await changeConfig(root, { ...save(375), setDefault: true }, async (current) => {
+    seen.push(widths(current));
+    if (seen.length > 1) return false;
+    await changeConfig(root, save(768));
+    return true;
+  });
+  assert.deepEqual(seen, [412, 768]);
+  assert.equal(cancelled, null);
+  assert.deepEqual(await readConfig(root), { presets: { release: save(768).preset } });
+  const saved = await changeConfig(root, { ...save(375), setDefault: true }, async (current) => widths(current) === 768);
+  assert.deepEqual(saved, { defaultPreset: "release", presets: { release: save(375).preset } });
+});
+
+test("discovery kills a tool that ignores SIGTERM at the timeout", { skip: process.platform === "win32", timeout: 12000 }, async (t) => {
+  const root = repository(t);
+  const xcrun = join(root, "bin/xcrun");
+  write(xcrun, `#!/usr/bin/env node
+process.on("SIGTERM", () => {});
+require("node:fs").writeFileSync(${JSON.stringify(join(root, "started"))}, "");
+setTimeout(() => console.log("{}"), 10000);
+`);
+  chmodSync(xcrun, 0o755);
+  const preload = join(root, "platform.cjs");
+  write(preload, 'Object.defineProperty(process, "platform", { value: "darwin" });');
+  const { stdout } = await promisify(execFile)(process.execPath, ["--require", preload, cli, "devices", "--json"], {
+    cwd: root,
+    env: { ...process.env, PATH: `${dirname(xcrun)}:${process.env.PATH}`, ANDROID_HOME: join(root, "sdk") },
+    timeout: 8000,
+  });
+  assert.equal(readFileSync(join(root, "started"), "utf8"), "");
+  const { notes, targets } = JSON.parse(stdout);
+  assert.ok(notes.includes("Xcode simctl device or runtime listing is unavailable."));
+  assert.equal(targets.filter(({ platform }) => platform === "ios").length, 0);
+});
+
+test("devices JSON resolves explicit, default, and booted selections without launching a target", async (t) => {
+  const root = repository(t);
+  const responses = {
+    "host:devices-l": sample("adb-devices.txt").split("\n").slice(1).join("\n"),
+    "host:transport:emulator-5554": sample("getprop.txt"),
+    "host:transport:34351CA9": "14\n34\nPixel 8\narm64-v8a\n1\n\n\nBUILD1\n",
+  };
+  const adb = createServer((client) => {
+    let buffer = "";
+    let transport;
+    client.on("data", (chunk) => {
+      buffer += chunk;
+      while (buffer.length >= 4) {
+        const size = parseInt(buffer.slice(0, 4), 16);
+        if (buffer.length < size + 4) break;
+        const service = buffer.slice(4, size + 4);
+        buffer = buffer.slice(size + 4);
+        if (service === "host:devices-l") {
+          const data = responses[service];
+          client.end("OKAY" + Buffer.byteLength(data).toString(16).padStart(4, "0") + data);
+        } else if (Object.hasOwn(responses, service)) {
+          transport = service;
+          client.write("OKAY");
+        } else if (service.startsWith("shell:getprop ro.build.version.release") && transport) {
+          client.end("OKAY" + responses[transport]);
+        } else {
+          client.end("FAIL0000");
+        }
+      }
+    });
+  });
+  adb.listen(0, "127.0.0.1");
+  await once(adb, "listening");
+  t.after(() => new Promise((resolve) => adb.close(resolve)));
+
+  const preload = join(root, "discovery.cjs");
+  write(preload, `
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    const child = require("node:child_process");
+    const fs = require("node:fs");
+    child.execFile = () => { throw new Error("unexpected tool call"); };
+    child.execFile[require("node:util").promisify.custom] = async (file, args) => {
+      if (file === "emulator" && args.join(" ") === "-list-avds") return { stdout: "Pixel_Fold\\n" };
+      if (file !== "xcrun" || args[0] !== "simctl" || args[1] !== "list") throw new Error("unexpected discovery command");
+      return { stdout: fs.readFileSync(${JSON.stringify(fixtures)} + "/simctl-" + args[2] + ".json", "utf8") };
+    };`);
+  write(join(root, "sdk/system-images/android-34/google_apis/arm64-v8a/source.properties"), "AndroidVersion.ApiLevel=34\n");
+  write(join(root, "avd/Pixel_Fold.avd/config.ini"), sample("avd-config.ini"));
+  write(join(root, "ios/Runner.xcodeproj/project.pbxproj"), sample("project.pbxproj"));
+  const gradle = join(root, "android/app/build.gradle.kts");
+  write(gradle, "android { defaultConfig { minSdk = 24 } }");
+  const env = {
+    ...process.env, ANDROID_HOME: join(root, "sdk"), ANDROID_AVD_HOME: join(root, "avd"),
+    ADB_SERVER_SOCKET: `tcp:127.0.0.1:${adb.address().port}`,
+  };
+  const invoke = async (...args) => JSON.parse((await promisify(execFile)(
+    process.execPath, ["--require", preload, cli, "devices", "--json", ...args], { cwd: root, env },
+  )).stdout);
+  const booted = await invoke();
+  assert.deepEqual(booted.targets.filter(({ platform }) => platform === "web").map(({ width }) => width), [375, 768, 1440]);
+  assert.deepEqual(booted.minimums, { ios: "17.0", android: 24 });
+  assert.equal(booted.targets.find(({ id }) => id === "emulator-5554").device, "Pixel Fold API 34");
+  assert.equal(booted.targets.some(({ kind }) => kind === "avd"), false);
+  assert.ok(booted.targets.some(({ kind }) => kind === "android-device"));
+  assert.equal(booted.androidSystemImages[0].api, 34);
+  assert.equal(booted.selection.source, "booted");
+  assert.equal(booted.selection.preset, null);
+  assert.deepEqual(booted.selection.targets.map(({ target }) => target.id), ["emulator-5554", "fixture-se"]);
+
+  write(join(root, "alibai.config.json"), JSON.stringify({
+    defaultPreset: "release",
+    presets: { release: { targets: [], web: { widths: [1440] } }, compact: { targets: [], web: { widths: [375] } } },
+  }));
+  const selected = await invoke();
+  assert.equal(selected.selection.source, "default");
+  assert.deepEqual(selected.selection.targets, selected.resolvedPresets.release);
+  const named = await invoke("--preset", "compact");
+  assert.equal(named.selection.source, "named");
+  assert.equal(named.selection.targets[0].target.width, 375);
+  await assert.rejects(invoke("--preset", "toString"), /Unknown preset/);
+  await assert.rejects(invoke("pick"), /requires an interactive terminal/);
+
+  const androidPreset = ["min", "latest", "Android API 34"].map((os) => ({
+    platform: "android", formFactor: "foldable", device: "Pixel Fold API 34", os,
+  }));
+  write(join(root, "alibai.config.json"), JSON.stringify({ presets: { release: { targets: androidPreset } } }));
+  write(gradle, "android { defaultConfig { minSdk =\n 35 } }");
+  const knownMinimum = await invoke();
+  assert.equal(knownMinimum.minimums.android, 35);
+  assert.ok(knownMinimum.resolvedPresets.release.every(({ status }) => status === "missing"));
+  assert.deepEqual(knownMinimum.selection.targets.map(({ target }) => target.id), ["fixture-se"]);
+
+  write(gradle, "android { defaultConfig { minSdk = flutter.minSdkVersion } }");
+  const unknownMinimum = await invoke();
+  assert.equal(unknownMinimum.minimums.android, null);
+  assert.match(unknownMinimum.notes.join("\n"), /minimum SDK unknown/);
+  for (const { status, reason } of unknownMinimum.resolvedPresets.release) {
+    assert.equal(status, "missing");
+    assert.match(reason, /minimum SDK is unknown/);
+  }
+  assert.deepEqual(unknownMinimum.selection.targets.map(({ target }) => target.id), ["fixture-se"]);
+  assert.ok(unknownMinimum.targets.some(({ id }) => id === "emulator-5554"));
+});
+
+test("the loopback preset API validates, serializes writes, and protects existing data", async (t) => {
+  const root = repository(t);
+  const { server, url } = await startViewer(root);
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const endpoint = url + "api/devices";
+  const configPath = join(root, "alibai.config.json");
+  const put = (value, headers = {}) => fetch(endpoint, {
+    method: "PUT", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(value),
+  });
+  const preset = { targets: [{ platform: "ios", formFactor: "small-phone", device: "iPhone SE", os: "min" }] };
+  const save = { action: "save", name: "release", preset, setDefault: true };
+  const invalid = [
+    null, { ...save, name: "../../release" }, { ...save, name: "__proto__" }, { ...save, setDefault: 1 },
+    { ...save, preset: { targets: [], web: { widths: [-1] } } },
+    { ...save, preset: { targets: [{ ...preset.targets[0], os: "Android 14" }] } },
+    { ...save, preset: { targets: [{ ...preset.targets[0], formFactor: "fridge" }] } },
+  ];
+  for (const input of invalid) assert.equal((await put(input)).status, 400);
+  assert.equal((await put(save, { Origin: "https://example.com" })).status, 403);
+  assert.equal((await put(save, { "Content-Type": "text/plain" })).status, 415);
+  assert.equal((await put({ ...save, name: "x".repeat(32768) })).status, 413);
+  assert.throws(() => readFileSync(configPath), { code: "ENOENT" });
+  const saved = await Promise.all([put(save), put({ ...save, name: "secondary", setDefault: false })]);
+  assert.deepEqual(saved.map(({ status }) => status), [200, 200]);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
+    defaultPreset: "release", presets: { release: preset, secondary: preset },
+  });
+  const state = await (await fetch(endpoint)).json();
+  assert.equal(state.defaultPreset, "release");
+  assert.equal(state.resolvedPresets.release.length, 1);
+  assert.equal((await put({ action: "set-default", name: "toString" })).status, 404);
+  const updated = { targets: [], web: { widths: [375, 1440] } };
+  assert.deepEqual((await (await put({ ...save, preset: updated, setDefault: false })).json()).presets.release, updated);
+  assert.equal((await (await put({ action: "set-default", name: "secondary" })).json()).defaultPreset, "secondary");
+  assert.equal((await (await put({ action: "set-default", name: null })).json()).defaultPreset, undefined);
+  await put(save);
+  const withoutDefault = await (await put({ action: "delete", name: "release" })).json();
+  assert.deepEqual(withoutDefault, { presets: { secondary: preset } });
+  writeFileSync(configPath, "{bad json");
+  assert.equal((await put(save)).status, 500);
+  assert.equal(readFileSync(configPath, "utf8"), "{bad json");
+  writeFileSync(configPath, '{"presets":{},"extra":true}');
+  assert.equal((await put(save)).status, 500);
+  assert.equal(readFileSync(configPath, "utf8"), '{"presets":{},"extra":true}');
+  if (process.platform !== "win32") {
+    const linked = join(root, "unrelated.json");
+    write(linked, '{"presets":{}}');
+    rmSync(configPath);
+    symlinkSync(linked, configPath);
+    assert.equal((await put(save)).status, 500);
+    assert.equal(readFileSync(linked, "utf8"), '{"presets":{}}');
+  }
+});
+
+test("step stores optional target fields and infers dimensions from PNG, WebP, and JPEG", (t) => {
+  const root = repository(t);
+  const run = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args, "--json"], { cwd: root, encoding: "utf8" }));
+  const { path } = run("run", "start", "--title", "Targets");
+  const examples = join(__dirname, "../examples");
+  const png = join(examples, "cart-rounding/screenshots/after.png");
+  const webp = join(examples, "kanjiyomi-design-refresh/screenshots/f8e083e2-2721-49bb-847e-44366d88726d-after.webp");
+  const jpeg = join(root, "capture.jpg");
+  write(jpeg, Buffer.from("ffd8ffc0000b08032004b001011100ffd9", "hex"));
+  run("step", "--action", "Pixel", "--before", png, "--after", webp,
+    "--form-factor", "small-phone", "--device", "iPhone SE", "--os", "iOS 17.5");
+  run("step", "--action", "PNG", "--after", png);
+  run("step", "--action", "JPEG", "--after", jpeg);
+  run("step", "--action", "Explicit", "--after", png, "--viewport", "mobile layout");
+  const { formatVersion, steps } = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(formatVersion, 1);
+  assert.deepEqual(steps.map(({ viewport }) => viewport), ["600x1304", "800x500", "1200x800", "mobile layout"]);
+  assert.deepEqual([steps[0].formFactor, steps[0].device, steps[0].os], ["small-phone", "iPhone SE", "iOS 17.5"]);
+  const invalid = spawnSync(process.execPath, [cli, "step", "--action", "invalid", "--after", png, "--form-factor", "tv"], { cwd: root });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr.toString(), /--form-factor must be one of/);
+});

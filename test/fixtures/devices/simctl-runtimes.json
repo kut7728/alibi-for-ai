@@ -1,0 +1,8 @@
+{
+  "runtimes": [
+    { "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-17-5", "version": "17.5", "buildversion": "21F79", "isAvailable": true },
+    { "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-2-iPhone19-4", "version": "18.2", "isAvailable": true },
+    { "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-16-4", "version": "16.4", "isAvailable": false },
+    { "identifier": "com.apple.CoreSimulator.SimRuntime.watchOS-11-2", "version": "11.2", "isAvailable": true }
+  ]
+}

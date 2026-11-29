@@ -1,5 +1,6 @@
 import Ajv from "ajv/dist/2020";
 import schema from "./run.schema.json";
+import type { FormFactor } from "./device-state";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Result = "pass" | "fail" | "info";
@@ -23,6 +24,10 @@ export type Step = {
   createdAt?: string;
   before?: string;
   after?: string;
+  formFactor?: FormFactor;
+  device?: string;
+  os?: string;
+  viewport?: string;
   note: string;
   result: Result;
 };
