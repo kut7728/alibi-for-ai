@@ -42,7 +42,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
     .filter((entry) => entry.isFile())
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));
   assert.deepEqual(outputFiles.filter((name) => name.startsWith("screenshots")).sort(), expected.sort());
-  assert.equal(outputFiles.length, 20 + expected.length);
+  assert.equal(outputFiles.length, 21 + expected.length);
 
   if (process.platform !== "win32") {
     const source = join(root, "examples/cart-rounding/screenshots");

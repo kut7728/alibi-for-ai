@@ -112,6 +112,12 @@ Node.js 22 以降と Git が必要です。
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS と Android のデバイス、Web の表示幅、プリセットの操作を表示したテスト対象タブ" width="860">
 
+## 対象ごとに証拠を比較する
+
+テスト対象が記録されたケースを開き、**対象**カードの**グループ表示**を選びます。スクリーンショットやロジック検証をフォームファクター、デバイス、OS、またはデバイス + OS ごとに比較できます。対象のチップで列を非表示にしたり、セルを開いて詳細を見たり、操作を選んでその証拠を HTML または PDF のレポートにまとめたりできます。 [グループ表示のデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped&by=formFactor)
+
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="カートの丸め処理をスマートフォンとデスクトップで比較するグループ表示" width="860">
+
 ## 証拠を共有する
 
 1. **証拠にコメントを書きます。** **コメントする** または **⌘/Ctrl+Enter** で投稿し、**⋯** メニューから編集・削除できます。コメントには**太字**、コード、リンクを使えます。
