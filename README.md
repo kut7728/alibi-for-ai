@@ -104,6 +104,10 @@ For manual setup, use `alibai skill path` to locate `SKILL.md` and copy its encl
 
 <a name="review-evidence-in-the-browser"></a>
 
+## Choose test targets
+
+Run `alibai devices` to discover iOS simulators, Android devices and emulators, and web viewports. Use `alibai devices pick` to save a team-shared preset and optionally make it the default. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
 ## Share evidence
 
 1. **Comment on an exhibit.** Use **Comment** or **⌘/Ctrl+Enter** to post. The **⋯** menu lets you edit or delete comments. Comments support **bold**, code, and links.

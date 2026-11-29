@@ -3,6 +3,16 @@ name: alibai
 description: Run tests and record local evidence with Alibi for AI, including UI screenshots and logic outputs from base and current code. Use when asked to test with Alibai, for example "alibai로 테스트해줘".
 ---
 
+## Choose test targets
+
+1. Follow the targets and OS versions explicitly requested in the prompt. Verify their availability with `alibai devices --json`.
+2. If the prompt names a preset, read its resolved run targets with `alibai devices --preset <name> --json`.
+3. Otherwise read `alibai devices --json` and use `selection.targets`. Alibai selects the project's default preset when present. Without a default it selects currently booted iOS simulators and Android emulators only.
+
+Read the `selection.targets` rows for preset runs. Use `target` from each `ok` or `substituted` row, report substitutions, and skip and report every `missing` row with its install hint. Run each resolved target ID once. Use the prompt's exact selection when it specifies devices or versions and report any unavailable targets. Keep devices, OS versions, and web widths within the selected set. For a web test without selected targets, ask for the intended browser and viewport.
+
+Build once per platform for each tested revision and reuse its build for the selected devices. Run devices sequentially. Use the resolved ID for device commands and the selected width for browser setup. Pass `--form-factor`, `--device`, and `--os` on every screenshot step with the resolved device and OS. For web, pass the selected `--viewport` label or dimensions along with the form factor. Use the browser or emulated device name and the test environment's OS when known.
+
 ## Start the run
 
 ```sh
