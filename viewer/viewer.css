@@ -581,8 +581,9 @@ tr + tr td { border-top: 1px solid var(--al-line); }
 .screenshot-pair figcaption { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
 figcaption .compare-toggle { width: 32px; height: 32px; margin: 0; }
 .screenshot-pair { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.screenshot-pair.single { grid-template-columns: repeat(2, minmax(0, 280px)); }
+.screenshot-pair.single { grid-template-columns: repeat(2, minmax(0, 280px)); row-gap: 4px; }
 .screenshot-pair figure { display: grid; grid-template-rows: auto 1fr; gap: 4px; min-width: 0; }
+.screenshot-pair.single figure { grid-row: span 2; grid-template-rows: subgrid; }
 .thumb {
   position: relative;
   display: grid;
@@ -697,6 +698,7 @@ body:has(.screenshot-dialog[open]) { overflow: hidden; }
   touch-action: none;
 }
 .thumb:has(.missing) { min-height: 88px; aspect-ratio: 16 / 10; }
+.screenshot-pair.single .thumb:has(.missing) { aspect-ratio: auto; }
 .missing {
   display: grid;
   height: 100%;
@@ -783,7 +785,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 
 @media (max-width: 640px) {
-  .screenshot-pair, .screenshot-pair.single { grid-template-columns: minmax(0, 1fr); }
+  .screenshot-pair { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 480px) {
