@@ -11,6 +11,8 @@ description: Run tests and record local evidence with Alibi for AI, including UI
 
 Read the `selection.targets` rows for preset runs. Use `target` from each `ok` or `substituted` row, report substitutions, and skip and report every `missing` row with its install hint. Run each resolved target ID once. Use the prompt's exact selection when it specifies devices or versions and report any unavailable targets. Keep devices, OS versions, and web widths within the selected set. For a web test without selected targets, ask for the intended browser and viewport.
 
+For Android, skip and report targets when `minimums.android` is `null`, the target API is unknown, or the target API is below the reported minimum.
+
 Build once per platform for each tested revision and reuse its build for the selected devices. Run devices sequentially. Use the resolved ID for device commands and the selected width for browser setup. Pass `--form-factor`, `--device`, and `--os` on every screenshot step with the resolved device and OS. For web, pass the selected `--viewport` label or dimensions along with the form factor. Use the browser or emulated device name and the test environment's OS when known.
 
 ## Start the run

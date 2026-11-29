@@ -1,6 +1,6 @@
 import { emitKeypressEvents, type Key } from "node:readline";
 import { createInterface } from "node:readline/promises";
-import { isPresetName, type Device, type PresetTarget } from "./device-state";
+import { compatibleAndroidTarget, isPresetName, type Device, type PresetTarget } from "./device-state";
 import { changeConfig, loadDeviceState, selectPreset } from "./presets";
 
 function label(target: Device) {
@@ -21,7 +21,7 @@ export async function listDevices(root: string, name: string | undefined, json: 
       target.kind === "viewport" ? "ready" : target.booted ? target.kind === "android-device" ? "connected" : "booted" : "installed",
   })));
   for (const [platform, minimum] of Object.entries(state.minimums)) {
-    if (minimum !== undefined) console.log(`Project minimum ${platform}: ${platform === "android" ? "API " : ""}${minimum}`);
+    if (minimum != null) console.log(`Project minimum ${platform}: ${platform === "android" ? "API " : ""}${minimum}`);
   }
   if (state.iosRuntimes.length) console.log(`iOS runtimes: ${[...new Set(state.iosRuntimes.map(({ version }) => version))].join(", ")}`);
   if (state.androidSystemImages.length) {
@@ -42,7 +42,7 @@ export async function listDevices(root: string, name: string | undefined, json: 
   if (selection.source === "booted") {
     console.log(selection.targets.length
       ? `Run targets (booted): ${selection.targets.map((row) => "target" in row ? label(row.target) : "").join(", ")}`
-      : "No simulator or emulator is currently booted.");
+      : "No eligible booted simulator or emulator.");
   }
 }
 
@@ -101,7 +101,11 @@ export async function pickDevices(root: string, json: boolean) {
     throw new Error("alibai devices pick requires an interactive terminal (TTY).");
   }
   const state = await loadDeviceState(root);
-  const chosen = await toggleTargets(state.targets.filter(({ available }) => available));
+  if (state.minimums.android === null) {
+    console.error("Project Android minimum SDK unknown. Android targets are excluded from selection.");
+  }
+  const chosen = await toggleTargets(state.targets.filter((target) =>
+    target.available && compatibleAndroidTarget(target, state.minimums.android)));
   const input = createInterface({ input: process.stdin, output: process.stderr, terminal: true });
   try {
     const name = (await input.question("Preset name: ")).trim();

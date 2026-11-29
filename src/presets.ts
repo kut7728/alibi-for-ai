@@ -2,7 +2,8 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { discoverDevices } from "./devices";
 import {
-  applyPresetChange, deviceState, isConfig, isPresetChange, type Config, type Preset, type PresetChange, type Resolution,
+  applyPresetChange, compatibleAndroidTarget, deviceState, isConfig, isPresetChange,
+  type Config, type Preset, type PresetChange, type Resolution,
 } from "./device-state";
 import { readOptionalJson, saveJson, withDirectoryLock } from "./files";
 
@@ -53,6 +54,7 @@ export function selectPreset(state: ReturnType<typeof deviceState>, name?: strin
   }
   const targets = state.targets.flatMap((target): Resolution[] => {
     if ((target.kind !== "simulator" && target.kind !== "android-emulator") || !target.booted) return [];
+    if (!compatibleAndroidTarget(target, state.minimums.android)) return [];
     const { platform, formFactor, device, os } = target;
     return [{ status: "ok", requested: { platform, formFactor, device, os }, target }];
   });

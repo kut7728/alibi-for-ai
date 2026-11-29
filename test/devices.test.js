@@ -76,10 +76,13 @@ test("minimums read the app configuration and ignore unrelated build settings", 
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion(26) } }"), 26);
   assert.equal(parseAndroidMinimum("android { defaultConfig { minSdkVersion 24 } }"), 24);
   assert.equal(parseAndroidMinimum("android { defaultConfig { // minSdk = 29\nminSdk = 23 } }"), 23);
-  assert.equal(parseAndroidMinimum('android { defaultConfig { applicationId = "inside{ }"; minSdk = flutter.minSdkVersion } }'),
-    "flutter.minSdkVersion");
+  assert.equal(parseAndroidMinimum('android { defaultConfig { applicationId = "inside{ }"; minSdk =\n 35 } }'), 35);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = flutter.minSdkVersion } }"), undefined);
   assert.equal(parseAndroidMinimum("val minSdk = 21\nandroid { defaultConfig { minSdk = libs.versions.sdk } }"), undefined);
   assert.equal(parseAndroidMinimum("android { defaultConfig { if (flag) {\nminSdk = 23\n} } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = 23\n + 2 } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = 035 } }"), undefined);
+  assert.equal(parseAndroidMinimum("android { defaultConfig { minSdk = 23 }; productFlavors { demo { minSdk = 26 } } }"), undefined);
 });
 
 test("preset resolution preserves form factor and ranks exact, same-major, nearest, min, and latest matches", () => {
@@ -126,25 +129,33 @@ test("preset resolution preserves form factor and ranks exact, same-major, neare
   assert.equal(fold.status, "ok");
 });
 
-test("exact Android matches honor the release and only use API alone for API-only requests", () => {
+test("Android matching uses only the API level and uses 12L to label API 32", () => {
   const target = parseAvd("Pixel_Fold", sample("avd-config.ini"));
   const discovery = { targets: [target], minimums: {} };
   const rows = resolvePreset(discovery, { targets: [
     "Android 14", "Android 14.0.0 (API 34)", "Android 14.0.1", "Android 14.0.1 (API 34)",
     "Android 14 (API 35)", "Android API 34",
   ].map((os) => ({ platform: target.platform, formFactor: target.formFactor, device: target.device, os })) });
-  assert.deepEqual(rows.map(({ status }) => status), ["ok", "ok", "substituted", "substituted", "substituted", "ok"]);
-  const android12 = { ...target, version: "12", api: 31 };
-  const [differentRelease] = resolvePreset({ ...discovery, targets: [android12] }, {
-    targets: [{ platform: target.platform, formFactor: target.formFactor, device: target.device, os: "Android 12L" }],
+  assert.deepEqual(rows.map(({ status }) => status), ["ok", "ok", "ok", "ok", "substituted", "ok"]);
+  const booted = parseAdbTarget("emulator-5554", "_", sample("getprop.txt").replace(/^14\n34/, "12\n32"));
+  const avd = parseAvd("Pixel_Fold", sample("avd-config.ini").replace("android-34", "android-32"));
+  assert.equal(booted.os, avd.os);
+  const { platform, formFactor, device } = booted;
+  const api32 = resolvePreset({ ...discovery, targets: [booted] }, {
+    targets: ["Android 12L", "Android 12.1.0", "Android 12", "Android API 31"].map((os) => ({ platform, formFactor, device, os })),
   });
-  assert.equal(differentRelease.status, "substituted");
+  assert.deepEqual(api32.map(({ status }) => status), ["ok", "ok", "substituted", "substituted"]);
+  const sameApi = resolvePreset({ ...discovery, targets: [
+    { ...target, id: "a", version: "14.0.1" }, { ...target, id: "b", version: "14.0.4" },
+  ] }, { targets: [{ platform, formFactor: target.formFactor, device: target.device, os: "Android 14.0.2" }] });
+  assert.equal(sameApi[0].status, "ok");
+  assert.equal(sameApi[0].target.id, "a");
   const preview = parseAdbTarget("emulator-5554", "_", sample("getprop.txt").replace(/^14/, "Preview"));
   const [unknownRelease, knownApi] = resolvePreset({ ...discovery, targets: [preview] }, { targets: [
     { ...preview, os: "Android 14" },
     { ...preview, os: "Android API 34" },
   ] });
-  assert.deepEqual([unknownRelease.status, knownApi.status], ["substituted", "ok"]);
+  assert.deepEqual([unknownRelease.status, knownApi.status], ["ok", "ok"]);
 });
 
 test("missing targets suggest compatible installed runtimes, images, and host prerequisites", () => {
@@ -157,11 +168,11 @@ test("missing targets suggest compatible installed runtimes, images, and host pr
   const hints = (targets, host) => resolvePreset(discovery, { targets }, host).map(({ installCommand }) => installCommand);
   assert.deepEqual(hints([ios, { ...ios, os: "iOS 16.4" }, android]), [
     "Create a matching simulator in Xcode using the installed iOS 17.5 runtime.",
-    "xcodebuild -downloadPlatform iOS",
+    "xcodebuild -downloadPlatform iOS -buildVersion 16.4",
     "Create an AVD in Android Studio Device Manager using the installed system-images;android-36;google_apis_playstore;arm64-v8a image.",
   ]);
   assert.deepEqual(hints([ios, { ...android, os: "Android API 36" }], { platform: "linux", abi: "x86_64" }), [
-    "Use a macOS host with Xcode to create an iOS simulator.",
+    "Use a macOS host with Xcode to create an iOS 17.5 simulator.",
     'sdkmanager "system-images;android-36;google_apis;x86_64"',
   ]);
 });
@@ -256,9 +267,8 @@ test("devices JSON resolves explicit, default, and booted selections without lau
   write(join(root, "sdk/system-images/android-34/google_apis/arm64-v8a/source.properties"), "AndroidVersion.ApiLevel=34\n");
   write(join(root, "avd/Pixel_Fold.avd/config.ini"), sample("avd-config.ini"));
   write(join(root, "ios/Runner.xcodeproj/project.pbxproj"), sample("project.pbxproj"));
-  write(join(root, "android/app/build.gradle.kts"), "android { defaultConfig { minSdk = flutter.minSdkVersion } }");
-  write(join(root, "android/local.properties"), "flutter.sdk=../flutter\n");
-  write(join(root, "flutter/packages/flutter_tools/gradle/src/main/kotlin/FlutterExtension.kt"), "val minSdkVersion: Int = 24\n");
+  const gradle = join(root, "android/app/build.gradle.kts");
+  write(gradle, "android { defaultConfig { minSdk = 24 } }");
   const env = {
     ...process.env, ANDROID_HOME: join(root, "sdk"), ANDROID_AVD_HOME: join(root, "avd"),
     ADB_SERVER_SOCKET: `tcp:127.0.0.1:${adb.address().port}`,
@@ -289,6 +299,27 @@ test("devices JSON resolves explicit, default, and booted selections without lau
   assert.equal(named.selection.targets[0].target.width, 375);
   await assert.rejects(invoke("--preset", "toString"), /Unknown preset/);
   await assert.rejects(invoke("pick"), /requires an interactive terminal/);
+
+  const androidPreset = ["min", "latest", "Android API 34"].map((os) => ({
+    platform: "android", formFactor: "foldable", device: "Pixel Fold API 34", os,
+  }));
+  write(join(root, "alibai.config.json"), JSON.stringify({ presets: { release: { targets: androidPreset } } }));
+  write(gradle, "android { defaultConfig { minSdk =\n 35 } }");
+  const knownMinimum = await invoke();
+  assert.equal(knownMinimum.minimums.android, 35);
+  assert.ok(knownMinimum.resolvedPresets.release.every(({ status }) => status === "missing"));
+  assert.deepEqual(knownMinimum.selection.targets.map(({ target }) => target.id), ["fixture-se"]);
+
+  write(gradle, "android { defaultConfig { minSdk = flutter.minSdkVersion } }");
+  const unknownMinimum = await invoke();
+  assert.equal(unknownMinimum.minimums.android, null);
+  assert.match(unknownMinimum.notes.join("\n"), /minimum SDK unknown/);
+  for (const { status, reason } of unknownMinimum.resolvedPresets.release) {
+    assert.equal(status, "missing");
+    assert.match(reason, /minimum SDK is unknown/);
+  }
+  assert.deepEqual(unknownMinimum.selection.targets.map(({ target }) => target.id), ["fixture-se"]);
+  assert.ok(unknownMinimum.targets.some(({ id }) => id === "emulator-5554"));
 });
 
 test("the loopback preset API validates, serializes writes, and protects existing data", async (t) => {

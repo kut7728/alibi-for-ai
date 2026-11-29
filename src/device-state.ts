@@ -18,7 +18,7 @@ export type WebDevice = { platform: "web"; formFactor: FormFactor; kind: "viewpo
 export type Device = MobileDevice | WebDevice;
 export type Runtime = { id: string; version: string };
 export type SystemImage = { id: string; api: number; abi: string };
-export type Minimums = { ios?: string; android?: number };
+export type Minimums = { ios?: string; android?: number | null };
 export type Discovery = {
   targets: Device[];
   iosRuntimes: Runtime[];
@@ -38,19 +38,25 @@ export function androidApi(release: string): number | undefined {
   if (explicit) return Number(explicit);
   const version = /^(?:Android\s+)?(\d+(?:\.\d+)*L?)$/i.exec(release)?.[1].toUpperCase();
   if (!version) return;
-  const exact = releases.indexOf(version);
-  const major = releases.findIndex((candidate) => candidate.split(".")[0] === version.split(".")[0]);
-  return exact >= 0 ? exact + 21 : major >= 0 ? major + 21 : undefined;
+  const [major, minor = "0"] = version.split(".");
+  const label = major === "12" && minor === "1" ? "12L" : `${major}.${minor}`;
+  const index = releases.indexOf(label);
+  const found = index >= 0 ? index : releases.indexOf(major);
+  return found >= 0 ? found + 21 : undefined;
 }
 
 export function compareVersions(a: string, b: string) {
-  const left = a.replace(/L$/i, "").split(".").map(Number);
-  const right = b.replace(/L$/i, "").split(".").map(Number);
+  const left = a.split(".").map(Number);
+  const right = b.split(".").map(Number);
   for (let i = 0; i < Math.max(left.length, right.length); i++) {
     const difference = (left[i] ?? 0) - (right[i] ?? 0);
     if (difference) return difference;
   }
-  return Number(/L$/i.test(a)) - Number(/L$/i.test(b));
+  return 0;
+}
+
+export function compatibleAndroidTarget(target: Device, minimum?: number | null) {
+  return target.platform !== "android" || (minimum !== null && target.api !== undefined && target.api >= (minimum ?? 1));
 }
 
 export type Preset = { targets: PresetTarget[]; web?: { widths: number[] } };
@@ -153,17 +159,19 @@ type Host = { platform: string; abi?: string };
 function installHint(discovery: Discovery, requested: PresetTarget, host: Host) {
   const { os } = requested;
   if (requested.platform === "ios") {
-    if (host.platform !== "darwin") return "Use a macOS host with Xcode to create an iOS simulator.";
     const minimum = discovery.minimums.ios;
     const desired = iosVersion(os);
-    const version = minimum && desired && compareVersions(desired, minimum) < 0 ? minimum : desired;
+    if (host.platform !== "darwin") return `Use a macOS host with Xcode to create an iOS${desired ? ` ${desired}` : ""} simulator.`;
+    if (minimum && desired && compareVersions(desired, minimum) < 0) {
+      return `iOS ${desired} is below the project minimum. Choose iOS ${minimum} or newer.`;
+    }
     const installed = discovery.iosRuntimes.map((runtime) => runtime.version)
       .filter((runtime) => (!minimum || compareVersions(runtime, minimum) >= 0) &&
-        (!version || compareVersions(runtime, version) === 0))
+        (!desired || compareVersions(runtime, desired) === 0))
       .sort(compareVersions);
     const runtime = os === "min" ? installed[0] : installed.at(-1);
     return runtime ? `Create a matching simulator in Xcode using the installed iOS ${runtime} runtime.` :
-      "xcodebuild -downloadPlatform iOS";
+      `xcodebuild -downloadPlatform iOS${desired ? ` -buildVersion ${desired}` : ""}`;
   }
   if (!host.abi || !["darwin", "linux", "win32"].includes(host.platform)) {
     return "Use a host supported by Android Emulator and install Android Studio.";
@@ -187,25 +195,25 @@ function installHint(discovery: Discovery, requested: PresetTarget, host: Host) 
 function resolveTarget(discovery: Discovery, requested: PresetTarget, host: Host): Resolution {
   const { platform, device, formFactor, os } = requested;
   const ios = platform === "ios";
-  const version = ios ? iosVersion(os) : androidVersion(os);
+  const version = ios ? iosVersion(os) : undefined;
   const api = ios ? undefined : androidApi(os);
   const minimum = discovery.minimums[platform];
   const targetMajor = major(version);
   const alias = os === "min" || os === "latest";
+  if (!ios && minimum === null) return {
+    requested, status: "missing", reason: "The app's Android minimum SDK is unknown.",
+    installCommand: "Verify the app's minimum SDK before selecting an Android target.",
+  };
   const devices = discovery.targets.filter((entry): entry is MobileDevice =>
     entry.platform === platform && entry.available && entry.formFactor === formFactor &&
     (ios ? Boolean(entry.version) && (!minimum || compareVersions(entry.version!, String(minimum)) >= 0) :
-      (entry.api !== undefined || entry.version !== undefined) && (!minimum || (entry.api ?? 0) >= Number(minimum))),
+      (alias || api !== undefined) && compatibleAndroidTarget(entry, discovery.minimums.android)),
   );
-  const explicitApi = !ios && /\bAPI\s+\d+\b/i.test(os);
-  const exactOs = (entry: MobileDevice) =>
-    (!explicitApi || api === entry.api) &&
-    (version ? Boolean(entry.version && compareVersions(version, entry.version) === 0) : explicitApi);
-  const closeness = (entry: MobileDevice) => ios || api === undefined ? distance(version, entry.version) :
-    Math.abs(api - (entry.api ?? Infinity));
+  const exactOs = (entry: MobileDevice) => ios ?
+    Boolean(version && entry.version && compareVersions(version, entry.version) === 0) : api !== undefined && api === entry.api;
+  const closeness = (entry: MobileDevice) => ios ? distance(version, entry.version) : Math.abs(api! - entry.api!);
   const order = (a: MobileDevice, b: MobileDevice) =>
-    ios ? compareVersions(a.version!, b.version!) :
-      (a.api ?? 0) - (b.api ?? 0) || compareVersions(a.version ?? "0", b.version ?? "0");
+    ios ? compareVersions(a.version!, b.version!) : a.api! - b.api!;
   const exact = (entry: MobileDevice) => entry.device === device && exactOs(entry);
   const target = devices.sort((a, b) => {
     const byVersion = alias ? (os === "min" ? order(a, b) : order(b, a)) :
