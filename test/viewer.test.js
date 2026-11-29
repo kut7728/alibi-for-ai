@@ -406,7 +406,7 @@ async function serveSite(t, directory) {
   return `http://127.0.0.1:${server.address().port}/`;
 }
 
-test("target cells respond to Space and Enter and local edits reach the preset API", {
+test("target cells respond to Space and Enter and local preset saves preserve conflicted drafts", {
   skip: !chromium, timeout: 15000,
 }, async (t) => {
   const { root, url } = await fixture(t);
@@ -475,6 +475,47 @@ test("target cells respond to Space and Enter and local edits reach the preset A
   await waitFor('!document.querySelector(".target-dirty") && !document.querySelector(".targets-view").inert');
   const saved = JSON.parse(await readFile(config, "utf8"));
   assert.deepEqual(saved.presets.browsers.web.widths, [375, 1024]);
+
+  const updateElsewhere = async (change) => {
+    const endpoint = url + "api/devices";
+    const { revision } = await (await fetch(endpoint)).json();
+    const response = await fetch(endpoint, {
+      method: "PUT", headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+      body: JSON.stringify({ name: "browsers", ...change }),
+    });
+    assert.equal(response.status, 200);
+  };
+  const clickSave = `document.querySelector('[data-target-focus="save"]').click()`;
+  const widthButton = (width) => `document.querySelector('[data-target-focus="width:${width}"]')`;
+  const alert = 'document.querySelector(".target-summary-bar [role=alert]")';
+  await evaluate(`${widthButton(1440)}.click()`);
+  await updateElsewhere({ action: "save", preset: { targets: [], web: { widths: [375, 768] } } });
+  await evaluate(clickSave);
+  await waitFor(alert);
+  assert.match(await evaluate(`${alert}.textContent`), /Your change was not saved/);
+  assert.equal(await evaluate(`${widthButton(1440)}.getAttribute("aria-pressed")`), "true");
+  assert.equal(await evaluate('Boolean(document.querySelector(".target-dirty"))'), true);
+  assert.deepEqual(JSON.parse(await readFile(config, "utf8")).presets.browsers.web.widths, [375, 768]);
+  await evaluate(clickSave);
+  await waitFor('!document.querySelector(".target-dirty") && !document.querySelector(".targets-view").inert');
+  assert.deepEqual(JSON.parse(await readFile(config, "utf8")).presets.browsers.web.widths, [375, 1024, 1440]);
+
+  await evaluate(`${widthButton(768)}.click()`);
+  await updateElsewhere({ action: "delete" });
+  await evaluate(clickSave);
+  await waitFor(alert);
+  assert.match(await evaluate('document.querySelector(".target-preset").textContent'), /No preset/);
+  assert.equal(await evaluate('Boolean(document.querySelector(".target-dirty"))'), true);
+  assert.equal(await evaluate(`${widthButton(768)}.getAttribute("aria-pressed")`), "true");
+  await evaluate(clickSave);
+  assert.match(await evaluate('document.querySelector(".preset-editor h2").textContent'), /New preset/);
+  assert.deepEqual(JSON.parse(await readFile(config, "utf8")).presets, {});
+  await evaluate(`document.querySelector(".preset-editor input[type=text]").value = "recovered";
+    document.querySelector(".preset-editor").requestSubmit();`);
+  await waitFor('document.querySelector(".target-preset b").textContent === "recovered" && !document.querySelector(".targets-view").inert');
+  assert.equal(await evaluate(`Boolean(${alert})`), false);
+  const recovered = JSON.parse(await readFile(config, "utf8"));
+  assert.deepEqual(recovered.presets, { recovered: { targets: [], web: { widths: [375, 768, 1024, 1440] } } });
 });
 
 test("Pages resolves edited presets and filters tagged evidence in Chromium", { skip: !chromium, timeout: 15000 }, async (t) => {
@@ -522,6 +563,24 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     const combined = [...app.querySelectorAll(".target-filter-values .chip")].map((chip) => chip.getAttribute("aria-label"));
     const header = app.querySelector(".exhibit-target").textContent;
     const used = app.querySelector(".case-targets").textContent;
+    const viewports = ["extra-small", "extra-large", "mobile 375px", "375x667", "375x812"];
+    const showTargetCase = (platform, steps) => {
+      app.replaceChildren();
+      showCase({ ...run, id: crypto.randomUUID(), preset: undefined, platform, steps, checks: [] });
+    };
+    showTargetCase("web", viewports.map((viewport, order) =>
+      ({ ...run.steps[0], id: crypto.randomUUID(), order, device: undefined, formFactor: undefined, os: undefined, viewport })));
+    app.querySelector('.target-filters [aria-label="Group targets by"]').lastElementChild.click();
+    const viewportChips = [...app.querySelectorAll(".target-filter-values .chip")];
+    const viewportLabels = viewportChips.map((chip) => chip.getAttribute("aria-label"));
+    viewportChips[2].click();
+    const viewportFiltered = [...app.querySelectorAll(".exhibit:not([hidden]) .exhibit-target")].map((target) => target.textContent);
+
+    showTargetCase("flutter", [
+      { ...run.steps[0] },
+      { ...run.steps[1], viewport: "667x375" },
+    ]);
+    const orientationSummary = app.querySelector(".case-targets").textContent;
     document.getElementById("test-targets").click();
     await new Promise((resolve) => addEventListener("hashchange", resolve, { once: true }));
     while (!targetState) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -544,7 +603,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
       matches: updated.resolvedPresets["Small phones"].map(({ status, target }) => [status, target.id]),
       defaults: [updated.defaultPreset, saved.defaultPreset],
       labels: chips.map((chip) => chip.getAttribute("aria-label")),
-      header, used, combined, total, filtered, pressed, checked, reset,
+      header, used, combined, total, filtered, pressed, checked, reset, viewportLabels, viewportFiltered, orientationSummary,
       route: location.hash, menu, hasInstall, dirty, reverted,
       widths: [innerWidth, document.documentElement.scrollWidth],
     }, "*");
@@ -557,7 +616,10 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     labels: ["All · Exhibits 6 · 2 failed", "Small phone · Exhibits 2 · 1 failed", "Desktop · Exhibits 1"],
     header: "Small phoneiPhone SE·iOS 17.5·375×667",
     used: "Preset Small phones · Targets 2 × Steps 3",
-    combined: ["All · Exhibits 6 · 2 failed", "iPhone SE · iOS 17.5 · Exhibits 2 · 1 failed", "Web 1440 · Exhibits 1"],
+    combined: ["All · Exhibits 6 · 2 failed", "iPhone SE · iOS 17.5 · Exhibits 2 · 1 failed", "Web 1440x900 · Exhibits 1"],
+    viewportLabels: ["All · Exhibits 5", "Web extra-small · Exhibits 1", "Web extra-large · Exhibits 1",
+      "Web mobile 375px · Exhibits 1", "Web 375x667 · Exhibits 1", "Web 375x812 · Exhibits 1"],
+    viewportFiltered: ["extra-large"], orientationSummary: "Targets 1 × Steps 2",
     total: 6, filtered: 2, pressed: "true", checked: 2, reset: 6,
     route: "#targets",
     menu: ["Phone baselineSubstituted 27", "Tablet regression3", "Responsive web3",

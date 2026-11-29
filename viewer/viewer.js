@@ -314,7 +314,11 @@ function renderCaseSummary(run, exhibits, back) {
   const summary = el("section", "summary", caseHeader, title);
   const targeted = exhibits.filter(({ item }) => item.formFactor || item.device || item.os || item.viewport);
   if (targeted.length || run.preset) {
-    const targets = new Set(targeted.map(({ item }) => JSON.stringify([item.formFactor, item.device, item.os, item.viewport])));
+    const targets = new Set(targeted.map(({ item: { formFactor, device, os, viewport } }) => {
+      const native = run.platform !== "web" &&
+        (["ios", "android"].includes(run.platform) || /^(?:iOS|Android)(?:\s|$)/i.test(os ?? ""));
+      return JSON.stringify([formFactor, device, os, native && device ? undefined : viewport]);
+    }));
     const stages = new Set(targeted.map(({ kind, item }) => JSON.stringify([kind, item.action ?? item.target])));
     const used = el("p", "case-targets");
     if (run.preset) used.append(t("casePreset", { name: run.preset }));
@@ -444,23 +448,28 @@ function renderExhibitTargetFilters(run, cards, updateSelection) {
   const state = exhibitTargetFilters.get(run.id) ?? { groupBy: "formFactor", value: null };
   exhibitTargetFilters.set(run.id, state);
   const groups = Object.entries({ formFactor: "formFactor", device: "deviceLabel", os: "osLabel", deviceOs: "deviceOsLabel" });
-  const widthValue = ({ viewport }) => run.platform === "web" && viewport ? `web:${viewport.split(/[x×]/i)[0]}` : null;
-  const webLabel = (value) => value?.startsWith("web:") ? t("webTarget", { width: value.slice(4) }) : value;
   const valueFor = (item) => {
-    const device = item.device ?? widthValue(item);
-    if (state.groupBy === "formFactor") return item.formFactor ?? widthValue(item);
+    const viewport = run.platform === "web" && item.viewport ? ["viewport", item.viewport] : null;
+    const device = item.device ? ["device", item.device] : viewport;
+    if (state.groupBy === "formFactor") {
+      return item.formFactor ? JSON.stringify(["factor", item.formFactor]) : viewport && JSON.stringify(viewport);
+    }
     if (state.groupBy === "deviceOs") return device || item.os ? JSON.stringify([device, item.os]) : null;
-    if (state.groupBy === "device") return device;
+    if (state.groupBy === "device") return device && JSON.stringify(device);
     return item.os ?? null;
+  };
+  const targetLabel = ([kind, label]) => {
+    if (kind === "viewport") return t("webTarget", { viewport: label });
+    return kind === "factor" ? factorName(label) : label;
   };
   const labelFor = (value) => {
     if (value === null) return t("all");
-    if (state.groupBy === "formFactor") return webLabel(factorName(value));
+    if (state.groupBy === "os") return value;
     if (state.groupBy === "deviceOs") {
       const [device, os] = JSON.parse(value);
-      return [webLabel(device), os].filter(Boolean).join(" · ");
+      return [device && targetLabel(device), os].filter(Boolean).join(" · ");
     }
-    return state.groupBy === "device" ? webLabel(value) : value;
+    return targetLabel(JSON.parse(value));
   };
   const values = el("div", "target-filter-values");
   values.setAttribute("role", "group");

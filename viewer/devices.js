@@ -43,7 +43,7 @@ async function loadTestTargets() {
   return response.json();
 }
 
-async function saveTargetPreset(change) {
+async function saveTargetPreset(change, revision) {
   if (document.documentElement.dataset.runsUrl) {
     const [{ applyPresetChange, isConfig, isPresetChange }, { config }] = await getDemoDeviceData();
     if (!isPresetChange(change)) throw new Error("400");
@@ -59,9 +59,12 @@ async function saveTargetPreset(change) {
   }
   const response = await fetch("./api/devices", {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
     body: JSON.stringify(change),
   });
+  if (response.status === 409 && response.headers.get("Content-Type")?.startsWith("application/json")) {
+    throw Object.assign(new Error("409"), { latest: await response.json() });
+  }
   if (!response.ok) throw new Error(String(response.status));
   return response.json();
 }

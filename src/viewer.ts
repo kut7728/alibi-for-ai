@@ -68,7 +68,7 @@ export async function startViewer(root: string) {
       response.end(body);
     };
     const text = (status: number, message: string) => send(status, "text/plain; charset=utf-8", message);
-    const json = (value: unknown) => send(200, "application/json; charset=utf-8", JSON.stringify(value));
+    const json = (value: unknown, status = 200) => send(status, "application/json; charset=utf-8", JSON.stringify(value));
     const address = server.address();
     if (!address || typeof address === "string" ||
         ![host, "localhost", "[::1]"].some((name) => request.headers.host === `${name}:${address.port}`)) {
@@ -99,8 +99,12 @@ export async function startViewer(root: string) {
             return text(body.status, "Invalid preset change.");
           }
           if (!isPresetChange(body.value)) return text(400, "Invalid preset change.");
-          const config = await changeConfig(root, body.value);
-          if (config !== null) return json(config);
+          const match = /^"([a-f0-9]{64})"$/.exec(request.headers["if-match"] ?? "");
+          if (!match) return text(400, "Expected the preset config revision in If-Match.");
+          const snapshot = await changeConfig(root, body.value, match[1]);
+          if (snapshot !== null) {
+            return json({ ...snapshot.config, revision: snapshot.revision }, snapshot.stale ? 409 : 200);
+          }
           if (body.value.action === "rename" || (body.value.action === "save" && body.value.createOnly)) {
             return text(409, "Preset name conflicts with the current config.");
           }

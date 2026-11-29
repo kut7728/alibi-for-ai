@@ -45,8 +45,21 @@ function bootedTargets() {
     booted && (kind === "simulator" || kind === "android-emulator")).map(nativeRequest);
 }
 
+function selectedPresetName() {
+  return targetPreset !== null && Object.hasOwn(targetState.presets, targetPreset) ? targetPreset : null;
+}
+
+function acceptTargetState(state) {
+  const initializing = !targetState;
+  targetState = state;
+  if (initializing || (targetPreset !== null && selectedPresetName() === null && !targetEdits.has(targetPreset))) {
+    targetPreset = state.defaultPreset ?? Object.keys(state.presets)[0] ?? null;
+  }
+}
+
 function savedDraft() {
-  return targetPreset === null ? { targets: bootedTargets() } : targetState.presets[targetPreset];
+  const name = selectedPresetName();
+  return name === null ? { targets: bootedTargets() } : targetState.presets[name];
 }
 
 function targetDraft() {
@@ -142,17 +155,13 @@ function updateTargets(focusKey = document.activeElement?.dataset.targetFocus) {
 
 async function scanTestTargets() {
   if (targetScanning || targetSaving) return;
-  const initializing = !targetState;
   targetScanning = true;
   targetError = "";
   updateTargets();
   try {
     const [state, model] = await Promise.all([loadTestTargets(), deviceModel()]);
     targetModel = model;
-    targetState = state;
-    if (initializing || (targetPreset !== null && !Object.hasOwn(state.presets, targetPreset))) {
-      targetPreset = state.defaultPreset ?? Object.keys(state.presets)[0] ?? null;
-    }
+    acceptTargetState(state);
     targetScanTime = Date.now();
   } catch {
     targetError = "scanError";
@@ -167,8 +176,9 @@ async function writeTargetPreset(change) {
   const page = document.getElementById("targets-view");
   if (page) page.inert = true;
   try {
-    const config = await saveTargetPreset(change);
+    const config = await saveTargetPreset(change, targetState.revision);
     if (change.action === "save") {
+      if (selectedPresetName() === null) targetEdits.delete(targetPreset);
       targetPreset = change.name;
       targetEdits.delete(targetPreset);
     } else if (change.action === "rename") {
@@ -181,13 +191,15 @@ async function writeTargetPreset(change) {
       targetPreset = config.defaultPreset ?? Object.keys(config.presets)[0] ?? null;
       if (targetPreset === null) targetEdits.set(null, draft);
     }
-    targetState = targetModel.deviceState(targetState, config, targetState.host);
-    if (targetPreset !== null && !Object.hasOwn(config.presets, targetPreset)) {
-      targetPreset = config.defaultPreset ?? Object.keys(config.presets)[0] ?? null;
-    }
+    acceptTargetState(targetModel.deviceState(targetState, config, targetState.host));
+    targetError = "";
     setTargetDraft(targetDraft());
     return true;
   } catch (error) {
+    if (error.latest) {
+      acceptTargetState(targetModel.deviceState(targetState, error.latest, targetState.host));
+      return "presetChanged";
+    }
     return error.message === "409" ? "presetConflict" : "presetError";
   } finally {
     targetSaving = false;
@@ -224,6 +236,7 @@ function presetTag() {
 
 function presetMenu(trigger, outlet) {
   const menu = el("div", "preset-menu");
+  const selected = selectedPresetName();
   for (const [name, resolutions] of Object.entries(targetState.resolvedPresets)) {
     const substitutions = resolutions.filter(({ status }) => status === "substituted").length;
     const choose = targetButton("", "preset-option", () => {
@@ -240,15 +253,15 @@ function presetMenu(trigger, outlet) {
   }
   const actions = [
     ["newPreset", () => editPreset(trigger, outlet, "save"), false],
-    ["renamePreset", () => editPreset(trigger, outlet, "rename"), targetPreset === null],
+    ["renamePreset", () => editPreset(trigger, outlet, "rename"), selected === null],
     ["setDefaultPreset", async () => {
       if (targetScanning || targetSaving) return;
       const result = await writeTargetPreset({ action: "set-default", name: targetPreset });
       targetError = result === true ? "" : result;
       updateTargets(presetSelector);
     },
-      targetPreset === null || targetState.defaultPreset === targetPreset],
-    ["deletePreset", () => editPreset(trigger, outlet, "delete"), targetPreset === null],
+      selected === null || targetState.defaultPreset === selected],
+    ["deletePreset", () => editPreset(trigger, outlet, "delete"), selected === null],
   ];
   if (menu.childElementCount) menu.append(el("hr", ""));
   for (const [label, action, disabled] of actions) {
@@ -297,7 +310,10 @@ function editPreset(trigger, outlet, action) {
       : { action, name: targetPreset, ...(action === "rename" ? { newName: name } : {}) };
     cancel.disabled = submit.disabled = true;
     const result = await writeTargetPreset(change);
-    if (result !== true) {
+    if (result === "presetChanged") {
+      targetError = result;
+      updateTargets(presetSelector);
+    } else if (result !== true) {
       cancel.disabled = submit.disabled = false;
       status.textContent = t(result);
     } else {
@@ -563,11 +579,12 @@ function renderTargets() {
   const draft = targetDraft();
   const choices = targetChoices(draft);
   const dirty = targetEdits.has(targetPreset);
+  const selected = selectedPresetName();
   const preset = targetButton("", "target-preset", () => presetMenu(preset, outlet), presetSelector);
   preset.setAttribute("aria-haspopup", "dialog");
   preset.disabled = targetScanning;
-  preset.append(el("span", "muted", t("preset")), el("b", "", targetPreset ?? t("noPreset")),
-    ...(targetPreset !== null && targetPreset === targetState.defaultPreset ? [presetTag()] : []),
+  preset.append(el("span", "muted", t("preset")), el("b", "", selected ?? t("noPreset")),
+    ...(selected !== null && selected === targetState.defaultPreset ? [presetTag()] : []),
     ...(dirty ? [el("span", "target-dirty", el("span", "sr-only", t("unsavedPreset")))] : []), el("span", "", "▾"));
   head.append(preset, scanInfo);
   const platforms = [["all", t("all")], ["ios", "iOS"], ["android", "Android"], ["web", t("webPlatform")]];
@@ -580,7 +597,7 @@ function renderTargets() {
     page.append(platform === "web" ? webPanel(choices.widths) :
       mobilePanel(platform, targetState.targets.filter((device) => device.platform === platform), choices, outlet));
   }
-  if (targetError) page.append(el("p", "error", t(targetError)));
+  if (targetError && targetError !== "presetChanged") page.append(el("p", "error", t(targetError)));
   if (targetState.notes.length) {
     page.append(el("details", "target-notes", el("summary", "", t("discoveryNotes")),
       el("ul", "", ...targetState.notes.map((note) => el("li", "", note)))));
@@ -611,7 +628,7 @@ function renderTargets() {
   revert.disabled = !dirty || targetScanning;
   const save = targetButton(t("saveToPreset"), "evidence-button primary", async () => {
     if (targetSaving || targetScanning) return;
-    if (targetPreset === null) {
+    if (selected === null) {
       editPreset(save, outlet, "save");
       return;
     }
@@ -620,8 +637,10 @@ function renderTargets() {
     targetError = result === true ? "" : result;
     updateTargets("save");
   }, "save");
-  save.disabled = targetScanning || (targetPreset !== null && !dirty);
-  page.append(el("div", "target-summary-bar", summary, el("div", "target-actions", revert, save)), outlet);
+  save.disabled = targetScanning || (selected !== null && !dirty);
+  const notice = targetError === "presetChanged" ? el("p", "export-status", t(targetError)) : null;
+  if (notice) notice.setAttribute("role", "alert");
+  page.append(el("div", "target-summary-bar", summary, el("div", "target-actions", revert, save), ...(notice ? [notice] : [])), outlet);
   return { page, title };
 }
 

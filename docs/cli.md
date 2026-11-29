@@ -97,9 +97,9 @@ Pass `--preset <name>` to select a named preset. With no name, the CLI uses `def
 
 ### Viewer API
 
-The loopback viewer serves `GET /api/devices` with `targets`, `iosRuntimes`, `androidSystemImages`, `minimums`, `notes`, `presets`, optional `defaultPreset`, host platform and ABI in `host`, and `resolvedPresets` keyed by preset name. The browser helpers are `loadTestTargets()` and `saveTargetPreset(change)`.
+The loopback viewer serves `GET /api/devices` with `targets`, `iosRuntimes`, `androidSystemImages`, `minimums`, `notes`, `presets`, optional `defaultPreset`, host platform and ABI in `host`, and `resolvedPresets` keyed by preset name. Its `revision` is the SHA-256 digest of `alibai.config.json`, or of an empty string if the file is absent.
 
-Send same-origin JSON to `PUT /api/devices`. It returns the updated config. A missing preset returns 404, a rename or create-only conflict returns 409, and invalid data returns 400.
+Send same-origin JSON to `PUT /api/devices` with the quoted revision in the `If-Match` header. It returns the updated config and revision. A stale revision returns 409 with the current config and revision. A rename or create-only conflict returns 409 with a text message. A missing preset returns 404, and invalid data or an invalid or missing `If-Match` returns 400.
 
 | Operation | Request body |
 | --- | --- |
