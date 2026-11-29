@@ -108,15 +108,17 @@ Node.js 22 이상과 Git이 필요합니다.
 
 ## 테스트 대상 선택
 
-`alibai open`을 실행하고 **테스트 대상** 탭을 선택하세요. 테스트할 기기와 OS 조합, 웹 폭을 고른 다음 프리셋에 저장할 수 있습니다. 기본 프리셋을 지정하면 에이전트가 이후 테스트에서 사용합니다. 터미널에서는 `alibai devices`로 대상을 확인하고 `alibai devices pick`으로 프리셋을 저장할 수 있습니다. [테스트 대상 명령어](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+`alibai open`에서 **테스트 대상**을 여세요. **앱 기기**에서 iOS·Android 기기와 OS 조합을, **웹 폭**에서 브라우저 표시 폭을 고를 수 있습니다. 선택 내용을 프리셋으로 저장하고 탭마다 기본 프리셋을 지정하세요. 터미널에서는 `alibai devices`로 대상을 확인하고 `alibai devices pick`으로 프리셋을 저장할 수 있습니다. [테스트 대상 명령어](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
 
-<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS·Android 기기와 웹 폭을 고르고 프리셋에 저장하는 테스트 대상 탭" width="860">
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS·Android 기기와 OS 조합을 고르는 앱 기기 탭" width="860">
+
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/web-widths-1280-light.png" alt="브라우저 표시 폭을 고르는 웹 폭 탭" width="860">
 
 ## 대상별 증거 비교
 
-테스트 대상이 기록된 사건을 열고 **대상** 카드에서 **묶어 보기**를 선택하세요. 스크린샷과 로직 검사를 폼팩터, 기기, OS 또는 기기 + OS별로 비교할 수 있습니다. 대상 칩으로 열을 숨기고, 칸을 눌러 상세 증거를 보거나, 액션을 선택해 해당 증거를 HTML 또는 PDF 보고서에 담을 수 있습니다. [묶어 보기 데모](https://kut7728.github.io/alibi-for-ai/?lang=ko#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped&by=formFactor)
+여러 테스트 대상이 기록된 사건을 열고 증거 도구 모음에서 **묶어 보기**를 선택하세요. 웹 사건은 화면 폭으로, 앱 사건은 **기기** 또는 **OS**로 비교합니다. 칸을 눌러 상세 증거를 보거나, 동작과 대상 없는 검사를 선택해 HTML 또는 PDF 보고서에 담을 수 있습니다. [묶어 보기 데모](https://kut7728.github.io/alibi-for-ai/?lang=ko#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped)
 
-<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="장바구니 반올림 테스트의 모바일과 데스크톱 결과를 비교하는 화면" width="860">
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="장바구니 반올림 테스트의 375px와 1440px 결과를 비교하는 화면" width="860">
 
 ## 증거 공유
 

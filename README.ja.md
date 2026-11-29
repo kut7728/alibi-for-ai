@@ -108,15 +108,17 @@ Node.js 22 以降と Git が必要です。
 
 ## テスト対象を選ぶ
 
-`alibai open` を実行し、**テスト対象**タブを開きます。テストするデバイスと OS の組み合わせ、Web の表示幅を選び、プリセットに保存します。既定のプリセットは次回以降のエージェントによるテストで使われます。ターミナルでは `alibai devices` で対象を確認し、`alibai devices pick` でプリセットを保存できます。[テスト対象のコマンド](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+`alibai open` で **テスト対象** を開きます。**アプリのデバイス** で iOS・Android のデバイスと OS の組み合わせを、**Web の表示幅** でブラウザーの表示幅を選びます。選択内容をプリセットに保存し、タブごとに既定のプリセットを設定できます。ターミナルでは `alibai devices` で対象を確認し、`alibai devices pick` でプリセットを保存できます。[テスト対象のコマンド](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
 
-<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS と Android のデバイス、Web の表示幅、プリセットの操作を表示したテスト対象タブ" width="860">
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS・Android のデバイスと OS を選ぶアプリのデバイスタブ" width="860">
+
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/web-widths-1280-light.png" alt="ブラウザーの表示幅を選ぶ Web の表示幅タブ" width="860">
 
 ## 対象ごとに証拠を比較する
 
-テスト対象が記録されたケースを開き、**対象**カードの**グループ表示**を選びます。スクリーンショットやロジック検証をフォームファクター、デバイス、OS、またはデバイス + OS ごとに比較できます。対象のチップで列を非表示にしたり、セルを開いて詳細を見たり、操作を選んでその証拠を HTML または PDF のレポートにまとめたりできます。 [グループ表示のデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped&by=formFactor)
+複数のテスト対象が記録されたケースを開き、証拠のツールバーで **グループ表示** を選びます。Web のケースは表示幅、アプリのケースは **デバイス** または **OS** で比較します。セルを開くと詳細を確認できます。操作や対象のない検証を選び、HTML または PDF レポートにまとめることもできます。 [グループ表示のデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped)
 
-<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="カートの丸め処理をスマートフォンとデスクトップで比較するグループ表示" width="860">
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="カートの丸め処理を 375px と 1440px で比較するグループ表示" width="860">
 
 ## 証拠を共有する
 

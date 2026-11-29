@@ -106,15 +106,17 @@ For manual setup, use `alibai skill path` to locate `SKILL.md` and copy its encl
 
 ## Pick test targets
 
-Run `alibai open` and choose **Test targets**. Pick the device and OS combinations and web widths you want to test, then save them in a preset. Set a preset as the default to use it for future agent runs. From the terminal, use `alibai devices` to list targets and `alibai devices pick` to save a preset. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+Open **Test targets** in `alibai open`. Use **App devices** for iOS and Android device and OS combinations, or **Web widths** for browser viewport widths. Save your picks as a preset and choose a default for each tab. In the terminal, use `alibai devices` to list targets and `alibai devices pick` to save a preset. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
 
-<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="Test targets tab with iOS and Android device grids, web widths, and preset controls" width="860">
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="App devices tab with iOS and Android device and OS grids" width="860">
+
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/web-widths-1280-light.png" alt="Web widths tab with selectable viewport widths" width="860">
 
 ## Compare evidence by target
 
-Open a case with recorded test targets and select **Grouped** in the **Target** card. Group screenshots and logic checks by form factor, device, OS, or device + OS. Use the target chips to hide columns, open a cell for details, or select an action to add its evidence to an HTML or PDF report. [Try the grouped demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped&by=formFactor)
+Open a case with multiple recorded targets and select **Grouped** in the evidence toolbar. Web cases compare screen widths. App cases compare **Device** or **OS**. Open a cell to inspect it, or select action rows and checks without a target to include them in an HTML or PDF report. [Try the grouped demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped)
 
-<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="Grouped evidence showing phone and desktop results for the basket rounding test" width="860">
+<img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="Grouped evidence comparing the basket rounding test at 375px and 1440px" width="860">
 
 ## Share evidence
 
