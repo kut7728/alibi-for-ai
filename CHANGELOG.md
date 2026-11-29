@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-11-29
+
+### Added
+
+- Explore three new public demo cases covering a booking button clipped at 375px, Flutter transit app mockups compared by device and OS, and shipping-fee logic checks that include an empty-order error. [#50](https://github.com/kut7728/alibi-for-ai/pull/50)
+
+### Changed
+
+- Read sample comments in English, Korean, or Japanese across all five public demo cases. Add, edit, or remove comments with changes stored in your browser and reflected in HTML and print exports. [#51](https://github.com/kut7728/alibi-for-ai/pull/51)
+- Watch the refreshed README demo to see the 375px booking failure, screenshot comparison, comments, report export, and app grouping by device or OS. The Live demo link opens the booking case in grouped view. [#52](https://github.com/kut7728/alibi-for-ai/pull/52)
+
 ## [0.6.2] - 2026-11-29
 
 ### Fixed
@@ -95,7 +106,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Accept loopback Host headers on the viewer port, show a browser tab icon, recognize regional language tags, and distinguish an omitted expectation from an explicit JSON `null` in exception evidence. [#6](https://github.com/kut7728/alibi-for-ai/pull/6)
 
-[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.5.0...v0.6.0
