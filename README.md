@@ -140,6 +140,9 @@ To share the case itself, copy its whole directory from `.alibai/runs/`, includi
 | `alibai run end` | Save the verdict and summary. |
 | `alibai list` | List recorded cases. |
 | `alibai open` | Open the local viewer. |
+| `alibai prune` | Preview or delete completed records by age or retention count. |
+
+In the local viewer, delete completed records individually or select several from the case list. **Settings** shows the record count and storage used locally. Use `alibai prune --keep 25 --older-than 30d --dry-run` to preview deleting records older than 30 days while protecting the 25 newest completed records. [Local cleanup options](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)
 
 <a name="evidence-format-and-git-baseline"></a>
 <a name="development-and-testing"></a>

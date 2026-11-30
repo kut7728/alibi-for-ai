@@ -142,6 +142,9 @@ Node.js 22 以降と Git が必要です。
 | `alibai run end` | 判定と概要を保存します。 |
 | `alibai list` | 記録したケースを一覧表示します。 |
 | `alibai open` | ローカルビューアーを開きます。 |
+| `alibai prune` | 保持件数や経過期間を指定して、完了済みの記録の削除対象を確認または削除します。 |
+
+ローカルビューアーでは、完了済みの記録を個別に削除したり、一覧から複数選んで削除したりできます。**設定**には記録の件数とローカルの使用容量が表示されます。`alibai prune --keep 25 --older-than 30d --dry-run` を実行すると、完了済みの最新25件を保持しつつ、30日より古い削除対象を確認できます。[ローカル記録の整理オプション](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)
 
 <a name="記録形式と-git-の比較基準"></a>
 <a name="開発とテスト"></a>

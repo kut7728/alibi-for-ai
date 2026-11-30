@@ -118,7 +118,7 @@ The Pages demo feeds the same helpers sample discovery data and stores preset ed
 ## List cases and open the viewer
 
 - `alibai list` lists recorded runs, newest first.
-- `alibai open [--lang <en|ko|ja>]` starts the viewer on `127.0.0.1` and opens your default browser. You can also visit the URL printed in the terminal. Refresh after recording evidence and press **Ctrl+C** in the terminal to stop the server.
+- `alibai open [--lang <en|ko|ja>]` starts the viewer on `127.0.0.1` and opens your default browser. You can also visit the URL printed in the terminal. The local viewer refreshes as you record evidence. Press **Ctrl+C** in the terminal to stop the server.
 - The viewer uses the URL’s `lang` parameter, then its saved language preference, then the browser’s preferences. It falls back to English. Switch languages in the viewer with **EN / 한 / 日** or set the initial language with `alibai open --lang ko`.
 
 After finishing a run, the bundled skill starts the local viewer in the background or reuses a verified viewer for the same checkout. The agent shares the viewer URL with the run ID, verdict, and summary. Ask the agent to skip opening the viewer if you prefer.
@@ -126,6 +126,27 @@ After finishing a run, the bundled skill starts the local viewer in the backgrou
 See [Share evidence](../README.md#share-evidence) for comments, selection, and HTML and PDF reports.
 
 To preview grouped exports, append `?view=grouped&by=formFactor` to the case URL fragment so it reads `#case/<run-id>?view=grouped&by=formFactor`. Select exhibits and choose **HTML report** or **PDF**.
+
+## Clean up local records
+
+In the local viewer, use the trash button in a completed case's row or detail card. To delete several records, select them in the list and choose **Delete selected**. The inline confirmation shows how many comments will be erased. If a record’s comment count changes after preview, review the confirmation again before retrying. Deletion removes the entire record directory under `.alibai/runs/`, including screenshots and comments. In-progress records stay available.
+
+Open **Settings** to see the number of record directories and their combined file size. The count includes in-progress and unreadable records with a run UUID directory. The viewer measures regular files such as screenshots and comments without following symbolic links. Record deletion and storage usage are available in the local viewer.
+
+```sh
+alibai prune --keep 25 --older-than 30d --dry-run
+alibai prune --keep 25 --older-than 30d --yes
+```
+
+`alibai prune [--keep <n>] [--older-than <duration>] [--dry-run] [--yes] [--json]` requires at least one filter. It considers valid records with a verdict, ordered newest first by `endedAt` (or `createdAt` for records that lack `endedAt`), then by descending run UUID when timestamps tie.
+
+- `--keep <n>` protects the first `n` completed records in that order. Use a non-negative safe integer. With `--keep 0`, this filter protects zero records.
+- `--older-than <duration>` selects records whose timestamp is strictly earlier than the command's start time minus the duration. Use a positive whole number and one lowercase unit: `s` for seconds, `m` for minutes, `h` for hours, `d` for 24-hour days, and `w` for seven-day weeks. The duration in milliseconds must be a safe integer.
+- With both filters, a record must be outside the protected newest group and strictly older than the cutoff.
+
+`--dry-run` lists the planned runs and their logical file sizes without changing anything or prompting. An execution with eligible records and no `--yes` prompts in a terminal and defaults to no. Use `--yes` for non-interactive execution. Execution rechecks each planned record under its lock and reports successful deletions separately from records that disappeared, changed, were locked, or could not be removed. If file removal fails after staging a record, the error includes the staging path. Invalid run files are reported as skipped. Cleanup runs only when you request it.
+
+The local viewer serves `GET /api/usage` with `records` and `bytes`. It sends same-origin JSON to `POST /api/runs/delete` with `{"action":"preview","runs":["<run-id>"]}` to get per-run comment counts. To confirm, it posts `{"action":"delete","runs":[{"id":"<run-id>","comments":0}]}` with the reviewed count for each record. The `results` array preserves request order and includes each run's `id` plus `comments`, `deleted: true`, or an `error` for that run.
 
 ## Output and exit codes
 
@@ -135,6 +156,7 @@ Add `--json` to any command for machine-readable output. `alibai --help` lists a
 | --- | --- |
 | `run start`, `step`, `check`, `run end` | `{"id":"…","path":"…"}` with the run ID and absolute path to `run.json` |
 | `list` | `{"runs":[…],"invalidRuns":[…]}` |
+| `prune` | `{"dryRun":false,"cancelled":false,"planned":[…],"deleted":[…],"bytes":0,"failed":[…],"invalidRuns":[…]}`. Planned entries include `id`, `path` to `run.json`, `title`, `timestamp`, and `bytes`. Deleted entries include `id` and `bytes`. The total counts planned bytes in a dry run and bytes from successful deletions otherwise. Per-record errors in `failed` include `id` and `error` and set exit code 1 after processing the batch. |
 | `devices` | The same fields as `GET /api/devices` plus `selection: { source, preset, targets }`. Source is `named`, `default`, or `booted`. |
 | `devices pick` | `{"name":"…","preset":{…},"setDefault":true}` after saving in a TTY |
 | `devices save` | `{"name":"…","preset":{…},"setDefault":true}` after saving. `setDefault` reflects whether `--default` was supplied. |
