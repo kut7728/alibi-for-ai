@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Save test target presets from scripts with `alibai devices save`, including an optional shared default and explicit overwrite.
 
+### Changed
+
+- The bundled skill asks for test targets when a project has no presets and the request specifies none, then saves the chosen targets as the project default.
+- After a run ends, the bundled skill opens or reuses the local viewer for the current checkout and shares the verified URL unless the user opts out.
+
 ## [0.6.3] - 2026-11-29
 
 ### Added

@@ -121,6 +121,8 @@ The Pages demo feeds the same helpers sample discovery data and stores preset ed
 - `alibai open [--lang <en|ko|ja>]` starts the viewer on `127.0.0.1` and opens your default browser. You can also visit the URL printed in the terminal. Refresh after recording evidence and press **Ctrl+C** in the terminal to stop the server.
 - The viewer uses the URL’s `lang` parameter, then its saved language preference, then the browser’s preferences. It falls back to English. Switch languages in the viewer with **EN / 한 / 日** or set the initial language with `alibai open --lang ko`.
 
+After finishing a run, the bundled skill starts the local viewer in the background or reuses a verified viewer for the same checkout. The agent shares the viewer URL with the run ID, verdict, and summary. Ask the agent to skip opening the viewer if you prefer.
+
 See [Share evidence](../README.md#share-evidence) for comments, selection, and HTML and PDF reports.
 
 To preview grouped exports, append `?view=grouped&by=formFactor` to the case URL fragment so it reads `#case/<run-id>?view=grouped&by=formFactor`. Select exhibits and choose **HTML report** or **PDF**.

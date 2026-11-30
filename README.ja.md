@@ -108,7 +108,9 @@ Node.js 22 以降と Git が必要です。
 
 ## テスト対象を選ぶ
 
-`alibai open` で **テスト対象** を開きます。**アプリのデバイス** で iOS・Android のデバイスと OS の組み合わせを、**Web の表示幅** でブラウザーの表示幅を選びます。選択内容をプリセットに保存し、タブごとに既定のプリセットを設定できます。ターミナルでは `alibai devices` で対象を確認し、`alibai devices pick` でプリセットを保存できます。[テスト対象のコマンド](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+`alibai open` で **テスト対象** を開きます。**アプリのデバイス** で iOS・Android のデバイスと OS の組み合わせを、**Web の表示幅** でブラウザーの表示幅を選びます。選択内容をプリセットに保存し、タブごとに既定のプリセットを設定できます。ターミナルでは `alibai devices` で対象を確認し、`alibai devices pick` で対話的に選択できます。スクリプトから保存する場合は `alibai devices save` を使います。[テスト対象のコマンド](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
+プリセットのないプロジェクトで対象を指定せずにテストを依頼すると、エージェントは選択肢を示し、選んだ対象を既定のプリセットに保存します。結果を記録した後は、プロジェクトのローカルビューアーを開くか既存のビューアーを再利用し、URL を共有します。ビューアーを開かないよう依頼することもできます。
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS・Android のデバイスと OS を選ぶアプリのデバイスタブ" width="860">
 

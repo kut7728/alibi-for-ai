@@ -108,7 +108,9 @@ Node.js 22 이상과 Git이 필요합니다.
 
 ## 테스트 대상 선택
 
-`alibai open`에서 **테스트 대상**을 여세요. **앱 기기**에서 iOS·Android 기기와 OS 조합을, **웹 폭**에서 브라우저 표시 폭을 고를 수 있습니다. 선택 내용을 프리셋으로 저장하고 탭마다 기본 프리셋을 지정하세요. 터미널에서는 `alibai devices`로 대상을 확인하고 `alibai devices pick`으로 프리셋을 저장할 수 있습니다. [테스트 대상 명령어](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+`alibai open`에서 **테스트 대상**을 여세요. **앱 기기**에서 iOS·Android 기기와 OS 조합을, **웹 폭**에서 브라우저 표시 폭을 고를 수 있습니다. 선택 내용을 프리셋으로 저장하고 탭마다 기본 프리셋을 지정하세요. 터미널에서는 `alibai devices`로 대상을 확인하고 `alibai devices pick`으로 직접 선택하거나, 스크립트에서 `alibai devices save`로 저장할 수 있습니다. [테스트 대상 명령어](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
+프리셋이 없는 프로젝트에서 대상을 지정하지 않고 에이전트에게 테스트를 요청하면, 에이전트가 가능한 대상을 보여 주고 선택한 대상을 기본값으로 저장합니다. 결과를 기록한 뒤에는 프로젝트의 로컬 뷰어를 열거나 기존 뷰어를 재사용해 URL을 알려 줍니다. 원하면 뷰어를 열지 않도록 요청할 수 있습니다.
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS·Android 기기와 OS 조합을 고르는 앱 기기 탭" width="860">
 
