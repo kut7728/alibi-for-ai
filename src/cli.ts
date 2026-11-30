@@ -5,6 +5,7 @@ import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { formFactors } from "./device-state";
 import { listDevices, pickDevices, saveDevices } from "./devices-cli";
 import { gitChanges, gitMetadata, gitRoot } from "./git";
+import { prune, pruneFilters } from "./prune";
 import { parseJson, type Platform, type Result, type Step } from "./report";
 import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
@@ -17,6 +18,7 @@ const flagNames = {
   check: ["run", "target", "input", "before", "after", "expected", "error", "result", ...targetFlags],
   "run end": ["run", "verdict", "summary"],
   list: [],
+  prune: ["keep", "older-than", "dry-run", "yes"],
   devices: ["preset"],
   "devices pick": [],
   "devices save": ["name", "target", "web-width", "default", "force"],
@@ -33,6 +35,7 @@ const usage = `Usage
                [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
   alibai run end --verdict <result> [--summary <text>] [--run <id>]
   alibai list
+  alibai prune [--keep <n>] [--older-than <duration>] [--dry-run] [--yes] [--json]
   alibai devices [--preset <name>] [--json]
   alibai devices pick
   alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]
@@ -54,6 +57,8 @@ const options: ParseArgsOptionsConfig = {
   project: { type: "boolean" },
   force: { type: "boolean" },
   default: { type: "boolean" },
+  "dry-run": { type: "boolean" },
+  yes: { type: "boolean" },
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
 };
@@ -104,7 +109,7 @@ async function main(): Promise<void> {
   for (const flag of optionNames) {
     if (!allowed.includes(flag)) throw new Error(`Unknown option '--${flag}'.`);
     if (flag === "agent" && command === "skill install") continue;
-    if (flag === "project" || flag === "force" || flag === "default") {
+    if (options[flag]?.type === "boolean") {
       if (values[flag] !== true) throw new Error(`--${flag} does not take a value.`);
     } else if (typeof (flag === "agent" ? runAgent : values[flag]) !== "string") {
       throw new Error(`--${flag} requires a value.`);
@@ -149,6 +154,18 @@ async function main(): Promise<void> {
   if (command === "open") {
     const lang = flags.lang === undefined ? undefined : choice(flags.lang, "lang", ["en", "ko", "ja"]);
     await openViewer(gitRoot(), json, lang);
+    return;
+  }
+  if (command === "prune") {
+    const seen = new Set<string>();
+    for (const token of tokens) {
+      if (token.kind !== "option" || !allowed.includes(token.name)) continue;
+      if (seen.has(token.name)) throw new Error(`--${token.name} can only be specified once.`);
+      seen.add(token.name);
+    }
+    const filters = pruneFilters(flags.keep, flags["older-than"]);
+    await prune(new RunStore(gitRoot()), filters,
+      { dryRun: values["dry-run"] === true, yes: values.yes === true, json });
     return;
   }
   const root = gitRoot();

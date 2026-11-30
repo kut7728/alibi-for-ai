@@ -89,6 +89,108 @@ test("CLI validates the viewer language option", (t) => {
   assert.match(run(cwd, "open", "--help").usage, /alibai open \[--lang <en\|ko\|ja>\]/);
 });
 
+test("prune validates filters and applies newest protection and a strict age cutoff", (t) => {
+  const cwd = repo(t);
+  const seed = run(cwd, "run", "start", "--title", "Synthetic run");
+  const template = read(seed.path);
+  const runs = dirname(dirname(seed.path));
+  const now = Date.parse("2026-11-30T00:00:00.000Z");
+  const daysAgo = (days) => new Date(now - days * 86_400_000).toISOString();
+  const preload = join(cwd, "prune-clock.cjs");
+  writeFileSync(preload, `Date.now = () => ${now};`);
+  const env = { ...process.env, NODE_OPTIONS: `--require="${preload}"` };
+  const record = (digit, created, ended, completed = true) => {
+    const id = `00000000-0000-0000-0000-00000000000${digit}`;
+    const path = join(runs, id, "run.json");
+    mkdirSync(dirname(path));
+    const details = { ...template, id, title: `Synthetic ${digit}`, createdAt: daysAgo(created) };
+    if (completed) Object.assign(details, { verdict: "info", summary: "Fixture", endedAt: ended === undefined ? undefined : daysAgo(ended) });
+    writeFileSync(path, JSON.stringify(details));
+    return { id, path };
+  };
+  const recent = record(5, 50, 5);
+  const boundary = record(4, 45, 30);
+  const protectedTie = record(3, 70, 40);
+  const eligibleTie = record(2, 100, 40);
+  const locked = record(1, 55);
+  const open = record(9, 80, undefined, false);
+  const malformed = record(8, 90);
+  writeFileSync(malformed.path, "broken");
+  mkdirSync(join(dirname(eligibleTie.path), "screenshots"));
+  writeFileSync(join(dirname(eligibleTie.path), "screenshots", "evidence.png"), "synthetic image");
+  writeFileSync(join(dirname(eligibleTie.path), "comments.json"), "{}");
+  const tieBytes = readFileSync(eligibleTie.path).length + Buffer.byteLength("synthetic image{}");
+  mkdirSync(join(dirname(locked.path), ".lock"));
+  const existing = readdirSync(runs).sort();
+
+  for (const [args, message] of [
+    [[], /Provide --keep/],
+    ...["-1", "1.5", "1e2", "9007199254740992", "1\n"].map((value) => [["--keep", value], /non-negative safe integer/]),
+    ...["0d", "30", "1d2h", "1.5d", "2y", "1d\n", "9007199254740992w"].map((value) => [
+      ["--older-than", value], /positive whole duration/,
+    ]),
+    [["--keep", "0", "--keep", "1"], /specified once/],
+    [["--keep", "0", "--yes=false"], /does not take a value/],
+  ]) fail(cwd, ["prune", ...args], message, env);
+  const prune = (...args) => {
+    const output = spawnSync(process.execPath, [cli, "prune", "--json", ...args], { cwd, env, encoding: "utf8" });
+    assert.equal(output.stderr, "");
+    return { status: output.status, ...JSON.parse(output.stdout) };
+  };
+  const byAge = prune("--older-than", "30d", "--dry-run");
+  assert.equal(byAge.status, 0);
+  assert.deepEqual(byAge.planned.map(({ id }) => id), [protectedTie.id, eligibleTie.id, locked.id]);
+  assert.deepEqual(prune("--keep", "1", "--older-than", "45d", "--dry-run").planned.map(({ id }) => id), [locked.id]);
+  const dry = prune("--keep", "3", "--older-than", "30d", "--dry-run");
+  assert.equal(dry.status, 0);
+  assert.equal(dry.dryRun, true);
+  assert.deepEqual(dry.planned, [
+    { ...eligibleTie, title: "Synthetic 2", timestamp: daysAgo(40), bytes: tieBytes },
+    { ...locked, title: "Synthetic 1", timestamp: daysAgo(55), bytes: readFileSync(locked.path).length },
+  ]);
+  assert.equal(dry.bytes, tieBytes + readFileSync(locked.path).length);
+  assert.deepEqual(dry.deleted, []);
+  assert.deepEqual(dry.invalidRuns.map(({ id }) => id), [malformed.id]);
+  fail(cwd, ["prune", "--keep", "0"], /interactive terminal or --yes/, env);
+  assert.deepEqual(readdirSync(runs).sort(), existing);
+
+  const result = prune("--keep", "3", "--older-than", "30d", "--yes");
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.deleted, [{ id: eligibleTie.id, bytes: tieBytes }]);
+  assert.equal(result.bytes, tieBytes);
+  assert.deepEqual(result.failed.map(({ id }) => id), [locked.id]);
+  assert.match(result.failed[0].error, /is locked/);
+  assert.equal(existsSync(dirname(eligibleTie.path)), false);
+  for (const { path } of [open, recent, boundary, protectedTie, locked, malformed, seed]) assert.ok(existsSync(path));
+});
+
+test("prune removes the locked directory and preserves a replacement writer's lock", (t) => {
+  const cwd = repo(t);
+  const { id, path } = run(cwd, "run", "start", "--title", "Disposable record");
+  run(cwd, "run", "end", "--run", id, "--verdict", "info");
+  const simulatedWriter = join(cwd, "replace-during-prune.cjs");
+  writeFileSync(simulatedWriter, `
+    const fs = require("node:fs/promises");
+    const { basename, dirname, join } = require("node:path");
+    const rename = fs.rename;
+    fs.rename = async (source, target) => {
+      await rename(source, target);
+      if (basename(dirname(target)).startsWith(".delete-")) {
+        await fs.mkdir(source);
+        await fs.mkdir(join(source, ".lock"));
+        await fs.writeFile(join(source, "untouched"), "replacement record");
+      }
+    };
+  `);
+  const pruned = spawnSync(process.execPath, [cli, "prune", "--keep", "0", "--yes", "--json"], {
+    cwd, encoding: "utf8", env: { ...process.env, NODE_OPTIONS: `--require="${simulatedWriter}"` },
+  });
+  assert.equal(pruned.status, 0, pruned.stderr);
+  assert.deepEqual(JSON.parse(pruned.stdout).deleted.map((run) => run.id), [id]);
+  assert.deepEqual(readdirSync(dirname(path)).sort(), [".lock", "untouched"]);
+  assert.deepEqual(readdirSync(dirname(dirname(path))), [id]);
+});
+
 test("CLI detects agents and installs their bundled skill outside a Git work tree", (t) => {
   const { home, install, run } = skillHome(t);
   for (const name of [".claude", ".codex", ".cursor"]) mkdirSync(join(home, name));

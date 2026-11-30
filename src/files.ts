@@ -43,7 +43,9 @@ export async function saveJson(directory: string, name: string, value: unknown):
   }
 }
 
-export async function withDirectoryLock<T>(lock: string, label: string, owner: string, action: () => Promise<T>): Promise<T> {
+export async function withDirectoryLock<T>(
+  lock: string, label: string, owner: string, action: (markLockMoved: () => void) => Promise<T>, wait = true,
+): Promise<T> {
   const deadline = Date.now() + 5000;
   // shortcut: recover interrupted writers manually as lock age cannot prove that a writer has exited.
   for (;;) {
@@ -52,7 +54,7 @@ export async function withDirectoryLock<T>(lock: string, label: string, owner: s
       break;
     } catch (error) {
       if (!hasCode(error, "EEXIST")) throw error;
-      if (Date.now() >= deadline) {
+      if (!wait || Date.now() >= deadline) {
         const quotedLock = "'" + lock.replaceAll("'", "'\\''") + "'";
         throw new Error(
           `${label} is locked. Wait for active or pending writers to finish. ` +
@@ -62,9 +64,10 @@ export async function withDirectoryLock<T>(lock: string, label: string, owner: s
       await delay(25);
     }
   }
+  let moved = false;
   try {
-    return await action();
+    return await action(() => { moved = true; });
   } finally {
-    await rmdir(lock).catch(() => {});
+    if (!moved) await rmdir(lock).catch(() => {});
   }
 }
