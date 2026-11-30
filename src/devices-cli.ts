@@ -1,6 +1,6 @@
 import { emitKeypressEvents, type Key } from "node:readline";
 import { createInterface } from "node:readline/promises";
-import { compatibleAndroidTarget, isPresetName, type Device, type PresetTarget } from "./device-state";
+import { compatibleAndroidTarget, isPresetName, isWebWidth, type Device, type PresetTarget } from "./device-state";
 import { changeConfig, loadDeviceState, selectPreset } from "./presets";
 
 function label(target: Device) {
@@ -98,6 +98,52 @@ async function toggleTargets(targets: Device[]): Promise<Device[]> {
   }
 }
 
+function checkPresetName(name: string) {
+  if (!isPresetName(name)) throw new Error("Use a preset name of 1–64 letters, digits, spaces, dots, underscores, plus signs or hyphens, starting with a letter or digit.");
+}
+
+function devicePreset(chosen: Device[], widths: number[] = []) {
+  const targets: PresetTarget[] = [];
+  const webWidths = new Set(widths);
+  for (const target of new Set(chosen)) {
+    if (target.platform === "web") webWidths.add(target.width);
+    else {
+      const { platform, formFactor, device, os } = target;
+      targets.push({ platform, formFactor, device, os });
+    }
+  }
+  return { targets, ...(webWidths.size ? { web: { widths: [...webWidths] } } : {}) };
+}
+
+export async function saveDevices(root: string, name: string, ids: string[], rawWidths: string[], setDefault: boolean, force: boolean, json: boolean) {
+  checkPresetName(name);
+  if (!ids.length && !rawWidths.length) throw new Error("Supply at least one --target or --web-width.");
+  const widths = rawWidths.map((value) => {
+    const width = Number(value);
+    if (!/^\d+$/.test(value) || !isWebWidth(width)) throw new Error(`Invalid --web-width "${value}". Use a positive integer in CSS pixels.`);
+    return width;
+  });
+  const chosen: Device[] = [];
+  if (ids.length) {
+    const { targets, minimums } = await loadDeviceState(root);
+    for (const id of ids) {
+      const exact = targets.filter((target) => target.id === id);
+      const matches = exact.length ? exact : targets.filter((target) => target.platform !== "web" && target.device === id);
+      if (matches.length > 1) throw new Error(`Ambiguous target "${id}". Choose an exact ID from alibai devices --json.`);
+      const [target] = matches;
+      if (!target) throw new Error(`Unknown target "${id}". See alibai devices --json.`);
+      if (!target.available || !compatibleAndroidTarget(target, minimums.android)) {
+        throw new Error(`Target "${id}" is unavailable or incompatible with the project. See alibai devices --json.`);
+      }
+      chosen.push(target);
+    }
+  }
+  const preset = devicePreset(chosen, widths);
+  const saved = await changeConfig(root, { action: "save", name, preset, setDefault, createOnly: !force });
+  if (!saved) throw new Error(`Preset "${name}" already exists. Use --force to replace it.`);
+  console.log(json ? JSON.stringify({ name, preset, setDefault }) : `Saved preset "${name}" to alibai.config.json.`);
+}
+
 export async function pickDevices(root: string, json: boolean) {
   if (!process.stdin.isTTY || !process.stderr.isTTY) {
     throw new Error("alibai devices pick requires an interactive terminal (TTY).");
@@ -111,16 +157,9 @@ export async function pickDevices(root: string, json: boolean) {
   const input = createInterface({ input: process.stdin, output: process.stderr, terminal: true });
   try {
     const name = (await input.question("Preset name: ")).trim();
-    if (!isPresetName(name)) throw new Error("Use a preset name of 1–64 letters, digits, spaces, dots, underscores, plus signs or hyphens, starting with a letter or digit.");
+    checkPresetName(name);
     const setDefault = /^y(?:es)?$/i.test((await input.question("Use as the default preset? [y/N] ")).trim());
-    const targets: PresetTarget[] = [];
-    const widths: number[] = [];
-    for (const target of chosen) {
-      const { platform, formFactor } = target;
-      if (platform === "web") widths.push(target.width);
-      else targets.push({ platform, formFactor, device: target.device, os: target.os });
-    }
-    const preset = { targets, ...(widths.length ? { web: { widths } } : {}) };
+    const preset = devicePreset(chosen);
     const saved = await changeConfig(root, { action: "save", name, preset, setDefault }, async (existing) => {
       console.error(JSON.stringify(existing, null, 2));
       return /^y(?:es)?$/i.test((await input.question(`Replace this version of preset "${name}"? [y/N] `)).trim());

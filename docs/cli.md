@@ -59,12 +59,15 @@ See the [run format](format.md#git-baseline-and-snapshots) for baseline selectio
 ```sh
 alibai devices
 alibai devices pick
+alibai devices save --name release --target 'iPhone SE' --web-width 375 --web-width 1440 --default --json
 alibai devices --preset release --json
 ```
 
 `alibai devices` lists available iOS simulators on macOS, installed iOS runtimes and Android system images, Android AVDs, and devices visible to a running ADB server. It includes web widths of 375, 768, and 1440 CSS pixels. Discovery leaves simulators and emulators in their current state. Missing tools are reported in `notes`. Installed runtimes and system images indicate available OS packages. Create a simulator or AVD with the platform tools to make one available for a preset.
 
 In a terminal, `alibai devices pick` uses Up/Down to move, Space to toggle, and Enter to save. Choose a name and optionally make it the default. Share the preset by committing `alibai.config.json` at the Git root.
+
+`alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]` saves a preset without an interactive terminal. Supply at least one target or width. Use exact IDs or unique device names from `alibai devices --json`, and positive whole CSS pixel values for custom widths. Repeat either flag to select multiple targets. An existing name requires `--force`, which replaces that preset's entire selection. With no `--default`, the existing default assignments stay in effect.
 
 ```json
 {
@@ -85,7 +88,7 @@ In a terminal, `alibai devices pick` uses Up/Down to move, Space to toggle, and 
 }
 ```
 
-The config accepts `presets`, an optional shared `defaultPreset`, and optional `defaultPresets` with `app` and `web` preset names. An individual default takes precedence on its screen. Setting a new shared default through `alibai devices pick` applies it to both screens. Each preset accepts `targets` and optional `web.widths`. Both viewer tabs list every preset. Saving, clearing, or moving targets affects only the active tab’s selection. An empty selection keeps the preset and both defaults. Use Set as default to change the current tab’s default. Extra keys make the config invalid. Fix the file at the Git root to resume discovery and editing.
+The config accepts `presets`, an optional shared `defaultPreset`, and optional `defaultPresets` with `app` and `web` preset names. An individual default takes precedence on its screen. Setting a shared default through `alibai devices pick` or `alibai devices save --default` applies it to both screens and clears the per-screen overrides. Each preset accepts `targets` and optional `web.widths`. Both viewer tabs list every preset. Saving, clearing, or moving targets affects only the active tab’s selection. An empty selection keeps the preset and both defaults. Use Set as default to change the current tab’s default. Extra keys make the config invalid. Fix the file at the Git root to resume discovery and editing.
 
 Alibai prefers an exact device and OS match. Substitutions keep the platform and form factor. iOS prefers the same OS major and the nearest version. Android matches and ranks by API level, using the release name as a display label. `min` selects the lowest available compatible version and reports a substitution if it exceeds the project minimum. `latest` selects the highest available version for the form factor.
 
@@ -132,6 +135,7 @@ Add `--json` to any command for machine-readable output. `alibai --help` lists a
 | `list` | `{"runs":[…],"invalidRuns":[…]}` |
 | `devices` | The same fields as `GET /api/devices` plus `selection: { source, preset, targets }`. Source is `named`, `default`, or `booted`. |
 | `devices pick` | `{"name":"…","preset":{…},"setDefault":true}` after saving in a TTY |
+| `devices save` | `{"name":"…","preset":{…},"setDefault":true}` after saving. `setDefault` reflects whether `--default` was supplied. |
 | `open` | `{"url":"…"}` |
 | `skill install` | `{"installed":[{"agent":"…","path":"…","status":"…"}]}` with status `installed`, `up to date`, or `replaced`. Reports install warnings in a `warnings` array when present. If a destination fails, adds `"failed":[{"agent":"…","path":"…","error":"…"}]` and exits with code 1 after trying all destinations. |
 | `skill path` | `{"path":"…"}` with the absolute path to the bundled `SKILL.md` |

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Save test target presets from scripts with `alibai devices save`, including an optional shared default and explicit overwrite.
+
 ## [0.6.3] - 2026-11-29
 
 ### Added
