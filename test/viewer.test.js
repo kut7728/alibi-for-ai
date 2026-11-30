@@ -9,6 +9,7 @@ const { test } = require("node:test");
 const { promisify } = require("node:util");
 const { runInNewContext } = require("node:vm");
 const { startViewer } = require("../dist/viewer");
+const { saveJson } = require("../dist/files");
 const { buildPages } = require("../scripts/build-pages");
 const sample = require("../examples/cart-rounding/run.json");
 const sampleComments = require("../examples/cart-rounding/comments.json");
@@ -174,6 +175,39 @@ test("viewer reads and edits comments without rewriting recorded evidence", asyn
   assert.equal(stale.status, 409);
   assert.deepEqual(await (await fetch(url + path)).json(), { [check.id]: saved[check.id] });
   assert.deepEqual(await readFile(join(directory, "run.json")), original);
+});
+
+test("viewer sends a fresh snapshot only when run or comment data changes", async (t) => {
+  const { url, run, directory } = await fixture(t);
+  const list = url + "api/runs";
+  const comments = url + `api/comments/${run.id}`;
+  const etag = async (path) => {
+    const response = await fetch(path);
+    const tag = response.headers.get("ETag");
+    assert.ok(tag);
+    await response.json();
+    return tag;
+  };
+  const conditional = (path, tag) => fetch(path, { headers: { "If-None-Match": tag } });
+  const [listTag, commentsTag] = await Promise.all([etag(list), etag(comments)]);
+  assert.equal((await conditional(list, listTag)).status, 304);
+  assert.equal((await conditional(comments, commentsTag)).status, 304);
+
+  run.title = "Updated from disk";
+  const sidecar = { [run.steps[0].id]: [{ id: otherId, text: "Added from disk", createdAt: run.createdAt }] };
+  await saveJson(directory, "run.json", run);
+  await saveJson(directory, "comments.json", sidecar);
+  const [updatedList, updatedComments] = await Promise.all([
+    conditional(list, listTag), conditional(comments, commentsTag),
+  ]);
+  assert.equal(updatedList.status, 200);
+  assert.equal(updatedComments.status, 200);
+  assert.notEqual(updatedList.headers.get("ETag"), listTag);
+  assert.notEqual(updatedComments.headers.get("ETag"), commentsTag);
+  assert.deepEqual((await updatedList.json()).runs, [run]);
+  assert.deepEqual(await updatedComments.json(), sidecar);
+  await rm(join(directory, "comments.json"));
+  assert.deepEqual(await (await conditional(comments, updatedComments.headers.get("ETag"))).json(), {});
 });
 
 test("comments API rejects invalid IDs, invalid bodies, and cross-origin writes", async (t) => {
@@ -416,9 +450,15 @@ async function serveSite(t, directory) {
 }
 
 async function connectChromium(t, root, onEvent) {
+  const profile = await mkdtemp(`${root}-chromium-`);
   const browser = spawn(chromium, ["--headless", "--no-first-run", "--remote-debugging-pipe",
-    `--user-data-dir=${join(root, "chromium-profile")}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-  t.after(() => browser.kill());
+    `--user-data-dir=${profile}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+  const closed = new Promise((resolve) => browser.once("close", resolve));
+  t.after(async () => {
+    browser.kill();
+    await closed;
+    await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+  });
   let seq = 0;
   let buffer = "";
   let sessionId;
@@ -456,6 +496,215 @@ async function connectChromium(t, root, onEvent) {
   })`);
   return { send, evaluate, waitFor };
 }
+
+test("live timeline keeps scroll, screenshots, and comment drafts as a run finishes", {
+  skip: !chromium, timeout: 30000,
+}, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const { verdict, endedAt, summary, steps, checks, ...open } = run;
+  open.steps = [];
+  open.checks = [];
+  await saveJson(directory, "run.json", open);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const caseHash = JSON.stringify(`#case/${run.id}`);
+  await send("Page.navigate", { url: url + "?lang=ko" });
+  await waitFor('document.querySelector(".result-cell .run-progress")?.textContent === "진행 중"');
+  await evaluate('window.searchField = app.querySelector("input[type=search]"); searchField.focus();');
+  open.steps = steps.slice(0, 1);
+  await saveJson(directory, "run.json", open);
+  await waitFor('app.querySelector(".exhibit-cell .mono")?.textContent === "1"');
+  assert.equal(await evaluate("document.activeElement === searchField"), true);
+  await evaluate(`window.originalDocument = document.documentElement; location.hash = ${caseHash}`);
+  await waitFor('document.querySelector(".case-progress")?.textContent.includes("아직 테스트 중이에요. 끝나면 자동으로 바뀌어요.")');
+  assert.equal(await evaluate('Boolean(document.querySelector(".case-header .badge"))'), false);
+  open.steps = steps.slice(0, 2);
+  await saveJson(directory, "run.json", open);
+  await waitFor('document.querySelectorAll(".timeline .exhibit").length === 2 && document.querySelector(".comment-composer textarea:not([disabled])")');
+
+  const reportStatus = await evaluate(`(async () => {
+    app.querySelector(".exhibit-select input").click();
+    const download = new Promise((resolve) => {
+      const create = URL.createObjectURL;
+      const click = HTMLAnchorElement.prototype.click;
+      URL.createObjectURL = (blob) => {
+        URL.createObjectURL = create;
+        resolve(blob.text());
+        return create(blob);
+      };
+      HTMLAnchorElement.prototype.click = function () {
+        HTMLAnchorElement.prototype.click = click;
+      };
+    });
+    app.querySelector(".report-html").click();
+    const report = new DOMParser().parseFromString(await download, "text/html");
+    const printed = await new Promise((resolve) => {
+      const observer = new MutationObserver(() => {
+        const frame = document.querySelector(".report-print-frame");
+        if (!frame) return;
+        observer.disconnect();
+        frame.contentWindow.print = () => {
+          const status = frame.contentDocument.querySelector(".case-progress")?.textContent;
+          frame.contentWindow.dispatchEvent(new Event("afterprint"));
+          resolve(status);
+        };
+      });
+      observer.observe(document.body, { childList: true });
+      app.querySelector(".report-pdf").click();
+    });
+    app.querySelector(".clear-selection").click();
+    return [report.querySelector(".case-progress")?.textContent, printed, Boolean(report.querySelector(".case-header .badge"))];
+  })()`);
+  assert.deepEqual(reportStatus, [
+    "진행 중 이 보고서를 만들 때는 아직 테스트가 진행 중이었어요.",
+    "진행 중 이 보고서를 만들 때는 아직 테스트가 진행 중이었어요.", false,
+  ]);
+  await evaluate(`window.card = document.querySelector(".timeline .exhibit");
+    window.draft = card.querySelector("textarea");
+    draft.value = "Keep this unfinished comment.";
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    draft.scrollIntoView({ block: "center" });
+    draft.focus({ preventScroll: true });
+    draft.setSelectionRange(5, 9);
+    window.previousY = scrollY;`);
+  const firstId = steps[0].id;
+  const comment = { id: otherId, text: "Written in another tab", createdAt: run.createdAt };
+  open.checks = [checks[0]];
+  await saveJson(directory, "run.json", open);
+  await saveJson(directory, "comments.json", { [firstId]: [comment] });
+  await waitFor('app.querySelectorAll(".timeline .exhibit").length === 3 && card.querySelector(".comment-body")');
+  assert.deepEqual(await evaluate(`[
+    originalDocument === document.documentElement, card.isConnected, document.activeElement === draft,
+    draft.value, draft.selectionStart, draft.selectionEnd, previousY > 0 && scrollY === previousY,
+  ]`), [true, true, true, "Keep this unfinished comment.", 5, 9, true]);
+
+  await evaluate(`card.querySelector(".compare-toggle").click();
+    window.modal = card.querySelector("dialog[open]");
+    window.range = modal.querySelector("input[type=range]");
+    range.value = 77;
+    range.dispatchEvent(new Event("input"));
+    range.focus();`);
+  await saveJson(directory, "run.json", { ...open, verdict, endedAt, summary });
+  await waitFor('app.querySelector(".case-header .badge.fail")');
+  assert.deepEqual(await evaluate(`[
+    !app.querySelector(".case-progress"), modal.open && modal.isConnected, range.value,
+    document.activeElement === range, draft.value, originalDocument === document.documentElement,
+  ]`), [true, true, "77", true, "Keep this unfinished comment.", true]);
+
+  await evaluate(`modal.close();
+    card.querySelector(".comment-menu-button").click();
+    card.querySelector('[data-action="edit"]').click();
+    window.editDraft = card.querySelector(".comment-edit-form textarea");
+    editDraft.value = "Edit draft";
+    editDraft.setSelectionRange(3, 3);`);
+  const finishedComment = { id: invalidId, text: "Added after completion", createdAt: run.createdAt };
+  assert.equal(await evaluate("document.activeElement === editDraft"), true);
+  await saveJson(directory, "comments.json", { [firstId]: [comment, finishedComment] });
+  await waitFor('card.querySelector(".comment-list").textContent.includes("Added after completion")');
+  assert.deepEqual(await evaluate("[document.activeElement === editDraft, editDraft.value, editDraft.selectionStart]"),
+    [true, "Edit draft", 3]);
+  await evaluate('card.querySelector(".comment-edit-form .comment-cancel").click(); location.hash = "";');
+  await waitFor('document.querySelector(".result-cell .badge.fail")');
+  assert.equal(await evaluate('originalDocument === document.documentElement && !app.querySelector(".run-progress")'), true);
+});
+
+test("live grouped view keeps the grid scroll and open comparison while evidence grows", {
+  skip: !chromium, timeout: 15000,
+}, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const { verdict, endedAt, summary, steps, ...open } = run;
+  open.steps = steps.map((step, index) => ({ ...step, viewport: `${375 + 25 * index}x667` }));
+  await saveJson(directory, "run.json", open);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 800, height: 640, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=ja#case/${run.id}?view=grouped` });
+  await waitFor('document.querySelector(".grouped-cell")');
+  assert.match(await evaluate('document.querySelector(".case-progress").textContent'),
+    /テストはまだ実行中です。完了すると自動で更新されます。/);
+  await evaluate(`window.grid = document.querySelector(".grouped-scroll");
+    grid.scrollLeft = 64;
+    scrollTo(0, 115);
+    window.gridScroll = grid.scrollLeft;
+    window.pageScroll = scrollY;
+    grid.querySelector(".grouped-cell").click();
+    window.modal = document.querySelector(".grouped-dialog[open]");
+    window.range = modal.querySelector("input[type=range]");
+    range.value = 29;
+    range.dispatchEvent(new Event("input"));
+    range.focus();`);
+  open.steps.push({ ...steps[0], id: otherId, order: 7, action: "Capture a new screen", viewport: "1280x800" });
+  await saveJson(directory, "run.json", { ...open, verdict, endedAt, summary });
+  await waitFor('app.querySelector(".case-header .badge.fail") && grid.textContent.includes("Capture a new screen")');
+  assert.deepEqual(await evaluate(`[
+    grid.isConnected, gridScroll > 0 && grid.scrollLeft === gridScroll, pageScroll > 0 && scrollY === pageScroll,
+    modal.open && modal.isConnected, range.value, document.activeElement === range, !app.querySelector(".case-progress"),
+  ]`), [true, true, true, true, "29", true, true]);
+});
+
+test("live comment refresh ignores stale reads during a save and after navigation", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const caseHash = JSON.stringify(`#case/${run.id}`);
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".comment-composer textarea:not([disabled])")');
+  await evaluate(`window.card = app.querySelector(".timeline .exhibit");
+    window.commentReads = 0;
+    window.holdRead = true;
+    window.holdSave = true;
+    const nativeFetch = window.fetch;
+    window.fetch = async (path, options) => {
+      const read = path === "./api/comments/${run.id}" && !options?.method;
+      if (read) commentReads++;
+      const response = await nativeFetch(path, options);
+      if (read && holdRead && response.status === 200) {
+        holdRead = false;
+        return new Promise((resolve) => { window.releaseRead = () => resolve(response); });
+      }
+      if (path.startsWith("./api/comments/${run.id}/") && holdSave && options?.method === "POST") {
+        holdSave = false;
+        return new Promise((resolve) => { window.releaseSave = () => resolve(response); });
+      }
+      return response;
+    };`);
+  const id = run.steps[0].id;
+  const comment = { id: otherId, text: "External addition", createdAt: run.createdAt };
+  await saveJson(directory, "comments.json", { [id]: [comment] });
+  await waitFor("Boolean(window.releaseRead)");
+  const reads = await evaluate("commentReads");
+  await new Promise((resolve) => setTimeout(resolve, 2200));
+  assert.equal(await evaluate("commentReads"), reads);
+
+  await evaluate(`window.field = card.querySelector("textarea");
+    field.value = "Saved from the viewer";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.focus();
+    field.form.requestSubmit();`);
+  await waitFor("Boolean(window.releaseSave)");
+  await evaluate("releaseRead()");
+  await saveJson(directory, "run.json", { ...run, title: "Updated during comment save" });
+  await waitFor('app.querySelector("h1")?.textContent === "Updated during comment save"');
+  assert.deepEqual(await evaluate(`[
+    field.isConnected, document.activeElement === field, field.readOnly, field.value,
+    card.querySelector(".comment-list").textContent,
+  ]`), [true, true, true, "Saved from the viewer", ""]);
+  await evaluate("releaseSave()");
+  await waitFor('card.querySelector(".comment-list").textContent.includes("Saved from the viewer")');
+  assert.deepEqual(await evaluate(`[field.value, field.readOnly, field === document.activeElement]`), ["", false, true]);
+
+  const stored = JSON.parse(await readFile(join(directory, "comments.json"), "utf8"));
+  await evaluate("window.holdRead = true; window.releaseRead = undefined;");
+  await saveJson(directory, "comments.json", { [id]: [{ ...comment, text: "Stale response" }] });
+  await waitFor("Boolean(window.releaseRead)");
+  await evaluate('location.hash = ""');
+  await waitFor('app.querySelector(".case-title")');
+  await saveJson(directory, "comments.json", stored);
+  await evaluate(`releaseRead(); location.hash = ${caseHash};`);
+  await waitFor('app.querySelector(".comment-list")?.textContent.includes("Saved from the viewer")');
+  assert.equal(await evaluate('!card.isConnected && !card.textContent.includes("Stale response")'), true);
+  assert.deepEqual(await evaluate('[...app.querySelectorAll(".comment-body")].map((node) => node.textContent)'),
+    ["External addition", "Saved from the viewer"]);
+});
 
 test("viewer settings and target controls support keyboard use and preserve preferences", {
   skip: !chromium, timeout: 15000,
@@ -988,7 +1237,8 @@ test("demo comments localize seeds and persist only browser changes", { skip: !c
   for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
-  const site = await serveSite(t, await buildPages(root));
+  const output = await buildPages(root);
+  const site = await serveSite(t, output);
   const { send, evaluate, waitFor } = await connectChromium(t, root);
   const url = `${site}?lang=en#case/${sample.id}`;
   const ready = 'Boolean(document.querySelector(".comment-body"))';
@@ -1073,6 +1323,13 @@ test("demo comments localize seeds and persist only browser changes", { skip: !c
   await second.waitFor(ready);
   assert.equal(await second.evaluate("document.querySelectorAll('.comment-body').length"), 3);
   assert.equal(await second.evaluate(read(key)), null);
+  const staticData = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
+  staticData.runs[0].title = "Updated on disk";
+  await saveJson(output, "runs.json", staticData);
+  await new Promise((resolve) => setTimeout(resolve, 2200));
+  assert.equal(await second.evaluate('app.querySelector("h1").textContent'), sample.title);
+  assert.deepEqual(await second.evaluate(`performance.getEntriesByType("resource").map(({ name }) => new URL(name).pathname)
+    .filter((path) => path === "/runs.json" || path.startsWith("/api/"))`), ["/runs.json"]);
 });
 
 test("grouped evidence keeps its filters and shares row selections across layouts", { skip: !chromium, timeout: 15000 }, async (t) => {
@@ -1469,7 +1726,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
       });
     }
     const checks = Array.from({ length: 16 }, (_, index) => ({
-      target: "verifyBasket()", createdAt: new Date(index).toISOString(), input: [], before: 1, after: 2, result: "pass",
+      id: crypto.randomUUID(), target: "verifyBasket()", createdAt: new Date(index).toISOString(),
+      input: [], before: 1, after: 2, result: "pass",
     }));
     const run = {
       id: "8b37f2ac", title: "아주 긴 사건 제목입니다 ".repeat(12), verdict: "pass", git: {},
@@ -1535,9 +1793,9 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
         app.replaceChildren();
         showCase({ ...run, verdict, checks: [],
           endedAt: verdict ? run.endedAt : undefined, summary: verdict ? "No exhibits recorded." : undefined });
-        const header = app.querySelector(".case-header");
-        const badge = header.querySelector(".badge");
-        const bounds = header.getBoundingClientRect();
+        const status = app.querySelector(verdict ? ".case-header" : ".case-progress");
+        const badge = status.querySelector(verdict ? ".badge" : ".run-progress");
+        const bounds = status.getBoundingClientRect();
         const text = document.createRange();
         text.selectNodeContents(badge);
         const fits = [badge.getBoundingClientRect(), ...text.getClientRects()].every((rect) =>

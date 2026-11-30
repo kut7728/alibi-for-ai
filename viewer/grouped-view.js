@@ -2,6 +2,7 @@
 
 const groupedPhone = matchMedia("(max-width: 760px)");
 const groupedPages = new Map();
+const commonExhibits = new WeakMap();
 let activeGroupedLayout;
 groupedPhone.addEventListener("change", () => activeGroupedLayout?.());
 
@@ -200,20 +201,20 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
     dialog.remove();
     if (!trigger.isConnected) {
       const id = CSS.escape(trigger.dataset.exhibitId);
-      container.querySelector(`.grouped-cell[data-exhibit-id="${id}"]`)?.focus();
+      const focus = container.querySelector(`.grouped-cell[data-exhibit-id="${id}"]`) ??
+        container.querySelector(".grouped-scroll, .grouped-navigation button");
+      focus?.focus({ preventScroll: true });
     }
   }, { once: true });
   show(current);
   showScreenshotDialog(container, dialog, trigger);
 }
 
-function renderGroupedView(run, { columns, rows, withoutTarget }, selection) {
-  const container = el("div", "grouped-view");
+function renderGroupedView(run, { columns, rows, withoutTarget }, selection, previous) {
+  const container = previous ?? el("div", "grouped-view", el("div", ""), el("div", ""));
   const indices = columns.map((_, i) => i);
   const names = columns.map(columnLabel);
-  const outlet = el("div", "");
-  const common = el("div", "");
-  container.append(outlet, common);
+  const [outlet, common] = container.children;
   const header = (i) => groupedHeader(run.platform === "web", columns[i], rows.map(({ cells }) => cells[i]));
   const rowHeader = (row) => groupedRowHeader(row, indices, names, selection.selectRow);
   const cell = (row, i) => groupedCell(run, row, i, names, (trigger) => {
@@ -222,23 +223,44 @@ function renderGroupedView(run, { columns, rows, withoutTarget }, selection) {
   });
 
   function renderWithoutTarget() {
-    if (!withoutTarget.length) return;
-    common.replaceChildren(el("section", "grouped-common",
-      el("h3", "", t("checksWithoutTarget")),
-      el("ul", "", ...withoutTarget.map(({ kind, item }) => {
-        const action = groupedAction({ kind, item });
-        const value = kind === "logic" ? (Object.hasOwn(item, "after") ? JSON.stringify(item.after) : item.error) : "";
-        const target = evidenceTargetLabel(run.platform, item);
-        const details = el("details", "", el("summary", "", badge(item.result, item.result), el("b", "", action),
-          ...(target ? [targetChip(run.platform === "web", target)] : []),
-          ...(value ? [el("code", "muted", value)] : [])));
-        details.addEventListener("toggle", () => {
-          if (details.open && details.childElementCount === 1) {
-            details.append(kind === "logic" ? renderCheck(item) : renderScreenshots(run.id, item));
-          }
-        });
-        return el("li", "", selection.selectRow([item.id], action), details);
-      }))));
+    if (!withoutTarget.length) {
+      common.replaceChildren();
+      return;
+    }
+    const list = (!demoRunsUrl && common.querySelector("ul")) || el("ul", "");
+    const existing = new Map([...list.children].map((node) => [commonExhibits.get(node).item.id, node]));
+    const entries = withoutTarget.map((exhibit) => {
+      const { kind, item } = exhibit;
+      const action = groupedAction(exhibit);
+      const pick = selection.selectRow([item.id], action);
+      const previous = existing.get(item.id);
+      if (previous && sameData(exhibit, commonExhibits.get(previous))) {
+        previous.firstChild.replaceWith(pick);
+        return previous;
+      }
+      const value = kind === "logic" ? (Object.hasOwn(item, "after") ? JSON.stringify(item.after) : item.error) : "";
+      const target = evidenceTargetLabel(run.platform, item);
+      const details = el("details", "", el("summary", "", badge(item.result, item.result), el("b", "", action),
+        ...(target ? [targetChip(run.platform === "web", target)] : []),
+        ...(value ? [el("code", "muted", value)] : [])));
+      details.open = previous?.lastChild.open ?? false;
+      details.addEventListener("toggle", () => {
+        if (details.open && details.childElementCount === 1) {
+          details.append(kind === "logic" ? renderCheck(item) : renderScreenshots(run.id, item));
+        }
+      });
+      const node = el("li", "", pick, details);
+      commonExhibits.set(node, exhibit);
+      return node;
+    });
+    const current = new Set(entries);
+    for (const node of existing.values()) if (!current.has(node)) node.remove();
+    let next = null;
+    for (const node of entries.reverse()) {
+      if (node.parentNode !== list || node.nextSibling !== next) list.insertBefore(node, next);
+      next = node;
+    }
+    if (!list.parentNode) common.replaceChildren(el("section", "grouped-common", el("h3", "", t("checksWithoutTarget")), list));
   }
 
   function renderTable() {
@@ -253,11 +275,16 @@ function renderGroupedView(run, { columns, rows, withoutTarget }, selection) {
       ...indices.map((i) => el("td", "", cell(row, i))))));
     const table = el("table", "grouped-grid", head, body);
     table.style.setProperty("--grouped-columns", indices.length);
-    const scroll = el("div", "grouped-scroll", table);
-    scroll.tabIndex = 0;
-    scroll.setAttribute("role", "region");
-    scroll.setAttribute("aria-label", t("groupedEvidence"));
-    outlet.replaceChildren(scroll);
+    const scroll = outlet.querySelector(".grouped-scroll") ?? el("div", "grouped-scroll");
+    const { scrollLeft, scrollTop } = scroll;
+    scroll.replaceChildren(table);
+    if (!scroll.parentNode) {
+      scroll.tabIndex = 0;
+      scroll.setAttribute("role", "region");
+      scroll.setAttribute("aria-label", t("groupedEvidence"));
+      outlet.replaceChildren(scroll);
+    }
+    scroll.scrollTo(scrollLeft, scrollTop);
   }
 
   function renderPager() {
@@ -321,6 +348,7 @@ function renderGroupedView(run, { columns, rows, withoutTarget }, selection) {
     else {
       renderWithoutTarget();
       if (indices.length) renderTable();
+      else outlet.replaceChildren();
       selection.updateSelection();
     }
   };

@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type BigIntStats, type Dirent } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { hasCode, readOptionalJson, saveJson, withDirectoryLock } from "./files";
@@ -25,9 +25,15 @@ async function save(directory: string, run: Run): Promise<void> {
 
 type StoredRun = { path: string; run: Run };
 export type InvalidRun = { id: string; path: string; error: string };
+type RunList = { runs: StoredRun[]; invalidRuns: InvalidRun[] };
+type Cached<T> = { stamp: string; value: T };
 type ExhibitComment = { id: string; text: string; createdAt: string; updatedAt?: string };
 type Comments = Record<string, ExhibitComment[]>;
 export type CommentChange = { id: string } & ({ action: "add" | "edit"; text: string } | { action: "delete" });
+
+function fileStamp(file: BigIntStats): string {
+  return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
+}
 
 function isComment(value: unknown): value is ExhibitComment {
   if (!value || typeof value !== "object") return false;
@@ -52,6 +58,9 @@ async function readComments(directory: string): Promise<Comments> {
 export class RunStore {
   private readonly home: string;
   private readonly runs: string;
+  private readonly runCache = new Map<string, Cached<StoredRun>>();
+  private readonly commentCache = new Map<string, Cached<Comments>>();
+  private listed: RunList = { runs: [], invalidRuns: [] };
 
   constructor(root: string) {
     this.home = join(root, ".alibai");
@@ -79,37 +88,49 @@ export class RunStore {
 
   private async read(directory: string, id: string): Promise<StoredRun> {
     const path = join(directory, "run.json");
-    if (!(await lstat(path)).isFile()) throw new Error(`Expected a regular file at ${path}.`);
+    const file = await lstat(path, { bigint: true });
+    if (!file.isFile()) throw new Error(`Expected a regular file at ${path}.`);
+    const stamp = fileStamp(file);
+    const cached = this.runCache.get(id);
+    if (cached?.stamp === stamp) return cached.value;
     const run = parseJson(await readFile(path, "utf8"), path);
     assertRun(run, path);
     if (run.id !== id) throw new Error(`Run id in ${path} does not match its directory.`);
-    return { path, run };
+    const value = { path, run };
+    this.runCache.set(id, { stamp, value });
+    return value;
   }
 
-  async list(): Promise<{ runs: StoredRun[]; invalidRuns: InvalidRun[] }> {
+  async list(): Promise<RunList> {
+    let entries: Dirent[];
     try {
       await requireDirectory(this.home);
       await requireDirectory(this.runs);
+      entries = await readdir(this.runs, { withFileTypes: true });
     } catch (error) {
-      if (hasCode(error, "ENOENT")) return { runs: [], invalidRuns: [] };
-      throw error;
+      if (!hasCode(error, "ENOENT")) throw error;
+      entries = [];
     }
-    const entries = await readdir(this.runs, { withFileTypes: true });
-    const discovered = await Promise.all(entries
-      .filter((entry) => entry.isDirectory() && runId.test(entry.name))
-      .map(async ({ name: id }) => {
-        const directory = join(this.runs, id);
-        try {
-          return await this.read(directory, id);
-        } catch (error) {
-          return { id, path: join(directory, "run.json"), error: (error as Error).message };
-        }
-      }));
+    const ids = new Set(entries.filter((entry) => entry.isDirectory() && runId.test(entry.name)).map(({ name }) => name));
+    for (const id of this.runCache.keys()) if (!ids.has(id)) this.runCache.delete(id);
+    for (const id of this.commentCache.keys()) if (!ids.has(id)) this.commentCache.delete(id);
+    const discovered = await Promise.all([...ids].map(async (id) => {
+      const directory = join(this.runs, id);
+      try {
+        return await this.read(directory, id);
+      } catch (error) {
+        return { id, path: join(directory, "run.json"), error: (error as Error).message };
+      }
+    }));
     const runs = discovered.filter((entry) => "run" in entry);
     const invalidRuns = discovered.filter((entry) => "error" in entry);
     runs.sort((a, b) => b.run.createdAt.localeCompare(a.run.createdAt) || b.run.id.localeCompare(a.run.id));
     invalidRuns.sort((a, b) => a.id.localeCompare(b.id));
-    return { runs, invalidRuns };
+    if (runs.length !== this.listed.runs.length || runs.some((run, i) => run !== this.listed.runs[i]) ||
+        JSON.stringify(invalidRuns) !== JSON.stringify(this.listed.invalidRuns)) {
+      this.listed = { runs, invalidRuns };
+    }
+    return this.listed;
   }
 
   async screenshot(id: string, name: string): Promise<Buffer | undefined> {
@@ -153,7 +174,16 @@ export class RunStore {
     const directory = await this.existingDirectory(id);
     if (!directory) return;
     await this.read(directory, id);
-    return readComments(directory);
+    const file = await lstat(join(directory, "comments.json"), { bigint: true }).catch((error: unknown) => {
+      if (hasCode(error, "ENOENT")) return;
+      throw error;
+    });
+    const stamp = file ? fileStamp(file) : "";
+    const cached = this.commentCache.get(id);
+    if (cached?.stamp === stamp) return cached.value;
+    const value = file ? await readComments(directory) : {};
+    this.commentCache.set(id, { stamp, value });
+    return value;
   }
 
   async changeComment(id: string, exhibitId: string, change: CommentChange) {
@@ -200,7 +230,8 @@ export class RunStore {
     return this.withRunLock(directory, id, async () => {
       const copied: string[] = [];
       try {
-        const stored = await this.read(directory, id);
+        const { path, run } = await this.read(directory, id);
+        const stored = { path, run: structuredClone(run) };
         if (stored.run.verdict !== undefined) throw new Error(`Run ${id} is already completed.`);
         await edit(stored.run, async (source, name, inferViewport) => {
           const sourceStat = await stat(source).catch((error: unknown) => {

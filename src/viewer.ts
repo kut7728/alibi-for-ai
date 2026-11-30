@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
@@ -58,6 +59,7 @@ function parseComment(value: unknown): CommentChange | undefined {
 
 export async function startViewer(root: string) {
   const store = new RunStore(root);
+  const snapshots = new WeakMap<object, { body: string; etag: string }>();
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
@@ -70,6 +72,17 @@ export async function startViewer(root: string) {
     };
     const text = (status: number, message: string) => send(status, "text/plain; charset=utf-8", message);
     const json = (value: unknown, status = 200) => send(status, "application/json; charset=utf-8", JSON.stringify(value));
+    const snapshot = (key: object, value: () => object = () => key) => {
+      let cached = snapshots.get(key);
+      if (!cached) {
+        const body = JSON.stringify(value());
+        cached = { body, etag: `"${createHash("sha256").update(body).digest("hex")}"` };
+        snapshots.set(key, cached);
+      }
+      response.setHeader("ETag", cached.etag);
+      if (request.headers["if-none-match"] === cached.etag) return response.writeHead(304).end();
+      return send(200, "application/json; charset=utf-8", cached.body);
+    };
     const address = server.address();
     if (!address || typeof address === "string" ||
         ![host, "localhost", "[::1]"].some((name) => request.headers.host === `${name}:${address.port}`)) {
@@ -121,7 +134,7 @@ export async function startViewer(root: string) {
         }
         if (request.method === "GET" && !exhibit) {
           const comments = await store.comments(id);
-          return comments === undefined ? text(404, "Run not found.") : json(comments);
+          return comments === undefined ? text(404, "Run not found.") : snapshot(comments);
         }
         if (request.method === "POST" && exhibit) {
           if (!acceptsJson()) return;
@@ -152,10 +165,11 @@ export async function startViewer(root: string) {
         return send(200, type, await readFile(join(__dirname, "..", "viewer", file)));
       }
       if (path === "/api/runs") {
-        const { runs, invalidRuns } = await store.list();
-        return json({
+        const listed = await store.list();
+        const { runs, invalidRuns } = listed;
+        return snapshot(listed, () => ({
           project: basename(root), runs: runs.map(({ run }) => run), invalidRuns,
-        });
+        }));
       }
       const screenshot = /^\/screenshots\/([0-9a-f-]+)\/([a-zA-Z0-9_-]+\.[a-zA-Z0-9]+)$/.exec(path);
       if (screenshot) {

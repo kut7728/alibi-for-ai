@@ -251,6 +251,31 @@ tr + tr td { border-top: 1px solid var(--al-line); }
 .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .badge.pass { color: var(--al-pass); background: var(--al-pass-bg); }
 .badge.fail { color: var(--al-fail); background: var(--al-fail-bg); }
+.run-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--al-ink-2);
+  font-size: var(--al-text-sm);
+  font-weight: 600;
+}
+.run-progress::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--al-tape-text);
+}
+.case-progress {
+  width: fit-content;
+  padding: 8px 12px;
+  border-radius: var(--al-radius-sm);
+  background: var(--al-surface-2);
+  color: var(--al-ink-2);
+  font-size: var(--al-text-sm);
+}
+.case-progress .run-progress { margin-inline-end: 8px; }
 .case-detail {
   --case-arrow-size: 44px;
   --case-arrow-height: 64px;
@@ -310,7 +335,7 @@ tr + tr td { border-top: 1px solid var(--al-line); }
 .case-back:hover { background: var(--al-surface-2); }
 .case-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; overflow-wrap: break-word; }
 .case-header .badge { white-space: normal; }
-.case-header .badge:is(.info, .open) { overflow-wrap: anywhere; }
+.case-header .badge.info { overflow-wrap: anywhere; }
 .case-header .badge::before { flex: none; }
 .summary h1 { font-size: clamp(var(--al-text-xl), 3vw, var(--al-text-2xl)); letter-spacing: -.01em; }
 .summary .note { max-width: 72ch; color: var(--al-ink-2); font-size: var(--al-text-md); line-height: 1.6; }
