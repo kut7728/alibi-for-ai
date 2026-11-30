@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFile, spawn } = require("node:child_process");
-const { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require("node:fs/promises");
+const { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } = require("node:fs/promises");
 const { once } = require("node:events");
 const { createServer, get } = require("node:http");
 const { tmpdir } = require("node:os");
@@ -210,6 +210,112 @@ test("viewer sends a fresh snapshot only when run or comment data changes", asyn
   assert.deepEqual(await (await conditional(comments, updatedComments.headers.get("ETag"))).json(), {});
 });
 
+test("run deletion API validates requests before touching a record", async (t) => {
+  const { url, run, directory } = await fixture(t);
+  const body = { action: "delete", runs: [{ id: run.id, comments: 0 }] };
+  const path = url + "api/runs/delete";
+  const post = (value, headers = {}, target = path) => fetch(target, {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(value),
+  });
+  assert.equal((await post(body, { Origin: "http://localhost:9999" })).status, 403);
+  assert.equal((await post(body, { "Sec-Fetch-Site": "same-site" })).status, 403);
+  assert.equal((await post(body, { "Content-Type": "text/plain" })).status, 415);
+  for (const suffix of ["/", "/extra", "%2F", "/%2e%2e/other", "d"]) {
+    assert.equal((await post(body, {}, path + suffix)).status, 405);
+  }
+  const method = await fetch(path, { method: "DELETE" });
+  assert.equal(method.status, 405);
+  assert.equal(method.headers.get("Allow"), "POST");
+  assert.equal((await fetch(path)).status, 405);
+  for (const value of [
+    null, [], {}, { ...body, extra: true }, { action: "purge", runs: body.runs },
+    { ...body, runs: [] }, { ...body, runs: [run.id] }, { ...body, runs: [{ id: run.id, comments: -1 }] },
+    { ...body, runs: [{ id: run.id, comments: 0.5 }] }, { ...body, runs: [...body.runs, ...body.runs] },
+    { ...body, runs: [{ id: "../" + run.id, comments: 0 }] },
+    { ...body, runs: [{ id: run.id + "\n", comments: 0 }] },
+    { action: "preview", runs: [run.id, run.id] },
+  ]) assert.equal((await post(value)).status, 400, JSON.stringify(value));
+  assert.equal((await post("x".repeat(33000))).status, 413);
+  assert.equal((await stat(directory)).isDirectory(), true);
+});
+
+test("deletion reports partial results and rechecks completion, comments, and locks", async (t) => {
+  const { url, root, runs, directory, run } = await fixture(t);
+  const openId = "30000000-0000-0000-0000-000000000000";
+  const lockedId = "40000000-0000-0000-0000-000000000000";
+  const linkId = "50000000-0000-0000-0000-000000000000";
+  const { verdict, endedAt, summary, ...open } = run;
+  for (const record of [{ ...run, id: otherId }, { ...open, id: openId }, { ...run, id: lockedId }]) {
+    await mkdir(join(runs, record.id));
+    await saveJson(join(runs, record.id), "run.json", record);
+  }
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "keep"), "never remove");
+  if (process.platform !== "win32") {
+    await symlink(outside, join(runs, linkId), "dir");
+    await symlink(outside, join(directory, "screenshots", "linked"), "dir");
+  }
+  await mkdir(join(runs, lockedId, ".lock"));
+  const change = async (action, items) => {
+    const response = await fetch(url + "api/runs/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: new URL(url).origin },
+      body: JSON.stringify({ action, runs: items }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).results;
+  };
+  const [step] = run.steps;
+  const comment = { id: otherId, createdAt: run.createdAt, text: "Synthetic comment" };
+  const sidecar = { [step.id]: [comment, { ...comment, id: lockedId }] };
+  await saveJson(directory, "comments.json", sidecar);
+  assert.deepEqual(await change("preview", [run.id, otherId]), [{ id: run.id, comments: 2 }, { id: otherId, comments: 0 }]);
+  sidecar[step.id].push({ ...comment, id: openId });
+  await saveJson(directory, "comments.json", sidecar);
+  const targets = [
+    { id: run.id, comments: 2 }, { id: openId, comments: 0 }, { id: lockedId, comments: 0 },
+    { id: invalidId, comments: 0 }, { id: otherId, comments: 0 }, { id: linkId, comments: 0 },
+  ];
+  const [changed, unfinished, locked, invalid, removed, linked] = await change("delete", targets);
+  assert.match(changed.error, /changed since the preview/);
+  assert.match(unfinished.error, /still in progress/);
+  assert.match(locked.error, /is locked/);
+  assert.match(invalid.error, /invalid JSON/);
+  assert.deepEqual(removed, { id: otherId, deleted: true });
+  assert.match(linked.error, /Expected a directory|was not found/);
+  assert.deepEqual(await change("delete", [{ id: run.id, comments: 3 }]), [{ id: run.id, deleted: true }]);
+  assert.deepEqual((await readdir(runs)).sort(), [invalidId, openId, lockedId, ...(process.platform === "win32" ? [] : [linkId])]);
+  assert.equal(await readFile(join(outside, "keep"), "utf8"), "never remove");
+  assert.equal((await stat(join(runs, lockedId, ".lock"))).isDirectory(), true);
+  assert.equal((await fetch(url + `api/comments/${run.id}`)).status, 404);
+  assert.equal((await fetch(url + `screenshots/${run.id}/phone-after.webp`)).status, 404);
+  assert.match((await change("delete", [{ id: run.id, comments: 3 }]))[0].error, /was not found/);
+});
+
+test("local usage measures run files, including comments and images, and ignores links", async (t) => {
+  const { url, root, directory, runs } = await fixture(t);
+  const path = url + "api/usage";
+  const dirs = [directory, join(directory, "screenshots"), join(runs, invalidId)];
+  await writeFile(join(directory, "comments.json"), "{}");
+  const size = async (dir) => (await Promise.all((await readdir(dir, { withFileTypes: true }))
+    .filter((entry) => entry.isFile()).map(async ({ name }) => (await stat(join(dir, name))).size)))
+    .reduce((total, bytes) => total + bytes, 0);
+  const bytes = (await Promise.all(dirs.map(size))).reduce((total, value) => total + value, 0);
+  await writeFile(join(root, "outside"), "outside the run storage");
+  if (process.platform !== "win32") {
+    await symlink(join(root, "outside"), join(directory, "screenshots", "outside"));
+    await symlink(root, join(directory, "linked"), "dir");
+    await symlink(directory, join(runs, otherId), "dir");
+  }
+  assert.deepEqual(await (await fetch(path)).json(), { records: 2, bytes });
+  assert.equal((await fetch(path, { headers: { Origin: "https://example.com" } })).status, 403);
+  assert.equal((await fetch(path, { method: "POST" })).status, 405);
+  assert.equal((await fetch(path + "/")).status, 404);
+  await rm(runs, { recursive: true });
+  assert.deepEqual(await (await fetch(path)).json(), { records: 0, bytes: 0 });
+});
+
 test("comments API rejects invalid IDs, invalid bodies, and cross-origin writes", async (t) => {
   const { url, run, directory, root } = await fixture(t);
   const path = `api/comments/${run.id}/`;
@@ -332,7 +438,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.ok(caseHeader, "Expected the header band above the case title");
   assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
   assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg/);
-  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div>$/);
+  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div><button class="icon-control run-delete-toggle"/);
   assert.match(detail, /<\/h1><p class="case-targets">.*?375px · 1440px.*?<\/p><p class="note">[^<]+<\/p><details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<\/figure><\/div><p class="note">The basket count increases and the confirmation appears\.<\/p><button class="icon-control compare-toggle" aria-label="Open full-screen slider"[^>]*aria-haspopup="dialog"><svg/);
@@ -390,7 +496,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   await writeFile(join(runs, dirty.id, "run.json"), JSON.stringify(dirty));
   const changedCase = (locale) => dump(`?lang=${locale}#case/${dirty.id}`, `${locale}-dirty-profile`);
   const [changed, changedKo, changedJa] = await Promise.all(["en", "ko", "ja"].map(changedCase));
-  assert.match(changed, /<div class="count"><b>0<\/b><span>Exhibits<\/span><\/div><\/div><\/header>/);
+  assert.match(changed, /<div class="count"><b>0<\/b><span>Exhibits<\/span><\/div><\/div><button class="icon-control run-delete-toggle"/);
   assert.match(changed, /<dt>Started<\/dt><dd><details><summary title="a{64}">Uncommitted changes \(2 files, hash a{12}\)<\/summary>/);
   assert.match(changed, /<dt>Ended<\/dt><dd><details><summary>Uncommitted changes \(1 file, hash unavailable\)<\/summary>/);
   assert.match(changed, /<ul><li><code>src\/cart\.js<\/code><\/li><li><code>&lt;img src=x onerror=alert\(1\)&gt;<\/code><\/li><\/ul>/);
@@ -496,6 +602,99 @@ async function connectChromium(t, root, onEvent) {
   })`);
   return { send, evaluate, waitFor };
 }
+
+test("local case deletion stays inline, preserves list state, and refreshes usage on demand", {
+  skip: !chromium, timeout: 18000,
+}, async (t) => {
+  const { url, root, runs, directory, run } = await fixture(t);
+  const openId = "30000000-0000-0000-0000-000000000000";
+  const { verdict, endedAt, summary, ...rest } = run;
+  const open = { ...rest, id: openId, title: "Basket open" };
+  const other = { ...run, id: otherId, title: "Basket alternate" };
+  const second = join(runs, other.id);
+  const comment = { id: otherId, createdAt: run.createdAt, text: "Synthetic comment" };
+  const stepId = run.steps[0].id;
+  await mkdir(join(runs, openId));
+  await mkdir(second);
+  await saveJson(join(runs, openId), "run.json", open);
+  await saveJson(second, "run.json", other);
+  await saveJson(second, "comments.json", { [stepId]: [comment] });
+  await saveJson(directory, "comments.json", { [stepId]: [comment, { ...comment, id: openId }] });
+  const requests = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Network.requestWillBeSent") requests.push(params.request.url);
+  });
+  await send("Network.enable");
+  await send("Page.navigate", { url: url + "?lang=en" });
+  await waitFor('app.querySelectorAll("tbody tr").length === 3');
+  assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 0);
+  await evaluate("settings.showPopover()");
+  await waitFor('settings.querySelector(".settings-usage").textContent.includes("4 records")');
+  await evaluate("settings.hidePopover()");
+  await evaluate(`window.runRow = (id) => app.querySelector('a[href="#case/' + id + '"]').closest("tr");
+    window.first = runRow("${run.id}");
+    first.querySelector(".run-delete-toggle").click();`);
+  await waitFor('first.querySelector(".run-delete-confirm > p")?.textContent.includes("2 comments")');
+  assert.deepEqual(await evaluate(`[
+    Boolean(first.querySelector(".case-title .run-delete-confirm")),
+    !document.querySelector("dialog[open]"),
+    !runRow("${openId}").querySelector(".run-select, .run-delete-toggle"),
+    !first.querySelector(".run-delete-confirm img"),
+  ]`), [true, true, true, true]);
+  await evaluate(`first.querySelector(".comment-cancel").click();
+    window.searchInput = app.querySelector(".search");
+    searchInput.value = "Basket";
+    searchInput.dispatchEvent(new Event("input"));
+    first.querySelector(".run-select").click();
+    runRow("${other.id}").querySelector(".run-select").click();
+    app.querySelector(".run-delete-bulk").click();
+    window.confirmation = app.querySelector(".bulk-run-delete .run-delete-confirm");`);
+  await waitFor('confirmation.querySelector("p").textContent.includes("2 records, including their screenshots and 3 comments")');
+  await saveJson(join(runs, openId), "run.json", { ...open, title: "Basket still open" });
+  await waitFor(`runRow("${openId}").textContent.includes("Basket still open")`);
+  assert.deepEqual(await evaluate(`[
+    confirmation.isConnected, document.activeElement === confirmation.querySelector(".comment-cancel"),
+    searchInput.value, app.querySelectorAll(".run-select:checked").length,
+  ]`), [true, true, "Basket", 2]);
+  await mkdir(join(second, ".lock"));
+  await evaluate('confirmation.querySelector(".run-delete-submit").click()');
+  await waitFor(`!app.querySelector('a[href="#case/${run.id}"]') && confirmation.querySelector(".run-delete-errors li")`);
+  assert.equal(await evaluate('confirmation.querySelector(".run-delete-errors").textContent'), "Could not delete “Basket alternate”.");
+  assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 1);
+  await rm(join(second, ".lock"), { recursive: true });
+  await evaluate(`confirmation.querySelector(".comment-cancel").click();
+    runRow("${other.id}").querySelector("a").click();`);
+  await waitFor('app.querySelector(".summary .run-delete-toggle")');
+  await evaluate('app.querySelector(".summary .run-delete-toggle").click()');
+  await waitFor('app.querySelector(".summary .run-delete-confirm > p")?.textContent.includes("1 comment?")');
+  await evaluate('app.querySelector(".summary .run-delete-submit").click()');
+  await waitFor('app.querySelectorAll("tbody tr").length === 1 && !app.querySelector(".run-select")');
+  assert.equal(await evaluate('app.querySelector(".search").value'), "Basket");
+  await evaluate("settings.showPopover()");
+  await waitFor('settings.querySelector(".settings-usage").textContent.includes("2 records")');
+  assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 2);
+});
+
+test("Pages exposes neither record deletion nor local storage usage", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-static-cleanup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  const site = await serveSite(t, await buildPages(root));
+  const requests = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Network.requestWillBeSent") requests.push(params.request.url);
+  });
+  await send("Network.enable");
+  await send("Page.navigate", { url: site });
+  await waitFor('app.querySelector("tbody tr")');
+  assert.equal(await evaluate('settings.showPopover(); document.querySelector(".run-select, .run-delete-toggle, .run-delete-bulk, .settings-usage")'), null);
+  await evaluate('settings.hidePopover(); app.querySelector(".case-title a").click()');
+  await waitFor('app.querySelector(".summary")');
+  assert.equal(await evaluate('app.querySelector(".summary .run-delete-toggle")'), null);
+  assert.ok(!requests.some((path) => /\/api\/(usage|runs\/delete)$/.test(path)));
+});
 
 test("live timeline keeps scroll, screenshots, and comment drafts as a run finishes", {
   skip: !chromium, timeout: 30000,

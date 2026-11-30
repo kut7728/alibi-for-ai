@@ -125,6 +125,7 @@ h1:focus { outline: none; }
   padding: 12px;
 }
 .settings-section + .settings-section { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--al-line); }
+.settings-usage { color: var(--al-muted); font-size: var(--al-text-xs); }
 .settings-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 6px; }
 .settings-options button {
   min-height: 36px;
@@ -199,6 +200,31 @@ tr + tr td { border-top: 1px solid var(--al-line); }
 .ex-bar i.pass { background: var(--al-pass); }
 .ex-bar i.fail { background: var(--al-fail); }
 .result-cell, th:last-child { text-align: right; }
+.table-box:has(> table[hidden]):not(:has(.run-delete-confirm)) { display: none; }
+.run-actions { display: inline-flex; align-items: center; gap: 6px; margin-inline-start: 8px; vertical-align: middle; }
+.run-select { width: 16px; height: 16px; margin: 0; accent-color: var(--al-ink); cursor: pointer; }
+.run-delete-toggle { width: 32px; height: 32px; border-color: transparent; background: transparent; }
+.run-delete-toggle svg { width: 16px; height: 16px; }
+.run-delete-toggle:hover, .run-delete-bulk { color: var(--al-fail); }
+.run-delete-bulk:disabled { opacity: .6; cursor: default; }
+.run-delete-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: var(--al-radius-sm);
+  background: var(--al-surface-2);
+  color: var(--al-ink);
+  font-size: var(--al-text-sm);
+  cursor: default;
+}
+.run-delete-confirm > p { flex: 1 1 22ch; }
+.run-delete-errors { order: 1; flex-basis: 100%; margin: 0; padding-inline-start: 18px; color: var(--al-fail); }
+.run-delete-errors:empty { display: none; }
+.bulk-run-delete .run-delete-confirm { margin: 8px; }
+.case-header .run-delete-toggle { flex: none; }
 .warning { padding: 12px 16px; }
 .warning summary { cursor: pointer; font-weight: 600; }
 .warning ul { margin: 10px 0 4px; padding-left: 20px; font-size: var(--al-text-sm); }

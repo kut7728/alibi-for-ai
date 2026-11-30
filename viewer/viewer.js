@@ -16,6 +16,13 @@ const storedTheme = readPreference("alibai-theme");
 let theme = themeButtons.some((button) => button.dataset.theme === storedTheme) ? storedTheme : "System";
 const url = new URL(location.href);
 const demoRunsUrl = document.documentElement.dataset.runsUrl;
+const storageUsage = demoRunsUrl ? null : el("p", "settings-section settings-usage");
+let usage;
+let usageRequest = 0;
+if (storageUsage) {
+  storageUsage.setAttribute("role", "status");
+  settings.append(storageUsage);
+}
 let locale = resolveLocale(url.searchParams.get("lang"), readPreference("alibai-lang"), navigator.languages);
 let formats;
 let files;
@@ -134,7 +141,35 @@ function applyTheme() {
 
 settings.addEventListener("beforetoggle", ({ newState }) => {
   settingsToggle.setAttribute("aria-expanded", String(newState === "open"));
+  if (newState === "open" && storageUsage) refreshStorageUsage();
 });
+
+function showStorageUsage() {
+  if (!storageUsage) return;
+  if (!usage) {
+    storageUsage.textContent = t(usage === null ? "usageUnavailable" : "usageLoading");
+    return;
+  }
+  let size = usage.bytes;
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit++;
+  }
+  storageUsage.textContent = t(usage.records === 1 ? "usageOne" : "usageMany", {
+    count: formats.count.format(usage.records),
+    size: `${formats.size.format(size)} ${units[unit]}`,
+  });
+}
+
+async function refreshStorageUsage() {
+  const request = ++usageRequest;
+  const snapshot = await readSnapshot("./api/usage").catch(() => null);
+  if (request !== usageRequest) return;
+  usage = snapshot?.data ?? null;
+  showStorageUsage();
+}
 
 for (const button of themeButtons) {
   button.addEventListener("click", () => {
@@ -154,6 +189,7 @@ function applyLocale() {
     time: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZone: "UTC" }),
     timestamp: new Intl.DateTimeFormat(locale, { ...date, timeZoneName: "short" }),
     count: new Intl.NumberFormat(locale),
+    size: new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }),
     percent: new Intl.NumberFormat(locale, { style: "percent" }),
   };
   document.documentElement.lang = locale;
@@ -166,6 +202,7 @@ function applyLocale() {
   settingsToggle.title = t("settings");
   document.getElementById("settings-language").textContent = t("languageLabel");
   document.getElementById("settings-theme").textContent = t("theme");
+  showStorageUsage();
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
     button.setAttribute("aria-pressed", String(button.dataset.lang === locale));
@@ -195,6 +232,122 @@ function visibleRuns() {
     [run.title, run.git.branch ?? ""].some((value) => value.toLowerCase().includes(term)));
 }
 
+async function requestRunDeletion(action, runs) {
+  const results = [];
+  // Keep each request within the server's JSON body limit.
+  for (let offset = 0; offset < runs.length; offset += 250) {
+    const batch = runs.slice(offset, offset + 250);
+    try {
+      const response = await fetch("./api/runs/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, runs: batch }),
+      });
+      if (!response.ok) throw new Error(String(response.status));
+      results.push(...(await response.json()).results);
+    } catch {
+      results.push(...batch.map((run) => ({ id: typeof run === "string" ? run : run.id, error: "" })));
+    }
+  }
+  return results;
+}
+
+function commitDeletedRuns(ids) {
+  if (!ids.length) return;
+  const deleted = new Set(ids);
+  runsRevision++;
+  files = { ...files, runs: files.runs.filter(({ id }) => !deleted.has(id)) };
+  if (settings.matches(":popover-open")) refreshStorageUsage();
+  if (location.hash.startsWith("#case/") && deleted.has(location.hash.slice(6).split("?", 1)[0])) {
+    location.hash = "#";
+  } else if (refreshView) {
+    preservePageScroll(refreshView);
+  }
+}
+
+function bindRunDeletion(trigger, mount, getRuns) {
+  trigger.type = "button";
+  trigger.addEventListener("click", async () => {
+    const runs = getRuns();
+    if (!runs.length) return;
+    trigger.disabled = true;
+    const warning = el("p", "", t("countingRunComments"));
+    warning.setAttribute("role", "status");
+    const errors = el("ul", "run-delete-errors");
+    const cancel = el("button", "comment-cancel", t("cancel"));
+    const remove = el("button", "comment-submit danger run-delete-submit", t("deleteRunConfirm"));
+    cancel.type = remove.type = "button";
+    remove.disabled = true;
+    const panel = el("div", "run-delete-confirm", warning, errors,
+      el("div", "comment-buttons", cancel, remove));
+    panel.setAttribute("role", "group");
+    panel.setAttribute("aria-label", t("deleteRun"));
+    const close = () => {
+      panel.remove();
+      trigger.disabled = false;
+      trigger.focus({ preventScroll: true });
+    };
+    cancel.addEventListener("click", close);
+    panel.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !cancel.disabled) {
+        event.stopPropagation();
+        close();
+      }
+    });
+    mount.append(panel);
+    cancel.focus();
+    const titles = new Map(runs.map(({ id, title }) => [id, title]));
+    function showFailures(results) {
+      errors.replaceChildren(...results.map(({ id, error }) => {
+        const item = el("li", "", t("runDeleteFailed", { title: titles.get(id) }));
+        if (error) item.title = error;
+        return item;
+      }));
+    }
+
+    const previews = await requestRunDeletion("preview", runs.map(({ id }) => id));
+    if (!panel.parentNode) return;
+    const ready = previews.filter((result) => !("error" in result));
+    const skipped = previews.filter((result) => "error" in result);
+    showFailures(skipped);
+    const comments = ready.reduce((count, run) => count + run.comments, 0);
+    warning.textContent = ready.length ? t(ready.length === 1 ? "deleteOneRunWarning" : "deleteManyRunsWarning", {
+      title: titles.get(ready[0].id),
+      count: formats.count.format(ready.length),
+      comments: t(comments === 1 ? "runDeleteOneComment" : "runDeleteManyComments", { count: formats.count.format(comments) }),
+    }) : t("runDeleteUnavailable");
+    remove.disabled = !ready.length;
+    remove.addEventListener("click", async () => {
+      const restoreFocus = panel.contains(document.activeElement);
+      cancel.disabled = remove.disabled = true;
+      const results = await requestRunDeletion("delete", ready);
+      const deleted = results.filter((result) => result.deleted).map(({ id }) => id);
+      const failed = skipped.concat(results.filter((result) => "error" in result));
+      if (failed.length) {
+        warning.textContent = t("runDeleteIncomplete");
+        showFailures(failed);
+        remove.hidden = true;
+        cancel.disabled = false;
+        cancel.textContent = t("close");
+        if (panel.isConnected) cancel.focus();
+      } else {
+        close();
+      }
+      commitDeletedRuns(deleted);
+      if (restoreFocus && !failed.length && (!trigger.isConnected || trigger.hidden)) {
+        app.querySelector("h1")?.focus({ preventScroll: true });
+      }
+    });
+  });
+}
+
+function runDeleteButton(run, mount) {
+  const button = iconControl(el("button", "icon-control run-delete-toggle"),
+    t("deleteNamedRun", { title: run.title }), "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5");
+  bindRunDeletion(button, mount, () => [run]);
+  return button;
+}
+
 function showList() {
   const controls = el("div", "filters");
   const search = el("input", "search");
@@ -219,6 +372,14 @@ function showList() {
   rows.setAttribute("role", "rowgroup");
   table.append(thead, rows);
   const tableBox = el("div", "table-box", table);
+  const selection = new Set();
+  const cachedRows = new Map();
+  const bulkMount = el("div", "bulk-run-delete");
+  const bulkDelete = el("button", "chip run-delete-bulk");
+  if (!demoRunsUrl) {
+    bindRunDeletion(bulkDelete, bulkMount, () => files.runs.filter(({ id }) => selection.has(id)));
+    tableBox.prepend(bulkMount);
+  }
   const status = el("p", "empty");
   status.setAttribute("role", "status");
   const buttons = Object.entries({ all: "all", fail: "broken", pass: "holds" }).map(([key, label]) => {
@@ -231,12 +392,20 @@ function showList() {
     controls.append(button);
     return { key, label, button };
   });
+  if (!demoRunsUrl) controls.append(bulkDelete);
   controls.append(search);
+
+  function updateBulkButton() {
+    bulkDelete.hidden = !selection.size;
+    bulkDelete.textContent = t("deleteSelectedRuns", { count: formats.count.format(selection.size) });
+  }
 
   function updateRows() {
     for (const { key, button } of buttons) button.setAttribute("aria-pressed", String(key === filter));
     const matching = visibleRuns();
-    rows.replaceChildren(...matching.map((run) => {
+    const nextRows = matching.map((run) => {
+      const cached = cachedRows.get(run.id);
+      if (cached && sameData(cached.run, run)) return cached.row;
       const result = run.verdict;
       const exhibits = [...run.steps, ...run.checks];
       const marks = el("span", "ex-bar", ...exhibits.slice(0, 8).map(({ result }) => el("i", result)));
@@ -252,14 +421,33 @@ function showList() {
           ...(targetMetric ? [el("span", "case-target-count muted", targetMetric)] : [])),
         el("td", "time-cell", timestamp(run.createdAt, true)),
         el("td", "result-cell", result ? badge(result, verdicts[result]) : el("span", "run-progress", t("inProgress"))));
+      if (result && !demoRunsUrl) {
+        const checkbox = el("input", "run-select");
+        checkbox.type = "checkbox";
+        checkbox.checked = selection.has(run.id);
+        checkbox.setAttribute("aria-label", t("selectRun", { title: run.title }));
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) selection.add(run.id);
+          else selection.delete(run.id);
+          updateBulkButton();
+        });
+        const remove = runDeleteButton(run, row.cells[0]);
+        row.cells[4].append(el("span", "run-actions", checkbox, remove));
+      }
       row.setAttribute("role", "row");
       for (const cell of row.cells) cell.setAttribute("role", "cell");
       row.addEventListener("click", (event) => {
-        if (!event.target.closest("a") && !window.getSelection()?.toString()) caseLink.click();
+        if (!event.target.closest("a, button, input, .run-delete-confirm") && !window.getSelection()?.toString()) caseLink.click();
       });
+      cachedRows.set(run.id, { run, row });
       return row;
-    }));
-    tableBox.hidden = matching.length === 0;
+    });
+    if (nextRows.length !== rows.children.length || nextRows.some((row, index) => row !== rows.children[index])) {
+      const focused = document.activeElement;
+      rows.replaceChildren(...nextRows);
+      if (rows.contains(focused)) focused.focus({ preventScroll: true });
+    }
+    table.hidden = matching.length === 0;
     status.hidden = matching.length > 0;
     status.textContent = t("noMatchingCases");
   }
@@ -280,6 +468,11 @@ function showList() {
     link(t("readme"), "https://github.com/kut7728/alibi-for-ai#readme"));
   app.append(warning, controls, tableBox, status, empty);
   refreshView = () => {
+    const eligible = new Set(files.runs.filter(({ verdict }) => verdict).map(({ id }) => id));
+    const ids = new Set(files.runs.map(({ id }) => id));
+    for (const id of cachedRows.keys()) if (!ids.has(id)) cachedRows.delete(id);
+    for (const id of selection) if (!eligible.has(id)) selection.delete(id);
+    updateBulkButton();
     const count = files.invalidRuns.length;
     warning.hidden = count === 0;
     warningTitle.textContent = t(count === 1 ? "invalidRun" : "invalidRuns", { count: formats.count.format(count) });
@@ -396,8 +589,12 @@ function showCase(run, params = new URLSearchParams()) {
         current: formats.count.format(position + 1), total: formats.count.format(cases.length) })),
       arrow(next, "nextCase", "m9 5 7 7-7 7"));
   }
-  const makeSummary = () => renderCaseSummary(run, exhibits,
-    iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7"));
+  const makeSummary = () => {
+    const view = renderCaseSummary(run, exhibits,
+      iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7"));
+    if (run.verdict && !demoRunsUrl) view.summary.querySelector(".case-header").append(runDeleteButton(run, view.summary));
+    return view;
+  };
   const { summary: initialSummary, title } = makeSummary();
   let summary = initialSummary;
   const evidence = el("section", "evidence");
@@ -1057,14 +1254,16 @@ function preservePageScroll(update) {
 }
 
 let runsEtag;
+let runsRevision = 0;
 async function pollRuns() {
   try {
     if (onTargets()) return;
     const route = location.hash;
     const view = refreshView;
+    const revision = runsRevision;
     try {
       const snapshot = await readSnapshot("./api/runs", runsEtag);
-      if (location.hash !== route || refreshView !== view) return;
+      if (location.hash !== route || refreshView !== view || runsRevision !== revision) return;
       if (snapshot) {
         files = snapshot.data;
         runsEtag = snapshot.etag;
