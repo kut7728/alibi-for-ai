@@ -7,17 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Added
 
-- Save test target presets from scripts with `alibai devices save`, including an optional shared default and explicit overwrite.
-- See when a run is in progress. The local viewer updates evidence, verdicts, and comments as they are recorded, and reports mark exports made while testing was underway.
-- Delete completed records individually or in bulk from the local viewer with an inline warning that includes the comment count. Settings shows local record count and storage usage.
-- Preview or delete older completed records with `alibai prune`, using age and newest-record retention filters.
+- Save test target presets noninteractively with `alibai devices save`, including an optional shared default and explicit overwrite. [#54](https://github.com/kut7728/alibi-for-ai/pull/54)
+- See when a run is in progress. The local viewer updates evidence, verdicts, and comments as they are recorded, and reports mark exports made while testing was underway. [#54](https://github.com/kut7728/alibi-for-ai/pull/54)
+- Delete completed records individually or in bulk from the local viewer with an inline warning that includes the comment count. Settings shows local record count and storage usage. [#54](https://github.com/kut7728/alibi-for-ai/pull/54)
+- Preview or delete older completed records with `alibai prune`, using age and newest-record retention filters. [#54](https://github.com/kut7728/alibi-for-ai/pull/54)
 
 ### Changed
 
-- The bundled skill asks for test targets when a project has no presets and the request specifies none, then saves the chosen targets as the project default.
-- After a run ends, the bundled skill opens or reuses the local viewer for the current checkout and shares the verified URL unless the user opts out.
+- The bundled skill asks for test targets when a project has no presets and the request specifies none, then saves the chosen targets as the project default. [#54](https://github.com/kut7728/alibi-for-ai/pull/54)
+- After a run ends, the bundled skill opens or reuses the local viewer for the current checkout and shares the verified URL unless the user opts out. [#54](https://github.com/kut7728/alibi-for-ai/pull/54)
+- Explore all five GitHub Pages demo cases in English, Korean, or Japanese. Links with an explicit language open the demo in that language. [#54](https://github.com/kut7728/alibi-for-ai/pull/54)
+- Watch the first-run and local evidence workflows in the README GIFs, with a matching recording and live demo link for each language. [#54](https://github.com/kut7728/alibi-for-ai/pull/54)
 
 ## [0.6.3] - 2026-11-29
 
@@ -118,7 +122,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Accept loopback Host headers on the viewer port, show a browser tab icon, recognize regional language tags, and distinguish an omitted expectation from an explicit JSON `null` in exception evidence. [#6](https://github.com/kut7728/alibi-for-ai/pull/6)
 
-[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.0...v0.6.1
