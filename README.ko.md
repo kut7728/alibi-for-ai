@@ -22,11 +22,12 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="예약 버튼이 화면 폭 375px에서만 잘려 ‘여기서만 다름’으로 표시됩니다. 슬라이더로 변경 전후 화면을 비교하고 증거에 달린 댓글과 HTML 보고서를 본 뒤, 앱 테스트의 묶어 보기 기준을 기기에서 OS로 바꿉니다." width="860">
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="예약 버튼이 화면 폭 375px에서만 잘려 ‘여기서만 다름’으로 표시됩니다. 슬라이더로 변경 전후 화면을 비교하고 증거에 달린 댓글과 HTML 보고서를 본 뒤, 앱 테스트의 묶어 보기 기준을 기기에서 OS로 바꿉니다." width="860"></a>
 </p>
 
 <p align="center">
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">라이브 데모</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko">데모 사례 목록</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">데모 영상 (MP4 다운로드)</a>
 </p>
 

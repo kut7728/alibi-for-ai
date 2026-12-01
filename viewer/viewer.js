@@ -26,6 +26,7 @@ if (storageUsage) {
 let locale = resolveLocale(url.searchParams.get("lang"), readPreference("alibai-lang"), navigator.languages);
 let formats;
 let files;
+let demoFiles;
 let timeline;
 let groupEvidence;
 let groupColumn;
@@ -208,7 +209,22 @@ function applyLocale() {
     button.setAttribute("aria-pressed", String(button.dataset.lang === locale));
   }
   for (const button of themeButtons) button.textContent = t(button.dataset.theme.toLowerCase());
+  if (demoFiles) files = localizeDemoFiles(demoFiles);
   render();
+}
+
+function localizeDemoFiles(data) {
+  const runs = data.runs.map((run) => {
+    const translations = data.runTranslations?.[run.id];
+    const text = (value) => translations?.[value]?.[locale] ?? value;
+    return {
+      ...run,
+      title: text(run.title),
+      summary: text(run.summary),
+      steps: run.steps.map((step) => ({ ...step, action: text(step.action), note: text(step.note) })),
+    };
+  });
+  return { ...data, runs };
 }
 
 for (const button of languageButtons) {
@@ -1284,7 +1300,8 @@ Promise.all([
 ])
   .then(([snapshot, model]) => {
     ({ timeline, groupEvidence, groupColumn, viewportWidth } = model);
-    files = snapshot?.data;
+    if (demoRunsUrl) demoFiles = snapshot?.data;
+    files = demoFiles ? localizeDemoFiles(demoFiles) : snapshot?.data;
     runsEtag = snapshot?.etag;
     loadFailed = !snapshot;
     if (!onTargets()) render();

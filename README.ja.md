@@ -22,11 +22,12 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="予約ボタンの端が画面幅 375px のときだけ切れ、「この対象のみ結果が異なる」と表示されます。スライダーで変更前後の画面を比較し、証拠へのコメントと HTML レポートを確認したあと、アプリのグループ表示をデバイス別から OS 別に切り替えます。" width="860">
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="予約ボタンの端が画面幅 375px のときだけ切れ、「この対象のみ結果が異なる」と表示されます。スライダーで変更前後の画面を比較し、証拠へのコメントと HTML レポートを確認したあと、アプリのグループ表示をデバイス別から OS 別に切り替えます。" width="860"></a>
 </p>
 
 <p align="center">
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">ライブデモ</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja">デモの事例一覧</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">デモ動画をダウンロード（MP4）</a>
 </p>
 

@@ -1,0 +1,18 @@
+{
+  "오프라인에서도 즐겨찾기 노선 열어줘": {
+    "en": "Let me open favorite routes offline",
+    "ja": "オフラインでもお気に入りの路線を開けるようにしてほしい"
+  },
+  "통과 · iOS·Android용 Flutter 화면 모형에서 저장된 노선이 열립니다. 요청은 오프라인에서 즐겨찾기 노선과 시간표 표시입니다. 커밋 891aeb6..970d1a4 (970d1a4 fix: open favorite routes from the offline cache). 미커밋 변경 없음.": {
+    "en": "Pass · Saved routes open in the Flutter screen mockups for iOS and Android. The request was to show favorite routes and timetables offline. Commits 891aeb6..970d1a4 (970d1a4 fix: open favorite routes from the offline cache). No uncommitted changes.",
+    "ja": "成功 · iOS・Android向けのFlutter画面モックアップで保存済みの路線を開けます。依頼は、オフラインでもお気に入りの路線と時刻表を表示することです。コミット 891aeb6..970d1a4（970d1a4 fix: open favorite routes from the offline cache）。未コミットの変更はありません。"
+  },
+  "오프라인에서 푸른선 호수공원행 열기": {
+    "en": "Open the Blue Line to Lake Park offline",
+    "ja": "オフラインでブルーラインのレイクパーク行きを開く"
+  },
+  "Flutter 화면 모형의 브라우저 캡처입니다. 이전에는 오류가 표시됐고 변경 후에는 저장된 정류장 4개와 시간표가 표시됩니다.": {
+    "en": "Browser capture of the Flutter screen mockup. The old version showed an error. The new version shows four saved stops and the timetable.",
+    "ja": "Flutterの画面モックアップをブラウザーで撮影したものです。変更前はエラーが表示され、変更後は保存済みの停留所4か所と時刻表が表示されます。"
+  }
+}

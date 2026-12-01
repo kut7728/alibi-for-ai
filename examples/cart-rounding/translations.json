@@ -1,0 +1,38 @@
+{
+  "Basket totals after rounding": {
+    "ko": "반올림 적용 후 장바구니 합계",
+    "ja": "丸め処理後のカート合計"
+  },
+  "Basket subtotals round correctly at both widths. Applying SAVE10 to Grid Linen gives $18.00 at 375px and the expected $17.99 at 1440px.": {
+    "ko": "두 화면 폭 모두 장바구니 소계가 올바르게 반올림됩니다. Grid Linen에 SAVE10을 적용하면 375px에서는 $18.00, 1440px에서는 기대값인 $17.99가 표시됩니다.",
+    "ja": "どちらの画面幅でもカートの小計は正しく丸められます。Grid LinenにSAVE10を適用すると、375pxでは$18.00、1440pxでは期待どおりの$17.99になります。"
+  },
+  "Add Grid Linen to the basket": {
+    "ko": "Grid Linen을 장바구니에 담기",
+    "ja": "Grid Linenをカートに入れる"
+  },
+  "The basket count increases and the confirmation appears.": {
+    "ko": "장바구니의 상품 수가 늘어나고 확인 메시지가 표시됩니다.",
+    "ja": "カートの商品数が増え、確認メッセージが表示されます。"
+  },
+  "Open the basket drawer": {
+    "ko": "장바구니 패널 열기",
+    "ja": "カートパネルを開く"
+  },
+  "The drawer shows one Grid Linen and a $19.99 subtotal, with a field for a coupon.": {
+    "ko": "패널에 Grid Linen 1개, 소계 $19.99, 쿠폰 입력란이 표시됩니다.",
+    "ja": "パネルにGrid Linen 1点、小計$19.99、クーポン入力欄が表示されます。"
+  },
+  "Apply the SAVE10 coupon": {
+    "ko": "SAVE10 쿠폰 적용하기",
+    "ja": "クーポンSAVE10を適用する"
+  },
+  "The drawer accepts SAVE10 but deducts $1.99. The expected discount is $2.00.": {
+    "ko": "SAVE10은 적용되지만 $1.99가 차감됩니다. 기대 할인액은 $2.00입니다.",
+    "ja": "SAVE10は適用されますが、値引き額は$1.99です。期待値は$2.00です。"
+  },
+  "The drawer applies the expected $2.00 discount and shows a $17.99 total.": {
+    "ko": "기대값대로 $2.00가 할인되어 합계가 $17.99로 표시됩니다.",
+    "ja": "期待どおり$2.00が値引きされ、合計$17.99が表示されます。"
+  }
+}

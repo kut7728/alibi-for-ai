@@ -120,6 +120,7 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
   assert.equal((await fetch(url + "fonts/OFL.txt")).status, 404);
   const list = await (await fetch(url + "api/runs")).json();
   assert.deepEqual(list.runs, [run]);
+  assert.equal(Object.hasOwn(list, "runTranslations"), false);
   assert.deepEqual(list.invalidRuns.map(({ id }) => id), [invalidId]);
   assert.match(list.invalidRuns[0].error, /invalid JSON/);
   const { port } = server.address();
@@ -694,6 +695,65 @@ test("Pages exposes neither record deletion nor local storage usage", { skip: !c
   await waitFor('app.querySelector(".summary")');
   assert.equal(await evaluate('app.querySelector(".summary .run-delete-toggle")'), null);
   assert.ok(!requests.some((path) => /\/api\/(usage|runs\/delete)$/.test(path)));
+});
+
+test("Pages locale links override saved language without changing case routes or visitor comments", {
+  skip: !chromium, timeout: 15000,
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-static-locale-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  const site = await serveSite(t, await buildPages(root));
+  const booking = require("../examples/workshop-booking/run.json");
+  const exhibit = booking.steps[0];
+  const seed = require("../examples/workshop-booking/comments.json")[exhibit.id][0];
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const caseRoute = `#case/${booking.id}`;
+  const groupedRoute = `${caseRoute}?view=grouped`;
+  const title = 'app.querySelector(".summary h1")?.textContent';
+  const navigate = (suffix) => send("Page.navigate", { url: site + suffix });
+  await navigate("");
+  await waitFor('app.querySelector("tbody tr")');
+  await evaluate('localStorage.setItem("alibai-lang", "ko")');
+  await navigate("?lang=en");
+  await waitFor('document.documentElement.lang === "en" && app.querySelector("tbody tr")');
+  assert.equal(await evaluate(`app.querySelector('a[href="${caseRoute}"]').textContent`),
+    "Enable the booking button after choosing a date");
+
+  await navigate(`?lang=en${caseRoute}`);
+  await waitFor(`${title} === "Enable the booking button after choosing a date"`);
+  await waitFor(`app.textContent.includes(${JSON.stringify(seed.text)})`);
+  const visitor = { action: "add", id: otherId, text: "이 댓글은 그대로 남아요." };
+  await evaluate(`saveComment("${booking.id}", "${exhibit.id}", ${JSON.stringify(visitor)})`);
+
+  await navigate(`?lang=ja${caseRoute}`);
+  await waitFor(`${title} === "日付を選んだら予約ボタンを有効にしてほしい"`);
+  await waitFor(`app.textContent.includes(${JSON.stringify(seed.translations.ja)})`);
+  const caseText = await evaluate("app.textContent");
+  assert.match(caseText, /12月5日（土）の10:30の回を選ぶ/);
+  assert.match(caseText, /右端の31pxと矢印/);
+  assert.ok(await evaluate(`app.textContent.includes(${JSON.stringify(visitor.text)})`));
+  assert.equal(await evaluate("location.hash"), caseRoute);
+  assert.equal(await evaluate('localStorage.getItem("alibai-lang")'), "ko");
+
+  await navigate(`?lang=ja${groupedRoute}`);
+  await waitFor('app.querySelector(".grouped-cell")');
+  await evaluate("window.beforeReload = true");
+  await send("Page.reload", { ignoreCache: true });
+  await waitFor(`!window.beforeReload && app.querySelector(".grouped-cell") &&
+    ${title} === "日付を選んだら予約ボタンを有効にしてほしい"`);
+  assert.equal(await evaluate("location.hash"), groupedRoute);
+  await evaluate('settings.querySelector(\'[data-lang="en"]\').click()');
+  assert.equal(await evaluate(title), "Enable the booking button after choosing a date");
+  assert.equal(await evaluate("location.search + location.hash"), `?lang=en${groupedRoute}`);
+
+  await navigate(`?lang=ko${groupedRoute}`);
+  await waitFor(`${title} === ${JSON.stringify(booking.title)}`);
+  await navigate(groupedRoute);
+  await waitFor(`${title} === "Enable the booking button after choosing a date"`);
+  assert.equal(await evaluate("location.search + location.hash"), groupedRoute);
 });
 
 test("live timeline keeps scroll, screenshots, and comment drafts as a run finishes", {
@@ -1423,7 +1483,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
     selectedAll: true, cleared: true, selectedCount: "2件選択", remoteFits: true, partial: true,
     conflict: true, malformedComments: true,
     editingPersisted: true, deletionPersisted: true,
-    order: ["Add Grid Linen to the basket", "calcTotal"],
+    order: ["Grid Linenをカートに入れる", "calcTotal"],
     comments: true,
     dateCount: 2, noExternalAssets: true, language: "ja",
     metadata: [sample.git.headSha, sample.git.baseSha],
@@ -1814,8 +1874,13 @@ test("two iPhone columns fit the 390px page and scroll inside their grid", { ski
   ];
   run.checks = [];
   await writeFile(join(directory, "run.json"), JSON.stringify(run));
-  await writeFile(join(root, "examples/cart-rounding/run.json"), JSON.stringify(run));
-  await writeFile(join(root, "examples/cart-rounding/comments.json"), "{}");
+  const demo = join(root, "examples/cart-rounding");
+  await writeFile(join(demo, "run.json"), JSON.stringify({ ...run, title: sample.title }));
+  await writeFile(join(demo, "comments.json"), "{}");
+  const translations = require("../examples/cart-rounding/translations.json");
+  const prose = [sample.title, run.summary, ...run.steps.flatMap(({ action, note }) => [action, note])];
+  await writeFile(join(demo, "translations.json"), JSON.stringify(Object.fromEntries(
+    prose.map((text) => [text, translations[text]]))));
   const site = await serveSite(t, await buildPages(root));
   const { send, evaluate, waitFor } = await connectChromium(t, root);
   await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });

@@ -1,0 +1,98 @@
+{
+  "PR #2 디자인 리프레시: 다크 모드·버튼 행 정리": {
+    "en": "PR #2 design refresh: dark mode and button layouts",
+    "ja": "PR #2 デザイン刷新：ダークモード対応とボタン配置の見直し"
+  },
+  "7개 화면 라이트 전/후와 다크 모드 7개 지점에서 의도한 변경만 보이고, 테스트 59개가 main·PR 모두 통과했습니다.": {
+    "en": "The before-and-after captures show the intended changes across seven screens in light and dark mode. All 59 tests passed on both main and the PR.",
+    "ja": "7画面をライトモードとダークモードで比較し、意図した変更を確認しました。mainとPRの両方で59件のテストがすべて通過しました。"
+  },
+  "스캔 홈 (라이트)": {
+    "en": "Scan home (light)",
+    "ja": "スキャンのホーム（ライト）"
+  },
+  "카메라·앨범 버튼을 세로 2단에서 한 행으로 묶음.": {
+    "en": "The camera and photo library buttons now share a single row.",
+    "ja": "カメラと写真ライブラリのボタンを縦並びから横一列に変更しました。"
+  },
+  "스캔 결과 (라이트)": {
+    "en": "Scan results (light)",
+    "ja": "スキャン結果（ライト）"
+  },
+  "레이아웃 변경 없음. 동적 색으로 바꾼 뒤 라이트 모드 모양이 그대로인지 확인.": {
+    "en": "The layout is unchanged. Switching to dynamic colors preserved the light mode appearance.",
+    "ja": "レイアウトに変更はありません。ダイナミックカラーに切り替えた後も、ライトモードの外観は変わりません。"
+  },
+  "단어장 (라이트)": {
+    "en": "Vocabulary list (light)",
+    "ja": "単語帳（ライト）"
+  },
+  "레이아웃 변경 없음. 라이트 모드 회귀 없음 확인.": {
+    "en": "No layout changes or regressions in light mode.",
+    "ja": "レイアウトに変更はなく、ライトモードで表示の崩れもありません。"
+  },
+  "단어 상세 위 (라이트)": {
+    "en": "Word details, top (light)",
+    "ja": "単語詳細の上部（ライト）"
+  },
+  "표제어 카드 안에 저장 상태 행 추가: '단어장에 저장됨' + '스캔 보기' 캡슐 버튼.": {
+    "en": "The word card now has a status row with “Saved to vocabulary list” and a pill-shaped “View scan” button.",
+    "ja": "見出し語カードに、単語帳への保存状態とスキャンを表示するボタンを横一列に追加しました。"
+  },
+  "단어 상세 아래 (라이트)": {
+    "en": "Word details, bottom (light)",
+    "ja": "単語詳細の下部（ライト）"
+  },
+  "맨 아래 전체 폭 '이 단어가 나온 스캔 보기' 버튼과 '단어장에 저장됨' 문구 제거 (위 저장 상태 행으로 이동).": {
+    "en": "The full-width button for opening the source scan and the saved status moved from the bottom into the status row above.",
+    "ja": "画面下部にあった全幅のスキャン表示ボタンと保存状態の文言を、上部の保存状態の行に移しました。"
+  },
+  "퀴즈 설정 (라이트)": {
+    "en": "Quiz setup (light)",
+    "ja": "クイズ設定（ライト）"
+  },
+  "따로 있던 전체 폭 '퀴즈 시작'을 모드 카드 안내 문구 행의 '시작' 버튼으로 옮기고 화면 위쪽 정렬.": {
+    "en": "The full-width “Start quiz” button became a “Start” button alongside the mode description, and the content now aligns to the top.",
+    "ja": "独立していた全幅のクイズ開始ボタンを、モードの説明と同じ行にある開始ボタンに変更し、内容を画面上部に揃えました。"
+  },
+  "설정 (라이트)": {
+    "en": "Settings (light)",
+    "ja": "設定（ライト）"
+  },
+  "변경 없음. 시스템 Form 화면 회귀 없음 확인.": {
+    "en": "The system form is unchanged, with no visual regressions.",
+    "ja": "システム標準のフォームは変更されておらず、表示の崩れもありません。"
+  },
+  "스캔 홈 (다크 모드)": {
+    "en": "Scan home (dark mode)",
+    "ja": "スキャンのホーム（ダークモード）"
+  },
+  "시스템 다크 모드에서: 전은 라이트 강제라 밝게 표시, 후는 다크 팔레트(배경 #101114·카드 #1D1F24·테두리)로 표시.": {
+    "en": "With the system set to dark mode, the old version forced a light appearance. The new version uses a dark palette with a #101114 background, #1D1F24 cards and borders.",
+    "ja": "システムをダークモードにすると、変更前はライト表示のままでしたが、変更後は背景 #101114、カード #1D1F24 と境界線を使ったダーク配色が適用されます。"
+  },
+  "스캔 결과 (다크 모드)": {
+    "en": "Scan results (dark mode)",
+    "ja": "スキャン結果（ダークモード）"
+  },
+  "단어장 (다크 모드)": {
+    "en": "Vocabulary list (dark mode)",
+    "ja": "単語帳（ダークモード）"
+  },
+  "단어 상세 위 (다크 모드)": {
+    "en": "Word details, top (dark mode)",
+    "ja": "単語詳細の上部（ダークモード）"
+  },
+  "단어 상세 아래 (다크 모드)": {
+    "en": "Word details, bottom (dark mode)",
+    "ja": "単語詳細の下部（ダークモード）"
+  },
+  "퀴즈 설정 (다크 모드)": {
+    "en": "Quiz setup (dark mode)",
+    "ja": "クイズ設定（ダークモード）"
+  },
+  "설정 (다크 모드)": {
+    "en": "Settings (dark mode)",
+    "ja": "設定（ダークモード）"
+  }
+}
