@@ -1,0 +1,10 @@
+{
+  "묶음 배송비는 한 번만 계산해줘": {
+    "en": "Charge shipping only once per warehouse",
+    "ja": "倉庫ごとに送料を一度だけ計算してほしい"
+  },
+  "실패 · 창고별 배송비 합산은 통과했지만 빈 주문은 0원 대신 TypeError가 발생합니다. 요청은 창고별 배송비 한 번만 부과 및 빈 주문 0원 처리입니다. 커밋 6b7ce94..4e6d5a8 (4e6d5a8 fix: charge one shipping fee per warehouse). 미커밋 변경 없음.": {
+    "en": "Fail · Shipping fees were correctly totaled by warehouse, but an empty order threw a TypeError instead of returning ₩0. The request was to charge one fee per warehouse and return ₩0 for an empty order. Commits 6b7ce94..4e6d5a8 (4e6d5a8 fix: charge one shipping fee per warehouse). No uncommitted changes.",
+    "ja": "失敗 · 倉庫ごとの送料は正しく合算されますが、空の注文では0ウォンを返す代わりにTypeErrorが発生します。依頼は、倉庫ごとに送料を一度だけ加算し、空の注文は0ウォンとすることです。コミット 6b7ce94..4e6d5a8（4e6d5a8 fix: charge one shipping fee per warehouse）。未コミットの変更はありません。"
+  }
+}

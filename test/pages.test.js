@@ -29,7 +29,19 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   const data = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
   const runs = [run, ios, booking, routes, shipping];
   const comments = Object.fromEntries(runs.map(({ id }, i) => [id, require(`../examples/${exampleNames[i]}/comments.json`)]));
-  assert.deepEqual(data, { project: "alibai demo", runs, comments, invalidRuns: [] });
+  const runTranslations = Object.fromEntries(runs.map(({ id }, i) => [id, require(`../examples/${exampleNames[i]}/translations.json`)]));
+  assert.deepEqual(data, { project: "alibai demo", runs, runTranslations, comments, invalidRuns: [] });
+  for (const example of runs) {
+    const originalLocale = example === run ? "en" : "ko";
+    for (const text of [example.title, example.summary, ...example.steps.flatMap(({ action, note }) => [action, note])]) {
+      const translations = data.runTranslations[example.id][text];
+      for (const locale of ["en", "ko", "ja"]) {
+        const copy = locale === originalLocale ? text : translations[locale];
+        assert.ok(copy.trim());
+        if (locale !== "ko") assert.doesNotMatch(copy, /\p{Script=Hangul}/u);
+      }
+    }
+  }
   for (const threads of Object.values(comments)) {
     const count = Object.values(threads).flat().length;
     assert.ok(count >= 2 && count <= 3);
@@ -60,6 +72,13 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   await writeFile(sidecar, JSON.stringify({ unknown: [] }));
   await assert.rejects(buildPages(root), /Invalid comment thread for exhibit unknown/);
   await writeFile(sidecar, JSON.stringify(comments[booking.id]));
+
+  const translationsFile = join(root, "examples/workshop-booking/translations.json");
+  const translations = structuredClone(runTranslations[booking.id]);
+  delete translations[booking.steps[0].note].ja;
+  await writeFile(translationsFile, JSON.stringify(translations));
+  await assert.rejects(buildPages(root), /Incomplete en\/ja translations in examples\/workshop-booking/);
+  await writeFile(translationsFile, JSON.stringify(runTranslations[booking.id]));
 
   if (process.platform !== "win32") {
     const source = join(root, "examples/cart-rounding/screenshots");

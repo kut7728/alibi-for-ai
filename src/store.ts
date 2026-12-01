@@ -1,7 +1,7 @@
-import { constants } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants, type BigIntStats, type Dirent } from "node:fs";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
-import { hasCode, readOptionalJson, saveJson, withDirectoryLock } from "./files";
+import { hasCode, readOptionalFile, readOptionalJson, saveJson, withDirectoryLock } from "./files";
 import { assertRun, parseJson, runId, type Run } from "./report";
 import { screenshotViewport } from "./screenshot";
 
@@ -25,9 +25,31 @@ async function save(directory: string, run: Run): Promise<void> {
 
 type StoredRun = { path: string; run: Run };
 export type InvalidRun = { id: string; path: string; error: string };
+type RunList = { runs: StoredRun[]; invalidRuns: InvalidRun[] };
+type Cached<T> = { stamp: string; value: T };
 type ExhibitComment = { id: string; text: string; createdAt: string; updatedAt?: string };
 type Comments = Record<string, ExhibitComment[]>;
 export type CommentChange = { id: string } & ({ action: "add" | "edit"; text: string } | { action: "delete" });
+
+function fileStamp(file: BigIntStats): string {
+  return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
+}
+
+async function directoryBytes(directory: string): Promise<number> {
+  const entries = await readdir(directory);
+  let bytes = 0;
+  for (const name of entries) {
+    const path = join(directory, name);
+    try {
+      const file = await lstat(path);
+      if (file.isFile()) bytes += file.size;
+      else if (file.isDirectory()) bytes += await directoryBytes(path);
+    } catch (error) {
+      if (!hasCode(error, "ENOENT")) throw error;
+    }
+  }
+  return bytes;
+}
 
 function isComment(value: unknown): value is ExhibitComment {
   if (!value || typeof value !== "object") return false;
@@ -52,6 +74,9 @@ async function readComments(directory: string): Promise<Comments> {
 export class RunStore {
   private readonly home: string;
   private readonly runs: string;
+  private readonly runCache = new Map<string, Cached<StoredRun>>();
+  private readonly commentCache = new Map<string, Cached<Comments>>();
+  private listed: RunList = { runs: [], invalidRuns: [] };
 
   constructor(root: string) {
     this.home = join(root, ".alibai");
@@ -79,37 +104,56 @@ export class RunStore {
 
   private async read(directory: string, id: string): Promise<StoredRun> {
     const path = join(directory, "run.json");
-    if (!(await lstat(path)).isFile()) throw new Error(`Expected a regular file at ${path}.`);
-    const run = parseJson(await readFile(path, "utf8"), path);
+    const file = await lstat(path, { bigint: true });
+    if (!file.isFile()) throw new Error(`Expected a regular file at ${path}.`);
+    const stamp = fileStamp(file);
+    const cached = this.runCache.get(id);
+    if (cached?.stamp === stamp) return cached.value;
+    const contents = await readOptionalFile(path);
+    if (!contents) throw new Error(`Run file ${path} disappeared.`);
+    const run = parseJson(contents.toString("utf8"), path);
     assertRun(run, path);
     if (run.id !== id) throw new Error(`Run id in ${path} does not match its directory.`);
-    return { path, run };
+    const value = { path, run };
+    this.runCache.set(id, { stamp, value });
+    return value;
   }
 
-  async list(): Promise<{ runs: StoredRun[]; invalidRuns: InvalidRun[] }> {
+  private async recordIds(): Promise<string[]> {
+    let entries: Dirent[];
     try {
       await requireDirectory(this.home);
       await requireDirectory(this.runs);
+      entries = await readdir(this.runs, { withFileTypes: true });
     } catch (error) {
-      if (hasCode(error, "ENOENT")) return { runs: [], invalidRuns: [] };
-      throw error;
+      if (!hasCode(error, "ENOENT")) throw error;
+      entries = [];
     }
-    const entries = await readdir(this.runs, { withFileTypes: true });
-    const discovered = await Promise.all(entries
-      .filter((entry) => entry.isDirectory() && runId.test(entry.name))
-      .map(async ({ name: id }) => {
-        const directory = join(this.runs, id);
-        try {
-          return await this.read(directory, id);
-        } catch (error) {
-          return { id, path: join(directory, "run.json"), error: (error as Error).message };
-        }
-      }));
+    return entries.filter((entry) => entry.isDirectory() && entry.name.length === 36 && runId.test(entry.name))
+      .map(({ name }) => name);
+  }
+
+  async list(): Promise<RunList> {
+    const ids = new Set(await this.recordIds());
+    for (const id of this.runCache.keys()) if (!ids.has(id)) this.runCache.delete(id);
+    for (const id of this.commentCache.keys()) if (!ids.has(id)) this.commentCache.delete(id);
+    const discovered = await Promise.all([...ids].map(async (id) => {
+      const directory = join(this.runs, id);
+      try {
+        return await this.read(directory, id);
+      } catch (error) {
+        return { id, path: join(directory, "run.json"), error: (error as Error).message };
+      }
+    }));
     const runs = discovered.filter((entry) => "run" in entry);
     const invalidRuns = discovered.filter((entry) => "error" in entry);
     runs.sort((a, b) => b.run.createdAt.localeCompare(a.run.createdAt) || b.run.id.localeCompare(a.run.id));
     invalidRuns.sort((a, b) => a.id.localeCompare(b.id));
-    return { runs, invalidRuns };
+    if (runs.length !== this.listed.runs.length || runs.some((run, i) => run !== this.listed.runs[i]) ||
+        JSON.stringify(invalidRuns) !== JSON.stringify(this.listed.invalidRuns)) {
+      this.listed = { runs, invalidRuns };
+    }
+    return this.listed;
   }
 
   async screenshot(id: string, name: string): Promise<Buffer | undefined> {
@@ -136,7 +180,7 @@ export class RunStore {
   }
 
   private async existingDirectory(id: string): Promise<string | undefined> {
-    if (!runId.test(id)) return;
+    if (id.length !== 36 || !runId.test(id)) return;
     const directory = join(this.runs, id);
     try {
       await requireDirectory(this.home);
@@ -149,11 +193,75 @@ export class RunStore {
     return directory;
   }
 
+  async usage(): Promise<{ records: number; bytes: number }> {
+    let records = 0;
+    let bytes = 0;
+    for (const id of await this.recordIds()) {
+      const directory = await this.existingDirectory(id);
+      if (!directory) continue;
+      try {
+        bytes += await directoryBytes(directory);
+        records++;
+      } catch (error) {
+        if (!hasCode(error, "ENOENT")) throw error;
+      }
+    }
+    return { records, bytes };
+  }
+
+  async deletionPreview(id: string, measure = false) {
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new Error(`Run ${id} was not found.`);
+    const stored = await this.read(directory, id);
+    if (stored.run.verdict === undefined) throw new Error(`Run ${id} is still in progress.`);
+    const comments = Object.values(await readComments(directory)).reduce((count, thread) => count + thread.length, 0);
+    return { ...stored, comments, bytes: measure ? await directoryBytes(directory) : 0 };
+  }
+
+  async deleteRun(id: string, expected: { comments: number } | { run: Run }) {
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new Error(`Run ${id} was not found.`);
+    return this.withRunLock(directory, id, async (markLockMoved) => {
+      const { run, comments, bytes } = await this.deletionPreview(id, "run" in expected);
+      if ("run" in expected ? expected.run !== run : expected.comments !== comments) {
+        throw new Error(`Run ${id} changed since the preview. Review it and try again.`);
+      }
+      const staging = await mkdtemp(join(this.runs, ".delete-"));
+      const stagedRecord = join(staging, id);
+      // Move the record with its lock so pending writers cannot enter a partially removed record.
+      try {
+        await rename(directory, stagedRecord);
+        markLockMoved();
+      } catch (error) {
+        await rmdir(staging).catch(() => {});
+        throw error;
+      }
+      this.runCache.delete(id);
+      this.commentCache.delete(id);
+      try {
+        await rm(stagedRecord, { recursive: true });
+      } catch (error) {
+        throw new Error(`Run ${id} was moved to ${stagedRecord}, but its files could not be fully removed: ${(error as Error).message}`);
+      }
+      await rmdir(staging).catch(() => {});
+      return { id, bytes };
+    }, false);
+  }
+
   async comments(id: string): Promise<Comments | undefined> {
     const directory = await this.existingDirectory(id);
     if (!directory) return;
     await this.read(directory, id);
-    return readComments(directory);
+    const file = await lstat(join(directory, "comments.json"), { bigint: true }).catch((error: unknown) => {
+      if (hasCode(error, "ENOENT")) return;
+      throw error;
+    });
+    const stamp = file ? fileStamp(file) : "";
+    const cached = this.commentCache.get(id);
+    if (cached?.stamp === stamp) return cached.value;
+    const value = file ? await readComments(directory) : {};
+    this.commentCache.set(id, { stamp, value });
+    return value;
   }
 
   async changeComment(id: string, exhibitId: string, change: CommentChange) {
@@ -184,8 +292,8 @@ export class RunStore {
     });
   }
 
-  private withRunLock<T>(directory: string, id: string, action: () => Promise<T>): Promise<T> {
-    return withDirectoryLock(join(directory, ".lock"), `Run ${id}`, "this run", action);
+  private withRunLock<T>(directory: string, id: string, action: (markLockMoved: () => void) => Promise<T>, wait = true): Promise<T> {
+    return withDirectoryLock(join(directory, ".lock"), `Run ${id}`, "this run", action, wait);
   }
 
   async mutate(
@@ -200,7 +308,8 @@ export class RunStore {
     return this.withRunLock(directory, id, async () => {
       const copied: string[] = [];
       try {
-        const stored = await this.read(directory, id);
+        const { path, run } = await this.read(directory, id);
+        const stored = { path, run: structuredClone(run) };
         if (stored.run.verdict !== undefined) throw new Error(`Run ${id} is already completed.`);
         await edit(stored.run, async (source, name, inferViewport) => {
           const sourceStat = await stat(source).catch((error: unknown) => {

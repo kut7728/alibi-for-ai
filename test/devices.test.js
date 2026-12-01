@@ -350,6 +350,90 @@ test("devices JSON resolves explicit, default, and booted selections without lau
   assert.ok(unknownMinimum.targets.some(({ id }) => id === "emulator-5554"));
 });
 
+test("devices save handles mixed, native-only, and web-only presets without a TTY", async (t) => {
+  const root = repository(t);
+  const configPath = join(root, "alibai.config.json");
+  const preload = join(root, "discovery.cjs");
+  const { targets, iosRuntimes } = simctl();
+  const [phone, tablet] = ["fixture-se", "fixture-ipad"].map((id) => targets.find((target) => target.id === id));
+  const discovery = { targets: [...targets, { ...phone, id: "fixture-se-copy" }], iosRuntimes,
+    androidSystemImages: [], minimums: {}, notes: [] };
+  write(preload, `require(${JSON.stringify(require.resolve("../dist/devices"))}).discoverDevices =
+    async () => (${JSON.stringify(discovery)});`);
+  const invoke = (...args) => spawnSync(process.execPath, ["--require", preload, cli, "devices", "--json", ...args],
+    { cwd: root, encoding: "utf8", input: "" });
+  const run = (...args) => {
+    const child = invoke(...args);
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+  const mobile = [phone, tablet].map(({ platform, formFactor, device, os }) => ({ platform, formFactor, device, os }));
+  const mixed = run("save", "--name", "First run", "--target", phone.id, "--target", tablet.device,
+    "--target", phone.id, "--web-width", "375", "--web-width", "01440", "--default");
+  assert.deepEqual(mixed, { name: "First run", preset: { targets: mobile, web: { widths: [375, 1440] } }, setDefault: true });
+  const first = run();
+  assert.equal(first.selection.preset, mixed.name);
+  assert.deepEqual(first.selection.targets.map(({ target }) => target.id), [phone.id, tablet.id, "web:375", "web:1440"]);
+
+  const web = run("save", "--name", "web", "--web-width", "412");
+  assert.deepEqual(web.preset, { targets: [], web: { widths: [412] } });
+  const { config } = await readConfig(root);
+  config.defaultPresets = { app: mixed.name, web: web.name };
+  write(configPath, JSON.stringify(config));
+  const before = readFileSync(configPath, "utf8");
+  for (const [args, error] of [
+    [["--name", mixed.name, "--web-width", "768", "--default"], /already exists.*--force/],
+    [["--name", "ambiguous", "--target", phone.device], /Ambiguous target/],
+  ]) {
+    const child = invoke("save", ...args);
+    assert.equal(child.status, 1);
+    assert.equal(child.stdout, "");
+    assert.match(JSON.parse(child.stderr).error, error);
+    assert.equal(readFileSync(configPath, "utf8"), before);
+  }
+  const native = run("save", "--name", mixed.name, "--force", "--target", tablet.id);
+  assert.deepEqual(native.preset, { targets: [mobile[1]] });
+  assert.deepEqual((await readConfig(root)).config, { ...config, presets: { [mixed.name]: native.preset, web: web.preset } });
+  assert.deepEqual(run().selection.targets.map(({ target }) => target.id), [tablet.id, "web:412"]);
+  run("save", "--name", "web", "--force", "--web-width", "1440", "--default");
+  const shared = run();
+  assert.equal(shared.defaultPreset, "web");
+  assert.equal(shared.defaultPresets, undefined);
+  assert.deepEqual(shared.selection.targets.map(({ target }) => target.id), ["web:1440"]);
+});
+
+test("devices save rejects invalid arguments and config without modifying the file", (t) => {
+  const root = repository(t);
+  const path = join(root, "alibai.config.json");
+  const valid = '{"presets":{}}';
+  write(path, valid);
+  for (const [args, error] of [
+    [[], /--name requires/],
+    [["--name", "bad/name", "--web-width", "375"], /Use a preset name/],
+    [["--name", "one", "--name", "two", "--web-width", "375"], /--name can only be specified once/],
+    [["--name", "empty"], /at least one --target or --web-width/],
+    [["--name", "bad", "--target", "--force", "--web-width", "375"], /--target requires a value/],
+    [["--name", "bad", "--target", "unknown-fixture-device"], /Unknown target/],
+    ...["0", "-5", "375.5", "0xff", "9007199254740992"].map((width) =>
+      [["--name", "bad", "--web-width", "375", "--web-width", width], /Invalid --web-width/]),
+    [["--name", "bad", "--web-width", "375", "--default=false"], /--default does not take a value/],
+    [["--name", "bad", "--web-width", "375", "--screen", "web"], /Unknown option '--screen'/],
+  ]) {
+    const child = spawnSync(process.execPath, [cli, "devices", "save", "--json", ...args], { cwd: root, encoding: "utf8" });
+    assert.equal(child.status, 1, args.join(" "));
+    assert.equal(child.stdout, "");
+    assert.match(JSON.parse(child.stderr).error, error);
+    assert.equal(readFileSync(path, "utf8"), valid);
+  }
+  const invalid = '{"presets":{},"extra":true}';
+  write(path, invalid);
+  const child = spawnSync(process.execPath,
+    [cli, "devices", "save", "--name", "recovery", "--web-width", "375", "--force", "--json"], { cwd: root, encoding: "utf8" });
+  assert.equal(child.status, 1);
+  assert.match(JSON.parse(child.stderr).error, /Invalid presets/);
+  assert.equal(readFileSync(path, "utf8"), invalid);
+});
+
 test("the loopback preset API validates, serializes writes, and protects existing data", async (t) => {
   const root = repository(t);
   const { server, url } = await startViewer(root);

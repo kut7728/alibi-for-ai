@@ -22,12 +22,13 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="예약 버튼이 화면 폭 375px에서만 잘려 ‘여기서만 다름’으로 표시됩니다. 슬라이더로 변경 전후 화면을 비교하고 증거에 달린 댓글과 HTML 보고서를 본 뒤, 앱 테스트의 묶어 보기 기준을 기기에서 OS로 바꿉니다." width="860">
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="375px와 1440px를 첫 웹 테스트 프리셋으로 저장하고, 열어 둔 사건에 증거가 추가되고 판정이 갱신되는 모습을 봅니다. 예시 기록으로 로컬 삭제 확인과 저장공간 사용량을 살펴보고, 예약 증거의 댓글과 전후 비교 슬라이더를 확인한 뒤 Flutter 사건을 기기별 또는 OS별로 묶어 봅니다." width="960"></a>
 </p>
 
 <p align="center">
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">라이브 데모</a> ·
-  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">데모 영상 (MP4 다운로드)</a>
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko">데모 사례 목록</a> ·
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">이전 증거 살펴보기 영상 (MP4)</a>
 </p>
 
 <details>
@@ -108,7 +109,9 @@ Node.js 22 이상과 Git이 필요합니다.
 
 ## 테스트 대상 선택
 
-`alibai open`에서 **테스트 대상**을 여세요. **앱 기기**에서 iOS·Android 기기와 OS 조합을, **웹 폭**에서 브라우저 표시 폭을 고를 수 있습니다. 선택 내용을 프리셋으로 저장하고 탭마다 기본 프리셋을 지정하세요. 터미널에서는 `alibai devices`로 대상을 확인하고 `alibai devices pick`으로 프리셋을 저장할 수 있습니다. [테스트 대상 명령어](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+`alibai open`에서 **테스트 대상**을 여세요. **앱 기기**에서 iOS·Android 기기와 OS 조합을, **웹 폭**에서 브라우저 표시 폭을 고를 수 있습니다. 선택 내용을 프리셋으로 저장하고 탭마다 기본 프리셋을 지정하세요. 터미널에서는 `alibai devices`로 대상을 확인하고 `alibai devices pick`으로 직접 선택하거나, 스크립트에서 `alibai devices save`로 저장할 수 있습니다. [테스트 대상 명령어](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
+프리셋이 없는 프로젝트에서 대상을 지정하지 않고 에이전트에게 테스트를 요청하면, 에이전트가 가능한 대상을 보여 주고 선택한 대상을 기본값으로 저장합니다. 결과를 기록한 뒤에는 프로젝트의 로컬 뷰어를 열거나 기존 뷰어를 재사용해 URL을 알려 줍니다. 원하면 뷰어를 열지 않도록 요청할 수 있습니다.
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS·Android 기기와 OS 조합을 고르는 앱 기기 탭" width="860">
 
@@ -140,6 +143,9 @@ Node.js 22 이상과 Git이 필요합니다.
 | `alibai run end` | 판정과 요약을 저장합니다. |
 | `alibai list` | 저장한 기록을 나열합니다. |
 | `alibai open` | 로컬 뷰어를 엽니다. |
+| `alibai prune` | 보관할 개수나 기간을 기준으로 완료된 기록의 삭제 대상을 미리 보거나 삭제합니다. |
+
+로컬 뷰어에서 완료된 기록을 하나씩 삭제하거나 목록에서 여러 개를 선택해 삭제할 수 있습니다. **설정**에서 기록 수와 로컬 저장 공간 사용량을 확인할 수 있습니다. `alibai prune --keep 25 --older-than 30d --dry-run`을 실행하면 최근에 완료된 기록 25건을 보존하면서 30일이 지난 기록 중 삭제할 대상을 미리 볼 수 있습니다. [로컬 기록 정리 옵션](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)
 
 <a name="포맷과-git-기준"></a>
 <a name="개발-및-테스트"></a>

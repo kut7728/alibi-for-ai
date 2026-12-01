@@ -1,6 +1,8 @@
 "use strict";
 
 const demoCommentChanges = new Map();
+let pendingCommentSaves = 0;
+let commentRevision = 0;
 
 function commentStorageKey(runId) {
   return `alibai-comments-v2:${location.pathname}:${runId}`;
@@ -32,9 +34,46 @@ async function loadComments(runId) {
     const exhibits = new Set([...Object.keys(seeds), ...Object.keys(changes)]);
     return Object.fromEntries([...exhibits].map((id) => [id, demoCommentThread(seeds[id] ?? [], changes[id] ?? [])]));
   }
-  const response = await fetch(`./api/comments/${runId}`);
-  if (!response.ok) throw new Error(String(response.status));
-  return response.json();
+  return (await readSnapshot(`./api/comments/${runId}`)).data;
+}
+
+function caseComments(runId) {
+  const threads = new Map();
+  const abort = new AbortController();
+  let etag;
+  let loading = false;
+  const view = {
+    threads,
+    data: undefined,
+    stop: () => abort.abort(),
+    async refresh() {
+      if (loading || (!demoRunsUrl && pendingCommentSaves) || abort.signal.aborted) return;
+      // A response read before a save must not overwrite the saved thread.
+      const revision = commentRevision;
+      const route = location.hash;
+      const current = () => !abort.signal.aborted &&
+        (demoRunsUrl || (route === location.hash && revision === commentRevision));
+      loading = true;
+      try {
+        const snapshot = demoRunsUrl ? { data: await loadComments(runId) } :
+          await readSnapshot(`./api/comments/${runId}`, etag, abort.signal);
+        if (!snapshot || !current()) return;
+        etag = snapshot.etag;
+        view.data = snapshot.data;
+        preservePageScroll(() => {
+          for (const show of threads.values()) show(view.data);
+        });
+      } catch {
+        if (current() && view.data === undefined) {
+          view.data = null;
+          for (const show of threads.values()) show(null);
+        }
+      } finally {
+        loading = false;
+      }
+    },
+  };
+  return view;
 }
 
 async function saveComment(runId, exhibitId, change) {
@@ -279,7 +318,7 @@ function commentMenu(items) {
   return { wrap, button };
 }
 
-function renderCommentThread(runId, exhibitId, comments) {
+function renderCommentThread(runId, exhibitId) {
   let title = commentsTitle(0);
   const list = el("ul", "comment-list");
   const message = el("p", "comment-status");
@@ -301,16 +340,33 @@ function renderCommentThread(runId, exhibitId, comments) {
   composer.field.disabled = true;
   const section = el("section", "comments", title, list, composer.form, message);
   let previousAdd;
-  const menuButtons = new Map();
+  const items = new Map();
+  const editing = (item) => item.querySelector(".comment-edit-form, .comment-confirm");
 
   function show(data) {
     thread = data;
+    const ids = new Set(thread.map(({ id }) => id));
+    for (const [id, { item }] of items) {
+      if (!ids.has(id) && !editing(item)) {
+        item.remove();
+        items.delete(id);
+      }
+    }
+    let next = null;
+    for (const comment of thread.toReversed()) {
+      let entry = items.get(comment.id);
+      if (!entry || (!editing(entry.item) && !sameData(entry.comment, comment))) {
+        entry?.item.remove();
+        entry = renderComment(comment);
+        items.set(comment.id, entry);
+      }
+      if (entry.item.parentNode !== list || entry.item.nextSibling !== next) list.insertBefore(entry.item, next);
+      next = entry.item;
+    }
     const fresh = commentsTitle(thread.length);
     title.replaceWith(fresh);
     title = fresh;
-    menuButtons.clear();
-    list.replaceChildren(...thread.map(renderComment));
-    list.hidden = thread.length === 0;
+    list.hidden = !list.childElementCount;
     composer.sync();
   }
 
@@ -321,19 +377,23 @@ function renderCommentThread(runId, exhibitId, comments) {
       { action: "edit", label: t("editComment"), run: () => edit() },
       { action: "delete", label: t("deleteComment"), run: () => confirmDelete() },
     ]);
-    menuButtons.set(comment.id, button);
     item.append(el("div", "comment-head", commentDate(comment, true), wrap), body);
+    const restoreFocus = () => {
+      wrap.hidden = false;
+      show(thread);
+      (items.get(comment.id)?.button ?? composer.field).focus({ preventScroll: true });
+    };
     let editor;
     function edit() {
       const restore = () => {
         editor.form.replaceWith(body);
-        wrap.hidden = false;
-        button.focus();
+        restoreFocus();
       };
       editor = commentEditor({
         value: comment.text, label: t("editCommentLabel"), submitLabel: t("saveComment"), hint: t("saveHint"),
         onCancel: restore,
-        onSubmit: (text) => update({ id: comment.id, action: "edit", text }, () => () => menuButtons.get(comment.id), editor),
+        onSubmit: (text) => update({ id: comment.id, action: "edit", text },
+          () => () => items.get(comment.id)?.button, editor),
       });
       editor.form.classList.add("comment-edit-form");
       body.replaceWith(editor.form);
@@ -353,8 +413,7 @@ function renderCommentThread(runId, exhibitId, comments) {
       wrap.hidden = true;
       cancel.addEventListener("click", () => {
         confirm.remove();
-        wrap.hidden = false;
-        button.focus();
+        restoreFocus();
       });
       confirm.addEventListener("keydown", (event) => {
         if (event.key === "Escape") cancel.click();
@@ -362,7 +421,7 @@ function renderCommentThread(runId, exhibitId, comments) {
       remove.addEventListener("click", () => update({ id: comment.id, action: "delete" }, () => composer.field));
       cancel.focus();
     }
-    return item;
+    return { item, button, comment };
   }
 
   async function update(change, done, editor = composer) {
@@ -371,6 +430,8 @@ function renderCommentThread(runId, exhibitId, comments) {
     editor.busy = true;
     message.textContent = "";
     let focus;
+    pendingCommentSaves++;
+    commentRevision++;
     try {
       const saved = await saveComment(runId, exhibitId, change);
       if (saved === null) {
@@ -378,26 +439,38 @@ function renderCommentThread(runId, exhibitId, comments) {
         return;
       }
       focus = done();
+      if (change.action !== "add") {
+        items.get(change.id)?.item.remove();
+        items.delete(change.id);
+      }
       show(saved);
     } catch {
       message.textContent = t("commentSaveError");
     } finally {
+      pendingCommentSaves--;
       for (const button of buttons) button.disabled = false;
       editor.busy = false;
-      if (document.activeElement === document.body || section.contains(document.activeElement)) {
+      if (section.isConnected && (document.activeElement === document.body || section.contains(document.activeElement))) {
         (typeof focus === "function" ? focus() : focus)?.focus({ preventScroll: true });
       }
     }
   }
 
-  comments.then((data) => {
-    if (!data) message.textContent = t("commentLoadError");
-    else {
-      show(data[exhibitId] ?? []);
-      composer.field.disabled = false;
-    }
-  });
-  return section;
+  return {
+    section,
+    show(data) {
+      if (!data) {
+        message.textContent = t("commentLoadError");
+        return;
+      }
+      const latest = data[exhibitId] ?? [];
+      if (!sameData(thread, latest) || composer.field.disabled) show(latest);
+      if (composer.field.disabled) {
+        message.textContent = "";
+        composer.field.disabled = false;
+      }
+    },
+  };
 }
 
 function inlineAsset(url, type) {

@@ -3,11 +3,11 @@ const { dirname, join } = require("node:path");
 const { assertRun, parseJson, runId } = require("../dist/report");
 
 const examples = [
-  "examples/cart-rounding",
-  "examples/kanjiyomi-design-refresh",
-  "examples/workshop-booking",
-  "examples/offline-favorite-routes",
-  "examples/warehouse-shipping-fee",
+  ["examples/cart-rounding", "en"],
+  ["examples/kanjiyomi-design-refresh", "ko"],
+  ["examples/workshop-booking", "ko"],
+  ["examples/offline-favorite-routes", "ko"],
+  ["examples/warehouse-shipping-fee", "ko"],
 ];
 const assets = [
   "index.html", "favicon.svg", "tokens.css", "viewer.css", "messages.js", "evidence.js", "devices.js", "targets.js", "grouped-view.js", "viewer.js",
@@ -40,6 +40,25 @@ function assertDemoComments(comments, run, source) {
   }
 }
 
+function assertRunTranslations(translations, run, originalLocale, source) {
+  const locales = ["en", "ko", "ja"].filter((locale) => locale !== originalLocale);
+  const prose = new Set([run.title, run.summary, ...run.steps.flatMap(({ action, note }) =>
+    [action, note])].filter(Boolean));
+  if (!translations || typeof translations !== "object" || Array.isArray(translations)) {
+    throw new Error(`Expected translations by source text in ${source}`);
+  }
+  for (const text of Object.keys(translations)) {
+    if (!prose.has(text)) throw new Error(`Unknown source text in ${source}: ${text}`);
+  }
+  for (const text of prose) {
+    const entry = Object.hasOwn(translations, text) && translations[text];
+    if (!entry || Object.keys(entry).length !== locales.length ||
+        !locales.every((locale) => typeof entry[locale] === "string" && entry[locale].trim())) {
+      throw new Error(`Incomplete ${locales.join("/")} translations in ${source}: ${text}`);
+    }
+  }
+}
+
 async function buildPages(directory) {
   const root = await realpath(directory);
   const output = join(root, "_site");
@@ -59,11 +78,16 @@ async function buildPages(directory) {
   }
   const runs = [];
   const comments = {};
-  for (const example of examples) {
+  const runTranslations = {};
+  for (const [example, originalLocale] of examples) {
     const report = `${example}/run.json`;
     const run = parseJson((await readSource(report)).toString("utf8"), report);
     assertRun(run, report);
     runs.push(run);
+    const translationFile = `${example}/translations.json`;
+    const translations = parseJson((await readSource(translationFile)).toString("utf8"), translationFile);
+    assertRunTranslations(translations, run, originalLocale, translationFile);
+    runTranslations[run.id] = translations;
     const sidecar = `${example}/comments.json`;
     const seeds = parseJson((await readSource(sidecar)).toString("utf8"), sidecar);
     assertDemoComments(seeds, run, sidecar);
@@ -77,7 +101,7 @@ async function buildPages(directory) {
   const staticIndex = index.replace('<html lang="en">', '<html lang="en" data-runs-url="./runs.json">');
   if (staticIndex === index) throw new Error('Expected <html lang="en"> in viewer/index.html');
   files.set("index.html", staticIndex);
-  files.set("runs.json", JSON.stringify({ project: "alibai demo", runs, comments, invalidRuns: [] }, null, 2) + "\n");
+  files.set("runs.json", JSON.stringify({ project: "alibai demo", runs, runTranslations, comments, invalidRuns: [] }, null, 2) + "\n");
 
   await rm(output, { recursive: true, force: true });
   for (const [name, content] of files) {

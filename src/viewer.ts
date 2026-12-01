@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
@@ -56,8 +57,29 @@ function parseComment(value: unknown): CommentChange | undefined {
   }
 }
 
+function isRunId(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36 && runId.test(value);
+}
+
+function isConfirmedRun(value: unknown): value is { id: string; comments: number } {
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 2) return false;
+  const { id, comments } = value as { id?: unknown; comments?: number };
+  return isRunId(id) && typeof comments === "number" && Number.isSafeInteger(comments) && comments >= 0;
+}
+
+function parseRunDeletion(value: unknown) {
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 2) return;
+  const { action, runs } = value as { action?: unknown; runs?: unknown[] };
+  if (!Array.isArray(runs) || !runs.length) return;
+  if (action === "preview" && runs.every(isRunId) && new Set(runs).size === runs.length) return { action, runs };
+  if (action === "delete" && runs.every(isConfirmedRun) && new Set(runs.map(({ id }) => id)).size === runs.length) {
+    return { action, runs };
+  }
+}
+
 export async function startViewer(root: string) {
   const store = new RunStore(root);
+  const snapshots = new WeakMap<object, { body: string; etag: string }>();
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
@@ -70,6 +92,17 @@ export async function startViewer(root: string) {
     };
     const text = (status: number, message: string) => send(status, "text/plain; charset=utf-8", message);
     const json = (value: unknown, status = 200) => send(status, "application/json; charset=utf-8", JSON.stringify(value));
+    const snapshot = (key: object, value: () => object = () => key) => {
+      let cached = snapshots.get(key);
+      if (!cached) {
+        const body = JSON.stringify(value());
+        cached = { body, etag: `"${createHash("sha256").update(body).digest("hex")}"` };
+        snapshots.set(key, cached);
+      }
+      response.setHeader("ETag", cached.etag);
+      if (request.headers["if-none-match"] === cached.etag) return response.writeHead(304).end();
+      return send(200, "application/json; charset=utf-8", cached.body);
+    };
     const address = server.address();
     if (!address || typeof address === "string" ||
         ![host, "localhost", "[::1]"].some((name) => request.headers.host === `${name}:${address.port}`)) {
@@ -78,8 +111,9 @@ export async function startViewer(root: string) {
     const path = request.url?.split("?", 1)[0] ?? "";
     const site = request.headers["sec-fetch-site"];
     if (path !== "/" && site && site !== "same-origin" && site !== "none") return text(403, "Forbidden.");
+    const sameOrigin = !request.headers.origin || request.headers.origin === `http://${request.headers.host}`;
     const acceptsJson = () => {
-      if (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`) {
+      if (!sameOrigin) {
         text(403, "Forbidden.");
         return false;
       }
@@ -121,7 +155,7 @@ export async function startViewer(root: string) {
         }
         if (request.method === "GET" && !exhibit) {
           const comments = await store.comments(id);
-          return comments === undefined ? text(404, "Run not found.") : json(comments);
+          return comments === undefined ? text(404, "Run not found.") : snapshot(comments);
         }
         if (request.method === "POST" && exhibit) {
           if (!acceptsJson()) return;
@@ -139,6 +173,36 @@ export async function startViewer(root: string) {
         response.setHeader("Allow", exhibit ? "POST" : "GET");
         return text(405, "Method not allowed.");
       }
+      if (path === "/api/runs/delete") {
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        if (!acceptsJson()) return;
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid run deletion request.");
+        }
+        const change = parseRunDeletion(body.value);
+        if (!change) return text(400, "Invalid run deletion request.");
+        const results = [];
+        for (const run of change.runs) {
+          const id = typeof run === "string" ? run : run.id;
+          try {
+            if (typeof run === "string") {
+              const { comments } = await store.deletionPreview(id);
+              results.push({ id, comments });
+            } else {
+              await store.deleteRun(id, run);
+              results.push({ id, deleted: true });
+            }
+          } catch (error) {
+            results.push({ id, error: (error as Error).message });
+          }
+        }
+        return json({ results });
+      }
       if (request.method !== "GET") {
         response.setHeader("Allow", "GET");
         return text(405, "Method not allowed.");
@@ -152,10 +216,15 @@ export async function startViewer(root: string) {
         return send(200, type, await readFile(join(__dirname, "..", "viewer", file)));
       }
       if (path === "/api/runs") {
-        const { runs, invalidRuns } = await store.list();
-        return json({
+        const listed = await store.list();
+        const { runs, invalidRuns } = listed;
+        return snapshot(listed, () => ({
           project: basename(root), runs: runs.map(({ run }) => run), invalidRuns,
-        });
+        }));
+      }
+      if (path === "/api/usage") {
+        if (!sameOrigin) return text(403, "Forbidden.");
+        return json(await store.usage());
       }
       const screenshot = /^\/screenshots\/([0-9a-f-]+)\/([a-zA-Z0-9_-]+\.[a-zA-Z0-9]+)$/.exec(path);
       if (screenshot) {

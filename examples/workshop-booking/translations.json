@@ -1,0 +1,22 @@
+{
+  "날짜 고르면 예약 버튼 활성화해줘": {
+    "en": "Enable the booking button after choosing a date",
+    "ja": "日付を選んだら予約ボタンを有効にしてほしい"
+  },
+  "실패 · 375px에서만 예약 버튼 오른쪽이 잘립니다. 768px·1440px은 통과했습니다. 요청은 날짜 선택 시 예약 버튼 활성화 및 버튼 전체 표시입니다. 커밋 a7410b6..19b1a13 (19b1a13 fix: enable reservations after choosing a time). 미커밋 변경 없음.": {
+    "en": "Fail · The right edge of the booking button is clipped only at 375px. The 768px and 1440px checks passed. The request was to enable the button after selecting a date and keep it fully visible. Commits a7410b6..19b1a13 (19b1a13 fix: enable reservations after choosing a time). No uncommitted changes.",
+    "ja": "失敗 · 375pxのときだけ予約ボタンの右端が切れます。768pxと1440pxでは問題ありません。依頼は、日付を選択したら予約ボタンを有効にし、ボタン全体を表示することです。コミット a7410b6..19b1a13（19b1a13 fix: enable reservations after choosing a time）。未コミットの変更はありません。"
+  },
+  "12월 5일 토요일 10:30 회차 선택": {
+    "en": "Select the 10:30 slot on Saturday, December 5",
+    "ja": "12月5日（土）の10:30の回を選ぶ"
+  },
+  "선택하면 버튼이 활성화되지만 오른쪽 31px과 화살표가 화면 밖으로 잘립니다.": {
+    "en": "Selecting the slot enables the button, but the rightmost 31px and the arrow are clipped.",
+    "ja": "回を選ぶとボタンは有効になりますが、右端の31pxと矢印が画面からはみ出して切れます。"
+  },
+  "선택하면 예약 버튼이 활성화되고 화살표까지 화면에 들어옵니다.": {
+    "en": "Selecting the slot enables the booking button, and the entire button is visible, including the arrow.",
+    "ja": "回を選ぶと予約ボタンが有効になり、右端の矢印まで表示されます。"
+  }
+}

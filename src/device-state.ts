@@ -33,6 +33,10 @@ export function webDevice(width: number): WebDevice {
   return { id: `web:${width}`, platform: "web", formFactor, kind: "viewport", width, available: true };
 }
 
+export function isWebWidth(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 export const releases = ["5.0", "5.1", "6", "7.0", "7.1", "8.0", "8.1", "9", "10", "11", "12", "12L", "13", "14", "15", "16", "17"];
 export function androidApi(release: string): number | undefined {
   const explicit = /\bAPI\s+(\d+)\b/i.exec(release)?.[1];
@@ -109,7 +113,7 @@ function isPreset(value: unknown): value is Preset {
   if (value.web === undefined) return true;
   if (!object(value.web) || !keys(value.web, ["widths"]) || !Array.isArray(value.web.widths)) return false;
   const { widths } = value.web;
-  return widths.every((width) => Number.isSafeInteger(width) && width > 0) && new Set(widths).size === widths.length;
+  return widths.every(isWebWidth) && new Set(widths).size === widths.length;
 }
 
 export function isPresetChange(value: unknown): value is PresetChange {

@@ -7,11 +7,15 @@ description: Run tests and record local evidence with Alibi for AI, including UI
 
 1. Follow the targets and OS versions explicitly requested in the prompt. Verify their availability with `alibai devices --json`.
 2. If the prompt names a preset, read its resolved run targets with `alibai devices --preset <name> --json`.
-3. Otherwise read `alibai devices --json` and use `selection.targets`. Alibai applies the project's app and web defaults, or its shared default preset. Without an app default it selects currently booted iOS simulators and Android emulators.
+3. Otherwise read `alibai devices --json` before testing. If `presets` is nonempty, use `selection.targets`. Alibai applies the app and web defaults or the shared default. Without an app default it selects currently booted iOS simulators and Android emulators.
 
-Read the `selection.targets` rows for preset runs. Use `target` from each `ok` or `substituted` row, report substitutions, and skip and report every `missing` row with its install hint. Run each resolved target ID once. Use the prompt's exact selection when it specifies devices or versions and report any unavailable targets. Keep devices, OS versions, and web widths within the selected set. For a web test without selected targets, ask for the intended browser and viewport.
+If the prompt gives no targets or preset and `presets` is empty, briefly show the available device and OS combinations and web widths, then ask once which to test. Recommend one eligible booted device and, when available, a different form factor on the same platform. For web, recommend 375px and 1440px and ask for the browser in the same prompt if needed. Tell the user they can also choose directly in the viewer's **Test targets** tab.
 
-When starting a run that uses a preset, pass the selected preset's name to `alibai run start --preset <name>`.
+Save the user's choices in a project default with `alibai devices save --name <name> --default --json`, repeating `--target <id>` for native devices and `--web-width <px>` for web widths. If they say “just run it,” use the eligible booted targets in `selection.targets` and save those IDs as the default. Report when that fallback finds no eligible booted devices. Use the same first prompt to resolve any web viewport choice. If the reply leaves no applicable targets, report the gap and record any checks that can run without those targets. Skip saving an empty selection. If saving fails, report the error and continue with verified targets.
+
+Read the `selection.targets` rows for preset runs. Use `target` from each `ok` or `substituted` row, report substitutions, and skip and report every `missing` row with its install hint. Run each resolved target ID once. Use the prompt's exact selection when it specifies devices or versions and report any unavailable targets. Keep devices, OS versions, and web widths within the selected set. For a web test outside the first-use flow that has no selected web target, ask for the intended browser and viewport.
+
+When starting a run that uses a single preset, pass its name to `alibai run start --preset <name>`. When `selection.preset` is null because the app and web defaults differ, use the resolved targets and omit `--preset`.
 
 For Android, skip and report targets when `minimums.android` is `null`, the target API is unknown, or the target API is below the reported minimum.
 
@@ -100,4 +104,21 @@ git worktree remove "$base_worktree"
 
 Stop the base app before removing its clean worktree.
 
-Give the requester the run ID, verdict, and summary. From head, `alibai open` opens the default browser and serves the evidence until `Ctrl+C`.
+After `alibai run end` succeeds, make the viewer available from the head checkout unless the requester opts out. Reuse a live `alibai open` session for that checkout when possible. If needed, inspect running `alibai open` processes and listening ports (for example, `ps` and `lsof` on macOS or Linux). Confirm the process's working directory belongs to the same Git root and verify that its loopback `/api/runs` returns the just-ended run ID. A matching project name alone is insufficient.
+
+If no verified viewer is running, start `alibai open --json` in a background session that survives the shell command. In a POSIX shell, run this from head:
+
+```sh
+viewer_log=$(mktemp "${TMPDIR:-/tmp}/alibai-viewer.XXXXXXXX") &&
+node -e '
+  const log = require("node:fs").openSync(process.argv[1], "a");
+  const child = require("node:child_process").spawn("alibai", ["open", "--json"], {
+    detached: true, stdio: ["ignore", log, log]
+  });
+  child.on("error", (error) => { console.error(error.message); process.exitCode = 1; });
+  child.unref();
+' "$viewer_log" &&
+printf '%s\n' "$viewer_log"
+```
+
+Read the emitted `url` from the log or session output. Allow a few seconds for startup, then check `/api/runs` at that URL with a short HTTP timeout. Always give the requester the run ID, verdict, and summary. Include the verified viewer URL when available. If the browser could not open but the URL responds, offer the URL for manual opening. If the server fails to start or the run is missing, report the failure.

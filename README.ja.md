@@ -22,12 +22,13 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="予約ボタンの端が画面幅 375px のときだけ切れ、「この対象のみ結果が異なる」と表示されます。スライダーで変更前後の画面を比較し、証拠へのコメントと HTML レポートを確認したあと、アプリのグループ表示をデバイス別から OS 別に切り替えます。" width="860">
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ja.gif" alt="375px と 1440px を初回の Web テスト用プリセットに保存し、開いたケースに証拠が追加されて判定が更新される様子を確認します。サンプル記録でローカル削除の確認画面と使用容量を表示し、予約の証拠へのコメントと変更前後を比較するスライダーを確認したあと、Flutter のケースをデバイス別・OS 別に切り替えます。" width="960"></a>
 </p>
 
 <p align="center">
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">ライブデモ</a> ·
-  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">デモ動画をダウンロード（MP4）</a>
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja">デモの事例一覧</a> ·
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">以前の証拠閲覧デモ（MP4）</a>
 </p>
 
 <details>
@@ -108,7 +109,9 @@ Node.js 22 以降と Git が必要です。
 
 ## テスト対象を選ぶ
 
-`alibai open` で **テスト対象** を開きます。**アプリのデバイス** で iOS・Android のデバイスと OS の組み合わせを、**Web の表示幅** でブラウザーの表示幅を選びます。選択内容をプリセットに保存し、タブごとに既定のプリセットを設定できます。ターミナルでは `alibai devices` で対象を確認し、`alibai devices pick` でプリセットを保存できます。[テスト対象のコマンド](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+`alibai open` で **テスト対象** を開きます。**アプリのデバイス** で iOS・Android のデバイスと OS の組み合わせを、**Web の表示幅** でブラウザーの表示幅を選びます。選択内容をプリセットに保存し、タブごとに既定のプリセットを設定できます。ターミナルでは `alibai devices` で対象を確認し、`alibai devices pick` で対話的に選択できます。スクリプトから保存する場合は `alibai devices save` を使います。[テスト対象のコマンド](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
+プリセットのないプロジェクトで対象を指定せずにテストを依頼すると、エージェントは選択肢を示し、選んだ対象を既定のプリセットに保存します。結果を記録した後は、プロジェクトのローカルビューアーを開くか既存のビューアーを再利用し、URL を共有します。ビューアーを開かないよう依頼することもできます。
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="iOS・Android のデバイスと OS を選ぶアプリのデバイスタブ" width="860">
 
@@ -140,6 +143,9 @@ Node.js 22 以降と Git が必要です。
 | `alibai run end` | 判定と概要を保存します。 |
 | `alibai list` | 記録したケースを一覧表示します。 |
 | `alibai open` | ローカルビューアーを開きます。 |
+| `alibai prune` | 保持件数や経過期間を指定して、完了済みの記録の削除対象を確認または削除します。 |
+
+ローカルビューアーでは、完了済みの記録を個別に削除したり、一覧から複数選んで削除したりできます。**設定**には記録の件数とローカルの使用容量が表示されます。`alibai prune --keep 25 --older-than 30d --dry-run` を実行すると、完了済みの最新25件を保持しつつ、30日より古い削除対象を確認できます。[ローカル記録の整理オプション](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)
 
 <a name="記録形式と-git-の比較基準"></a>
 <a name="開発とテスト"></a>

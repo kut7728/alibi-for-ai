@@ -15,9 +15,18 @@ let copyTimeout;
 const storedTheme = readPreference("alibai-theme");
 let theme = themeButtons.some((button) => button.dataset.theme === storedTheme) ? storedTheme : "System";
 const url = new URL(location.href);
+const demoRunsUrl = document.documentElement.dataset.runsUrl;
+const storageUsage = demoRunsUrl ? null : el("p", "settings-section settings-usage");
+let usage;
+let usageRequest = 0;
+if (storageUsage) {
+  storageUsage.setAttribute("role", "status");
+  settings.append(storageUsage);
+}
 let locale = resolveLocale(url.searchParams.get("lang"), readPreference("alibai-lang"), navigator.languages);
 let formats;
 let files;
+let demoFiles;
 let timeline;
 let groupEvidence;
 let groupColumn;
@@ -25,11 +34,14 @@ let viewportWidth;
 let loadFailed = false;
 let query = "";
 let filter = "all";
+let refreshView;
+let activeComments;
 const selections = new Map();
 const exhibitGroups = { width: "screenWidth", device: "deviceLabel", os: "osLabel" };
 
-const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", open: "inProgress" };
+const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational" };
 const t = (key, values) => translate(locale, key, values);
+const sameData = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 function readPreference(key) {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -130,7 +142,35 @@ function applyTheme() {
 
 settings.addEventListener("beforetoggle", ({ newState }) => {
   settingsToggle.setAttribute("aria-expanded", String(newState === "open"));
+  if (newState === "open" && storageUsage) refreshStorageUsage();
 });
+
+function showStorageUsage() {
+  if (!storageUsage) return;
+  if (!usage) {
+    storageUsage.textContent = t(usage === null ? "usageUnavailable" : "usageLoading");
+    return;
+  }
+  let size = usage.bytes;
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit++;
+  }
+  storageUsage.textContent = t(usage.records === 1 ? "usageOne" : "usageMany", {
+    count: formats.count.format(usage.records),
+    size: `${formats.size.format(size)} ${units[unit]}`,
+  });
+}
+
+async function refreshStorageUsage() {
+  const request = ++usageRequest;
+  const snapshot = await readSnapshot("./api/usage").catch(() => null);
+  if (request !== usageRequest) return;
+  usage = snapshot?.data ?? null;
+  showStorageUsage();
+}
 
 for (const button of themeButtons) {
   button.addEventListener("click", () => {
@@ -150,6 +190,7 @@ function applyLocale() {
     time: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZone: "UTC" }),
     timestamp: new Intl.DateTimeFormat(locale, { ...date, timeZoneName: "short" }),
     count: new Intl.NumberFormat(locale),
+    size: new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }),
     percent: new Intl.NumberFormat(locale, { style: "percent" }),
   };
   document.documentElement.lang = locale;
@@ -162,12 +203,28 @@ function applyLocale() {
   settingsToggle.title = t("settings");
   document.getElementById("settings-language").textContent = t("languageLabel");
   document.getElementById("settings-theme").textContent = t("theme");
+  showStorageUsage();
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
     button.setAttribute("aria-pressed", String(button.dataset.lang === locale));
   }
   for (const button of themeButtons) button.textContent = t(button.dataset.theme.toLowerCase());
+  if (demoFiles) files = localizeDemoFiles(demoFiles);
   render();
+}
+
+function localizeDemoFiles(data) {
+  const runs = data.runs.map((run) => {
+    const translations = data.runTranslations?.[run.id];
+    const text = (value) => translations?.[value]?.[locale] ?? value;
+    return {
+      ...run,
+      title: text(run.title),
+      summary: text(run.summary),
+      steps: run.steps.map((step) => ({ ...step, action: text(step.action), note: text(step.note) })),
+    };
+  });
+  return { ...data, runs };
 }
 
 for (const button of languageButtons) {
@@ -189,6 +246,122 @@ function visibleRuns() {
   return files.runs.filter((run) =>
     (filter === "all" || run.verdict === filter) &&
     [run.title, run.git.branch ?? ""].some((value) => value.toLowerCase().includes(term)));
+}
+
+async function requestRunDeletion(action, runs) {
+  const results = [];
+  // Keep each request within the server's JSON body limit.
+  for (let offset = 0; offset < runs.length; offset += 250) {
+    const batch = runs.slice(offset, offset + 250);
+    try {
+      const response = await fetch("./api/runs/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, runs: batch }),
+      });
+      if (!response.ok) throw new Error(String(response.status));
+      results.push(...(await response.json()).results);
+    } catch {
+      results.push(...batch.map((run) => ({ id: typeof run === "string" ? run : run.id, error: "" })));
+    }
+  }
+  return results;
+}
+
+function commitDeletedRuns(ids) {
+  if (!ids.length) return;
+  const deleted = new Set(ids);
+  runsRevision++;
+  files = { ...files, runs: files.runs.filter(({ id }) => !deleted.has(id)) };
+  if (settings.matches(":popover-open")) refreshStorageUsage();
+  if (location.hash.startsWith("#case/") && deleted.has(location.hash.slice(6).split("?", 1)[0])) {
+    location.hash = "#";
+  } else if (refreshView) {
+    preservePageScroll(refreshView);
+  }
+}
+
+function bindRunDeletion(trigger, mount, getRuns) {
+  trigger.type = "button";
+  trigger.addEventListener("click", async () => {
+    const runs = getRuns();
+    if (!runs.length) return;
+    trigger.disabled = true;
+    const warning = el("p", "", t("countingRunComments"));
+    warning.setAttribute("role", "status");
+    const errors = el("ul", "run-delete-errors");
+    const cancel = el("button", "comment-cancel", t("cancel"));
+    const remove = el("button", "comment-submit danger run-delete-submit", t("deleteRunConfirm"));
+    cancel.type = remove.type = "button";
+    remove.disabled = true;
+    const panel = el("div", "run-delete-confirm", warning, errors,
+      el("div", "comment-buttons", cancel, remove));
+    panel.setAttribute("role", "group");
+    panel.setAttribute("aria-label", t("deleteRun"));
+    const close = () => {
+      panel.remove();
+      trigger.disabled = false;
+      trigger.focus({ preventScroll: true });
+    };
+    cancel.addEventListener("click", close);
+    panel.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !cancel.disabled) {
+        event.stopPropagation();
+        close();
+      }
+    });
+    mount.append(panel);
+    cancel.focus();
+    const titles = new Map(runs.map(({ id, title }) => [id, title]));
+    function showFailures(results) {
+      errors.replaceChildren(...results.map(({ id, error }) => {
+        const item = el("li", "", t("runDeleteFailed", { title: titles.get(id) }));
+        if (error) item.title = error;
+        return item;
+      }));
+    }
+
+    const previews = await requestRunDeletion("preview", runs.map(({ id }) => id));
+    if (!panel.parentNode) return;
+    const ready = previews.filter((result) => !("error" in result));
+    const skipped = previews.filter((result) => "error" in result);
+    showFailures(skipped);
+    const comments = ready.reduce((count, run) => count + run.comments, 0);
+    warning.textContent = ready.length ? t(ready.length === 1 ? "deleteOneRunWarning" : "deleteManyRunsWarning", {
+      title: titles.get(ready[0].id),
+      count: formats.count.format(ready.length),
+      comments: t(comments === 1 ? "runDeleteOneComment" : "runDeleteManyComments", { count: formats.count.format(comments) }),
+    }) : t("runDeleteUnavailable");
+    remove.disabled = !ready.length;
+    remove.addEventListener("click", async () => {
+      const restoreFocus = panel.contains(document.activeElement);
+      cancel.disabled = remove.disabled = true;
+      const results = await requestRunDeletion("delete", ready);
+      const deleted = results.filter((result) => result.deleted).map(({ id }) => id);
+      const failed = skipped.concat(results.filter((result) => "error" in result));
+      if (failed.length) {
+        warning.textContent = t("runDeleteIncomplete");
+        showFailures(failed);
+        remove.hidden = true;
+        cancel.disabled = false;
+        cancel.textContent = t("close");
+        if (panel.isConnected) cancel.focus();
+      } else {
+        close();
+      }
+      commitDeletedRuns(deleted);
+      if (restoreFocus && !failed.length && (!trigger.isConnected || trigger.hidden)) {
+        app.querySelector("h1")?.focus({ preventScroll: true });
+      }
+    });
+  });
+}
+
+function runDeleteButton(run, mount) {
+  const button = iconControl(el("button", "icon-control run-delete-toggle"),
+    t("deleteNamedRun", { title: run.title }), "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5");
+  bindRunDeletion(button, mount, () => [run]);
+  return button;
 }
 
 function showList() {
@@ -215,26 +388,41 @@ function showList() {
   rows.setAttribute("role", "rowgroup");
   table.append(thead, rows);
   const tableBox = el("div", "table-box", table);
+  const selection = new Set();
+  const cachedRows = new Map();
+  const bulkMount = el("div", "bulk-run-delete");
+  const bulkDelete = el("button", "chip run-delete-bulk");
+  if (!demoRunsUrl) {
+    bindRunDeletion(bulkDelete, bulkMount, () => files.runs.filter(({ id }) => selection.has(id)));
+    tableBox.prepend(bulkMount);
+  }
   const status = el("p", "empty");
   status.setAttribute("role", "status");
   const buttons = Object.entries({ all: "all", fail: "broken", pass: "holds" }).map(([key, label]) => {
-    const count = files.runs.filter((run) => key === "all" || run.verdict === key).length;
-    const button = el("button", "chip", t("filterCount", { label: t(label), count: formats.count.format(count) }));
+    const button = el("button", "chip");
     button.type = "button";
     button.addEventListener("click", () => {
       filter = key;
       updateRows();
     });
     controls.append(button);
-    return { key, button };
+    return { key, label, button };
   });
+  if (!demoRunsUrl) controls.append(bulkDelete);
   controls.append(search);
+
+  function updateBulkButton() {
+    bulkDelete.hidden = !selection.size;
+    bulkDelete.textContent = t("deleteSelectedRuns", { count: formats.count.format(selection.size) });
+  }
 
   function updateRows() {
     for (const { key, button } of buttons) button.setAttribute("aria-pressed", String(key === filter));
     const matching = visibleRuns();
-    rows.replaceChildren(...matching.map((run) => {
-      const result = run.verdict ?? "open";
+    const nextRows = matching.map((run) => {
+      const cached = cachedRows.get(run.id);
+      if (cached && sameData(cached.run, run)) return cached.row;
+      const result = run.verdict;
       const exhibits = [...run.steps, ...run.checks];
       const marks = el("span", "ex-bar", ...exhibits.slice(0, 8).map(({ result }) => el("i", result)));
       marks.setAttribute("aria-hidden", "true");
@@ -248,15 +436,34 @@ function showList() {
         el("td", "exhibit-cell", marks, el("span", "mono", formats.count.format(exhibits.length)),
           ...(targetMetric ? [el("span", "case-target-count muted", targetMetric)] : [])),
         el("td", "time-cell", timestamp(run.createdAt, true)),
-        el("td", "result-cell", badge(result, verdicts[result])));
+        el("td", "result-cell", result ? badge(result, verdicts[result]) : el("span", "run-progress", t("inProgress"))));
+      if (result && !demoRunsUrl) {
+        const checkbox = el("input", "run-select");
+        checkbox.type = "checkbox";
+        checkbox.checked = selection.has(run.id);
+        checkbox.setAttribute("aria-label", t("selectRun", { title: run.title }));
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) selection.add(run.id);
+          else selection.delete(run.id);
+          updateBulkButton();
+        });
+        const remove = runDeleteButton(run, row.cells[0]);
+        row.cells[4].append(el("span", "run-actions", checkbox, remove));
+      }
       row.setAttribute("role", "row");
       for (const cell of row.cells) cell.setAttribute("role", "cell");
       row.addEventListener("click", (event) => {
-        if (!event.target.closest("a") && !window.getSelection()?.toString()) caseLink.click();
+        if (!event.target.closest("a, button, input, .run-delete-confirm") && !window.getSelection()?.toString()) caseLink.click();
       });
+      cachedRows.set(run.id, { run, row });
       return row;
-    }));
-    tableBox.hidden = matching.length === 0;
+    });
+    if (nextRows.length !== rows.children.length || nextRows.some((row, index) => row !== rows.children[index])) {
+      const focused = document.activeElement;
+      rows.replaceChildren(...nextRows);
+      if (rows.contains(focused)) focused.focus({ preventScroll: true });
+    }
+    table.hidden = matching.length === 0;
     status.hidden = matching.length > 0;
     status.textContent = t("noMatchingCases");
   }
@@ -267,24 +474,36 @@ function showList() {
   });
   const title = heading(t("caseFiles"));
   app.append(title);
-  if (files.invalidRuns.length) {
+  const warningTitle = el("summary", "");
+  const warningList = el("ul", "");
+  const warning = el("details", "warning", warningTitle, warningList);
+  const empty = el("section", "empty-state",
+    el("h2", "", t("noCases")),
+    el("p", "", t("startCase")),
+    el("pre", "", el("code", "", 'alibai run start --title "..."')),
+    link(t("readme"), "https://github.com/kut7728/alibi-for-ai#readme"));
+  app.append(warning, controls, tableBox, status, empty);
+  refreshView = () => {
+    const eligible = new Set(files.runs.filter(({ verdict }) => verdict).map(({ id }) => id));
+    const ids = new Set(files.runs.map(({ id }) => id));
+    for (const id of cachedRows.keys()) if (!ids.has(id)) cachedRows.delete(id);
+    for (const id of selection) if (!eligible.has(id)) selection.delete(id);
+    updateBulkButton();
     const count = files.invalidRuns.length;
-    const warning = el("details", "warning",
-      el("summary", "", t(count === 1 ? "invalidRun" : "invalidRuns", { count: formats.count.format(count) })),
-      el("ul", "", ...files.invalidRuns.map(({ path, error }) =>
-        el("li", "", el("code", "", path), el("p", "", error)))));
-    app.append(warning);
-  }
-  if (files.runs.length) {
-    app.append(controls, tableBox, status);
+    warning.hidden = count === 0;
+    warningTitle.textContent = t(count === 1 ? "invalidRun" : "invalidRuns", { count: formats.count.format(count) });
+    warningList.replaceChildren(...files.invalidRuns.map(({ path, error }) =>
+      el("li", "", el("code", "", path), el("p", "", error))));
+    for (const { key, label, button } of buttons) {
+      const count = files.runs.filter((run) => key === "all" || run.verdict === key).length;
+      button.textContent = t("filterCount", { label: t(label), count: formats.count.format(count) });
+    }
+    controls.hidden = !(files.runs.length);
+    empty.hidden = !controls.hidden;
     updateRows();
-  } else {
-    app.append(el("section", "empty-state",
-      el("h2", "", t("noCases")),
-      el("p", "", t("startCase")),
-      el("pre", "", el("code", "", 'alibai run start --title "..."')),
-      link(t("readme"), "https://github.com/kut7728/alibi-for-ai#readme")));
-  }
+    if (controls.hidden) status.hidden = true;
+  };
+  refreshView();
   return title;
 }
 
@@ -311,7 +530,7 @@ function appendGitChanges(meta, git) {
 
 function renderCaseSummary(run, exhibits, back) {
   const title = heading(run.title);
-  const result = run.verdict ?? "open";
+  const result = run.verdict;
   const count = (result) => exhibits.filter(({ item }) => item.result === result).length;
   const counts = [
     ["passed", count("pass"), "pass"], ["failed", count("fail"), "fail"], ["exhibits", exhibits.length, ""],
@@ -337,8 +556,12 @@ function renderCaseSummary(run, exhibits, back) {
   if (back) appendGitChanges(meta, run.git);
   const caseIdentity = el("div", "case-identity", el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })), platformBadge(run.platform));
   const caseHeader = el("header", "case-header", el("div", "case-heading", ...(back ? [back] : []), caseIdentity),
-    el("div", "counts", badge(result, verdicts[result]), ...counts));
+    el("div", "counts", ...(result ? [badge(result, verdicts[result])] : []), ...counts));
   const summary = el("section", "summary", caseHeader, title);
+  if (!result) {
+    summary.append(el("p", "case-progress",
+      el("strong", "run-progress", t("inProgress")), " ", t(back && !demoRunsUrl ? "testingNow" : "testingAtExport")));
+  }
   const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
   if (targets.length || run.preset) {
     const used = el("p", "case-targets");
@@ -357,28 +580,46 @@ function renderCaseSummary(run, exhibits, back) {
 }
 
 function showCase(run, params = new URLSearchParams()) {
-  const exhibits = timeline(run);
-  const cases = visibleRuns();
-  const position = cases.indexOf(run);
-  const arrow = (offset, label, path) => {
-    const neighbor = position < 0 ? undefined : cases[position + offset];
-    const control = neighbor ? link("", `#case/${neighbor.id}`, "icon-control") : el("button", "icon-control");
-    if (!neighbor) {
-      control.type = "button";
-      control.disabled = true;
-    }
-    return iconControl(control, t(label), path);
-  };
-  const navigation = el("nav", "case-navigation",
-    arrow(-1, "previousCase", "m15 5-7 7 7 7"),
-    el("span", "case-position mono", position < 0 ? "" : t("casePosition", {
-      current: formats.count.format(position + 1), total: formats.count.format(cases.length) })),
-    arrow(1, "nextCase", "m9 5 7 7-7 7"));
+  let exhibits = timeline(run);
+  const navigation = el("nav", "case-navigation");
   navigation.setAttribute("aria-label", t("caseNavigation"));
-  const back = iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7");
-  const { summary, title } = renderCaseSummary(run, exhibits, back);
+  let neighbors;
+  function updateNavigation() {
+    const cases = visibleRuns();
+    const position = cases.findIndex(({ id }) => id === run.id);
+    const previous = cases[position - 1]?.id;
+    const next = position < 0 ? undefined : cases[position + 1]?.id;
+    const state = [position, cases.length, previous, next];
+    if (sameData(neighbors, state)) return;
+    neighbors = state;
+    const arrow = (neighbor, label, path) => {
+      const control = neighbor ? link("", `#case/${neighbor}`, "icon-control") : el("button", "icon-control");
+      if (!neighbor) {
+        control.type = "button";
+        control.disabled = true;
+      }
+      return iconControl(control, t(label), path);
+    };
+    navigation.replaceChildren(arrow(previous, "previousCase", "m15 5-7 7 7 7"),
+      el("span", "case-position mono", position < 0 ? "" : t("casePosition", {
+        current: formats.count.format(position + 1), total: formats.count.format(cases.length) })),
+      arrow(next, "nextCase", "m9 5 7 7-7 7"));
+  }
+  const makeSummary = () => {
+    const view = renderCaseSummary(run, exhibits,
+      iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7"));
+    if (run.verdict && !demoRunsUrl) view.summary.querySelector(".case-header").append(runDeleteButton(run, view.summary));
+    return view;
+  };
+  const { summary: initialSummary, title } = makeSummary();
+  let summary = initialSummary;
   const evidence = el("section", "evidence");
-  if (exhibits.length) {
+  let updateEvidence;
+  function mountEvidence() {
+    if (!exhibits.length) {
+      evidence.replaceChildren(el("h2", "", t("timeline")), el("p", "empty", t("noExhibits")));
+      return;
+    }
     const by = params.get("by");
     const groupBy = run.platform === "web" ? "width" : by === "os" ? "os" : "device";
     const rawValue = params.get("value");
@@ -390,13 +631,44 @@ function showCase(run, params = new URLSearchParams()) {
       const legacyKey = JSON.stringify([legacyTarget, ["os", "deviceOs", "device+os"].includes(by) ? item.os ?? null : null]);
       return rawValue === column.key || rawValue === legacyKey ? [column.key] : [];
     }));
-    showEvidence(evidence, run, exhibits, {
+    updateEvidence = showEvidence(evidence, run, exhibits, {
       groupBy,
       value: matches.size === 1 ? matches.values().next().value : null,
       view: params.get("view") === "grouped" ? "grouped" : "timeline",
     });
-  } else evidence.append(el("h2", "", t("timeline")), el("p", "empty", t("noExhibits")));
-  app.append(el("div", "case-detail", summary, navigation, evidence));
+  }
+  updateNavigation();
+  mountEvidence();
+  const announcement = el("span", "sr-only");
+  announcement.setAttribute("role", "status");
+  app.append(el("div", "case-detail", summary, navigation, evidence, announcement));
+  refreshView = () => {
+    const latest = files.runs.find(({ id }) => id === run.id);
+    if (!latest) return render();
+    updateNavigation();
+    if (sameData(run, latest)) return;
+    const exhibitsChanged = run.platform !== latest.platform ||
+      !sameData(run.steps, latest.steps) || !sameData(run.checks, latest.checks);
+    if (run.verdict !== latest.verdict) {
+      announcement.textContent = t(verdicts[latest.verdict] ?? "inProgress");
+      announcement.lang = ["pass", "fail"].includes(latest.verdict) ? "en" : locale;
+    }
+    run = latest;
+    if (exhibitsChanged) exhibits = timeline(run);
+    const next = makeSummary().summary;
+    const opened = [...summary.querySelectorAll("details")].map((details) => details.open);
+    next.querySelectorAll("details").forEach((details, index) => { details.open = opened[index] ?? false; });
+    summary.replaceWith(next);
+    summary = next;
+    document.title = `${run.title} · alibai`;
+    if (updateEvidence && exhibits.length) updateEvidence(run, exhibits, exhibitsChanged);
+    else if (exhibitsChanged) {
+      activeComments?.stop();
+      activeComments = undefined;
+      updateEvidence = undefined;
+      mountEvidence();
+    }
+  };
   return title;
 }
 
@@ -411,21 +683,66 @@ function showEvidence(evidence, run, exhibits, state) {
   const toolbar = el("div", "evidence-head", title, tools);
   const contents = el("div", "evidence-content");
   let timelineList;
-  const cards = [];
+  let comments;
+  const cards = new Map();
+  let controls;
   let visible = [];
   let rowSelections = [];
-  function renderTimeline() {
-    const comments = loadComments(run.id).catch(() => null);
-    return el("ol", "timeline", ...exhibits.map((exhibit, index) => {
+  function updateTimeline() {
+    const initial = !timelineList;
+    if (initial) {
+      timelineList = el("ol", "timeline");
+      comments = activeComments = caseComments(run.id);
+    }
+    const currentIds = new Set(exhibits.map(({ item }) => item.id));
+    for (const [id, { card }] of cards) {
+      if (currentIds.has(id)) continue;
+      card.remove();
+      comments.threads.delete(id);
+      cards.delete(id);
+    }
+    let next = null;
+    for (let index = exhibits.length - 1; index >= 0; index--) {
+      const exhibit = exhibits[index];
       const { id } = exhibit.item;
-      const card = renderExhibit(run, exhibit, index);
-      const tag = card.querySelector(".tag").textContent;
-      const label = selectionInput([id], t("selectExhibit", { exhibit: tag }));
-      cards.push({ id, card, box: label.firstChild });
-      card.querySelector(".exhibit-head").prepend(label);
-      card.append(renderCommentThread(run.id, id, comments));
-      return card;
-    }));
+      let entry = cards.get(id);
+      const tag = exhibitTag(index);
+      const selectionLabel = t("selectExhibit", { exhibit: tag });
+      if (!entry) {
+        const card = renderExhibit(run, exhibit, index);
+        const label = selectionInput([id], selectionLabel);
+        card.querySelector(".exhibit-head").prepend(label);
+        const thread = renderCommentThread(run.id, id);
+        card.append(thread.section);
+        comments.threads.set(id, thread.show);
+        if (comments.data !== undefined) thread.show(comments.data);
+        entry = { exhibit, card, box: label.firstChild };
+        cards.set(id, entry);
+      } else if (!sameData(entry.exhibit, exhibit)) {
+        const fresh = renderExhibit(run, exhibit, index);
+        const [header, body] = entry.card.children;
+        const dialog = body.querySelector("dialog[open]");
+        fresh.firstChild.prepend(entry.box.parentNode);
+        header.replaceWith(fresh.firstChild);
+        if (dialog) {
+          if (!entry.nextBody) dialog.addEventListener("close", () => {
+            body.replaceWith(entry.nextBody);
+            entry.nextBody = undefined;
+          }, { once: true });
+          entry.nextBody = fresh.firstChild;
+        } else body.replaceWith(fresh.firstChild);
+        entry.card.className = fresh.className;
+        entry.exhibit = exhibit;
+      }
+      const label = entry.card.querySelector(".tag");
+      if (label.textContent !== tag) label.textContent = tag;
+      entry.box.setAttribute("aria-label", selectionLabel);
+      if (entry.card.parentNode !== timelineList || entry.card.nextSibling !== next) {
+        timelineList.insertBefore(entry.card, next);
+      }
+      next = entry.card;
+    }
+    if (initial) comments.refresh();
   }
   function selectionInput(ids, label) {
     const box = el("input", "");
@@ -454,7 +771,7 @@ function showEvidence(evidence, run, exhibits, state) {
   remote.setAttribute("aria-label", t("reportActions"));
   let exporting = false;
   function updateSelection() {
-    for (const { id, box } of cards) box.checked = selected.has(id);
+    for (const [id, { box }] of cards) box.checked = selected.has(id);
     for (const { ids, box } of rowSelections) {
       box.checked = ids.every((id) => selected.has(id));
       box.indeterminate = !box.checked && ids.some((id) => selected.has(id));
@@ -502,7 +819,8 @@ function showEvidence(evidence, run, exhibits, state) {
     title.textContent = t(model ? "groupedEvidence" : "timeline");
     if (model) {
       visible = exhibits.map(({ item }) => item.id);
-      contents.replaceChildren(renderGroupedView(run, model, {
+      const previous = demoRunsUrl ? null : contents.querySelector(".grouped-view");
+      const grouped = renderGroupedView(run, model, {
         startRows: () => { rowSelections = []; },
         selectRow: (ids, action) => {
           const label = selectionInput(ids, t("selectAction", { action }));
@@ -510,27 +828,41 @@ function showEvidence(evidence, run, exhibits, state) {
           return label;
         },
         updateSelection,
-      }));
+      }, previous);
+      if (!previous) contents.replaceChildren(grouped);
     } else {
-      timelineList ??= renderTimeline();
+      if (!timelineList) updateTimeline();
       visible = ids ?? exhibits.map(({ item }) => item.id);
       const visibleIds = new Set(visible);
-      for (const { id, card } of cards) card.hidden = !visibleIds.has(id);
+      for (const [id, { card }] of cards) card.hidden = !visibleIds.has(id);
       if (contents.firstChild !== timelineList) contents.replaceChildren(timelineList);
       clearGroupedLayout();
     }
     updateSelection();
   }
-  const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
-  const targetCount = run.platform === "web" ? new Set(exhibits.flatMap(({ item }) => {
-    const { key } = groupColumn(run.platform, item, "width");
-    return item.viewport ? [key] : [];
-  })).size : targets.length;
-  if (state.view === "grouped" || targetCount > 1) {
-    const controls = renderExhibitTargetFilters(run, exhibits, state, showView);
-    toolbar.insertBefore(controls, tools);
-  } else showView();
-  evidence.append(toolbar, contents, remote);
+  function updateView() {
+    const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
+    const targetCount = run.platform === "web" ? new Set(exhibits.flatMap(({ item }) => {
+      const { key } = groupColumn(run.platform, item, "width");
+      return item.viewport ? [key] : [];
+    })).size : targets.length;
+    controls?.remove();
+    if (state.view === "grouped" || targetCount > 1) {
+      controls = renderExhibitTargetFilters(run, exhibits, state, showView);
+      toolbar.insertBefore(controls, tools);
+    } else showView();
+  }
+  updateView();
+  evidence.replaceChildren(toolbar, contents, remote);
+  return (latest, nextExhibits, changed) => {
+    run = latest;
+    exhibits = nextExhibits;
+    if (!changed) return;
+    const ids = new Set(exhibits.map(({ item }) => item.id));
+    for (const id of selected) if (!ids.has(id)) selected.delete(id);
+    if (timelineList) updateTimeline();
+    updateView();
+  };
 }
 
 function columnLabel({ target, os }) {
@@ -605,13 +937,17 @@ function renderExhibitTargetFilters(run, exhibits, state, showView) {
   return el("div", "evidence-controls", ...(groupBy ? [groupBy] : []), values, view);
 }
 
+function exhibitTag(index) {
+  const number = index < 26 ? String.fromCharCode(65 + index) : formats.count.format(index + 1);
+  return t("exhibitNumber", { number });
+}
+
 function renderExhibit(run, { kind, item }, index, reportImages) {
   const isStep = kind === "ui";
   const name = isStep ? item.action : item.target.split("(")[0].trim();
   const title = isStep ? name : name.split(/[./\\:#›\s]+/).filter(Boolean).at(-1) ?? t("logicCheck");
   const titleNode = el("h3", isStep ? "" : "logic-title", title);
-  const number = index < 26 ? String.fromCharCode(65 + index) : formats.count.format(index + 1);
-  const header = el("header", "exhibit-head", el("span", "tag", t("exhibitNumber", { number })),
+  const header = el("header", "exhibit-head", el("span", "tag", exhibitTag(index)),
     el("span", "kind mono", t(isStep ? "uiStep" : "logicCheck")), titleNode);
   const target = evidenceTargetLabel(run.platform, item);
   if (target) header.append(targetChip(run.platform === "web", target));
@@ -774,7 +1110,10 @@ function showScreenshotDialog(container, dialog, trigger) {
   if (!dialog.isConnected) {
     dialog.addEventListener("close", () => {
       // A close event can arrive after the comparison has reopened.
-      if (!dialog.open && trigger.isConnected) trigger.focus({ preventScroll: true });
+      const focused = document.activeElement;
+      if (!dialog.open && trigger.isConnected && (focused === document.body || dialog.contains(focused))) {
+        trigger.focus({ preventScroll: true });
+      }
     });
     container.append(dialog);
   }
@@ -861,6 +1200,9 @@ function onTargets() {
 }
 
 function render(moveFocus = false) {
+  activeComments?.stop();
+  activeComments = undefined;
+  refreshView = undefined;
   copyStatus.textContent = "";
   clearGroupedLayout();
   const targets = onTargets();
@@ -904,6 +1246,9 @@ function render(moveFocus = false) {
   else if (id) {
     title = heading(t("unavailable"));
     app.append(title, link(t("back"), "#"));
+    refreshView = () => {
+      if (files.runs.some((run) => run.id === id)) render();
+    };
   } else title = showList();
   if (moveFocus) {
     title.focus({ preventScroll: true });
@@ -911,21 +1256,61 @@ function render(moveFocus = false) {
   }
 }
 
+async function readSnapshot(path, etag, signal) {
+  const response = await fetch(path, { headers: etag ? { "If-None-Match": etag } : undefined, signal });
+  if (response.status === 304) return null;
+  if (!response.ok) throw new Error(String(response.status));
+  return { data: await response.json(), etag: response.headers.get("ETag") };
+}
+
+function preservePageScroll(update) {
+  const { scrollX, scrollY } = window;
+  update();
+  window.scrollTo(scrollX, scrollY);
+}
+
+let runsEtag;
+let runsRevision = 0;
+async function pollRuns() {
+  try {
+    if (onTargets()) return;
+    const route = location.hash;
+    const view = refreshView;
+    const revision = runsRevision;
+    try {
+      const snapshot = await readSnapshot("./api/runs", runsEtag);
+      if (location.hash !== route || refreshView !== view || runsRevision !== revision) return;
+      if (snapshot) {
+        files = snapshot.data;
+        runsEtag = snapshot.etag;
+        loadFailed = false;
+        preservePageScroll(view ?? render);
+      }
+    } catch { /* Retain the last successful view and retry on the next poll. */ }
+    if (location.hash === route) await activeComments?.refresh();
+  } finally {
+    setTimeout(pollRuns, 2000);
+  }
+}
+
 window.addEventListener("hashchange", () => render(true));
 Promise.all([
-  fetch(document.documentElement.dataset.runsUrl ?? "./api/runs").then((response) => {
-    if (!response.ok) throw new Error(String(response.status));
-    return response.json();
-  }),
+  readSnapshot(demoRunsUrl ?? "./api/runs").catch(() => null),
   import("./grouped-evidence.js"),
 ])
-  .then(([data, model]) => {
+  .then(([snapshot, model]) => {
     ({ timeline, groupEvidence, groupColumn, viewportWidth } = model);
-    files = data;
+    if (demoRunsUrl) demoFiles = snapshot?.data;
+    files = demoFiles ? localizeDemoFiles(demoFiles) : snapshot?.data;
+    runsEtag = snapshot?.etag;
+    loadFailed = !snapshot;
     if (!onTargets()) render();
   })
   .catch(() => {
     loadFailed = true;
     if (!onTargets()) render();
   })
-  .finally(() => app.removeAttribute("aria-busy"));
+  .finally(() => {
+    app.removeAttribute("aria-busy");
+    if (!demoRunsUrl && timeline) setTimeout(pollRuns, 2000);
+  });

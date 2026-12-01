@@ -22,12 +22,13 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="A booking button is clipped only at 375px and flagged “Only here.” The demo compares screenshots with a before-and-after slider, shows a comment on the evidence and an HTML report, then switches an app case from Device to OS." width="860">
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Save 375px and 1440px as the first web test preset, then watch evidence appear and the verdict update in an open case. See a local deletion confirmation and storage usage on sample records, inspect a booking evidence comment and before-and-after slider, and group a Flutter case by device or OS." width="960"></a>
 </p>
 
 <p align="center">
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">Live demo</a> ·
-  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">Download demo video (MP4)</a>
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en">Browse demo cases</a> ·
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">Earlier evidence walkthrough (MP4)</a>
 </p>
 
 <details>
@@ -106,7 +107,9 @@ For manual setup, use `alibai skill path` to locate `SKILL.md` and copy its encl
 
 ## Pick test targets
 
-Open **Test targets** in `alibai open`. Use **App devices** for iOS and Android device and OS combinations, or **Web widths** for browser viewport widths. Save your picks as a preset and choose a default for each tab. In the terminal, use `alibai devices` to list targets and `alibai devices pick` to save a preset. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+Open **Test targets** in `alibai open`. Use **App devices** for iOS and Android device and OS combinations, or **Web widths** for browser viewport widths. Save your picks as a preset and choose a default for each tab. In the terminal, use `alibai devices` to list targets, `alibai devices pick` to select them interactively, or `alibai devices save` to save from a script. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+
+If you ask the agent to test a project without presets or specified targets, it shows the available options and saves your selection as the default. After recording the result, it opens or reuses the project's local viewer and shares the URL. You can opt out of opening the viewer.
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="App devices tab with iOS and Android device and OS grids" width="860">
 
@@ -138,6 +141,9 @@ To share the case itself, copy its whole directory from `.alibai/runs/`, includi
 | `alibai run end` | Save the verdict and summary. |
 | `alibai list` | List recorded cases. |
 | `alibai open` | Open the local viewer. |
+| `alibai prune` | Preview or delete completed records by age or retention count. |
+
+In the local viewer, delete completed records individually or select several from the case list. **Settings** shows the record count and storage used locally. Use `alibai prune --keep 25 --older-than 30d --dry-run` to preview deleting records older than 30 days while protecting the 25 newest completed records. [Local cleanup options](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)
 
 <a name="evidence-format-and-git-baseline"></a>
 <a name="development-and-testing"></a>

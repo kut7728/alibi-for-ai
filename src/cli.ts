@@ -3,8 +3,9 @@ import { randomUUID } from "node:crypto";
 import { extname } from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { formFactors } from "./device-state";
-import { listDevices, pickDevices } from "./devices-cli";
+import { listDevices, pickDevices, saveDevices } from "./devices-cli";
 import { gitChanges, gitMetadata, gitRoot } from "./git";
+import { prune, pruneFilters } from "./prune";
 import { parseJson, type Platform, type Result, type Step } from "./report";
 import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
@@ -17,8 +18,10 @@ const flagNames = {
   check: ["run", "target", "input", "before", "after", "expected", "error", "result", ...targetFlags],
   "run end": ["run", "verdict", "summary"],
   list: [],
+  prune: ["keep", "older-than", "dry-run", "yes"],
   devices: ["preset"],
   "devices pick": [],
+  "devices save": ["name", "target", "web-width", "default", "force"],
   open: ["lang"],
   "skill install": ["agent", "project", "force"],
   "skill path": [],
@@ -32,8 +35,10 @@ const usage = `Usage
                [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
   alibai run end --verdict <result> [--summary <text>] [--run <id>]
   alibai list
+  alibai prune [--keep <n>] [--older-than <duration>] [--dry-run] [--yes] [--json]
   alibai devices [--preset <name>] [--json]
   alibai devices pick
+  alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]
   alibai open [--lang <en|ko|ja>]
   alibai skill install [--agent <claude|codex|cursor>] [--project] [--force]
   alibai skill path
@@ -51,6 +56,9 @@ const options: ParseArgsOptionsConfig = {
   agent: { type: "string", multiple: true },
   project: { type: "boolean" },
   force: { type: "boolean" },
+  default: { type: "boolean" },
+  "dry-run": { type: "boolean" },
+  yes: { type: "boolean" },
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
 };
@@ -70,11 +78,12 @@ function choice<T extends string>(value: string | undefined, flag: string, allow
 const args = process.argv.slice(2);
 const terminator = args.indexOf("--");
 const trailing = terminator === -1 ? [] : args.slice(terminator + 1);
-const { values, positionals } = parseArgs({
+const { values, positionals, tokens } = parseArgs({
   args: terminator === -1 ? args : args.slice(0, terminator),
   options,
   strict: false,
   allowPositionals: true,
+  tokens: true,
 });
 const json = values.json === true;
 
@@ -89,7 +98,7 @@ async function main(): Promise<void> {
   }
 
   const [first, second] = positionals;
-  const grouped = first === "run" || first === "skill" || (first === "devices" && second === "pick");
+  const grouped = first === "run" || first === "skill" || (first === "devices" && (second === "pick" || second === "save"));
   const command = grouped ? `${first} ${second ?? ""}` : first;
   if (!command || !Object.hasOwn(flagNames, command)) {
     throw new Error(`Unknown command "${command?.trim()}". See alibai --help.`);
@@ -100,7 +109,7 @@ async function main(): Promise<void> {
   for (const flag of optionNames) {
     if (!allowed.includes(flag)) throw new Error(`Unknown option '--${flag}'.`);
     if (flag === "agent" && command === "skill install") continue;
-    if (flag === "project" || flag === "force") {
+    if (options[flag]?.type === "boolean") {
       if (values[flag] !== true) throw new Error(`--${flag} does not take a value.`);
     } else if (typeof (flag === "agent" ? runAgent : values[flag]) !== "string") {
       throw new Error(`--${flag} requires a value.`);
@@ -147,6 +156,18 @@ async function main(): Promise<void> {
     await openViewer(gitRoot(), json, lang);
     return;
   }
+  if (command === "prune") {
+    const seen = new Set<string>();
+    for (const token of tokens) {
+      if (token.kind !== "option" || !allowed.includes(token.name)) continue;
+      if (seen.has(token.name)) throw new Error(`--${token.name} can only be specified once.`);
+      seen.add(token.name);
+    }
+    const filters = pruneFilters(flags.keep, flags["older-than"]);
+    await prune(new RunStore(gitRoot()), filters,
+      { dryRun: values["dry-run"] === true, yes: values.yes === true, json });
+    return;
+  }
   const root = gitRoot();
   if (command === "devices") {
     await listDevices(root, flags.preset === undefined ? undefined : textFlag(flags.preset, "preset"), json);
@@ -154,6 +175,23 @@ async function main(): Promise<void> {
   }
   if (command === "devices pick") {
     await pickDevices(root, json);
+    return;
+  }
+  if (command === "devices save") {
+    const targets: string[] = [];
+    const widths: string[] = [];
+    const singular = new Set<string>();
+    for (const token of tokens) {
+      if (token.kind !== "option") continue;
+      if (token.name === "target" || token.name === "web-width") {
+        if (!token.inlineValue && token.value?.startsWith("--")) throw new Error(`--${token.name} requires a value.`);
+        (token.name === "target" ? targets : widths).push(textFlag(token.value, token.name));
+      } else if (allowed.includes(token.name)) {
+        if (singular.has(token.name)) throw new Error(`--${token.name} can only be specified once.`);
+        singular.add(token.name);
+      }
+    }
+    await saveDevices(root, textFlag(flags.name, "name"), targets, widths, values.default === true, values.force === true, json);
     return;
   }
   const store = new RunStore(root);

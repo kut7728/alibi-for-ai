@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFile, spawn } = require("node:child_process");
-const { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require("node:fs/promises");
+const { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } = require("node:fs/promises");
 const { once } = require("node:events");
 const { createServer, get } = require("node:http");
 const { tmpdir } = require("node:os");
@@ -9,6 +9,7 @@ const { test } = require("node:test");
 const { promisify } = require("node:util");
 const { runInNewContext } = require("node:vm");
 const { startViewer } = require("../dist/viewer");
+const { saveJson } = require("../dist/files");
 const { buildPages } = require("../scripts/build-pages");
 const sample = require("../examples/cart-rounding/run.json");
 const sampleComments = require("../examples/cart-rounding/comments.json");
@@ -119,6 +120,7 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
   assert.equal((await fetch(url + "fonts/OFL.txt")).status, 404);
   const list = await (await fetch(url + "api/runs")).json();
   assert.deepEqual(list.runs, [run]);
+  assert.equal(Object.hasOwn(list, "runTranslations"), false);
   assert.deepEqual(list.invalidRuns.map(({ id }) => id), [invalidId]);
   assert.match(list.invalidRuns[0].error, /invalid JSON/);
   const { port } = server.address();
@@ -174,6 +176,145 @@ test("viewer reads and edits comments without rewriting recorded evidence", asyn
   assert.equal(stale.status, 409);
   assert.deepEqual(await (await fetch(url + path)).json(), { [check.id]: saved[check.id] });
   assert.deepEqual(await readFile(join(directory, "run.json")), original);
+});
+
+test("viewer sends a fresh snapshot only when run or comment data changes", async (t) => {
+  const { url, run, directory } = await fixture(t);
+  const list = url + "api/runs";
+  const comments = url + `api/comments/${run.id}`;
+  const etag = async (path) => {
+    const response = await fetch(path);
+    const tag = response.headers.get("ETag");
+    assert.ok(tag);
+    await response.json();
+    return tag;
+  };
+  const conditional = (path, tag) => fetch(path, { headers: { "If-None-Match": tag } });
+  const [listTag, commentsTag] = await Promise.all([etag(list), etag(comments)]);
+  assert.equal((await conditional(list, listTag)).status, 304);
+  assert.equal((await conditional(comments, commentsTag)).status, 304);
+
+  run.title = "Updated from disk";
+  const sidecar = { [run.steps[0].id]: [{ id: otherId, text: "Added from disk", createdAt: run.createdAt }] };
+  await saveJson(directory, "run.json", run);
+  await saveJson(directory, "comments.json", sidecar);
+  const [updatedList, updatedComments] = await Promise.all([
+    conditional(list, listTag), conditional(comments, commentsTag),
+  ]);
+  assert.equal(updatedList.status, 200);
+  assert.equal(updatedComments.status, 200);
+  assert.notEqual(updatedList.headers.get("ETag"), listTag);
+  assert.notEqual(updatedComments.headers.get("ETag"), commentsTag);
+  assert.deepEqual((await updatedList.json()).runs, [run]);
+  assert.deepEqual(await updatedComments.json(), sidecar);
+  await rm(join(directory, "comments.json"));
+  assert.deepEqual(await (await conditional(comments, updatedComments.headers.get("ETag"))).json(), {});
+});
+
+test("run deletion API validates requests before touching a record", async (t) => {
+  const { url, run, directory } = await fixture(t);
+  const body = { action: "delete", runs: [{ id: run.id, comments: 0 }] };
+  const path = url + "api/runs/delete";
+  const post = (value, headers = {}, target = path) => fetch(target, {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(value),
+  });
+  assert.equal((await post(body, { Origin: "http://localhost:9999" })).status, 403);
+  assert.equal((await post(body, { "Sec-Fetch-Site": "same-site" })).status, 403);
+  assert.equal((await post(body, { "Content-Type": "text/plain" })).status, 415);
+  for (const suffix of ["/", "/extra", "%2F", "/%2e%2e/other", "d"]) {
+    assert.equal((await post(body, {}, path + suffix)).status, 405);
+  }
+  const method = await fetch(path, { method: "DELETE" });
+  assert.equal(method.status, 405);
+  assert.equal(method.headers.get("Allow"), "POST");
+  assert.equal((await fetch(path)).status, 405);
+  for (const value of [
+    null, [], {}, { ...body, extra: true }, { action: "purge", runs: body.runs },
+    { ...body, runs: [] }, { ...body, runs: [run.id] }, { ...body, runs: [{ id: run.id, comments: -1 }] },
+    { ...body, runs: [{ id: run.id, comments: 0.5 }] }, { ...body, runs: [...body.runs, ...body.runs] },
+    { ...body, runs: [{ id: "../" + run.id, comments: 0 }] },
+    { ...body, runs: [{ id: run.id + "\n", comments: 0 }] },
+    { action: "preview", runs: [run.id, run.id] },
+  ]) assert.equal((await post(value)).status, 400, JSON.stringify(value));
+  assert.equal((await post("x".repeat(33000))).status, 413);
+  assert.equal((await stat(directory)).isDirectory(), true);
+});
+
+test("deletion reports partial results and rechecks completion, comments, and locks", async (t) => {
+  const { url, root, runs, directory, run } = await fixture(t);
+  const openId = "30000000-0000-0000-0000-000000000000";
+  const lockedId = "40000000-0000-0000-0000-000000000000";
+  const linkId = "50000000-0000-0000-0000-000000000000";
+  const { verdict, endedAt, summary, ...open } = run;
+  for (const record of [{ ...run, id: otherId }, { ...open, id: openId }, { ...run, id: lockedId }]) {
+    await mkdir(join(runs, record.id));
+    await saveJson(join(runs, record.id), "run.json", record);
+  }
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "keep"), "never remove");
+  if (process.platform !== "win32") {
+    await symlink(outside, join(runs, linkId), "dir");
+    await symlink(outside, join(directory, "screenshots", "linked"), "dir");
+  }
+  await mkdir(join(runs, lockedId, ".lock"));
+  const change = async (action, items) => {
+    const response = await fetch(url + "api/runs/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: new URL(url).origin },
+      body: JSON.stringify({ action, runs: items }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).results;
+  };
+  const [step] = run.steps;
+  const comment = { id: otherId, createdAt: run.createdAt, text: "Synthetic comment" };
+  const sidecar = { [step.id]: [comment, { ...comment, id: lockedId }] };
+  await saveJson(directory, "comments.json", sidecar);
+  assert.deepEqual(await change("preview", [run.id, otherId]), [{ id: run.id, comments: 2 }, { id: otherId, comments: 0 }]);
+  sidecar[step.id].push({ ...comment, id: openId });
+  await saveJson(directory, "comments.json", sidecar);
+  const targets = [
+    { id: run.id, comments: 2 }, { id: openId, comments: 0 }, { id: lockedId, comments: 0 },
+    { id: invalidId, comments: 0 }, { id: otherId, comments: 0 }, { id: linkId, comments: 0 },
+  ];
+  const [changed, unfinished, locked, invalid, removed, linked] = await change("delete", targets);
+  assert.match(changed.error, /changed since the preview/);
+  assert.match(unfinished.error, /still in progress/);
+  assert.match(locked.error, /is locked/);
+  assert.match(invalid.error, /invalid JSON/);
+  assert.deepEqual(removed, { id: otherId, deleted: true });
+  assert.match(linked.error, /Expected a directory|was not found/);
+  assert.deepEqual(await change("delete", [{ id: run.id, comments: 3 }]), [{ id: run.id, deleted: true }]);
+  assert.deepEqual((await readdir(runs)).sort(), [invalidId, openId, lockedId, ...(process.platform === "win32" ? [] : [linkId])]);
+  assert.equal(await readFile(join(outside, "keep"), "utf8"), "never remove");
+  assert.equal((await stat(join(runs, lockedId, ".lock"))).isDirectory(), true);
+  assert.equal((await fetch(url + `api/comments/${run.id}`)).status, 404);
+  assert.equal((await fetch(url + `screenshots/${run.id}/phone-after.webp`)).status, 404);
+  assert.match((await change("delete", [{ id: run.id, comments: 3 }]))[0].error, /was not found/);
+});
+
+test("local usage measures run files, including comments and images, and ignores links", async (t) => {
+  const { url, root, directory, runs } = await fixture(t);
+  const path = url + "api/usage";
+  const dirs = [directory, join(directory, "screenshots"), join(runs, invalidId)];
+  await writeFile(join(directory, "comments.json"), "{}");
+  const size = async (dir) => (await Promise.all((await readdir(dir, { withFileTypes: true }))
+    .filter((entry) => entry.isFile()).map(async ({ name }) => (await stat(join(dir, name))).size)))
+    .reduce((total, bytes) => total + bytes, 0);
+  const bytes = (await Promise.all(dirs.map(size))).reduce((total, value) => total + value, 0);
+  await writeFile(join(root, "outside"), "outside the run storage");
+  if (process.platform !== "win32") {
+    await symlink(join(root, "outside"), join(directory, "screenshots", "outside"));
+    await symlink(root, join(directory, "linked"), "dir");
+    await symlink(directory, join(runs, otherId), "dir");
+  }
+  assert.deepEqual(await (await fetch(path)).json(), { records: 2, bytes });
+  assert.equal((await fetch(path, { headers: { Origin: "https://example.com" } })).status, 403);
+  assert.equal((await fetch(path, { method: "POST" })).status, 405);
+  assert.equal((await fetch(path + "/")).status, 404);
+  await rm(runs, { recursive: true });
+  assert.deepEqual(await (await fetch(path)).json(), { records: 0, bytes: 0 });
 });
 
 test("comments API rejects invalid IDs, invalid bodies, and cross-origin writes", async (t) => {
@@ -298,7 +439,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.ok(caseHeader, "Expected the header band above the case title");
   assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
   assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg/);
-  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div>$/);
+  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div><button class="icon-control run-delete-toggle"/);
   assert.match(detail, /<\/h1><p class="case-targets">.*?375px · 1440px.*?<\/p><p class="note">[^<]+<\/p><details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<\/figure><\/div><p class="note">The basket count increases and the confirmation appears\.<\/p><button class="icon-control compare-toggle" aria-label="Open full-screen slider"[^>]*aria-haspopup="dialog"><svg/);
@@ -356,7 +497,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   await writeFile(join(runs, dirty.id, "run.json"), JSON.stringify(dirty));
   const changedCase = (locale) => dump(`?lang=${locale}#case/${dirty.id}`, `${locale}-dirty-profile`);
   const [changed, changedKo, changedJa] = await Promise.all(["en", "ko", "ja"].map(changedCase));
-  assert.match(changed, /<div class="count"><b>0<\/b><span>Exhibits<\/span><\/div><\/div><\/header>/);
+  assert.match(changed, /<div class="count"><b>0<\/b><span>Exhibits<\/span><\/div><\/div><button class="icon-control run-delete-toggle"/);
   assert.match(changed, /<dt>Started<\/dt><dd><details><summary title="a{64}">Uncommitted changes \(2 files, hash a{12}\)<\/summary>/);
   assert.match(changed, /<dt>Ended<\/dt><dd><details><summary>Uncommitted changes \(1 file, hash unavailable\)<\/summary>/);
   assert.match(changed, /<ul><li><code>src\/cart\.js<\/code><\/li><li><code>&lt;img src=x onerror=alert\(1\)&gt;<\/code><\/li><\/ul>/);
@@ -416,9 +557,15 @@ async function serveSite(t, directory) {
 }
 
 async function connectChromium(t, root, onEvent) {
+  const profile = await mkdtemp(`${root}-chromium-`);
   const browser = spawn(chromium, ["--headless", "--no-first-run", "--remote-debugging-pipe",
-    `--user-data-dir=${join(root, "chromium-profile")}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-  t.after(() => browser.kill());
+    `--user-data-dir=${profile}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+  const closed = new Promise((resolve) => browser.once("close", resolve));
+  t.after(async () => {
+    browser.kill();
+    await closed;
+    await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+  });
   let seq = 0;
   let buffer = "";
   let sessionId;
@@ -456,6 +603,367 @@ async function connectChromium(t, root, onEvent) {
   })`);
   return { send, evaluate, waitFor };
 }
+
+test("local case deletion stays inline, preserves list state, and refreshes usage on demand", {
+  skip: !chromium, timeout: 18000,
+}, async (t) => {
+  const { url, root, runs, directory, run } = await fixture(t);
+  const openId = "30000000-0000-0000-0000-000000000000";
+  const { verdict, endedAt, summary, ...rest } = run;
+  const open = { ...rest, id: openId, title: "Basket open" };
+  const other = { ...run, id: otherId, title: "Basket alternate" };
+  const second = join(runs, other.id);
+  const comment = { id: otherId, createdAt: run.createdAt, text: "Synthetic comment" };
+  const stepId = run.steps[0].id;
+  await mkdir(join(runs, openId));
+  await mkdir(second);
+  await saveJson(join(runs, openId), "run.json", open);
+  await saveJson(second, "run.json", other);
+  await saveJson(second, "comments.json", { [stepId]: [comment] });
+  await saveJson(directory, "comments.json", { [stepId]: [comment, { ...comment, id: openId }] });
+  const requests = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Network.requestWillBeSent") requests.push(params.request.url);
+  });
+  await send("Network.enable");
+  await send("Page.navigate", { url: url + "?lang=en" });
+  await waitFor('app.querySelectorAll("tbody tr").length === 3');
+  assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 0);
+  await evaluate("settings.showPopover()");
+  await waitFor('settings.querySelector(".settings-usage").textContent.includes("4 records")');
+  await evaluate("settings.hidePopover()");
+  await evaluate(`window.runRow = (id) => app.querySelector('a[href="#case/' + id + '"]').closest("tr");
+    window.first = runRow("${run.id}");
+    first.querySelector(".run-delete-toggle").click();`);
+  await waitFor('first.querySelector(".run-delete-confirm > p")?.textContent.includes("2 comments")');
+  assert.deepEqual(await evaluate(`[
+    Boolean(first.querySelector(".case-title .run-delete-confirm")),
+    !document.querySelector("dialog[open]"),
+    !runRow("${openId}").querySelector(".run-select, .run-delete-toggle"),
+    !first.querySelector(".run-delete-confirm img"),
+  ]`), [true, true, true, true]);
+  await evaluate(`first.querySelector(".comment-cancel").click();
+    window.searchInput = app.querySelector(".search");
+    searchInput.value = "Basket";
+    searchInput.dispatchEvent(new Event("input"));
+    first.querySelector(".run-select").click();
+    runRow("${other.id}").querySelector(".run-select").click();
+    app.querySelector(".run-delete-bulk").click();
+    window.confirmation = app.querySelector(".bulk-run-delete .run-delete-confirm");`);
+  await waitFor('confirmation.querySelector("p").textContent.includes("2 records, including their screenshots and 3 comments")');
+  await saveJson(join(runs, openId), "run.json", { ...open, title: "Basket still open" });
+  await waitFor(`runRow("${openId}").textContent.includes("Basket still open")`);
+  assert.deepEqual(await evaluate(`[
+    confirmation.isConnected, document.activeElement === confirmation.querySelector(".comment-cancel"),
+    searchInput.value, app.querySelectorAll(".run-select:checked").length,
+  ]`), [true, true, "Basket", 2]);
+  await mkdir(join(second, ".lock"));
+  await evaluate('confirmation.querySelector(".run-delete-submit").click()');
+  await waitFor(`!app.querySelector('a[href="#case/${run.id}"]') && confirmation.querySelector(".run-delete-errors li")`);
+  assert.equal(await evaluate('confirmation.querySelector(".run-delete-errors").textContent'), "Could not delete “Basket alternate”.");
+  assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 1);
+  await rm(join(second, ".lock"), { recursive: true });
+  await evaluate(`confirmation.querySelector(".comment-cancel").click();
+    runRow("${other.id}").querySelector("a").click();`);
+  await waitFor('app.querySelector(".summary .run-delete-toggle")');
+  await evaluate('app.querySelector(".summary .run-delete-toggle").click()');
+  await waitFor('app.querySelector(".summary .run-delete-confirm > p")?.textContent.includes("1 comment?")');
+  await evaluate('app.querySelector(".summary .run-delete-submit").click()');
+  await waitFor('app.querySelectorAll("tbody tr").length === 1 && !app.querySelector(".run-select")');
+  assert.equal(await evaluate('app.querySelector(".search").value'), "Basket");
+  await evaluate("settings.showPopover()");
+  await waitFor('settings.querySelector(".settings-usage").textContent.includes("2 records")');
+  assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 2);
+});
+
+test("Pages exposes neither record deletion nor local storage usage", { skip: !chromium, timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-static-cleanup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  const site = await serveSite(t, await buildPages(root));
+  const requests = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Network.requestWillBeSent") requests.push(params.request.url);
+  });
+  await send("Network.enable");
+  await send("Page.navigate", { url: site });
+  await waitFor('app.querySelector("tbody tr")');
+  assert.equal(await evaluate('settings.showPopover(); document.querySelector(".run-select, .run-delete-toggle, .run-delete-bulk, .settings-usage")'), null);
+  await evaluate('settings.hidePopover(); app.querySelector(".case-title a").click()');
+  await waitFor('app.querySelector(".summary")');
+  assert.equal(await evaluate('app.querySelector(".summary .run-delete-toggle")'), null);
+  assert.ok(!requests.some((path) => /\/api\/(usage|runs\/delete)$/.test(path)));
+});
+
+test("Pages locale links override saved language without changing case routes or visitor comments", {
+  skip: !chromium, timeout: 15000,
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-static-locale-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ["viewer", "examples"]) {
+    await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
+  }
+  const site = await serveSite(t, await buildPages(root));
+  const booking = require("../examples/workshop-booking/run.json");
+  const exhibit = booking.steps[0];
+  const seed = require("../examples/workshop-booking/comments.json")[exhibit.id][0];
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const caseRoute = `#case/${booking.id}`;
+  const groupedRoute = `${caseRoute}?view=grouped`;
+  const title = 'app.querySelector(".summary h1")?.textContent';
+  const navigate = (suffix) => send("Page.navigate", { url: site + suffix });
+  await navigate("");
+  await waitFor('app.querySelector("tbody tr")');
+  await evaluate('localStorage.setItem("alibai-lang", "ko")');
+  await navigate("?lang=en");
+  await waitFor('document.documentElement.lang === "en" && app.querySelector("tbody tr")');
+  assert.equal(await evaluate(`app.querySelector('a[href="${caseRoute}"]').textContent`),
+    "Enable the booking button after choosing a date");
+
+  await navigate(`?lang=en${caseRoute}`);
+  await waitFor(`${title} === "Enable the booking button after choosing a date"`);
+  await waitFor(`app.textContent.includes(${JSON.stringify(seed.text)})`);
+  const visitor = { action: "add", id: otherId, text: "이 댓글은 그대로 남아요." };
+  await evaluate(`saveComment("${booking.id}", "${exhibit.id}", ${JSON.stringify(visitor)})`);
+
+  await navigate(`?lang=ja${caseRoute}`);
+  await waitFor(`${title} === "日付を選んだら予約ボタンを有効にしてほしい"`);
+  await waitFor(`app.textContent.includes(${JSON.stringify(seed.translations.ja)})`);
+  const caseText = await evaluate("app.textContent");
+  assert.match(caseText, /12月5日（土）の10:30の回を選ぶ/);
+  assert.match(caseText, /右端の31pxと矢印/);
+  assert.ok(await evaluate(`app.textContent.includes(${JSON.stringify(visitor.text)})`));
+  assert.equal(await evaluate("location.hash"), caseRoute);
+  assert.equal(await evaluate('localStorage.getItem("alibai-lang")'), "ko");
+
+  await navigate(`?lang=ja${groupedRoute}`);
+  await waitFor('app.querySelector(".grouped-cell")');
+  await evaluate("window.beforeReload = true");
+  await send("Page.reload", { ignoreCache: true });
+  await waitFor(`!window.beforeReload && app.querySelector(".grouped-cell") &&
+    ${title} === "日付を選んだら予約ボタンを有効にしてほしい"`);
+  assert.equal(await evaluate("location.hash"), groupedRoute);
+  await evaluate('settings.querySelector(\'[data-lang="en"]\').click()');
+  assert.equal(await evaluate(title), "Enable the booking button after choosing a date");
+  assert.equal(await evaluate("location.search + location.hash"), `?lang=en${groupedRoute}`);
+
+  await navigate(`?lang=ko${groupedRoute}`);
+  await waitFor(`${title} === ${JSON.stringify(booking.title)}`);
+  await navigate(groupedRoute);
+  await waitFor(`${title} === "Enable the booking button after choosing a date"`);
+  assert.equal(await evaluate("location.search + location.hash"), groupedRoute);
+});
+
+test("live timeline keeps scroll, screenshots, and comment drafts as a run finishes", {
+  skip: !chromium, timeout: 30000,
+}, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const { verdict, endedAt, summary, steps, checks, ...open } = run;
+  open.steps = [];
+  open.checks = [];
+  await saveJson(directory, "run.json", open);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const caseHash = JSON.stringify(`#case/${run.id}`);
+  await send("Page.navigate", { url: url + "?lang=ko" });
+  await waitFor('document.querySelector(".result-cell .run-progress")?.textContent === "진행 중"');
+  await evaluate('window.searchField = app.querySelector("input[type=search]"); searchField.focus();');
+  open.steps = steps.slice(0, 1);
+  await saveJson(directory, "run.json", open);
+  await waitFor('app.querySelector(".exhibit-cell .mono")?.textContent === "1"');
+  assert.equal(await evaluate("document.activeElement === searchField"), true);
+  await evaluate(`window.originalDocument = document.documentElement; location.hash = ${caseHash}`);
+  await waitFor('document.querySelector(".case-progress")?.textContent.includes("아직 테스트 중이에요. 끝나면 자동으로 바뀌어요.")');
+  assert.equal(await evaluate('Boolean(document.querySelector(".case-header .badge"))'), false);
+  open.steps = steps.slice(0, 2);
+  await saveJson(directory, "run.json", open);
+  await waitFor('document.querySelectorAll(".timeline .exhibit").length === 2 && document.querySelector(".comment-composer textarea:not([disabled])")');
+
+  const reportStatus = await evaluate(`(async () => {
+    app.querySelector(".exhibit-select input").click();
+    const download = new Promise((resolve) => {
+      const create = URL.createObjectURL;
+      const click = HTMLAnchorElement.prototype.click;
+      URL.createObjectURL = (blob) => {
+        URL.createObjectURL = create;
+        resolve(blob.text());
+        return create(blob);
+      };
+      HTMLAnchorElement.prototype.click = function () {
+        HTMLAnchorElement.prototype.click = click;
+      };
+    });
+    app.querySelector(".report-html").click();
+    const report = new DOMParser().parseFromString(await download, "text/html");
+    const printed = await new Promise((resolve) => {
+      const observer = new MutationObserver(() => {
+        const frame = document.querySelector(".report-print-frame");
+        if (!frame) return;
+        observer.disconnect();
+        frame.contentWindow.print = () => {
+          const status = frame.contentDocument.querySelector(".case-progress")?.textContent;
+          frame.contentWindow.dispatchEvent(new Event("afterprint"));
+          resolve(status);
+        };
+      });
+      observer.observe(document.body, { childList: true });
+      app.querySelector(".report-pdf").click();
+    });
+    app.querySelector(".clear-selection").click();
+    return [report.querySelector(".case-progress")?.textContent, printed, Boolean(report.querySelector(".case-header .badge"))];
+  })()`);
+  assert.deepEqual(reportStatus, [
+    "진행 중 이 보고서를 만들 때는 아직 테스트가 진행 중이었어요.",
+    "진행 중 이 보고서를 만들 때는 아직 테스트가 진행 중이었어요.", false,
+  ]);
+  await evaluate(`window.card = document.querySelector(".timeline .exhibit");
+    window.draft = card.querySelector("textarea");
+    draft.value = "Keep this unfinished comment.";
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    draft.scrollIntoView({ block: "center" });
+    draft.focus({ preventScroll: true });
+    draft.setSelectionRange(5, 9);
+    window.previousY = scrollY;`);
+  const firstId = steps[0].id;
+  const comment = { id: otherId, text: "Written in another tab", createdAt: run.createdAt };
+  open.checks = [checks[0]];
+  await saveJson(directory, "run.json", open);
+  await saveJson(directory, "comments.json", { [firstId]: [comment] });
+  await waitFor('app.querySelectorAll(".timeline .exhibit").length === 3 && card.querySelector(".comment-body")');
+  assert.deepEqual(await evaluate(`[
+    originalDocument === document.documentElement, card.isConnected, document.activeElement === draft,
+    draft.value, draft.selectionStart, draft.selectionEnd, previousY > 0 && scrollY === previousY,
+  ]`), [true, true, true, "Keep this unfinished comment.", 5, 9, true]);
+
+  await evaluate(`card.querySelector(".compare-toggle").click();
+    window.modal = card.querySelector("dialog[open]");
+    window.range = modal.querySelector("input[type=range]");
+    range.value = 77;
+    range.dispatchEvent(new Event("input"));
+    range.focus();`);
+  await saveJson(directory, "run.json", { ...open, verdict, endedAt, summary });
+  await waitFor('app.querySelector(".case-header .badge.fail")');
+  assert.deepEqual(await evaluate(`[
+    !app.querySelector(".case-progress"), modal.open && modal.isConnected, range.value,
+    document.activeElement === range, draft.value, originalDocument === document.documentElement,
+  ]`), [true, true, "77", true, "Keep this unfinished comment.", true]);
+
+  await evaluate(`modal.close();
+    card.querySelector(".comment-menu-button").click();
+    card.querySelector('[data-action="edit"]').click();
+    window.editDraft = card.querySelector(".comment-edit-form textarea");
+    editDraft.value = "Edit draft";
+    editDraft.setSelectionRange(3, 3);`);
+  const finishedComment = { id: invalidId, text: "Added after completion", createdAt: run.createdAt };
+  assert.equal(await evaluate("document.activeElement === editDraft"), true);
+  await saveJson(directory, "comments.json", { [firstId]: [comment, finishedComment] });
+  await waitFor('card.querySelector(".comment-list").textContent.includes("Added after completion")');
+  assert.deepEqual(await evaluate("[document.activeElement === editDraft, editDraft.value, editDraft.selectionStart]"),
+    [true, "Edit draft", 3]);
+  await evaluate('card.querySelector(".comment-edit-form .comment-cancel").click(); location.hash = "";');
+  await waitFor('document.querySelector(".result-cell .badge.fail")');
+  assert.equal(await evaluate('originalDocument === document.documentElement && !app.querySelector(".run-progress")'), true);
+});
+
+test("live grouped view keeps the grid scroll and open comparison while evidence grows", {
+  skip: !chromium, timeout: 15000,
+}, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const { verdict, endedAt, summary, steps, ...open } = run;
+  open.steps = steps.map((step, index) => ({ ...step, viewport: `${375 + 25 * index}x667` }));
+  await saveJson(directory, "run.json", open);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 800, height: 640, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=ja#case/${run.id}?view=grouped` });
+  await waitFor('document.querySelector(".grouped-cell")');
+  assert.match(await evaluate('document.querySelector(".case-progress").textContent'),
+    /テストはまだ実行中です。完了すると自動で更新されます。/);
+  await evaluate(`window.grid = document.querySelector(".grouped-scroll");
+    grid.scrollLeft = 64;
+    scrollTo(0, 115);
+    window.gridScroll = grid.scrollLeft;
+    window.pageScroll = scrollY;
+    grid.querySelector(".grouped-cell").click();
+    window.modal = document.querySelector(".grouped-dialog[open]");
+    window.range = modal.querySelector("input[type=range]");
+    range.value = 29;
+    range.dispatchEvent(new Event("input"));
+    range.focus();`);
+  open.steps.push({ ...steps[0], id: otherId, order: 7, action: "Capture a new screen", viewport: "1280x800" });
+  await saveJson(directory, "run.json", { ...open, verdict, endedAt, summary });
+  await waitFor('app.querySelector(".case-header .badge.fail") && grid.textContent.includes("Capture a new screen")');
+  assert.deepEqual(await evaluate(`[
+    grid.isConnected, gridScroll > 0 && grid.scrollLeft === gridScroll, pageScroll > 0 && scrollY === pageScroll,
+    modal.open && modal.isConnected, range.value, document.activeElement === range, !app.querySelector(".case-progress"),
+  ]`), [true, true, true, true, "29", true, true]);
+});
+
+test("live comment refresh ignores stale reads during a save and after navigation", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const caseHash = JSON.stringify(`#case/${run.id}`);
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".comment-composer textarea:not([disabled])")');
+  await evaluate(`window.card = app.querySelector(".timeline .exhibit");
+    window.commentReads = 0;
+    window.holdRead = true;
+    window.holdSave = true;
+    const nativeFetch = window.fetch;
+    window.fetch = async (path, options) => {
+      const read = path === "./api/comments/${run.id}" && !options?.method;
+      if (read) commentReads++;
+      const response = await nativeFetch(path, options);
+      if (read && holdRead && response.status === 200) {
+        holdRead = false;
+        return new Promise((resolve) => { window.releaseRead = () => resolve(response); });
+      }
+      if (path.startsWith("./api/comments/${run.id}/") && holdSave && options?.method === "POST") {
+        holdSave = false;
+        return new Promise((resolve) => { window.releaseSave = () => resolve(response); });
+      }
+      return response;
+    };`);
+  const id = run.steps[0].id;
+  const comment = { id: otherId, text: "External addition", createdAt: run.createdAt };
+  await saveJson(directory, "comments.json", { [id]: [comment] });
+  await waitFor("Boolean(window.releaseRead)");
+  const reads = await evaluate("commentReads");
+  await new Promise((resolve) => setTimeout(resolve, 2200));
+  assert.equal(await evaluate("commentReads"), reads);
+
+  await evaluate(`window.field = card.querySelector("textarea");
+    field.value = "Saved from the viewer";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.focus();
+    field.form.requestSubmit();`);
+  await waitFor("Boolean(window.releaseSave)");
+  await evaluate("releaseRead()");
+  await saveJson(directory, "run.json", { ...run, title: "Updated during comment save" });
+  await waitFor('app.querySelector("h1")?.textContent === "Updated during comment save"');
+  assert.deepEqual(await evaluate(`[
+    field.isConnected, document.activeElement === field, field.readOnly, field.value,
+    card.querySelector(".comment-list").textContent,
+  ]`), [true, true, true, "Saved from the viewer", ""]);
+  await evaluate("releaseSave()");
+  await waitFor('card.querySelector(".comment-list").textContent.includes("Saved from the viewer")');
+  assert.deepEqual(await evaluate(`[field.value, field.readOnly, field === document.activeElement]`), ["", false, true]);
+
+  const stored = JSON.parse(await readFile(join(directory, "comments.json"), "utf8"));
+  await evaluate("window.holdRead = true; window.releaseRead = undefined;");
+  await saveJson(directory, "comments.json", { [id]: [{ ...comment, text: "Stale response" }] });
+  await waitFor("Boolean(window.releaseRead)");
+  await evaluate('location.hash = ""');
+  await waitFor('app.querySelector(".case-title")');
+  await saveJson(directory, "comments.json", stored);
+  await evaluate(`releaseRead(); location.hash = ${caseHash};`);
+  await waitFor('app.querySelector(".comment-list")?.textContent.includes("Saved from the viewer")');
+  assert.equal(await evaluate('!card.isConnected && !card.textContent.includes("Stale response")'), true);
+  assert.deepEqual(await evaluate('[...app.querySelectorAll(".comment-body")].map((node) => node.textContent)'),
+    ["External addition", "Saved from the viewer"]);
+});
 
 test("viewer settings and target controls support keyboard use and preserve preferences", {
   skip: !chromium, timeout: 15000,
@@ -975,7 +1483,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
     selectedAll: true, cleared: true, selectedCount: "2件選択", remoteFits: true, partial: true,
     conflict: true, malformedComments: true,
     editingPersisted: true, deletionPersisted: true,
-    order: ["Add Grid Linen to the basket", "calcTotal"],
+    order: ["Grid Linenをカートに入れる", "calcTotal"],
     comments: true,
     dateCount: 2, noExternalAssets: true, language: "ja",
     metadata: [sample.git.headSha, sample.git.baseSha],
@@ -988,7 +1496,8 @@ test("demo comments localize seeds and persist only browser changes", { skip: !c
   for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
-  const site = await serveSite(t, await buildPages(root));
+  const output = await buildPages(root);
+  const site = await serveSite(t, output);
   const { send, evaluate, waitFor } = await connectChromium(t, root);
   const url = `${site}?lang=en#case/${sample.id}`;
   const ready = 'Boolean(document.querySelector(".comment-body"))';
@@ -1073,6 +1582,13 @@ test("demo comments localize seeds and persist only browser changes", { skip: !c
   await second.waitFor(ready);
   assert.equal(await second.evaluate("document.querySelectorAll('.comment-body').length"), 3);
   assert.equal(await second.evaluate(read(key)), null);
+  const staticData = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
+  staticData.runs[0].title = "Updated on disk";
+  await saveJson(output, "runs.json", staticData);
+  await new Promise((resolve) => setTimeout(resolve, 2200));
+  assert.equal(await second.evaluate('app.querySelector("h1").textContent'), sample.title);
+  assert.deepEqual(await second.evaluate(`performance.getEntriesByType("resource").map(({ name }) => new URL(name).pathname)
+    .filter((path) => path === "/runs.json" || path.startsWith("/api/"))`), ["/runs.json"]);
 });
 
 test("grouped evidence keeps its filters and shares row selections across layouts", { skip: !chromium, timeout: 15000 }, async (t) => {
@@ -1358,8 +1874,13 @@ test("two iPhone columns fit the 390px page and scroll inside their grid", { ski
   ];
   run.checks = [];
   await writeFile(join(directory, "run.json"), JSON.stringify(run));
-  await writeFile(join(root, "examples/cart-rounding/run.json"), JSON.stringify(run));
-  await writeFile(join(root, "examples/cart-rounding/comments.json"), "{}");
+  const demo = join(root, "examples/cart-rounding");
+  await writeFile(join(demo, "run.json"), JSON.stringify({ ...run, title: sample.title }));
+  await writeFile(join(demo, "comments.json"), "{}");
+  const translations = require("../examples/cart-rounding/translations.json");
+  const prose = [sample.title, run.summary, ...run.steps.flatMap(({ action, note }) => [action, note])];
+  await writeFile(join(demo, "translations.json"), JSON.stringify(Object.fromEntries(
+    prose.map((text) => [text, translations[text]]))));
   const site = await serveSite(t, await buildPages(root));
   const { send, evaluate, waitFor } = await connectChromium(t, root);
   await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
@@ -1469,7 +1990,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
       });
     }
     const checks = Array.from({ length: 16 }, (_, index) => ({
-      target: "verifyBasket()", createdAt: new Date(index).toISOString(), input: [], before: 1, after: 2, result: "pass",
+      id: crypto.randomUUID(), target: "verifyBasket()", createdAt: new Date(index).toISOString(),
+      input: [], before: 1, after: 2, result: "pass",
     }));
     const run = {
       id: "8b37f2ac", title: "아주 긴 사건 제목입니다 ".repeat(12), verdict: "pass", git: {},
@@ -1535,9 +2057,9 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
         app.replaceChildren();
         showCase({ ...run, verdict, checks: [],
           endedAt: verdict ? run.endedAt : undefined, summary: verdict ? "No exhibits recorded." : undefined });
-        const header = app.querySelector(".case-header");
-        const badge = header.querySelector(".badge");
-        const bounds = header.getBoundingClientRect();
+        const status = app.querySelector(verdict ? ".case-header" : ".case-progress");
+        const badge = status.querySelector(verdict ? ".badge" : ".run-progress");
+        const bounds = status.getBoundingClientRect();
         const text = document.createRange();
         text.selectNodeContents(badge);
         const fits = [badge.getBoundingClientRect(), ...text.getClientRects()].every((rect) =>

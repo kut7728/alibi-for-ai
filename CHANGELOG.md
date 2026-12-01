@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Save test target presets from scripts with `alibai devices save`, including an optional shared default and explicit overwrite.
+- See when a run is in progress. The local viewer updates evidence, verdicts, and comments as they are recorded, and reports mark exports made while testing was underway.
+- Delete completed records individually or in bulk from the local viewer with an inline warning that includes the comment count. Settings shows local record count and storage usage.
+- Preview or delete older completed records with `alibai prune`, using age and newest-record retention filters.
+
+### Changed
+
+- The bundled skill asks for test targets when a project has no presets and the request specifies none, then saves the chosen targets as the project default.
+- After a run ends, the bundled skill opens or reuses the local viewer for the current checkout and shares the verified URL unless the user opts out.
+
 ## [0.6.3] - 2026-11-29
 
 ### Added
