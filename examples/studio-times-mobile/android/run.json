@@ -1,0 +1,96 @@
+{
+  "formatVersion": 1,
+  "id": "7d7e02ab-6381-46b9-a08d-f2ed4065e594",
+  "title": "Studio Times booking on Android",
+  "createdAt": "2026-12-02T02:58:31.371Z",
+  "endedAt": "2026-12-02T02:58:45.877Z",
+  "platform": "flutter",
+  "git": {
+    "branch": null,
+    "baseSha": "38703181451355881a365715e85b35e3e5520165",
+    "headSha": "b90270cea31521d9a3c20cfff3207c95e3df3696",
+    "dirty": false
+  },
+  "steps": [
+    {
+      "id": "942316d1-3780-4b68-bc14-80dad62de518",
+      "order": 1,
+      "checkpoint": "initial-screen",
+      "action": "Review the initial screen",
+      "createdAt": "2026-12-02T02:58:36.920Z",
+      "note": "",
+      "result": "info",
+      "formFactor": "large-phone",
+      "device": "Android Emulator",
+      "os": "Android 16 (API 36)",
+      "viewport": "1080x2400",
+      "before": "screenshots/initial-base.png",
+      "after": "screenshots/initial-final.png",
+      "capture": {
+        "adapter": "android-emulator",
+        "appId": "org.alibai.studio_times",
+        "targetId": "studio-times-android-demo",
+        "osBuild": "BE2A.250530.026.D1",
+        "base": {
+          "id": "d2ecba25-5720-4f8a-8b7f-6fa93e6026b6",
+          "capturedAt": "2026-12-02T02:58:36.920Z",
+          "sha": "38703181451355881a365715e85b35e3e5520165",
+          "dirty": false,
+          "artifactSha256": "7cdce27d37d71dd53a45324e397756f66ab5de439ab76f1c0048762b0b10aced",
+          "sessionId": "41621e86-907c-4363-915a-21512bd60754"
+        },
+        "final": {
+          "id": "7853cb4b-bda3-49f9-aafd-007867373405",
+          "capturedAt": "2026-12-02T02:58:43.894Z",
+          "sha": "b90270cea31521d9a3c20cfff3207c95e3df3696",
+          "dirty": false,
+          "artifactSha256": "a953f341fb7a48db7891d30e3a989b3b175038f7141cc4c6773082f04219dd7d",
+          "sessionId": "e531e155-58c6-42c5-8474-75f21e4d50b6"
+        }
+      }
+    },
+    {
+      "id": "5760550a-daa1-4010-a08b-a099fac02da7",
+      "order": 2,
+      "checkpoint": "open-booking",
+      "action": "Open booking details",
+      "createdAt": "2026-12-02T02:58:38.633Z",
+      "note": "The code and design comparisons share the same final screenshot. The design is an original synthetic image.",
+      "result": "info",
+      "formFactor": "large-phone",
+      "device": "Android Emulator",
+      "os": "Android 16 (API 36)",
+      "viewport": "1080x2400",
+      "before": "screenshots/booking-base.png",
+      "after": "screenshots/booking-final.png",
+      "design": {
+        "image": "screenshots/design.png"
+      },
+      "capture": {
+        "adapter": "android-emulator",
+        "appId": "org.alibai.studio_times",
+        "targetId": "studio-times-android-demo",
+        "osBuild": "BE2A.250530.026.D1",
+        "base": {
+          "id": "f48ff752-efb1-453e-b6ee-a601c1b6ab99",
+          "capturedAt": "2026-12-02T02:58:38.633Z",
+          "sha": "38703181451355881a365715e85b35e3e5520165",
+          "dirty": false,
+          "artifactSha256": "7cdce27d37d71dd53a45324e397756f66ab5de439ab76f1c0048762b0b10aced",
+          "sessionId": "41621e86-907c-4363-915a-21512bd60754"
+        },
+        "final": {
+          "id": "d19ec274-1c92-45ad-8f74-62075d345ac1",
+          "capturedAt": "2026-12-02T02:58:45.418Z",
+          "sha": "b90270cea31521d9a3c20cfff3207c95e3df3696",
+          "dirty": false,
+          "artifactSha256": "a953f341fb7a48db7891d30e3a989b3b175038f7141cc4c6773082f04219dd7d",
+          "sessionId": "e531e155-58c6-42c5-8474-75f21e4d50b6"
+        }
+      }
+    }
+  ],
+  "checks": [],
+  "verdict": "info",
+  "summary": "Two builds of a synthetic Flutter app, captured on an Android emulator. Device and session identifiers use public aliases."
+}

@@ -1,0 +1,34 @@
+{
+  "Studio Times booking on iOS": {
+    "ko": "Studio Times iOS 예약 화면",
+    "ja": "Studio Times の iOS 予約画面"
+  },
+  "Two builds of a synthetic Flutter app, captured on an iOS simulator. Device and session identifiers use public aliases.": {
+    "ko": "예제 Flutter 앱의 두 빌드를 iOS 시뮬레이터에서 캡처했습니다. 기기와 세션 식별자에는 공개용 별칭을 사용합니다.",
+    "ja": "サンプルの Flutter アプリの2つのビルドを iOS シミュレーターで撮影しました。デバイスとセッションの識別子には公開用の別名を使っています。"
+  },
+  "Review the initial screen": {
+    "ko": "초기 화면 확인",
+    "ja": "初期画面を確認"
+  },
+  "The initial screen has identical pixels in two separate captures.": {
+    "ko": "따로 캡처한 두 초기 화면의 픽셀이 같습니다.",
+    "ja": "別々に撮影した2枚の初期画面のピクセルは同一です。"
+  },
+  "Open booking details": {
+    "ko": "예약 상세 열기",
+    "ja": "予約の詳細を開く"
+  },
+  "The code and design comparisons share the same final screenshot. The design is an original synthetic image.": {
+    "ko": "코드 비교와 디자인 비교에서 같은 최종 스크린샷을 사용합니다. 디자인 이미지는 이 예제를 위해 만들었습니다.",
+    "ja": "コード比較とデザイン比較で同じ最終スクリーンショットを使っています。デザイン画像はこのサンプル用に制作したものです。"
+  },
+  "Inspect the final booking screen": {
+    "ko": "최종 예약 화면 확인",
+    "ja": "最終ビルドの予約画面を確認"
+  },
+  "Only the final build was captured at this checkpoint.": {
+    "ko": "이 체크포인트에서는 최종 빌드만 캡처했습니다.",
+    "ja": "このチェックポイントでは最終ビルドのみを撮影しました。"
+  }
+}

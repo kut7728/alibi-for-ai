@@ -1,0 +1,124 @@
+{
+  "formatVersion": 1,
+  "id": "fdeda722-dc13-4712-b87c-ffbd3de5ff38",
+  "title": "Studio Times booking on iOS",
+  "createdAt": "2026-12-02T02:51:00.954Z",
+  "endedAt": "2026-12-02T02:55:01.398Z",
+  "platform": "flutter",
+  "git": {
+    "branch": null,
+    "baseSha": "a9fe75a24ea9bd5ae3ef32b29c02ecfcac9799d6",
+    "headSha": "69e9610f59a66507d681eab8e869e25051a72714",
+    "dirty": false
+  },
+  "steps": [
+    {
+      "id": "eaeab54a-bec6-413b-aad1-a4f27b337237",
+      "order": 1,
+      "checkpoint": "initial-screen",
+      "action": "Review the initial screen",
+      "createdAt": "2026-12-02T02:51:11.588Z",
+      "note": "The initial screen has identical pixels in two separate captures.",
+      "result": "info",
+      "formFactor": "large-phone",
+      "device": "iPhone 17",
+      "os": "iOS 27.2",
+      "viewport": "1206x2622",
+      "before": "screenshots/initial-base.png",
+      "after": "screenshots/initial-final.png",
+      "capture": {
+        "adapter": "ios-simulator",
+        "appId": "org.alibai.studioTimes",
+        "targetId": "studio-times-ios-demo",
+        "osBuild": "24B8117",
+        "base": {
+          "id": "a743ec81-909d-4c3a-89ad-080347b79bcd",
+          "capturedAt": "2026-12-02T02:51:11.588Z",
+          "sha": "a9fe75a24ea9bd5ae3ef32b29c02ecfcac9799d6",
+          "dirty": false,
+          "artifactSha256": "ac3aba91c8f4f13370c885da50c8fb29fe9d96ea1dfe0a0761ee7a64493a4e1c",
+          "sessionId": "926902c3-1476-4f78-a720-30efb25fd250"
+        },
+        "final": {
+          "id": "cd5ac75c-1dd0-4f38-af02-d74839139ea6",
+          "capturedAt": "2026-12-02T02:51:26.064Z",
+          "sha": "69e9610f59a66507d681eab8e869e25051a72714",
+          "dirty": false,
+          "artifactSha256": "b59dc1900d3fd8e74ded76d579f0534d4dacbc2060f2d01ed2defcaebbd70720",
+          "sessionId": "9a7fc0e4-e439-42d7-aebb-9e0287a80998"
+        }
+      }
+    },
+    {
+      "id": "ae3dd92a-a43a-473b-84ba-979123083a87",
+      "order": 2,
+      "checkpoint": "open-booking",
+      "action": "Open booking details",
+      "createdAt": "2026-12-02T02:51:15.104Z",
+      "note": "The code and design comparisons share the same final screenshot. The design is an original synthetic image.",
+      "result": "info",
+      "formFactor": "large-phone",
+      "device": "iPhone 17",
+      "os": "iOS 27.2",
+      "viewport": "1206x2622",
+      "before": "screenshots/booking-base.png",
+      "after": "screenshots/booking-final.png",
+      "design": {
+        "image": "screenshots/design.png"
+      },
+      "capture": {
+        "adapter": "ios-simulator",
+        "appId": "org.alibai.studioTimes",
+        "targetId": "studio-times-ios-demo",
+        "osBuild": "24B8117",
+        "base": {
+          "id": "9a3faae0-2b1f-40f1-8457-6314a160e13e",
+          "capturedAt": "2026-12-02T02:51:15.104Z",
+          "sha": "a9fe75a24ea9bd5ae3ef32b29c02ecfcac9799d6",
+          "dirty": false,
+          "artifactSha256": "ac3aba91c8f4f13370c885da50c8fb29fe9d96ea1dfe0a0761ee7a64493a4e1c",
+          "sessionId": "926902c3-1476-4f78-a720-30efb25fd250"
+        },
+        "final": {
+          "id": "62c7353d-82b0-424a-8ccc-57078f9623d4",
+          "capturedAt": "2026-12-02T02:51:29.635Z",
+          "sha": "69e9610f59a66507d681eab8e869e25051a72714",
+          "dirty": false,
+          "artifactSha256": "b59dc1900d3fd8e74ded76d579f0534d4dacbc2060f2d01ed2defcaebbd70720",
+          "sessionId": "9a7fc0e4-e439-42d7-aebb-9e0287a80998"
+        }
+      }
+    },
+    {
+      "id": "731716aa-550e-42a0-b92c-663668321397",
+      "order": 3,
+      "checkpoint": "final-only",
+      "action": "Inspect the final booking screen",
+      "createdAt": "2026-12-02T02:51:32.371Z",
+      "note": "Only the final build was captured at this checkpoint.",
+      "result": "info",
+      "formFactor": "large-phone",
+      "device": "iPhone 17",
+      "os": "iOS 27.2",
+      "viewport": "1206x2622",
+      "after": "screenshots/final-only-final.png",
+      "capture": {
+        "adapter": "ios-simulator",
+        "appId": "org.alibai.studioTimes",
+        "targetId": "studio-times-ios-demo",
+        "osBuild": "24B8117",
+        "final": {
+          "id": "679a7aeb-d1c8-4752-a6f2-8db79a0ba4c2",
+          "capturedAt": "2026-12-02T02:51:32.371Z",
+          "sha": "69e9610f59a66507d681eab8e869e25051a72714",
+          "dirty": false,
+          "artifactSha256": "b59dc1900d3fd8e74ded76d579f0534d4dacbc2060f2d01ed2defcaebbd70720",
+          "sessionId": "9a7fc0e4-e439-42d7-aebb-9e0287a80998"
+        }
+      }
+    }
+  ],
+  "checks": [],
+  "verdict": "info",
+  "summary": "Two builds of a synthetic Flutter app, captured on an iOS simulator. Device and session identifiers use public aliases."
+}
