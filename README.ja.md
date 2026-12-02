@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ja.gif" alt="375px と 1440px を初回の Web テスト用プリセットに保存し、開いたケースに証拠が追加されて判定が更新される様子を確認します。サンプル記録でローカル削除の確認画面と使用容量を表示し、予約の証拠へのコメントと変更前後を比較するスライダーを確認したあと、Flutter のケースをデバイス別・OS 別に切り替えます。" width="960"></a>
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38?view=grouped&amp;by=device"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ja.gif" alt="Studio Times の iOS 予約詳細画面です。コード比較スライダーで基準と最終のビルドを切り替え、デザイン比較では同じ最終ビルドの画像を使います。" width="960" height="688"></a>
 </p>
 
 <p align="center">

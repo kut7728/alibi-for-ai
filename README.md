@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Save 375px and 1440px as the first web test preset, then watch evidence appear and the verdict update in an open case. See a local deletion confirmation and storage usage on sample records, inspect a booking evidence comment and before-and-after slider, and group a Flutter case by device or OS." width="960"></a>
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38?view=grouped&amp;by=device"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Studio Times booking details on iOS. The code comparison slider shows the base and final builds, then the design comparison reuses the final app screenshot." width="960" height="688"></a>
 </p>
 
 <p align="center">

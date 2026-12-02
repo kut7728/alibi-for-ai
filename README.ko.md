@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="375px와 1440px를 첫 웹 테스트 프리셋으로 저장하고, 열어 둔 사건에 증거가 추가되고 판정이 갱신되는 모습을 봅니다. 예시 기록으로 로컬 삭제 확인과 저장공간 사용량을 살펴보고, 예약 증거의 댓글과 전후 비교 슬라이더를 확인한 뒤 Flutter 사건을 기기별 또는 OS별로 묶어 봅니다." width="960"></a>
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38?view=grouped&amp;by=device"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="Studio Times의 iOS 예약 상세 화면입니다. 코드 비교 슬라이더로 기준과 최종 빌드를 살펴보고, 디자인 비교에서 같은 최종 앱 화면을 확인합니다." width="960" height="688"></a>
 </p>
 
 <p align="center">
