@@ -1211,6 +1211,17 @@ function renderLiveScreenshots(runId, step, sides) {
       return el("figure", "", el("figcaption", "label", t(label)), thumb);
     }
 
+    function fixedStill(side) {
+      const figure = still(side);
+      const thumb = figure.querySelector(".thumb");
+      const tools = thumb.querySelector(".shot-tools");
+      const viewport = el("div", "compare-viewport");
+      thumb.replaceWith(viewport);
+      viewport.append(thumb);
+      if (tools) figure.append(tools);
+      return figure;
+    }
+
     const stills = el("div", "screenshot-pair capture-stills", ...ordered.map(still));
     stills.classList.toggle("capture-trio", ordered.length === 3);
     stills.classList.toggle("single", pictures.size < 2);
@@ -1230,6 +1241,9 @@ function renderLiveScreenshots(runId, step, sides) {
     enlarge.setAttribute("aria-haspopup", "dialog");
     enlarge.addEventListener("click", () => {
       stills.style.minHeight = `${stills.offsetHeight}px`;
+      const scrollArea = gallery.closest(".grouped-dialog-body");
+      const scrollPosition = [window.scrollX, window.scrollY];
+      const areaTop = scrollArea?.scrollTop;
       const mounts = [...pictures.values()].map((image) => [image, image.parentNode]);
       const images = pair.map((side) => pictures.get(side));
       const frame = el("div", "capture-frame", ...comparisonContent(step.action, images, pair.map(([label]) => label), position),
@@ -1237,12 +1251,15 @@ function renderLiveScreenshots(runId, step, sides) {
           const image = images[index];
           return el("div", "", ...screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false));
         })));
-      const layout = el("div", "capture-layout", ...groups.flatMap(({ sides }) => sides === pair ? [frame] : sides.map(still)));
-      if (browserCapture) layout.append(captureDetails(step, false));
+      const layout = el("div", "capture-layout", ...groups.flatMap(({ sides }) => sides === pair ? [frame] : sides.map(fixedStill)));
+      const width = Math.max(...images.map((image) => image.naturalWidth));
+      const height = Math.max(...images.map((image) => image.naturalHeight));
+      layout.style.setProperty("--capture-ratio", width / height);
+      layout.classList.toggle("portrait", width < height);
       const slider = frame.querySelector("input");
       if (pictures.size === 3) {
         layout.classList.add("capture-trio");
-        layout.prepend(targetButton(t("jumpToCodeComparison"), "capture-jump", () => slider.focus()));
+        layout.prepend(targetButton(t("jumpToCodeComparison"), "capture-jump", () => slider.focus({ preventScroll: true })));
       }
       const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
       dialog.classList.add("compare-dialog");
@@ -1251,6 +1268,8 @@ function renderLiveScreenshots(runId, step, sides) {
         for (const [image, mount] of mounts) mount.append(image);
         stills.style.minHeight = "";
         dialog.remove();
+        window.scrollTo(...scrollPosition);
+        if (scrollArea) scrollArea.scrollTop = areaTop;
       }, { once: true });
       enlarge.focus({ preventScroll: true });
       showScreenshotDialog(gallery, dialog, enlarge);
@@ -1346,10 +1365,6 @@ function comparisonContent(action, images, labels, position) {
   const comparison = el("div", "comparison", ...images, handle, slider);
   const proportion = el("span", "mono");
   proportion.setAttribute("aria-hidden", "true");
-  const width = Math.max(before.naturalWidth, after.naturalWidth);
-  const height = Math.max(before.naturalHeight, after.naturalHeight);
-  comparison.style.setProperty("--capture-ratio", width / height);
-  comparison.classList.toggle("portrait", width < height);
   const update = () => {
     comparison.style.setProperty("--position", `${slider.value}%`);
     const position = Number(slider.value) / 100;

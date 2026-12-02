@@ -645,7 +645,7 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
     await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
   };
   let position = "50";
-  for (const [width, height] of [[1280, 900], [390, 844]]) {
+  for (const [width, height] of [[1280, 900], [390, 844], [667, 230]]) {
     await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
     const details = await evaluate(`(() => {
       const figures = [...gallery.querySelectorAll(".capture-stills figure")];
@@ -669,7 +669,8 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
       designPair: ["Figma frame (supplied export)", "Current app (supplied)"],
       count: 3, sliders: 0, frameHref: frameUrl, frameLinks: 1, footerIcon: true, row: width === 1280, touch: true,
     });
-    await evaluate('gallery.querySelector(".compare-toggle").focus()');
+    const scroll = await evaluate('gallery.querySelector(".compare-toggle").scrollIntoView({ block: "center" }); gallery.querySelector(".compare-toggle").focus({ preventScroll: true }); [scrollX, scrollY]');
+    assert.ok(scroll[1] > 0);
     await press("Enter", "Enter", 13);
     await evaluate('window.large = gallery.querySelector(".compare-dialog");');
     assert.deepEqual(await evaluate(`[
@@ -680,6 +681,28 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
       large.querySelector(".screenshot-title, .capture-panel") === null,
       large.querySelector("input").value,
     ]`), [1, 3, "Figma frame (supplied export) — Same checkpoint", frameUrl, true, position]);
+    const dimensions = await evaluate(`(() => {
+      const [design, base, final] = [...large.querySelectorAll("img")];
+      const measures = [design, base, final].map(image => {
+        const { width, height } = image.getBoundingClientRect();
+        return [width, height, getComputedStyle(image).objectFit];
+      });
+      const controls = [...large.querySelectorAll("button, a, .compare-help, .compare-captions")].filter(node => node.getClientRects().length);
+      const layout = large.querySelector(".capture-layout");
+      return {
+        measures,
+        fit: [large, layout].every(node => node.scrollHeight <= node.clientHeight && node.scrollWidth <= node.clientWidth),
+        controlsVisible: controls.every(node => {
+          const { top, left, right, bottom } = node.getBoundingClientRect();
+          return top >= 0 && left >= 0 && bottom <= innerHeight && right <= innerWidth;
+        }),
+      };
+    })()`);
+    assert.ok(dimensions.fit && dimensions.controlsVisible && dimensions.measures[0][0] > 0, JSON.stringify(dimensions));
+    assert.deepEqual(dimensions.measures, Array(3).fill(dimensions.measures[0]));
+    assert.equal(dimensions.measures[0][2], "contain");
+    await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 12, y: 18, deltaX: 150, deltaY: 220 });
+    assert.deepEqual(await evaluate("[scrollX, scrollY, large.scrollTop, large.querySelector('.capture-layout').scrollTop]"), [...scroll, 0, 0]);
     if (width === 390) await evaluate('large.querySelector(".capture-jump").click()');
     else await evaluate('large.querySelector("input").focus()');
     assert.equal(await evaluate('document.activeElement === large.querySelector("input")'), true);
@@ -703,13 +726,23 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: end, y, button: "left", clickCount: 1 });
     position = await evaluate("document.activeElement.value");
     assert.ok(Math.abs(Number(position) - 75) < 3);
+    if (width === 390) {
+      await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+      for (const [type, touchPoints] of [["touchStart", [{ x: end, y }]], ["touchMove", [{ x, y }]], ["touchEnd", []]]) {
+        await send("Input.dispatchTouchEvent", { type, touchPoints });
+      }
+      position = await evaluate('large.querySelector("input").value');
+      assert.ok(Math.abs(Number(position) - 25) < 3, position);
+      await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
     await evaluate('large.querySelector(".dialog-close").click()');
     await waitFor('!large.isConnected');
     assert.deepEqual(await evaluate(`[
       gallery.querySelectorAll(${JSON.stringify(sliderSelector)}).length,
       gallery.querySelectorAll(".capture-stills img").length,
       document.activeElement === gallery.querySelector(".compare-toggle"),
-    ]`), [0, 3, true]);
+      scrollX, scrollY,
+    ]`), [0, 3, true, ...scroll]);
   }
   await evaluate('window.designGallery = document.querySelector(".exhibit:nth-child(2) .capture-gallery"); designGallery.querySelector(".compare-toggle").click()');
   const designActions = await evaluate(`(() => {
