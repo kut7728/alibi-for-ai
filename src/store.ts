@@ -299,7 +299,7 @@ export class RunStore {
   async mutate(
     id: string,
     edit: (run: Run, screenshot: (
-      source: string, name: string, inferViewport: boolean,
+      source: string | Buffer, name: string, inferViewport: boolean,
     ) => Promise<{ path: string; viewport?: string }>) => Promise<void>,
   ): Promise<StoredRun> {
     if (!runId.test(id)) throw new Error("--run must be a run UUID.");
@@ -312,12 +312,20 @@ export class RunStore {
         const stored = { path, run: structuredClone(run) };
         if (stored.run.verdict !== undefined) throw new Error(`Run ${id} is already completed.`);
         await edit(stored.run, async (source, name, inferViewport) => {
+          await requireDirectory(join(directory, "screenshots"));
+          if (Buffer.isBuffer(source)) {
+            const relative = `screenshots/${name}.png`;
+            const destination = join(directory, relative);
+            const file = await open(destination, "wx", 0o600);
+            copied.push(destination);
+            try { await file.writeFile(source); } finally { await file.close(); }
+            return { path: relative };
+          }
           const sourceStat = await stat(source).catch((error: unknown) => {
             if (!hasCode(error, "ENOENT")) throw error;
             throw new Error(`Screenshot was not found: ${source}`);
           });
           if (!sourceStat.isFile()) throw new Error(`Screenshot must be a regular file: ${source}`);
-          await requireDirectory(join(directory, "screenshots"));
           const relative = `screenshots/${name}${extname(source).toLowerCase()}`;
           const destination = join(directory, relative);
           await copyFile(source, destination, constants.COPYFILE_EXCL);

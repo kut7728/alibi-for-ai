@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { extname } from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import { recordCapture } from "./capture";
 import { formFactors } from "./device-state";
 import { listDevices, pickDevices, saveDevices } from "./devices-cli";
 import { gitChanges, gitMetadata, gitRoot } from "./git";
@@ -15,6 +16,7 @@ const targetFlags = ["form-factor", "device", "os", "viewport"] as const;
 const flagNames = {
   "run start": ["title", "platform", "agent", "base", "preset"],
   step: ["run", "action", "before", "after", "note", "result", ...targetFlags],
+  capture: ["run", "checkpoint", "side", "source", "entry", "viewport", "chromium", "replay"],
   check: ["run", "target", "input", "before", "after", "expected", "error", "result", ...targetFlags],
   "run end": ["run", "verdict", "summary"],
   list: [],
@@ -30,6 +32,8 @@ const usage = `Usage
   alibai run start --title <title> [--platform <platform>] [--agent <name>] [--base <ref>] [--preset <name>]
   alibai step --action <action> [--before <file>] [--after <file>] [--note <text>] [--result <result>] [--run <id>]
               [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
+  alibai capture --checkpoint <name> --side <base|final> --entry <tracked.html> --viewport <WxH>
+                 --chromium <executable> [--source <worktree>] [--replay <selectors.json>] [--run <id>]
   alibai check --target <target> --input <json> --before <json> [--after <json>]
                [--expected <json>] [--error <text>] [--result <result>] [--run <id>]
                [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
@@ -260,6 +264,18 @@ async function main(): Promise<void> {
           step.viewport = viewport ?? after.viewport ?? step.viewport;
         }
         run.steps.push(step);
+      }));
+      break;
+    }
+    case "capture": {
+      printMutation(await recordCapture(store, await selectRun(), root, {
+        checkpoint: textFlag(flags.checkpoint, "checkpoint"),
+        side: choice(flags.side, "side", ["base", "final"]),
+        source: flags.source,
+        entry: textFlag(flags.entry, "entry"),
+        viewport: textFlag(flags.viewport, "viewport"),
+        chromium: textFlag(flags.chromium, "chromium"),
+        replay: flags.replay,
       }));
       break;
     }

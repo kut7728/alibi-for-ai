@@ -17,6 +17,23 @@ export type GitMetadata = {
   startChanges?: GitChanges | null;
   endChanges?: GitChanges | null;
 };
+export type Acquisition = {
+  id: string;
+  capturedAt: string;
+  sha: string;
+  dirty: boolean;
+  diffSha256?: string;
+  artifactSha256: string;
+};
+export type CaptureSide = "base" | "final";
+export type SourceIdentity = Pick<Acquisition, "sha" | "dirty" | "diffSha256">;
+export type Capture = {
+  adapter: "chromium-html";
+  entry: string;
+  replaySha256: string;
+  base?: Acquisition;
+  final?: Acquisition;
+};
 export type Step = EvidenceTarget & {
   id: string;
   order: number;
@@ -24,6 +41,8 @@ export type Step = EvidenceTarget & {
   createdAt?: string;
   before?: string;
   after?: string;
+  checkpoint?: string;
+  capture?: Capture;
   note: string;
   result: Result;
 };
@@ -53,7 +72,14 @@ export type Run = {
 );
 
 export const runId = new RegExp(schema.$defs.id.pattern);
+export const checkpointName = new RegExp(schema.$defs.checkpoint.pattern);
 let validate: ReturnType<Ajv["compile"]> | undefined;
+
+export function matchesCaptureSource(git: GitMetadata, side: CaptureSide, source: SourceIdentity): boolean {
+  if (side === "base") return source.sha === git.baseSha && !source.dirty;
+  return source.sha === git.headSha && source.dirty === git.dirty &&
+    source.diffSha256 === (git.startChanges?.diffSha256 ?? undefined);
+}
 
 export function assertRun(value: unknown, label: string): asserts value is Run {
   validate ??= new Ajv({ strictRequired: false })
@@ -66,11 +92,26 @@ export function assertRun(value: unknown, label: string): asserts value is Run {
     const error = validate.errors?.[0];
     throw new Error(`${label}: invalid run format at ${error?.instancePath || "/"} (${error?.message}).`);
   }
-  const { steps, checks } = value as Run;
+  const { steps, checks, platform, git } = value as Run;
   const ids = new Set<string>();
   for (const { id } of [...steps, ...checks]) {
     if (ids.has(id)) throw new Error(`${label}: invalid run format (duplicate exhibit id ${id}).`);
     ids.add(id);
+  }
+  for (const { capture, before, after } of steps) {
+    if (!capture) continue;
+    const { base, final } = capture;
+    if (platform !== "web" || (git.baseSha === git.headSha && !git.dirty) ||
+        Boolean(base) !== Boolean(before) || Boolean(final) !== Boolean(after) ||
+        (base && !matchesCaptureSource(git, "base", base)) || (final && !matchesCaptureSource(git, "final", final)) ||
+        (base && final && (before === after || base.artifactSha256 === final.artifactSha256))) {
+      throw new Error(`${label}: invalid source or screenshot for a verified capture.`);
+    }
+    for (const acquisition of [base, final]) {
+      if (!acquisition) continue;
+      if (ids.has(acquisition.id)) throw new Error(`${label}: duplicate capture acquisition id ${acquisition.id}.`);
+      ids.add(acquisition.id);
+    }
   }
 }
 

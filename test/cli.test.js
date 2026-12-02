@@ -75,6 +75,71 @@ function assertTimestamp(value) {
   assert.equal(new Date(value).toISOString(), value);
 }
 
+test("Chromium acquires, pairs and retains independent checkpoint captures", {
+  skip: !process.env.ALIBAI_TEST_CHROMIUM, timeout: 90_000,
+}, async (t) => {
+  const cwd = repo(t);
+  const base = mkdtempSync(join(tmpdir(), "alibai-base-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const app = '<!doctype html><title>Cart</title><button id="cart" onclick="this.textContent=\'Cart open\'">Cart</button>';
+  writeFileSync(join(cwd, "app.html"), app);
+  writeFileSync(join(cwd, "other.html"), '<!doctype html><title>Other app</title>');
+  writeFileSync(join(cwd, "external.html"), '<!doctype html><img src="https://example.invalid/elsewhere.png">');
+  writeFileSync(join(cwd, "replay.json"), '["#cart"]');
+  writeFileSync(join(cwd, "other-replay.json"), '[]');
+  git(cwd, "add", ".");
+  const baseSha = commit(cwd, "Base app");
+  git(cwd, "worktree", "add", "--detach", base, baseSha);
+  const same = run(cwd, "run", "start", "--base", baseSha, "--title", "Same source");
+
+  const capture = (side, checkpoint, viewport = "375x600", entry = "app.html", replay = "replay.json") => [
+    "capture", "--side", side, "--source", side === "base" ? base : cwd, "--checkpoint", checkpoint,
+    "--entry", entry, "--viewport", viewport, "--chromium", process.env.ALIBAI_TEST_CHROMIUM, "--replay", replay,
+  ];
+  fail(cwd, [...capture("final", "open-cart"), "--run", same.id], /same source snapshot/);
+  writeFileSync(join(cwd, "app.html"), `${app}\n<!-- distinct artifact, identical pixels -->`);
+  const recording = run(cwd, "run", "start", "--base", baseSha, "--title", "Capture provenance");
+  const args = (...options) => [...capture(...options), "--run", recording.id];
+  const acquire = (...options) => exec(process.execPath, [cli, ...args(...options), "--json"], { cwd });
+  const reversed = args("base", "open-cart");
+  reversed[reversed.indexOf("--source") + 1] = cwd;
+  fail(cwd, reversed, /does not match the run's base snapshot/);
+  const wrongFinal = args("final", "open-cart");
+  wrongFinal[wrongFinal.indexOf("--source") + 1] = base;
+  fail(cwd, wrongFinal, /does not match the run's final snapshot/);
+  fail(cwd, args("final", "open-cart", "375x600", "external.html", "other-replay.json"), /original self-contained app document/);
+  writeFileSync(join(cwd, "app.html"), "The source changed after the run started");
+  fail(cwd, args("final", "open-cart"), /does not match the run's final snapshot/);
+  writeFileSync(join(cwd, "app.html"), `${app}\n<!-- distinct artifact, identical pixels -->`);
+
+  await Promise.all([acquire("base", "open-cart"), acquire("final", "open-cart")]);
+  const [pair] = read(recording.path).steps;
+  const folder = dirname(recording.path);
+  assert.equal(pair.capture.base.sha, baseSha);
+  assert.equal(pair.capture.base.dirty, false);
+  assert.equal(pair.capture.final.sha, baseSha);
+  assert.equal(pair.capture.final.dirty, true);
+  assert.match(pair.capture.final.diffSha256, /^[a-f0-9]{64}$/);
+  assert.notEqual(pair.capture.base.artifactSha256, pair.capture.final.artifactSha256);
+  assert.notEqual(pair.capture.base.id, pair.capture.final.id);
+  assert.notEqual(pair.before, pair.after);
+  assert.deepEqual(readFileSync(join(folder, pair.before)), readFileSync(join(folder, pair.after)));
+  assert.match(pair.device, /(?:Chrome|HeadlessChrome)\//);
+  assert.equal(pair.viewport, "375x600");
+
+  await acquire("base", "open-cart");
+  assert.deepEqual(read(recording.path).steps, [pair]);
+  fail(cwd, args("final", "open-cart", "375x600", "app.html", "other-replay.json"), /Replay script changed/);
+  fail(cwd, args("final", "open-cart", "375x600", "other.html", "other-replay.json"), /different capture entry/);
+  await acquire("final", "open-cart", "1024x600");
+  const [, missing] = read(recording.path).steps;
+  assert.equal(missing.checkpoint, pair.checkpoint);
+  assert.equal(missing.before, undefined);
+  assert.ok(missing.after && missing.capture.final);
+  assert.equal(missing.capture.base, undefined);
+  assert.equal(missing.viewport, "1024x600");
+});
+
 function addUntrackedToHash(hash, path, bytes, kind = "f") {
   return hash.update(`${kind}${Buffer.byteLength(path)}\n`).update(path)
     .update(createHash("sha256").update(bytes).digest());

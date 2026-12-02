@@ -27,8 +27,8 @@ function gitText(result: ReturnType<typeof gitCommand>): string | null {
   return gitBytes(result)?.toString("utf8").replace(/\r?\n$/, "") ?? null;
 }
 
-export function gitRoot(): string {
-  const result = gitCommand(process.cwd(), "rev-parse", "--show-toplevel");
+export function gitRoot(cwd = process.cwd()): string {
+  const result = gitCommand(cwd, "rev-parse", "--show-toplevel");
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
     throw new Error("Git must be installed to use alibai.");
   }
@@ -36,6 +36,17 @@ export function gitRoot(): string {
   const root = gitText(result);
   if (!root) throw new Error("Run alibai from a Git working tree.");
   return root;
+}
+
+export function gitCommonDir(root: string): string {
+  const directory = gitText(gitCommand(root, "rev-parse", "--path-format=absolute", "--git-common-dir"));
+  if (!directory) throw new Error("Could not identify the worktree repository.");
+  return realpathSync(directory);
+}
+
+export function isSourceFile(root: string, path: string): boolean {
+  const files = gitBytes(gitCommand(root, "--literal-pathspecs", "ls-files", "--cached", "-z", "--", path));
+  return files?.toString("utf8").split("\0").includes(path) === true;
 }
 
 function untrackedDigest(file: Buffer, rootPrefix: Buffer) {

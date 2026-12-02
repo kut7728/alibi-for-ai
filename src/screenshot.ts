@@ -1,6 +1,6 @@
 import { open } from "node:fs/promises";
 
-function viewport(data: Buffer): string | undefined {
+export function imageViewport(data: Buffer): string | undefined {
   let width = 0;
   let height = 0;
   if (data.length >= 24 && data.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" &&
@@ -46,7 +46,7 @@ export async function screenshotViewport(path: string): Promise<string | undefin
       // shortcut: inspect only the first 256 KiB, stream JPEG segments if capture metadata grows beyond that.
       const buffer = Buffer.alloc(256 * 1024);
       const { bytesRead } = await file.read(buffer);
-      return viewport(buffer.subarray(0, bytesRead));
+      return imageViewport(buffer.subarray(0, bytesRead));
     } finally {
       await file.close();
     }
