@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Studio Times booking details on iOS, with the supplied design on the left and a slider comparing the base and final builds on the right." width="960" height="920">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Kanjiyomi scan home. Moving the slider reveals dark mode and places the camera and photo library buttons side by side." width="960" height="920">
 </p>
 
 <p align="center">
