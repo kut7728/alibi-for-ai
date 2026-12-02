@@ -68,7 +68,8 @@ async function appBundle(path: string) {
   return { digest: files.digest("hex"), instance: instance.digest("hex") };
 }
 
-export type MobileTarget = { id: string; model: string; os: string; build: string; instance: string; transport?: string; shortSideDp?: number };
+export type MobileTarget = { id: string; model: string; os: string; build: string; instance: string; transport?: string;
+  shortSideDp?: number; userdataFingerprint?: string };
 export type Installation = { digest: string; instance: string };
 
 export async function identifyTarget(adapter: MobileAdapter, id: string): Promise<MobileTarget> {
@@ -88,10 +89,11 @@ export async function identifyTarget(adapter: MobileAdapter, id: string): Promis
   const row = (await text("adb", "devices", "-l")).split(/\r?\n/).find((line) => line.split(/\s+/)[0] === id);
   const transport = row && /^\S+\s+device\s+.*\btransport_id:(\d+)\s*$/.exec(row)?.[1];
   if (!transport) throw new Error("The selected Android emulator is offline or its ADB transport is unavailable.");
-  const [props, boot, avd, size, density] = await Promise.all([
+  const [props, boot, avd, size, density, userdataId] = await Promise.all([
     adb(transport, "shell", "getprop"), adb(transport, "shell", "cat", "/proc/sys/kernel/random/boot_id"),
     adb(transport, "emu", "avd", "name"),
     adb(transport, "shell", "wm", "size"), adb(transport, "shell", "wm", "density"),
+    adb(transport, "shell", "settings", "--user", "0", "get", "secure", "android_id"),
   ]);
   const properties = new Map([...props.matchAll(/^\[([^\]]+)\]: \[(.*)\]\r?$/gm)].map(([, key, value]) => [key, value]));
   const version = properties.get("ro.build.version.release");
@@ -99,12 +101,15 @@ export async function identifyTarget(adapter: MobileAdapter, id: string): Promis
   const build = properties.get("ro.build.fingerprint");
   const model = /^([A-Za-z0-9_.-]+)\r?\nOK$/.exec(avd)?.[1];
   if (properties.get("ro.kernel.qemu") !== "1" || properties.get("sys.boot_completed") !== "1" || !model ||
-      !version || !api || !build || !simulatorId.test(boot)) throw new Error("The Android emulator identity or runtime could not be verified.");
+      !version || !api || !build || !simulatorId.test(boot) || !/^[0-9a-f]{16}$/.test(userdataId)) {
+    throw new Error("The Android emulator identity or runtime could not be verified.");
+  }
   const dimensions = /(\d+)x(\d+)$/.exec(size);
   const dpi = /\d+$/.exec(density);
   if (!dimensions || !dpi || Number(dpi[0]) < 1) throw new Error("Could not read the emulator's display geometry.");
   const shortSideDp = Math.round(160 * Math.min(Number(dimensions[1]), Number(dimensions[2])) / Number(dpi[0]));
-  return { id, model, os: `Android ${version} (API ${api})`, build, instance: `${transport}:${boot}`, transport, shortSideDp };
+  const userdataFingerprint = createHash("sha256").update(userdataId).digest("hex");
+  return { id, model, os: `Android ${version} (API ${api})`, build, instance: `${transport}:${boot}`, transport, shortSideDp, userdataFingerprint };
 }
 
 export async function inspectArtifact(adapter: MobileAdapter, artifact: string, appId: string, aapt?: string) {

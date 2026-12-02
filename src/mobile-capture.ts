@@ -16,7 +16,8 @@ type Session = { adapter: MobileAdapter; appId: string; run: string; side: Captu
 const sha256 = /^[a-f0-9]{64}$/;
 const gitSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const identity = (session: Pick<Session, "adapter" | "appId" | "target">): CaptureIdentity => ({ adapter: session.adapter,
-  appId: session.appId, targetId: session.adapter === "ios-simulator" ? session.target.id : `${session.target.id}/${session.target.model}`,
+  appId: session.appId, targetId: session.adapter === "ios-simulator" ? session.target.id :
+    `${session.target.id}/${session.target.model}/${session.target.userdataFingerprint}`,
   osBuild: session.target.build });
 
 function readSession(value: unknown, id: string): Session {
@@ -27,6 +28,7 @@ function readSession(value: unknown, id: string): Session {
       !gitSha.test(item.source.sha) || typeof item.source.dirty !== "boolean" ||
       (item.source.dirty ? typeof item.source.diffSha256 !== "string" || !sha256.test(item.source.diffSha256) : item.source.diffSha256 !== undefined) ||
       !item.target || typeof item.target.id !== "string" || !(item.adapter === "ios-simulator" ? simulatorId : emulatorId).test(item.target.id) ||
+      (item.adapter === "android-emulator" && (typeof item.target.userdataFingerprint !== "string" || !sha256.test(item.target.userdataFingerprint))) ||
       typeof item.installed?.digest !== "string" || !sha256.test(item.installed.digest) || typeof item.installed.instance !== "string" ||
       typeof item.process?.pid !== "string" || !/^\d+$/.test(item.process.pid) || typeof item.process.identity !== "string") {
     throw new Error("The managed capture session is unavailable or invalid for this run.");

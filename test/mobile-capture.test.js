@@ -31,7 +31,8 @@ for (const [adapter, device] of [["ios-simulator", "fc257afa-4635-43a5-ba76-02a3
       git: gitMetadata(final, sha), platform: "flutter", steps: [], checks: [] });
     const fixture = join(__dirname, "fixtures", "cart-after.png");
     const image = await readFile(fixture);
-    const originalTarget = { id: device, model: "Test Phone", os: "Test OS", build: "test-build", instance: "test-boot" };
+    const originalTarget = { id: device, model: "Test Phone", os: "Test OS", build: "test-build", instance: "test-boot",
+      ...(adapter === "android-emulator" ? { userdataFingerprint: "a".repeat(64) } : {}) };
     let target = originalTarget;
     let installed;
     let foreground = true;
@@ -114,5 +115,13 @@ for (const [adapter, device] of [["ios-simulator", "fc257afa-4635-43a5-ba76-02a3
     assert.equal(paired.after, both.after);
     assert.ok(paired.design.image && !paired.design.frameUrl);
     assert.ok(reference.reference && !reference.capture && !reference.after);
+    if (adapter === "android-emulator") {
+      target = { ...originalTarget, userdataFingerprint: "c".repeat(64) };
+      const recreated = await start("final");
+      await save(recreated);
+      const newTarget = (await read()).steps.at(-1);
+      assert.notEqual(newTarget.capture.targetId, paired.capture.targetId);
+      assert.ok(newTarget.after && !newTarget.before);
+    }
   });
 }
