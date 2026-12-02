@@ -22,14 +22,11 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38?view=grouped&amp;by=device"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ja.gif" alt="Studio Times の iOS 予約詳細画面です。コード比較スライダーで基準と最終のビルドを切り替え、デザイン比較では同じ最終ビルドの画像を使います。" width="960" height="688"></a>
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ja.gif" alt="Studio Times の iOS 予約詳細画面です。コード比較スライダーで基準と最終のビルドを切り替え、デザイン比較では同じ最終ビルドの画像を使います。" width="960" height="688">
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38">Studio Times のモバイルデモ（iOS）</a> ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/7d7e02ab-6381-46b9-a08d-f2ed4065e594">Android のデモ</a> ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped">Studio Times のウェブデモ</a> ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja">デモの事例一覧</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja">デモを見る</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">以前の証拠閲覧デモ（MP4）</a>
 </p>
 
@@ -66,7 +63,7 @@
 | デザイン修正を共有するとき | デザイナーや企画者がセットアップなしで開ける前後スライダー | 「新しいカードレイアウトを alibai でテストして」 |
 | QA に引き継ぐとき | ケースごとの判定と証拠をまとめたレポート 1 つ | 「このチケットのケースを 1 つずつ alibai でテストして」 |
 
-実例: iOS アプリのデザイン刷新で、7 画面をライト・ダークモードで記録した変更前後の比較 14 件です。[事例を開く](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/8ee7dc1c-e30b-43b0-9ac9-5e6056f7a33d)。
+実例: iOS アプリのデザイン刷新で、7 画面をライト・ダークモードで記録した変更前後の比較 14 件です。
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/example-ios-design.png" alt="単語詳細画面の変更前後スライダー: 変更前のライト画面と変更後のダークモード画面" width="450">
@@ -121,7 +118,7 @@ Node.js 22 以降と Git が必要です。
 
 ## 対象ごとに証拠を比較する
 
-複数のテスト対象が記録されたケースを開き、証拠のツールバーで **グループ表示** を選びます。Web のケースは表示幅、アプリのケースは **デバイス** または **OS** で比較します。セルを開くと詳細を確認できます。操作や対象のない検証を選び、HTML または PDF レポートにまとめることもできます。 [グループ表示のデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped)
+複数のテスト対象が記録されたケースを開き、証拠のツールバーで **グループ表示** を選びます。Web のケースは表示幅、アプリのケースは **デバイス** または **OS** で比較します。セルを開くと詳細を確認できます。操作や対象のない検証を選び、HTML または PDF レポートにまとめることもできます。
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="カートの丸め処理を 375px と 1440px で比較するグループ表示" width="860">
 

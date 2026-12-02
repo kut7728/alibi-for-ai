@@ -22,14 +22,11 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38?view=grouped&amp;by=device"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="Studio Times의 iOS 예약 상세 화면입니다. 코드 비교 슬라이더로 기준과 최종 빌드를 살펴보고, 디자인 비교에서 같은 최종 앱 화면을 확인합니다." width="960" height="688"></a>
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="Studio Times의 iOS 예약 상세 화면입니다. 코드 비교 슬라이더로 기준과 최종 빌드를 살펴보고, 디자인 비교에서 같은 최종 앱 화면을 확인합니다." width="960" height="688">
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38">Studio Times 모바일 데모 (iOS)</a> ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/7d7e02ab-6381-46b9-a08d-f2ed4065e594">Android 데모</a> ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped">Studio Times 웹 데모</a> ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko">데모 사례 목록</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko">데모 보기</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">이전 증거 살펴보기 영상 (MP4)</a>
 </p>
 
@@ -66,7 +63,7 @@
 | 디자인 수정을 공유할 때 | 디자이너·기획자가 설치 없이 여는 전후 슬라이더 | "새 카드 레이아웃을 alibai로 테스트해줘" |
 | QA에 넘길 때 | 케이스별 판정과 증거가 담긴 보고서 하나 | "이 티켓의 케이스를 하나씩 alibai로 테스트해줘" |
 
-실제 사례: iOS 앱 디자인 리프레시에서 7개 화면을 라이트·다크 모드로 기록한 전후 비교 14건입니다. [사례 열기](https://kut7728.github.io/alibi-for-ai/?lang=ko#case/8ee7dc1c-e30b-43b0-9ac9-5e6056f7a33d).
+실제 사례: iOS 앱 디자인 리프레시에서 7개 화면을 라이트·다크 모드로 기록한 전후 비교 14건입니다.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/example-ios-design.png" alt="단어 상세 화면의 전후 슬라이더: 변경 전 라이트 화면과 변경 후 다크 모드 화면" width="450">
@@ -121,7 +118,7 @@ Node.js 22 이상과 Git이 필요합니다.
 
 ## 대상별 증거 비교
 
-여러 테스트 대상이 기록된 사건을 열고 증거 도구 모음에서 **묶어 보기**를 선택하세요. 웹 사건은 화면 폭으로, 앱 사건은 **기기** 또는 **OS**로 비교합니다. 칸을 눌러 상세 증거를 보거나, 동작과 대상 없는 검사를 선택해 HTML 또는 PDF 보고서에 담을 수 있습니다. [묶어 보기 데모](https://kut7728.github.io/alibi-for-ai/?lang=ko#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped)
+여러 테스트 대상이 기록된 사건을 열고 증거 도구 모음에서 **묶어 보기**를 선택하세요. 웹 사건은 화면 폭으로, 앱 사건은 **기기** 또는 **OS**로 비교합니다. 칸을 눌러 상세 증거를 보거나, 동작과 대상 없는 검사를 선택해 HTML 또는 PDF 보고서에 담을 수 있습니다.
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="장바구니 반올림 테스트의 375px와 1440px 결과를 비교하는 화면" width="860">
 
