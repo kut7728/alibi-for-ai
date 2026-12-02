@@ -4,7 +4,7 @@
 
 Alibai stores [version 1 records](../src/run.schema.json) at `.alibai/runs/<run-id>/run.json` in the Git working tree root. It copies screenshots into the run’s `screenshots/` directory and stores their paths relative to the run directory. The local viewer saves comments in `comments.json` alongside the evidence. The public demo ships localized sample comments with the cases and stores visitor additions, edits, and deletions in the browser’s local storage.
 
-On the first run, Alibai creates `.alibai/.gitignore` to keep evidence out of Git. To share a run another person can open locally, send its entire directory, including the screenshots and any comments.
+On the first run, Alibai creates `.alibai/.gitignore` to keep evidence out of Git. To share a run another person can open locally, send `run.json`, `screenshots/`, and any `comments.json` under the original run ID directory.
 
 New UI steps and checks have a UTC `createdAt` timestamp. Completed runs also have a UTC `endedAt` timestamp. The viewer accepts older version 1 records that omit these timestamps, `git.dirty`, and the snapshot fields.
 
@@ -14,7 +14,9 @@ The viewer orders UI steps by `order` and logic checks by recording order. It me
 
 ## Checkpoint evidence
 
-New typed UI steps have a stable `checkpoint`. The optional `capture` object records the `chromium-html` adapter, its worktree-relative `entry`, a `replaySha256`, and the present `base` and `final` acquisitions. Each acquisition has its own UUID and UTC `capturedAt`. Its `sha`, `dirty`, and optional `diffSha256` identify the source snapshot. `artifactSha256` identifies the actual bytes served to Chromium. The step's `before` and `after` paths point to images acquired for `base` and `final`, respectively. A missing acquisition has no image path for that side. Git metadata on its own describes a worktree snapshot.
+New typed UI steps have a stable `checkpoint`. The optional `capture` object records the adapter and the present `base` and `final` acquisitions. The `chromium-html` adapter adds a worktree-relative `entry` and `replaySha256`. The `ios-simulator` and `android-emulator` adapters record the observed `targetId`, `osBuild`, and `appId`. Their acquisitions also have a `sessionId` that identifies the managed installation and launch. Session sidecars live beside `run.json` and contain local verification data, including paths. Share only `run.json`, its screenshots, and any comments when sharing mobile evidence.
+
+Each acquisition has its own UUID and UTC `capturedAt`. Its `sha`, `dirty`, and optional `diffSha256` identify the selected source snapshot. `artifactSha256` identifies the HTML bytes served to Chromium, the installed iOS bundle file contents, or the installed Android base APK bytes. For mobile, the recorder supplies the artifact’s build origin. The step's `before` and `after` paths point to images acquired for `base` and `final`, respectively. A missing acquisition has no image path for that side.
 
 `design.image` points to the original locally supplied frame image and `design.frameUrl`, when present, holds an HTTPS Figma Design file and node link. The design comparison uses the same `after` path as the verified capture when both are on one step. A stand-alone design comparison has `design` and a manually supplied `after` image. `reference` points to an independent image and has no `before`, `after`, `design`, or `capture` fields. Steps with no typed evidence retain their manual screenshot behavior. Use an Alibai viewer that supports typed evidence to open a record that includes these optional fields.
 

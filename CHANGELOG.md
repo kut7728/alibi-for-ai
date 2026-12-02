@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Pair named captures from installed iOS simulator apps, Android emulator APKs, or self-contained HTML running in Chromium. Show the verified build details and any missing side. [#56](https://github.com/kut7728/alibi-for-ai/pull/56)
+- Compare locally supplied design images with app captures, attach optional Figma frame links, and record independent reference images. [#56](https://github.com/kut7728/alibi-for-ai/pull/56)
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

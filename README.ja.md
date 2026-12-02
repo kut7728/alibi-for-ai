@@ -125,11 +125,13 @@ Node.js 22 以降と Git が必要です。
 
 ## チェックポイントの撮影とデザイン比較
 
+`alibai capture start` で、ビルド済みの `.app` を iOS シミュレーターに、単一の APK を Android エミュレーターにインストールして起動します。アプリを操作したら、`alibai capture --session <ID> --checkpoint <名前>` で画面を記録します。撮影時にインストール済みのビルドとフォアグラウンドのプロセスを確認します。成果物のビルド元は記録者が指定します。 [モバイル用コマンドと Flutter デモ](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-ios-simulators-and-android-emulators)
+
 `alibai capture` で、Git が追跡している単一 HTML のアプリを Chromium で実行します。基準と最終のワークツリーで、同じ名前のチェックポイントを同じビューポートで再現します。Alibai は実行したビルドのフィンガープリントを記録し、未撮影の側を表示します。`--chromium` にインストール済みの Chromium 実行ファイルを指定するか、`npx playwright install chromium --only-shell` で Chromium Headless Shell を入手します。
 
 `alibai design --checkpoint <名前> --frame <ファイル> --figma <フレームURL>` で、Figma から書き出した画像とリンクを登録します。デザイン比較にはチェックポイントの最終画像が使われます。デザインだけをレビューする場合は、`--app <ファイル>` でアプリの画像を登録します。`alibai reference` では参考画像を個別に記録できます。
 
-ネイティブアプリや対応範囲外のウェブビルドは、テストで撮影した画像を `alibai step` で登録します。モバイル操作にはインストール済みの [sim-use](https://github.com/lycorp-jp/sim-use) を利用でき、macOS では `brew install lycorp-jp/tap/sim-use` で導入できます。既存の UI テストや `simctl`、`adb` でも撮影できます。 [キャプチャコマンドと代替手段](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints) · [サンプルデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
+実機など手動撮影が必要な対象のスクリーンショットは `alibai step` で登録します。検証付きの撮影には、iOS で [sim-use](https://github.com/lycorp-jp/sim-use) と `simctl`、Android で `adb` を使います。macOS では `brew install lycorp-jp/tap/sim-use` で sim-use を導入できます。手動撮影には既存の UI テストや `simctl`、`adb` も利用できます。 [撮影の要件と代替手段](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints) · [ウェブのサンプルデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
 
 ## 証拠を共有する
 
@@ -137,7 +139,7 @@ Node.js 22 以降と Git が必要です。
 2. **共有する証拠を選びます。** 各証拠を個別にチェックするか、タイムラインの上にある**すべて選択**を使います。画面下部に固定されたツールバーで選択件数を確認したり、選択を解除したりできます。
 3. **レポートをエクスポートします。** **HTML レポート**で、ケースの概要、選んだスクリーンショット、ロジック検証、コメントが 1 つのファイルにまとまります。**PDF** を選ぶとブラウザーの印刷ダイアログが開き、**PDF として保存**できます。
 
-記録そのものを共有するには、`.alibai/runs/` からスクリーンショットとコメントを含む実行ディレクトリを丸ごとコピーします。受け取った側は Git 作業ツリーの同じ場所に置いて `alibai open` で開けます。ライブデモに投稿したコメントは、ご利用のブラウザーに保存されます。
+記録を共有するには、`.alibai/runs/<実行ID>/` から `run.json`、`screenshots/`、コメントがある場合は `comments.json` をコピーします。受け取った側は Git 作業ツリーの同じ場所に置いて `alibai open` で開けます。ライブデモに投稿したコメントは、ご利用のブラウザーに保存されます。
 
 <a name="テストの証拠を記録する"></a>
 
@@ -147,7 +149,8 @@ Node.js 22 以降と Git が必要です。
 | --- | --- |
 | `alibai run start` | テストケースの記録を開始します。 |
 | `alibai step` | UI の操作とスクリーンショットを記録します。 |
-| `alibai capture` | ブラウザーで検証したチェックポイントを撮影して比較します。 |
+| `alibai capture start` | シミュレーターまたはエミュレーターにアプリをインストールして起動します。 |
+| `alibai capture` | 検証付きのモバイルまたはブラウザーの画像を記録し、比較します。 |
 | `alibai design` | 登録したデザインフレームとアプリ画像を比較します。 |
 | `alibai reference` | 参考画像を個別に記録します。 |
 | `alibai check` | ロジックの検証結果を記録します。 |

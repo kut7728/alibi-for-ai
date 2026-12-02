@@ -123,11 +123,13 @@ Open a case with multiple recorded targets and select **Grouped** in the evidenc
 
 ## Capture checkpoints and compare designs
 
+Use `alibai capture start` to install and launch a built `.app` on an iOS simulator or a single APK on an Android emulator. Drive the app and record a named screen with `alibai capture --session <id> --checkpoint <name>`. Alibai checks the installed build and foreground process on each acquisition. The recorder supplies the association between the artifact and its build source. [Mobile commands and Flutter demo](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-ios-simulators-and-android-emulators)
+
 Use `alibai capture` to run a tracked, self-contained HTML app in Chromium. Replay the same named checkpoint in the base and final Git worktrees at the same viewport. Alibai records each rendered build’s fingerprint and shows any missing side. Pass an installed Chromium executable with `--chromium`, or install Chromium Headless Shell with `npx playwright install chromium --only-shell`.
 
 Use `alibai design --checkpoint <name> --frame <file> --figma <frame-url>` to attach a supplied Figma export and link. The comparison reuses the checkpoint’s final image. Add `--app <file>` for a stand-alone, manually recorded design review. `alibai reference` records a separate reference image.
 
-For native apps and web builds outside this adapter, register screenshots from your tests with `alibai step`. For mobile automation, you can use [sim-use](https://github.com/lycorp-jp/sim-use) if installed or choose to install it with `brew install lycorp-jp/tap/sim-use` on macOS. Existing UI tests, `simctl`, and `adb` can also capture images. [Capture commands and fallback](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints) · [Synthetic demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
+Use `alibai step` for screenshots from physical devices or other targets that need manual capture. Verified iOS capture uses `simctl` and [sim-use](https://github.com/lycorp-jp/sim-use), available on macOS with `brew install lycorp-jp/tap/sim-use`. Android uses `adb`. Existing UI tests, `simctl`, and `adb` can also supply manual screenshots. [Capture requirements and fallback](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints) · [Synthetic web demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
 
 ## Share evidence
 
@@ -135,7 +137,7 @@ For native apps and web builds outside this adapter, register screenshots from y
 2. **Choose what to share.** Check individual exhibits or use **Select all** above the timeline. The sticky toolbar at the bottom shows the selection count and lets you clear it.
 3. **Export the report.** Choose **HTML report** to download a self-contained file with the case summary, selected screenshots, logic checks, and comments. Choose **PDF**, then **Save as PDF** in the browser’s print dialog.
 
-To share the case itself, copy its whole directory from `.alibai/runs/`, including screenshots and comments. The recipient can place it in the same location in their Git working tree and run `alibai open`. Comments you write in the live demo stay in your browser.
+To share the case itself, copy its `run.json`, `screenshots/`, and any `comments.json` from `.alibai/runs/<run-id>/`. The recipient can place them in the same location in their Git working tree and run `alibai open`. Comments you write in the live demo stay in your browser.
 
 <a name="record-test-evidence"></a>
 
@@ -145,7 +147,8 @@ To share the case itself, copy its whole directory from `.alibai/runs/`, includi
 | --- | --- |
 | `alibai run start` | Start a test case. |
 | `alibai step` | Record a UI step with screenshots. |
-| `alibai capture` | Capture and pair verified browser checkpoints. |
+| `alibai capture start` | Install and launch an app on a simulator or emulator. |
+| `alibai capture` | Capture and pair verified mobile or browser checkpoints. |
 | `alibai design` | Compare a supplied design frame and an app capture. |
 | `alibai reference` | Record a separate reference image. |
 | `alibai check` | Record a logic check. |

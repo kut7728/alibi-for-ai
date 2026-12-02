@@ -37,6 +37,8 @@ alibai run end --verdict pass --summary "Login succeeds with a valid email."
 | `alibai run start` | `--title <title>` | `--platform <flutter\|ios\|android\|web>` (default `web`), `--agent <name>`, `--base <ref>`, `--preset <name>` to record the preset used |
 | `alibai step` | `--action <action>` and at least one of `--before <file>` and `--after <file>` | `--note <text>`, `--result <result>`, `--run <id>` |
 | `alibai capture` | `--checkpoint <name>`, `--side <base\|final>`, `--entry <file>`, `--viewport <WxH>`, `--chromium <executable>` | `--source <worktree>`, `--replay <selectors.json>`, `--run <id>` |
+| `alibai capture start` | `--platform <ios\|android>`, `--side <base\|final>`, `--device <id>`, `--app-id <id>`, `--artifact <app-or-apk>` | `--source <worktree>`, `--aapt <aapt2-executable>` for Android, `--run <id>` |
+| `alibai capture` with a mobile session | `--session <id>`, `--checkpoint <name>` | `--run <id>` |
 | `alibai design` | `--checkpoint <name>`, `--frame <file>` | `--figma <frame-url>`, `--app <file>` for a stand-alone comparison, target flags, `--run <id>` |
 | `alibai reference` | `--checkpoint <name>`, `--image <file>` | Target flags, `--run <id>` |
 | `alibai check` | `--target <target>`, `--input <json>`, `--before <json>`, and at least one of `--after <json>` and `--error <text>` | `--expected <json>`, `--result <result>`, `--run <id>` |
@@ -90,7 +92,63 @@ git worktree remove "$scratch/base"
 
 For a design-only run, use `alibai design --checkpoint open-booking --frame frame.png --app current.png --figma "$frame_url"`. Omit `--figma` for a locally supplied design image without a Figma link. Supply PNG, JPEG, or WebP files up to 32 MiB. A reference is a separate exhibit and cannot complete a code pair. `alibai step` continues to register manually supplied screenshots, including one-sided screenshots, for any platform.
 
-For mobile, hosted web apps, multi-file web builds, and other unsupported targets, replay with your existing UI tests or browser/device tools. Register their saved screenshots using `alibai step`. For mobile automation, check `command -v sim-use`. If needed, choose whether to install [sim-use from its official repository](https://github.com/lycorp-jp/sim-use) with `brew install lycorp-jp/tap/sim-use` on macOS. Android needs `sim-use android init --device <serial>` once per supported device. You can also capture from existing tests with `xcrun simctl io "$device_id" screenshot "$path"` or `adb -s "$device_id" exec-out screencap -p > "$path"`. In FVM projects, launch Flutter with `fvm flutter run -d <id>`.
+For hosted web apps, multi-file web builds, and other unsupported targets, replay with your existing UI tests or browser/device tools. Register their saved screenshots using `alibai step`.
+
+### Capture iOS simulators and Android emulators
+
+Build the base and final apps independently. From the final worktree, start a `flutter`, `ios`, or `android` run. Use a booted iOS simulator UUID or an online Android emulator serial. `capture start` installs or updates the supplied app on that target and starts a new app process. Pick a test target with suitable app data and replay equivalent initial state on both sides.
+
+On iOS, the session uses Xcode’s `simctl` and `sim-use` with a working bundle identifier in the structured foreground response. On Android, put `adb` on `PATH` and set `ANDROID_HOME` to an SDK that includes Android build-tools, or pass `--aapt` with the path to `aapt2`. The Android adapter handles a single APK for the emulator's primary user. Check `command -v sim-use` when using mobile automation. If needed, choose whether to install [sim-use](https://github.com/lycorp-jp/sim-use) with `brew install lycorp-jp/tap/sim-use` on macOS. For Android interaction through sim-use, run `sim-use android init --device <serial>` once on the selected emulator. The Android capture adapter uses `adb` and works independently of that bridge.
+
+```sh
+run_id=$(alibai run start --platform flutter --base "$base_sha" --title "Review booking" --json | jq -r .id)
+base_session=$(alibai capture start --run "$run_id" --platform ios --side base \
+  --source "$base_worktree" --device "$simulator_uuid" --app-id "$bundle_id" --artifact "$base_app")
+sim-use ui --device "$simulator_uuid"
+sim-use tap --label 'Show booking details' --device "$simulator_uuid" --wait-timeout 3
+sim-use ui --device "$simulator_uuid"
+alibai capture --run "$run_id" --session "$base_session" --checkpoint open-booking
+
+final_session=$(alibai capture start --run "$run_id" --platform ios --side final \
+  --device "$simulator_uuid" --app-id "$bundle_id" --artifact "$final_app")
+sim-use ui --device "$simulator_uuid"
+sim-use tap --label 'Show booking details' --device "$simulator_uuid" --wait-timeout 3
+sim-use ui --device "$simulator_uuid"
+alibai capture --run "$run_id" --session "$final_session" --checkpoint open-booking
+alibai design --run "$run_id" --checkpoint open-booking --frame frame.png
+```
+
+For an Android run, use `--platform android` on `capture start`, `--device <emulator-serial>`, `--app-id <package-id>`, and the single APK on each side. If driving it with sim-use, omit `--wait-timeout` for Android taps. The agent or tester controls builds, input data, and actions. Pairing uses the same checkpoint, actual app ID, exact device identity and OS build, and observed screenshot dimensions. Record a usable side even if the other is missing.
+
+The session attests the selected worktree’s commit and dirty fingerprint at session creation and checks that snapshot again when capturing. **The artifact’s origin from that worktree is supplied by the recorder.** Alibai observes the local artifact, matches the installed bytes, and checks the installation and foreground process before and after acquisition. iOS uses the file paths and contents in the `simctl` app bundle. Android fingerprints the installed base APK found by the package manager. Installation and process identities invalidate old sessions after detectable reinstalls, relaunches or reboots. These are sampled checks around a device screenshot. Keep the app active and restart the session after a rebuild, reload or relaunch. Flutter hot reload and live updates can change running state without changing the installed artifact and fall outside the verification scope.
+
+Use `alibai step` for physical devices, split APKs, unsupported app or window states, and environments without usable verification tools. Replay with existing UI tests or available device tools, then save PNGs with `xcrun simctl io "$device_id" screenshot "$path"` or `adb -s "$device_id" exec-out screencap -p > "$path"`. If launching manually in an FVM project, use `fvm flutter run -d <id>` and the DevTools URL printed by Flutter.
+
+### Reproduce the Studio Times mobile demo
+
+Use a fresh test simulator or emulator. Set `repo` to this clone’s absolute path. Install FVM’s Flutter `3.50.1` with `fvm install 3.50.1` if it is missing, then prepare two Git worktrees from the synthetic app source.
+
+```sh
+npm ci
+npm run build
+demo=$(node scripts/prepare-mobile-demo.js)
+project=$(printf '%s' "$demo" | jq -r .root)
+base_worktree=$(printf '%s' "$demo" | jq -r .base)
+base_sha=$(printf '%s' "$demo" | jq -r .baseSha)
+xcconfig=$(printf '%s' "$demo" | jq -r .xcodeConfig)
+```
+
+For iOS on Apple Silicon with Xcode 27.2, build both artifacts before starting a case. The supplied Xcode configuration selects ARM64 for the simulator.
+
+```sh
+(cd "$base_worktree" && XCODE_XCCONFIG_FILE="$xcconfig" fvm flutter build ios --simulator --debug --no-codesign)
+(cd "$project" && XCODE_XCCONFIG_FILE="$xcconfig" fvm flutter build ios --simulator --debug --no-codesign)
+base_app="$base_worktree/build/ios/iphonesimulator/Runner.app"
+final_app="$project/build/ios/iphonesimulator/Runner.app"
+bundle_id=org.alibai.studioTimes
+```
+
+For Android, run `fvm flutter build apk --debug` in both worktrees. Use `build/app/outputs/flutter-apk/app-debug.apk` and `org.alibai.studio_times`. From `$project`, run the capture commands above with `node "$repo/dist/cli.js"` in place of `alibai`. Record `initial-screen` before opening the booking details and `open-booking` after opening them. Attach the repo’s [supplied synthetic design image](https://github.com/kut7728/alibi-for-ai/blob/main/examples/studio-times-capture/screenshots/7f97e6fe-367c-4aaa-92df-2964b239d6de-design.png) at `open-booking` without a Figma URL. End the run and open it with `node "$repo/dist/cli.js" open` from `$project`. This supplies original mobile evidence for recording while keeping the web demo runnable.
 
 ### Reproduce the Studio Times demo
 
