@@ -274,94 +274,77 @@ function commitDeletedRuns(ids) {
   runsRevision++;
   files = { ...files, runs: files.runs.filter(({ id }) => !deleted.has(id)) };
   if (settings.matches(":popover-open")) refreshStorageUsage();
-  if (location.hash.startsWith("#case/") && deleted.has(location.hash.slice(6).split("?", 1)[0])) {
-    location.hash = "#";
-  } else if (refreshView) {
-    preservePageScroll(refreshView);
-  }
 }
 
-function bindRunDeletion(trigger, mount, getRuns) {
-  trigger.type = "button";
-  trigger.addEventListener("click", async () => {
-    const runs = getRuns();
-    if (!runs.length) return;
-    trigger.disabled = true;
-    const warning = el("p", "", t("countingRunComments"));
-    warning.setAttribute("role", "status");
-    const errors = el("ul", "run-delete-errors");
-    const cancel = el("button", "comment-cancel", t("cancel"));
-    const remove = el("button", "comment-submit danger run-delete-submit", t("deleteRunConfirm"));
-    cancel.type = remove.type = "button";
-    remove.disabled = true;
-    const panel = el("div", "run-delete-confirm", warning, errors,
-      el("div", "comment-buttons", cancel, remove));
-    panel.setAttribute("role", "group");
-    panel.setAttribute("aria-label", t("deleteRun"));
-    const close = () => {
-      panel.remove();
-      trigger.disabled = false;
-      trigger.focus({ preventScroll: true });
-    };
-    cancel.addEventListener("click", close);
-    panel.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !cancel.disabled) {
-        event.stopPropagation();
-        close();
-      }
-    });
-    mount.append(panel);
-    cancel.focus();
-    const titles = new Map(runs.map(({ id, title }) => [id, title]));
-    function showFailures(results) {
-      errors.replaceChildren(...results.map(({ id, error }) => {
-        const item = el("li", "", t("runDeleteFailed", { title: titles.get(id) }));
-        if (error) item.title = error;
-        return item;
-      }));
-    }
-
-    const previews = await requestRunDeletion("preview", runs.map(({ id }) => id));
-    if (!panel.parentNode) return;
-    const ready = previews.filter((result) => !("error" in result));
-    const skipped = previews.filter((result) => "error" in result);
-    showFailures(skipped);
-    const comments = ready.reduce((count, run) => count + run.comments, 0);
-    warning.textContent = ready.length ? t(ready.length === 1 ? "deleteOneRunWarning" : "deleteManyRunsWarning", {
-      title: titles.get(ready[0].id),
-      count: formats.count.format(ready.length),
-      comments: t(comments === 1 ? "runDeleteOneComment" : "runDeleteManyComments", { count: formats.count.format(comments) }),
-    }) : t("runDeleteUnavailable");
-    remove.disabled = !ready.length;
-    remove.addEventListener("click", async () => {
-      const restoreFocus = panel.contains(document.activeElement);
-      cancel.disabled = remove.disabled = true;
-      const results = await requestRunDeletion("delete", ready);
-      const deleted = results.filter((result) => result.deleted).map(({ id }) => id);
-      const failed = skipped.concat(results.filter((result) => "error" in result));
-      if (failed.length) {
-        warning.textContent = t("runDeleteIncomplete");
-        showFailures(failed);
-        remove.hidden = true;
-        cancel.disabled = false;
-        cancel.textContent = t("close");
-        if (panel.isConnected) cancel.focus();
-      } else {
-        close();
-      }
-      commitDeletedRuns(deleted);
-      if (restoreFocus && !failed.length && (!trigger.isConnected || trigger.hidden)) {
-        app.querySelector("h1")?.focus({ preventScroll: true });
-      }
-    });
+function runDeletionDialog(trigger, runs, finish) {
+  const count = (value) => formats.count.format(value);
+  const title = el("h2", "", t(runs.length === 1 ? "confirmOneRunCleanup" : "confirmManyRunsCleanup", { count: count(runs.length) }));
+  const warning = el("p", "", t("countingRunComments"));
+  warning.setAttribute("role", "status");
+  const irreversible = el("strong", "run-delete-irreversible", t("runDeleteIrreversible"));
+  const cancel = targetButton(t("cancel"), "comment-cancel", () => dialog.close());
+  const remove = targetButton(t("deleteRunConfirm", { count: count(runs.length) }), "comment-submit danger run-delete-submit", deleteRecords);
+  cancel.autofocus = true;
+  remove.disabled = true;
+  const names = runs.map(({ title }) => el("li", "", title));
+  const errors = el("ul", "run-delete-errors");
+  const dialog = el("dialog", "run-delete-confirm", title,
+    el("div", "run-delete-body", el("ul", "run-delete-names", ...names), warning, irreversible, errors),
+    el("footer", "comment-buttons", cancel, remove));
+  title.id = "run-delete-title";
+  warning.id = "run-delete-warning";
+  dialog.setAttribute("aria-labelledby", title.id);
+  dialog.setAttribute("aria-describedby", warning.id);
+  dialog.addEventListener("cancel", (event) => {
+    if (cancel.disabled) event.preventDefault();
   });
-}
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  trigger.focus({ preventScroll: true });
+  showScreenshotDialog(trigger.closest(".run-cleanup"), dialog, trigger);
 
-function runDeleteButton(run, mount) {
-  const button = iconControl(el("button", "icon-control run-delete-toggle"),
-    t("deleteNamedRun", { title: run.title }), "M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5");
-  bindRunDeletion(button, mount, () => [run]);
-  return button;
+  let ready;
+  let skipped;
+  function showFailures(failures) {
+    errors.replaceChildren(...failures.map(({ id, error }) => {
+      const item = el("li", "", t("runDeleteFailed", { title: runs.find((run) => run.id === id).title }));
+      if (error) item.title = error;
+      return item;
+    }));
+  }
+  requestRunDeletion("preview", runs.map(({ id }) => id)).then((previews) => {
+    if (!dialog.open) return;
+    ready = previews.filter((result) => !("error" in result));
+    skipped = previews.filter((result) => "error" in result);
+    showFailures(skipped);
+    const comments = ready.reduce((sum, run) => sum + run.comments, 0);
+    warning.textContent = ready.length ? t(ready.length === 1 ? "runDeleteOneContents" : "runDeleteManyContents", {
+      count: count(ready.length),
+      comments: t(comments === 1 ? "runDeleteOneComment" : "runDeleteManyComments", { count: count(comments) }),
+    }) : t("runDeleteUnavailable");
+    irreversible.hidden = !ready.length;
+    remove.textContent = t("deleteRunConfirm", { count: count(ready.length || runs.length) });
+    remove.disabled = !ready.length;
+  });
+
+  async function deleteRecords() {
+    cancel.disabled = remove.disabled = true;
+    const results = await requestRunDeletion("delete", ready);
+    const deleted = results.filter((result) => result.deleted).map(({ id }) => id);
+    const failed = skipped.concat(results.filter((result) => "error" in result));
+    finish(deleted, failed, runs);
+    if (!failed.length) {
+      dialog.close();
+      return;
+    }
+    warning.textContent = [deleted.length ? t(deleted.length === 1 ? "oneRunDeleted" : "manyRunsDeleted", { count: count(deleted.length) }) : "",
+      t("runDeleteIncomplete")].filter(Boolean).join(" ");
+    showFailures(failed);
+    irreversible.hidden = true;
+    remove.hidden = true;
+    cancel.disabled = false;
+    cancel.textContent = t("close");
+    cancel.focus();
+  }
 }
 
 function showList() {
@@ -382,19 +365,77 @@ function showList() {
     cell.setAttribute("role", "columnheader");
     header.append(cell);
   }
+  const selectVisible = el("input", "run-select");
+  selectVisible.type = "checkbox";
+  selectVisible.setAttribute("aria-label", t("selectVisibleRuns"));
+  const selectionHeader = el("th", "run-select-cell", selectVisible);
+  selectionHeader.scope = "col";
+  selectionHeader.setAttribute("role", "columnheader");
   const thead = el("thead", "", header);
   thead.setAttribute("role", "rowgroup");
   const rows = el("tbody", "");
   rows.setAttribute("role", "rowgroup");
   table.append(thead, rows);
   const tableBox = el("div", "table-box", table);
-  const selection = new Set();
+  const selection = new Map();
   const cachedRows = new Map();
-  const bulkMount = el("div", "bulk-run-delete");
-  const bulkDelete = el("button", "chip run-delete-bulk");
-  if (!demoRunsUrl) {
-    bindRunDeletion(bulkDelete, bulkMount, () => files.runs.filter(({ id }) => selection.has(id)));
-    tableBox.prepend(bulkMount);
+  let cleaning = false;
+  const title = heading(t("caseFiles"));
+  const manage = targetButton(t("recordCleanup"), "run-cleanup-toggle", () => setCleanup(!cleaning));
+  const listHeading = el("header", "case-list-heading", title, ...(!demoRunsUrl ? [manage] : []));
+  const selected = el("strong", "");
+  selected.setAttribute("role", "status");
+  const bulkDelete = targetButton("", "comment-submit danger run-delete-bulk", () => {
+    const runs = [...selection.values()];
+    if (runs.length) runDeletionDialog(bulkDelete, runs, finishDeletion);
+  });
+  bulkDelete.setAttribute("aria-haspopup", "dialog");
+  const failures = el("ul", "run-delete-errors");
+  failures.setAttribute("role", "status");
+  const cleanup = el("section", "run-cleanup",
+    el("div", "run-cleanup-bar", el("div", "", selected, el("p", "muted", t("cleanupHint"))), bulkDelete), failures);
+  cleanup.setAttribute("aria-label", t("recordCleanup"));
+  cleanup.hidden = true;
+  const receipt = el("p", "run-delete-receipt");
+  receipt.setAttribute("role", "status");
+  let failedSelection = new Set();
+
+  function finishDeletion(deleted, failed, runs) {
+    commitDeletedRuns(deleted);
+    if (!listHeading.isConnected) {
+      if (refreshView) preservePageScroll(refreshView);
+      return;
+    }
+    for (const id of deleted) selection.delete(id);
+    failedSelection = new Set(failed.map(({ id }) => id));
+    failures.replaceChildren(...runs.filter(({ id }) => failedSelection.has(id)).map(({ title }) =>
+      el("li", "", t("runDeleteFailed", { title }))));
+    if (deleted.length) receipt.textContent = t(deleted.length === 1 ? "oneRunDeleted" : "manyRunsDeleted", { count: formats.count.format(deleted.length) });
+    if (failed.length) preservePageScroll(refreshView);
+    else setCleanup(false, false);
+    const dialog = cleanup.querySelector("dialog");
+    if (!failed.length) dialog.addEventListener("close", () => {
+      (manage.disabled ? title : manage).focus({ preventScroll: true });
+    }, { once: true });
+  }
+
+  function setCleanup(active, focus = true) {
+    cleaning = active;
+    cleanup.hidden = !active;
+    manage.textContent = t(active ? "finishCleanup" : "recordCleanup");
+    manage.setAttribute("aria-pressed", String(active));
+    if (active) {
+      header.prepend(selectionHeader);
+      receipt.textContent = "";
+    } else {
+      selectionHeader.remove();
+      selection.clear();
+      failedSelection.clear();
+      failures.replaceChildren();
+    }
+    cachedRows.clear();
+    refreshView();
+    if (focus) manage.focus({ preventScroll: true });
   }
   const status = el("p", "empty");
   status.setAttribute("role", "status");
@@ -408,13 +449,33 @@ function showList() {
     controls.append(button);
     return { key, label, button };
   });
-  if (!demoRunsUrl) controls.append(bulkDelete);
   controls.append(search);
 
-  function updateBulkButton() {
-    bulkDelete.hidden = !selection.size;
-    bulkDelete.textContent = t("deleteSelectedRuns", { count: formats.count.format(selection.size) });
+  function updateSelection() {
+    const eligible = visibleRuns().filter(({ verdict }) => verdict);
+    const visible = eligible.filter(({ id }) => selection.has(id)).length;
+    const hidden = selection.size - visible;
+    const count = formats.count.format(selection.size);
+    const message = t(hidden ? "cleanupHiddenSelection" : "cleanupSelected", { count, hidden: formats.count.format(hidden) });
+    if (selected.textContent !== message) selected.textContent = message;
+    bulkDelete.disabled = selection.size === 0;
+    bulkDelete.textContent = t("deleteSelectedRuns", { count });
+    selectVisible.disabled = eligible.length === 0;
+    selectVisible.checked = visible > 0 && visible === eligible.length;
+    selectVisible.indeterminate = visible > 0 && visible < eligible.length;
+    for (const { run, row } of cachedRows.values()) {
+      const checkbox = row.querySelector(".run-select");
+      if (checkbox) checkbox.checked = selection.has(run.id);
+    }
   }
+  selectVisible.addEventListener("change", () => {
+    for (const run of visibleRuns()) {
+      if (!run.verdict) continue;
+      if (selectVisible.checked) selection.set(run.id, run);
+      else selection.delete(run.id);
+    }
+    updateSelection();
+  });
 
   function updateRows() {
     for (const { key, button } of buttons) button.setAttribute("aria-pressed", String(key === filter));
@@ -427,34 +488,43 @@ function showList() {
       const marks = el("span", "ex-bar", ...exhibits.slice(0, 8).map(({ result }) => el("i", result)));
       marks.setAttribute("aria-hidden", "true");
       const caseLink = link(run.title, `#case/${run.id}`);
+      const titleId = `run-title-${run.id}`;
+      const caseName = cleaning ? el(result ? "label" : "strong", "", run.title) : caseLink;
+      if (result && cleaning) caseName.htmlFor = titleId;
       const web = run.platform === "web";
       const targetCount = web ? caseTargetLabels(run.platform, exhibits).length : new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
       const targetMetric = targetCount ? t(web ? "widthCount" : "deviceCount", { count: formats.count.format(targetCount) }) : "";
       const row = el("tr", "",
-        el("td", "case-title", platformBadge(run.platform), caseLink),
+        el("td", "case-title", platformBadge(run.platform), caseName),
         el("td", "branch-cell", branchChip(run.git.branch)),
         el("td", "exhibit-cell", marks, el("span", "mono", formats.count.format(exhibits.length)),
           ...(targetMetric ? [el("span", "case-target-count muted", targetMetric)] : [])),
         el("td", "time-cell", timestamp(run.createdAt, true)),
         el("td", "result-cell", result ? badge(result, verdicts[result]) : el("span", "run-progress", t("inProgress"))));
-      if (result && !demoRunsUrl) {
+      row.dataset.runId = run.id;
+      if (cleaning) {
         const checkbox = el("input", "run-select");
         checkbox.type = "checkbox";
-        checkbox.checked = selection.has(run.id);
+        checkbox.id = titleId;
+        checkbox.disabled = !result;
         checkbox.setAttribute("aria-label", t("selectRun", { title: run.title }));
+        if (!result) {
+          const reason = el("p", "run-protected muted", t("runningRunProtected"));
+          reason.id = `${titleId}-protected`;
+          checkbox.setAttribute("aria-describedby", reason.id);
+          row.cells[0].append(reason);
+        }
         checkbox.addEventListener("change", () => {
-          if (checkbox.checked) selection.add(run.id);
+          if (checkbox.checked) selection.set(run.id, run);
           else selection.delete(run.id);
-          updateBulkButton();
+          updateSelection();
         });
-        const remove = runDeleteButton(run, row.cells[0]);
-        row.cells[4].append(el("span", "run-actions", checkbox, remove));
-      }
+        row.prepend(el("td", "run-select-cell", checkbox));
+      } else row.addEventListener("click", (event) => {
+        if (!event.target.closest("a, button, input") && !window.getSelection()?.toString()) caseLink.click();
+      });
       row.setAttribute("role", "row");
       for (const cell of row.cells) cell.setAttribute("role", "cell");
-      row.addEventListener("click", (event) => {
-        if (!event.target.closest("a, button, input, .run-delete-confirm") && !window.getSelection()?.toString()) caseLink.click();
-      });
       cachedRows.set(run.id, { run, row });
       return row;
     });
@@ -466,14 +536,14 @@ function showList() {
     table.hidden = matching.length === 0;
     status.hidden = matching.length > 0;
     status.textContent = t("noMatchingCases");
+    if (cleaning) updateSelection();
   }
 
   search.addEventListener("input", () => {
     query = search.value;
     updateRows();
   });
-  const title = heading(t("caseFiles"));
-  app.append(title);
+  app.append(listHeading);
   const warningTitle = el("summary", "");
   const warningList = el("ul", "");
   const warning = el("details", "warning", warningTitle, warningList);
@@ -482,13 +552,19 @@ function showList() {
     el("p", "", t("startCase")),
     el("pre", "", el("code", "", 'alibai run start --title "..."')),
     link(t("readme"), "https://github.com/kut7728/alibi-for-ai#readme"));
-  app.append(warning, controls, tableBox, status, empty);
+  app.append(warning, controls);
+  if (!demoRunsUrl) app.append(receipt, cleanup);
+  app.append(tableBox, status, empty);
   refreshView = () => {
-    const eligible = new Set(files.runs.filter(({ verdict }) => verdict).map(({ id }) => id));
-    const ids = new Set(files.runs.map(({ id }) => id));
-    for (const id of cachedRows.keys()) if (!ids.has(id)) cachedRows.delete(id);
-    for (const id of selection) if (!eligible.has(id)) selection.delete(id);
-    updateBulkButton();
+    const byId = new Map(files.runs.map((run) => [run.id, run]));
+    for (const id of cachedRows.keys()) if (!byId.has(id)) cachedRows.delete(id);
+    for (const id of selection.keys()) {
+      const run = byId.get(id);
+      if (run?.verdict) selection.set(id, run);
+      else if (run || !failedSelection.has(id)) selection.delete(id);
+    }
+    manage.disabled = !cleaning && !files.runs.some(({ verdict }) => verdict);
+    table.classList.toggle("run-cleanup-table", cleaning);
     const count = files.invalidRuns.length;
     warning.hidden = count === 0;
     warningTitle.textContent = t(count === 1 ? "invalidRun" : "invalidRuns", { count: formats.count.format(count) });
@@ -605,12 +681,8 @@ function showCase(run, params = new URLSearchParams()) {
         current: formats.count.format(position + 1), total: formats.count.format(cases.length) })),
       arrow(next, "nextCase", "m9 5 7 7-7 7"));
   }
-  const makeSummary = () => {
-    const view = renderCaseSummary(run, exhibits,
-      iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7"));
-    if (run.verdict && !demoRunsUrl) view.summary.querySelector(".case-header").append(runDeleteButton(run, view.summary));
-    return view;
-  };
+  const makeSummary = () => renderCaseSummary(run, exhibits,
+    iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7"));
   const { summary: initialSummary, title } = makeSummary();
   let summary = initialSummary;
   const evidence = el("section", "evidence");
@@ -980,6 +1052,7 @@ async function screenshotPng(image) {
 
 function showCopyStatus(button, message, label) {
   clearTimeout(copyTimeout);
+  (button.closest("dialog") ?? document.body).append(copyStatus);
   copyStatus.textContent = t(message, { label });
   const anchor = button.getBoundingClientRect();
   const { width, height } = copyStatus.getBoundingClientRect();
@@ -1022,14 +1095,45 @@ function screenshotUrl(runId, path) {
   return `./screenshots/${runId}/${encodeURIComponent(path.split("/")[1])}`;
 }
 
-function screenshotComparisons(step) {
-  if (step.reference) return [{ title: "referenceCapture", sides: [["referenceImage", step.reference]] }];
-  const comparisons = [];
-  if (step.capture) comparisons.push({ title: "codeComparison", sides: [["baseBuild", step.before], ["finalBuild", step.after]] });
-  if (step.design) comparisons.push({ title: "designComparison", sides: [
-    [step.design.frameUrl ? "figmaFrame" : "designImage", step.design.image], [step.capture ? "finalBuild" : "currentApp", step.after],
-  ] });
-  return comparisons.length ? comparisons : [{ title: "manualScreenshots", sides: [["before", step.before], ["after", step.after]] }];
+function screenshotSides(step) {
+  if (step.reference) return { reference: ["referenceImage", step.reference] };
+  return {
+    ...(step.design ? { design: [step.design.frameUrl ? "figmaFrame" : "designImage", step.design.image] } : {}),
+    ...(step.capture || !step.design || step.before ? { before: [step.capture ? "baseBuild" : "before", step.before] } : {}),
+    after: [step.capture ? "finalBuild" : step.design ? "currentApp" : "after", step.after],
+  };
+}
+
+function screenshotGroups(sides, available) {
+  const { reference, design, before, after } = sides;
+  if (reference) return [{ title: "referenceCapture", sides: [reference] }];
+  if (!design) return [{ title: before[0] === "baseBuild" ? "codeComparison" : "manualScreenshots", sides: [before, after] }];
+  const codeTitle = before?.[0] === "baseBuild" ? "codeComparison" : "manualScreenshots";
+  if (before && available(before) && available(after)) {
+    const code = { title: codeTitle, sides: [before, after] };
+    const fixedDesign = { title: "designComparison", sides: [design] };
+    return available(design) ? [fixedDesign, code] : [code, fixedDesign];
+  }
+  return [
+    { title: "designComparison", sides: before && available(before) ? [design] : [design, after] },
+    ...(before ? [{ title: codeTitle, sides: available(before) ? [before, after] : [before] }] : []),
+  ];
+}
+
+function screenshotImage(runId, step, [side, path], lazy = false) {
+  const image = el("img", "shot");
+  image.alt = t("screenshotAlt", { label: t(side), action: step.action });
+  if (lazy) image.loading = "lazy";
+  image.src = screenshotUrl(runId, path);
+  return image;
+}
+
+function captureMetadata(step, title, expanded = false) {
+  if (title === "codeComparison") return captureDetails(step, expanded);
+  if (title !== "designComparison" || !step.design.frameUrl) return null;
+  const frame = link(t("figmaLink"), step.design.frameUrl);
+  frame.rel = "noreferrer";
+  return el("p", "capture-details muted", frame);
 }
 
 function captureDetails(step, expanded) {
@@ -1052,98 +1156,165 @@ function captureDetails(step, expanded) {
 }
 
 function renderScreenshots(runId, step, reportImages) {
-  return el("div", "exhibit-body", ...screenshotComparisons(step).map((comparison) =>
-    renderScreenshotPair(runId, step, reportImages, comparison)));
+  const sides = screenshotSides(step);
+  if (!reportImages) return renderLiveScreenshots(runId, step, sides);
+  const groups = screenshotGroups(sides, ([, path]) => Boolean(reportImages.get(path)));
+  return el("div", "exhibit-body", ...groups.map(({ title, sides }) => {
+    const pair = el("div", "screenshot-pair");
+    if (sides.filter(([, path]) => reportImages.get(path)).length < 2) pair.classList.add("single");
+    for (const [side, path] of sides) {
+      const label = t(side);
+      const source = reportImages.get(path);
+      const content = source ? el("img", "shot") : el("div", "missing", t(path ? "screenshotError" : "noScreenshot"));
+      if (source) {
+        content.alt = t("screenshotAlt", { label, action: step.action });
+        content.src = source;
+      }
+      pair.append(el("figure", "", el("figcaption", "label", label), el("div", "thumb", content)));
+    }
+    const section = el("div", "screenshots", el("h4", "screenshot-title label", t(title)), pair);
+    const metadata = captureMetadata(step, title, true);
+    if (metadata) section.append(metadata);
+    if (step.note && (title !== "designComparison" || groups.length === 1)) section.append(el("p", "note", step.note));
+    return section;
+  }));
 }
 
-function renderScreenshotPair(runId, step, reportImages, { title, sides }) {
-  const screenshots = el("div", "screenshots");
-  const pair = el("div", "screenshot-pair");
-  if (sides.some(([, path]) => !path) || sides.length === 1) pair.classList.add("single");
-  let toggle;
-  let comparison;
-  const pictures = sides.map(([side, path]) => {
-    const label = t(side);
-    const thumb = el("div", "thumb");
-    pair.append(el("figure", "", el("figcaption", "label", label), thumb));
-    if (!path) {
-      thumb.append(el("div", "missing", t("noScreenshot")));
-      return null;
+function renderLiveScreenshots(runId, step, sides) {
+  const loading = el("p", "muted", t("loadingScreenshots"));
+  loading.setAttribute("role", "status");
+  const gallery = el("div", "exhibit-body capture-gallery", loading);
+  const pictures = new Map();
+  Promise.all(Object.values(sides).map(async (side) => {
+    if (!side[1]) return;
+    const image = screenshotImage(runId, step, side);
+    try {
+      await image.decode();
+      pictures.set(side, image);
+    } catch {
+      // The corresponding caption still shows which capture failed.
+    }
+  })).then(() => {
+    const groups = screenshotGroups(sides, (side) => pictures.has(side));
+    const ordered = groups.flatMap(({ sides }) => sides);
+    const pair = groups.find(({ sides }) => sides.length === 2 && sides.every((side) => pictures.has(side)))?.sides;
+    const frameUrl = (side) => side === sides.design ? step.design.frameUrl : undefined;
+
+    function still(side) {
+      const [label, path] = side;
+      const image = pictures.get(side);
+      const thumb = el("div", "thumb");
+      if (image) {
+        thumb.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
+        thumb.append(...screenshotActions(gallery, step.action, label, image, frameUrl(side)));
+      } else thumb.append(el("div", "missing", t(path ? "screenshotError" : "noScreenshot")));
+      return el("figure", "", el("figcaption", "label", t(label)), thumb);
     }
 
-    if (reportImages) {
-      const source = reportImages.get(path);
-      if (source) {
-        const image = el("img", "shot");
-        image.alt = t("screenshotAlt", { label, action: step.action });
-        image.src = source;
-        thumb.append(image);
-      } else thumb.append(el("div", "missing", t("screenshotError")));
-      return null;
+    function fixedStill(side) {
+      const figure = still(side);
+      const thumb = figure.querySelector(".thumb");
+      const tools = thumb.querySelector(".shot-tools");
+      const viewport = el("div", "compare-viewport");
+      thumb.replaceWith(viewport);
+      viewport.append(thumb);
+      if (tools) figure.append(tools);
+      return figure;
     }
 
-    let preview;
-    const unavailable = () => {
-      if (!enlarge.isConnected) return;
-      const focus = document.activeElement;
-      const restoreFocus = thumb.contains(focus) || focus === toggle || preview?.open || comparison?.open;
-      preview?.close();
-      comparison?.close();
-      comparison?.remove();
-      toggle?.remove();
-      thumb.replaceChildren(el("div", "missing", t("screenshotError")));
-      if (restoreFocus) screenshots.focus({ preventScroll: true });
-    };
-    const picture = () => {
-      const img = el("img", "shot");
-      img.alt = t("screenshotAlt", { label, action: step.action });
-      img.addEventListener("error", unavailable, { once: true });
-      img.src = screenshotUrl(runId, path);
-      return img;
-    };
-    const image = picture();
-    const enlarge = el("button", "shot-open", image);
+    const stills = el("div", "screenshot-pair capture-stills", ...ordered.map(still));
+    stills.classList.toggle("capture-trio", ordered.length === 3);
+    stills.classList.toggle("single", pictures.size < 2);
+    loading.replaceWith(stills);
+    const note = step.note ? el("p", "note", step.note) : null;
+    const browserCapture = step.capture?.adapter === "chromium-html";
+    if (browserCapture) gallery.append(captureDetails(step, false));
+    if (!pair) {
+      if (note) gallery.append(note);
+      return;
+    }
+
+    let position = "50";
+    const enlarge = iconControl(el("button", "icon-control compare-toggle"), t("enlargeComparison"),
+      "M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5m8-11v16");
     enlarge.type = "button";
-    enlarge.setAttribute("aria-label", t("enlargeScreenshot", { label, action: step.action }));
     enlarge.setAttribute("aria-haspopup", "dialog");
     enlarge.addEventListener("click", () => {
-      const dialog = screenshotDialog(image.alt, image.alt, "closeScreenshot",
-        el("div", "image-viewport", picture()));
-      preview = dialog;
-      dialog.addEventListener("close", () => dialog.remove(), { once: true });
-      showScreenshotDialog(screenshots, dialog, enlarge);
+      stills.style.minHeight = `${stills.offsetHeight}px`;
+      const scrollArea = gallery.closest(".grouped-dialog-body");
+      const scrollPosition = [window.scrollX, window.scrollY];
+      const areaTop = scrollArea?.scrollTop;
+      const mounts = [...pictures.values()].map((image) => [image, image.parentNode]);
+      const images = pair.map((side) => pictures.get(side));
+      const frame = el("div", "capture-frame", ...comparisonContent(step.action, images, pair.map(([label]) => label), position),
+        el("div", "capture-actions", ...pair.map(([label], index) => {
+          const image = images[index];
+          return el("div", "", ...screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false));
+        })));
+      const layout = el("div", "capture-layout", ...groups.flatMap(({ sides }) => sides === pair ? [frame] : sides.map(fixedStill)));
+      const width = Math.max(...images.map((image) => image.naturalWidth));
+      const height = Math.max(...images.map((image) => image.naturalHeight));
+      layout.style.setProperty("--capture-ratio", width / height);
+      layout.classList.toggle("portrait", width < height);
+      const slider = frame.querySelector("input");
+      if (pictures.size === 3) {
+        layout.classList.add("capture-trio");
+        layout.prepend(targetButton(t("jumpToCodeComparison"), "capture-jump", () => slider.focus({ preventScroll: true })));
+      }
+      const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
+      dialog.classList.add("compare-dialog");
+      dialog.addEventListener("close", () => {
+        position = slider.value;
+        for (const [image, mount] of mounts) mount.append(image);
+        stills.style.minHeight = "";
+        dialog.remove();
+        window.scrollTo(...scrollPosition);
+        if (scrollArea) scrollArea.scrollTop = areaTop;
+      }, { once: true });
+      enlarge.focus({ preventScroll: true });
+      showScreenshotDialog(gallery, dialog, enlarge);
     });
-    const copy = iconControl(el("button", "icon-control shot-copy"), t("copyScreenshot", { label, action: step.action }),
-      "M8 8h12v12H8z M16 8V4H4v12h4");
-    copy.type = "button";
-    copy.addEventListener("click", () => copyScreenshot(image, copy, label));
-    thumb.append(enlarge, copy);
-    return picture;
+    gallery.append(el("div", "capture-footer", ...(note ? [note] : []), enlarge));
   });
+  return gallery;
+}
 
-  screenshots.tabIndex = -1;
-  screenshots.setAttribute("role", "group");
-  screenshots.setAttribute("aria-label", t(title));
-  screenshots.append(el("h4", "screenshot-title label", t(title)), pair);
-  if (title === "designComparison" && step.design.frameUrl) {
-    const frame = link(t("figmaLink"), step.design.frameUrl);
-    frame.rel = "noreferrer";
-    screenshots.append(el("p", "capture-details muted", frame));
+function screenshotActions(container, action, side, image, frameUrl, standalone = true) {
+  const label = t(side);
+  const enlargeLabel = t("enlargeScreenshot", { label, action });
+  const enlarge = standalone ? el("button", "shot-open", image)
+    : iconControl(el("button", "icon-control shot-open"), enlargeLabel, "M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5");
+  enlarge.type = "button";
+  enlarge.setAttribute("aria-label", enlargeLabel);
+  enlarge.setAttribute("aria-haspopup", "dialog");
+  enlarge.addEventListener("click", () => {
+    const picture = image.cloneNode();
+    picture.classList.remove("after");
+    const viewport = el("div", "image-viewport", picture);
+    if (frameUrl) viewport.append(screenshotTools(action, side, picture, frameUrl));
+    picture.addEventListener("error", () => picture.replaceWith(el("p", "missing", t("screenshotError"))), { once: true });
+    const dialog = screenshotDialog(image.alt, image.alt, "closeScreenshot", viewport);
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    showScreenshotDialog(enlarge.closest("dialog") ?? container, dialog, enlarge);
+  });
+  return [enlarge, screenshotTools(action, side, image, frameUrl)];
+}
+
+function screenshotTools(action, side, image, frameUrl) {
+  const label = t(side);
+  const copy = iconControl(el("button", "icon-control shot-copy"), t("copyScreenshot", { label, action }),
+    "M8 8h12v12H8z M16 8V4H4v12h4");
+  copy.type = "button";
+  copy.addEventListener("click", () => copyScreenshot(image, copy, label));
+  const tools = el("div", "shot-tools", copy);
+  if (frameUrl) {
+    const frame = iconControl(link("", frameUrl, "icon-control shot-link"), t("figmaLink"),
+      "M13 5h6v6m0-6-9 9m7-1v6H5V7h6");
+    frame.target = "_blank";
+    frame.rel = "noopener noreferrer";
+    tools.append(frame);
   }
-  if (step.note && title !== "designComparison") screenshots.append(el("p", "note", step.note));
-  if (title === "codeComparison") screenshots.append(captureDetails(step, reportImages));
-  if (pictures.length === 2 && pictures.every(Boolean)) {
-    toggle = iconControl(el("button", "icon-control compare-toggle"), t("showSlider"),
-      "M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5m8-11v16");
-    toggle.type = "button";
-    toggle.setAttribute("aria-haspopup", "dialog");
-    toggle.addEventListener("click", () => showScreenshotDialog(screenshots,
-      comparison ??= renderComparison(step.action, pictures.map((picture) => picture()), sides.map(([side]) => side)), toggle));
-    // Without a note, the toggle joins the After caption instead of taking a row of its own.
-    if (step.note) screenshots.append(toggle);
-    else pair.querySelectorAll("figcaption")[1].append(toggle);
-  }
-  return screenshots;
+  return tools;
 }
 
 function showScreenshotDialog(container, dialog, trigger) {
@@ -1151,6 +1322,10 @@ function showScreenshotDialog(container, dialog, trigger) {
     dialog.addEventListener("close", () => {
       // A close event can arrive after the comparison has reopened.
       const focused = document.activeElement;
+      if (copyStatus.parentNode === dialog) {
+        copyStatus.textContent = "";
+        document.body.append(copyStatus);
+      }
       if (!dialog.open && trigger.isConnected && (focused === document.body || dialog.contains(focused))) {
         trigger.focus({ preventScroll: true });
       }
@@ -1175,13 +1350,7 @@ function comparisonLabel(action, labels) {
   return labels[0] === "before" ? t("comparison", { action }) : t("namedComparison", { action, left: t(labels[0]), right: t(labels[1]) });
 }
 
-function renderComparison(action, images, labels = ["before", "after"]) {
-  const dialog = screenshotDialog(comparisonLabel(action, labels), action, "closeComparison", ...comparisonContent(action, images, labels));
-  dialog.classList.add("compare-dialog");
-  return dialog;
-}
-
-function comparisonContent(action, images, labels = ["before", "after"]) {
+function comparisonContent(action, images, labels, position) {
   const label = comparisonLabel(action, labels);
   const handle = el("span", "handle");
   handle.setAttribute("aria-hidden", "true");
@@ -1189,31 +1358,28 @@ function comparisonContent(action, images, labels = ["before", "after"]) {
   slider.type = "range";
   slider.min = "0";
   slider.max = "100";
-  slider.value = "50";
+  slider.value = position;
   slider.setAttribute("aria-label", label);
   const [before, after] = images;
   after.classList.add("after");
   const comparison = el("div", "comparison", ...images, handle, slider);
+  const proportion = el("span", "mono");
+  proportion.setAttribute("aria-hidden", "true");
   const update = () => {
     comparison.style.setProperty("--position", `${slider.value}%`);
     const position = Number(slider.value) / 100;
+    proportion.textContent = `${formats.percent.format(position)} / ${formats.percent.format(1 - position)}`;
     slider.setAttribute("aria-valuetext", t(labels[0] === "before" ? "position" : "namedPosition", {
       before: formats.percent.format(position), after: formats.percent.format(1 - position),
       left: t(labels[0]), right: t(labels[1]),
     }));
   };
-  const sizeFrame = () => {
-    const width = Math.max(before.naturalWidth, after.naturalWidth);
-    const height = Math.max(before.naturalHeight, after.naturalHeight);
-    if (width && height) comparison.style.setProperty("--capture-ratio", width / height);
-  };
-  for (const image of images) image.addEventListener("load", sizeFrame);
-  sizeFrame();
   slider.addEventListener("input", update);
   update();
   return [
     el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side)))),
     el("div", "compare-viewport", comparison),
+    el("p", "compare-help muted", t("sliderHelp"), proportion),
   ];
 }
 

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-02
+
+### Changed
+
+- Compare two available screenshots directly in timeline and grouped evidence. When three are available, the submitted design sits beside the code comparison and stacks above it on narrow screens.
+- Use Record cleanup to review and permanently delete selected completed records. The confirmation names the records and counts their comments, including records outside the current filter.
+- Open the demo case list in the README’s language from a single View demo link.
+
 ## [0.8.0] - 2026-12-02
 
 ### Added
@@ -134,7 +142,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Accept loopback Host headers on the viewer port, show a browser tab icon, recognize regional language tags, and distinguish an omitted expectation from an explicit JSON `null` in exception evidence. [#6](https://github.com/kut7728/alibi-for-ai/pull/6)
 
-[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.2...v0.6.3

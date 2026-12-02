@@ -112,10 +112,10 @@ alibai check --target roundSubtotal --input '"invalid"' --before null \
 
 ## Finish and share the result
 
-Use `pass` for verified expectations, `fail` for observed mismatches, and `info` when an observation is inconclusive. Pass the result in `--verdict` and start `--summary` with a brief verdict. On the same non-empty line, list the original requests covered, each commit's short SHA and subject, and whether the tested checkout had uncommitted changes (`git.dirty`). Read the captured `git.baseSha` and `git.headSha` from `run.json` and, if both are available, run `git log --format='%h %s' "$base_sha..$head_sha"` with those SHAs. Say when there are no commits or the original requests are unavailable. Report unavailable Git metadata as unknown.
+Use `pass` for verified expectations, `fail` for observed mismatches, and `info` when an observation is inconclusive. Pass the result in `--verdict`. Write one or two sentences on a single `--summary` line about the observed results and any important verification gaps. Omit metadata already visible elsewhere in the viewer. Include context the requester needs to interpret the result if it appears nowhere else.
 
 ```sh
-alibai run end --verdict fail --summary "Fail: cart rounding passes, but invalid input throws. Requests: Round the cart subtotal to the nearest 10 cents / Return null for invalid input. Commits: 7ab12cd fix: round cart subtotal / 4ef56ab fix: handle invalid cart input. Uncommitted changes: no." &&
+alibai run end --verdict fail --summary "Cart rounding returned 0.30. Invalid input threw where the test expected null, and keyboard submission still needs verification." &&
 git worktree remove "$base_worktree"
 ```
 

@@ -571,7 +571,7 @@ async function buildReport(run, exhibits, selected, groupBy) {
   const included = exhibits.map((exhibit, index) => ({ exhibit, index }))
     .filter(({ exhibit }) => selected.has(exhibit.item.id));
   const paths = new Set(included.flatMap(({ exhibit: { kind, item } }) =>
-    kind === "ui" ? screenshotComparisons(item).flatMap(({ sides }) => sides.map(([, path]) => path).filter(Boolean)) : []));
+    kind === "ui" ? Object.values(screenshotSides(item)).map(([, path]) => path).filter(Boolean) : []));
   const grouped = groupBy && included.length ? groupEvidence(run, groupBy, selected) : null;
   const [css, comments, images] = await Promise.all([
     inlineReportStyles(),

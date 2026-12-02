@@ -57,27 +57,37 @@ function groupedRowHeader(row, columns, names, selectRow) {
     ...(outlier === undefined ? [] : [el("span", "grouped-difference", t("differsOnTarget", { target: names[outlier] }))]));
 }
 
-function groupedImage(run, item, side, path = item[side]) {
-  const image = el("img", "shot");
-  image.alt = t("screenshotAlt", { label: t(side), action: item.action });
-  image.src = screenshotUrl(run.id, path);
-  return image;
-}
-
-function groupedThumbs(run, item) {
-  return el("span", "grouped-captures", ...screenshotComparisons(item).map(({ title, sides }) => el("span", "grouped-captures",
-    el("span", "label", t(title)),
-    el("span", `grouped-pair${run.platform !== "web" && item.formFactor === "tablet" ? " tablet" : ""}`, ...sides.map(([side, path]) => {
-      const preview = el("span", "grouped-thumb");
-      if (path) {
-        const image = groupedImage(run, item, side, path);
-        image.loading = "lazy";
-        image.addEventListener("error", () => image.replaceWith(el("span", "grouped-absent", t("screenshotError"))));
-        preview.append(image);
-      } else preview.append(el("span", "grouped-absent", t("noScreenshot")));
-      preview.append(el("span", "grouped-thumb-caption label", t(side)));
-      return preview;
-    })))));
+function groupedThumbs(run, item, button) {
+  const sides = screenshotSides(item);
+  const total = el("span", "muted");
+  const summary = el("span", "grouped-capture-summary", el("span", "label"), total);
+  const grid = el("span", `grouped-pair${item.formFactor === "tablet" ? " tablet" : ""}`);
+  const images = new Map();
+  function update() {
+    const real = (side) => Boolean(images.get(side)?.naturalWidth);
+    const kinds = screenshotGroups(sides, real).map(({ title }) => t(title));
+    summary.firstChild.textContent = kinds.join(" + ");
+    if ([...images.values()].every((image) => image.complete)) {
+      const count = [...images.keys()].filter(real).length;
+      total.textContent = t("captureCount", { count: formats.count.format(count) });
+    }
+    button.setAttribute("aria-description", [summary.firstChild.textContent, total.textContent].filter(Boolean).join(" · "));
+  }
+  for (const side of Object.values(sides)) {
+    const [label, path] = side;
+    if (!path) continue;
+    const image = screenshotImage(run.id, item, side, true);
+    images.set(side, image);
+    const preview = el("span", "grouped-thumb", image, el("span", "grouped-thumb-caption label", t(label)));
+    image.addEventListener("load", update, { once: true });
+    image.addEventListener("error", () => {
+      preview.remove();
+      update();
+    }, { once: true });
+    grid.append(preview);
+  }
+  update();
+  return el("span", "grouped-captures", summary, grid);
 }
 
 function groupedCell(run, row, index, names, open) {
@@ -90,13 +100,13 @@ function groupedCell(run, row, index, names, open) {
   const extra = cell.exhibits.length - 1;
   const summary = el("span", "grouped-cell-top", badge(cell.result, cell.result), ...(time ? [time] : []));
   if (cell.differs) summary.append(el("span", "grouped-difference", t("differsHere")));
-  const content = kind === "ui" ? groupedThumbs(run, item) : el("span", "grouped-values",
+  const button = targetButton("", `grouped-cell ${cell.result}`, () => open(button));
+  const content = kind === "ui" ? groupedThumbs(run, item, button) : el("span", "grouped-values",
     ...[["after", "resultLabel"], ["expected", "expected"]].flatMap(([key, label]) => [
       el("span", "muted", t(label)),
       el("code", key === "after" && item.result === "fail" ? "fail" : "",
         Object.hasOwn(item, key) ? JSON.stringify(item[key]) : t(key === "after" && item.error ? "threw" : "notRecorded")),
     ]));
-  const button = targetButton("", `grouped-cell ${cell.result}`, () => open(button));
   button.append(summary, content, ...(extra ? [el("span", "grouped-extra muted", t("additionalEvidence", { count: extra }))] : []));
   button.dataset.exhibitId = item.id;
   button.setAttribute("aria-haspopup", "dialog");
@@ -126,7 +136,8 @@ function groupedNavigation(change, position) {
 
 function groupedArrowKeys(container, change) {
   container.addEventListener("keydown", (event) => {
-    if (event.target.matches("input, textarea, select") || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    const dialog = event.target.closest("dialog");
+    if ((dialog && dialog !== container) || event.target.matches("input, textarea, select") || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
     event.preventDefault();
     change(event.key === "ArrowLeft" ? -1 : 1);
   });
@@ -140,11 +151,10 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
   const nav = groupedNavigation(move, position);
   const meta = el("div", "grouped-dialog-meta");
   const body = el("div", "grouped-dialog-body");
-  const note = el("span", "muted");
   const strip = el("div", "grouped-strip");
   strip.setAttribute("role", "group");
   strip.setAttribute("aria-label", t("targetColumns"));
-  const dialog = screenshotDialog(action, action, "closeTargetPopover", meta, body, el("footer", "", strip, note));
+  const dialog = screenshotDialog(action, action, "closeTargetPopover", meta, body, el("footer", "", strip));
   dialog.classList.add("grouped-dialog");
   dialog.querySelector(".compare-head").insertBefore(nav.node, dialog.querySelector(".dialog-close"));
   const chips = targets.map((i, j) => {
@@ -167,37 +177,7 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
     position.textContent = t("casePosition", { current: current + 1, total: targets.length });
     nav.update(current, targets.length);
     chips.forEach((chip, index) => chip.setAttribute("aria-pressed", String(index === current)));
-    note.textContent = kind === "ui" ? item.note ?? "" : "";
-    const typedCapture = kind === "ui" && (item.capture || item.design || item.reference);
-    body.classList.toggle("logic-body", kind === "logic" || Boolean(typedCapture));
-    if (kind === "logic") {
-      body.replaceChildren(renderCheck(item));
-      return;
-    }
-    if (typedCapture) {
-      note.textContent = "";
-      body.replaceChildren(renderScreenshots(run.id, item));
-      return;
-    }
-    const sides = ["before", "after"].filter((side) => item[side]);
-    const images = sides.map((side) => groupedImage(run, item, side));
-    const unavailable = new Set();
-    for (const image of images) {
-      image.addEventListener("error", () => {
-        if (!body.contains(image)) return;
-        unavailable.add(image);
-        const restoreFocus = body.contains(document.activeElement);
-        const stills = images.map((capture, index) => {
-          const content = unavailable.has(capture) ? el("p", "grouped-absent", t("screenshotError")) : capture;
-          return el("figure", "", el("figcaption", "label", t(sides[index])), el("div", "image-viewport", content));
-        });
-        body.replaceChildren(el("div", "grouped-stills", ...stills));
-        if (restoreFocus) dialog.querySelector(".dialog-close").focus();
-      });
-    }
-    body.replaceChildren(...(images.length === 2 ? comparisonContent(action, images) : images.length === 1
-      ? [el("div", "compare-captions label", t(sides[0])), el("div", "image-viewport", images[0])]
-      : [el("p", "grouped-absent", t("noScreenshot"))]));
+    body.replaceChildren(kind === "logic" ? renderCheck(item) : renderScreenshots(run.id, item));
   }
   function move(offset) {
     const next = current + offset;

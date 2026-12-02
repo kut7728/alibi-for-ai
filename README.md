@@ -22,14 +22,11 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38?view=grouped&amp;by=device"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Studio Times booking details on iOS. The code comparison slider shows the base and final builds, then the design comparison reuses the final app screenshot." width="960" height="688"></a>
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Studio Times booking details on iOS, with the supplied design on the left and a slider comparing the base and final builds on the right." width="960" height="920">
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38">Studio Times mobile demo (iOS)</a> ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/7d7e02ab-6381-46b9-a08d-f2ed4065e594">Android demo</a> ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped">Studio Times web demo</a> ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en">Browse demo cases</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en">View demo</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">Earlier evidence walkthrough (MP4)</a>
 </p>
 
@@ -64,7 +61,7 @@ AI agents now write and test more code, faster, than a person can check. The bot
 | Sharing a design fix | A slider comparison designers and planners can open without setup | "Test the new card layout with alibai." |
 | Handing over to QA | A verdict and evidence for each case in one report | "Test each case in this ticket with alibai." |
 
-Real example: a design refresh of an iOS app, with 7 screens in light and dark mode and 14 before-and-after comparisons. [Open the case](https://kut7728.github.io/alibi-for-ai/?lang=en#case/8ee7dc1c-e30b-43b0-9ac9-5e6056f7a33d).
+Real example: a design refresh of an iOS app, with 7 screens in light and dark mode and 14 before-and-after comparisons.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/example-ios-design.png" alt="Before-and-after slider for a word detail screen: the light screen before the change and the dark mode screen after it" width="450">
@@ -119,7 +116,7 @@ If you ask the agent to test a project without presets or specified targets, it 
 
 ## Compare evidence by target
 
-Open a case with multiple recorded targets and select **Grouped** in the evidence toolbar. Web cases compare screen widths. App cases compare **Device** or **OS**. Open a cell to inspect it, or select action rows and checks without a target to include them in an HTML or PDF report. [Try the grouped demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/8b37f2ac-7506-4585-9d86-4a0e21c44c12?view=grouped)
+Open a case with multiple recorded targets and select **Grouped** in the evidence toolbar. Web cases compare screen widths. App cases compare **Device** or **OS**. Open a cell to inspect it, or select action rows and checks without a target to include them in an HTML or PDF report.
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="Grouped evidence comparing the basket rounding test at 375px and 1440px" width="860">
 
