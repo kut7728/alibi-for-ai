@@ -26,7 +26,9 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">Live demo</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38">Studio Times mobile demo (iOS)</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/7d7e02ab-6381-46b9-a08d-f2ed4065e594">Android demo</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped">Studio Times web demo</a> ·
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=en">Browse demo cases</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">Earlier evidence walkthrough (MP4)</a>
 </p>
@@ -123,13 +125,13 @@ Open a case with multiple recorded targets and select **Grouped** in the evidenc
 
 ## Capture checkpoints and compare designs
 
-Use `alibai capture start` to install and launch a built `.app` on an iOS simulator or a single APK on an Android emulator. Drive the app and record a named screen with `alibai capture --session <id> --checkpoint <name>`. Alibai checks the installed build and foreground process on each acquisition. The recorder supplies the association between the artifact and its build source. [Mobile commands and Flutter demo](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-ios-simulators-and-android-emulators)
+Use `alibai capture start` to install and launch a built `.app` on an iOS simulator or a single APK on an Android emulator. Drive the app and record a named checkpoint with `alibai capture --session <id> --checkpoint <name>`. Alibai checks the installed file contents and observes the launched process in the foreground before and after each screenshot. It also checks the selected Git snapshot. The recorder declares which source produced the build artifact. [Mobile commands and Flutter demo](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-ios-simulators-and-android-emulators)
 
 Use `alibai capture` to run a tracked, self-contained HTML app in Chromium. Replay the same named checkpoint in the base and final Git worktrees at the same viewport. Alibai records each rendered build’s fingerprint and shows any missing side. Pass an installed Chromium executable with `--chromium`, or install Chromium Headless Shell with `npx playwright install chromium --only-shell`.
 
 Use `alibai design --checkpoint <name> --frame <file> --figma <frame-url>` to attach a supplied Figma export and link. The comparison reuses the checkpoint’s final image. Add `--app <file>` for a stand-alone, manually recorded design review. `alibai reference` records a separate reference image.
 
-Use `alibai step` for screenshots from physical devices or other targets that need manual capture. Verified iOS capture uses `simctl` and [sim-use](https://github.com/lycorp-jp/sim-use), available on macOS with `brew install lycorp-jp/tap/sim-use`. Android uses `adb`. Existing UI tests, `simctl`, and `adb` can also supply manual screenshots. [Capture requirements and fallback](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints) · [Synthetic web demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
+For physical devices, split APKs, and web apps served by a local or hosted server, capture screenshots with your usual browser or device tools and attach them with `alibai step`. Verified iOS capture uses `simctl` and [sim-use](https://github.com/lycorp-jp/sim-use), available on macOS with `brew install lycorp-jp/tap/sim-use`. Android uses `adb`. [Capture requirements and manual workflow](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints)
 
 ## Share evidence
 

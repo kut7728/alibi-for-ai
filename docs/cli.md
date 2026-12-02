@@ -126,6 +126,8 @@ Use `alibai step` for physical devices, split APKs, unsupported app or window st
 
 ### Reproduce the Studio Times mobile demo
 
+The public iOS and Android cases come from separate recordings with their own base and final commits. Their device and session identifiers use public aliases. Both cases compare the booking screen with the same locally supplied synthetic design. [iOS demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38) · [Android demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/7d7e02ab-6381-46b9-a08d-f2ed4065e594) · [Web demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
+
 Use a fresh test simulator or emulator. Set `repo` to this clone’s absolute path. Install FVM’s Flutter `3.50.1` with `fvm install 3.50.1` if it is missing, then prepare two Git worktrees from the synthetic app source.
 
 ```sh

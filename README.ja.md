@@ -26,7 +26,9 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">ライブデモ</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38">Studio Times のモバイルデモ（iOS）</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/7d7e02ab-6381-46b9-a08d-f2ed4065e594">Android のデモ</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped">Studio Times のウェブデモ</a> ·
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja">デモの事例一覧</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">以前の証拠閲覧デモ（MP4）</a>
 </p>
@@ -125,13 +127,13 @@ Node.js 22 以降と Git が必要です。
 
 ## チェックポイントの撮影とデザイン比較
 
-`alibai capture start` で、ビルド済みの `.app` を iOS シミュレーターに、単一の APK を Android エミュレーターにインストールして起動します。アプリを操作したら、`alibai capture --session <ID> --checkpoint <名前>` で画面を記録します。撮影時にインストール済みのビルドとフォアグラウンドのプロセスを確認します。成果物のビルド元は記録者が指定します。 [モバイル用コマンドと Flutter デモ](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-ios-simulators-and-android-emulators)
+`alibai capture start` で、ビルド済みの `.app` を iOS シミュレーターに、単一の APK を Android エミュレーターにインストールして起動します。アプリを操作したら、`alibai capture --session <ID> --checkpoint <名前>` でチェックポイントを記録します。撮影の直前と直後にインストール済みファイルの内容と、起動したプロセスがフォアグラウンドにあることを確認します。選択された Git スナップショットも確認し、成果物をどのソースからビルドしたかは記録者が指定します。 [モバイル用コマンドと Flutter デモ](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-ios-simulators-and-android-emulators)
 
 `alibai capture` で、Git が追跡している単一 HTML のアプリを Chromium で実行します。基準と最終のワークツリーで、同じ名前のチェックポイントを同じビューポートで再現します。Alibai は実行したビルドのフィンガープリントを記録し、未撮影の側を表示します。`--chromium` にインストール済みの Chromium 実行ファイルを指定するか、`npx playwright install chromium --only-shell` で Chromium Headless Shell を入手します。
 
 `alibai design --checkpoint <名前> --frame <ファイル> --figma <フレームURL>` で、Figma から書き出した画像とリンクを登録します。デザイン比較にはチェックポイントの最終画像が使われます。デザインだけをレビューする場合は、`--app <ファイル>` でアプリの画像を登録します。`alibai reference` では参考画像を個別に記録できます。
 
-実機など手動撮影が必要な対象のスクリーンショットは `alibai step` で登録します。検証付きの撮影には、iOS で [sim-use](https://github.com/lycorp-jp/sim-use) と `simctl`、Android で `adb` を使います。macOS では `brew install lycorp-jp/tap/sim-use` で sim-use を導入できます。手動撮影には既存の UI テストや `simctl`、`adb` も利用できます。 [撮影の要件と代替手段](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints) · [ウェブのサンプルデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
+実機、分割 APK、ローカルやホスティング先のサーバーで実行するウェブアプリは、普段のブラウザーやデバイスのツールで撮影し、`alibai step` で登録します。検証付きの撮影には、iOS で `simctl` と [sim-use](https://github.com/lycorp-jp/sim-use)、Android で `adb` を使います。macOS では `brew install lycorp-jp/tap/sim-use` で sim-use を導入できます。 [撮影の要件と手動での登録方法](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints)
 
 ## 証拠を共有する
 
