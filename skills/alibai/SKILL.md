@@ -43,7 +43,7 @@ Set `--platform flutter` for Flutter on an iOS simulator or Android emulator, `-
 
 Keep all `alibai` commands in the head checkout. Use `--run <id>` for `step`, `check`, and `run end` if other runs may be open.
 
-## Record each UI action
+## Replay and register UI checkpoints
 
 The detached worktree starts without ignored local prerequisites such as `.env` and `assets/.env.*`. Copy only the files the base app needs, keeping them out of Git and their contents out of screenshots and recorded check values.
 
@@ -51,18 +51,31 @@ The detached worktree starts without ignored local prerequisites such as `.env` 
 (cd "$base_worktree" && npm ci && npm run dev)
 ```
 
-Use the project's pinned tools and documented setup and start commands. The example starts an npm web app from its base worktree. Reproduce the action on base and save the screenshot to `$evidence_dir/base cart.png`. Stop base before starting head on the same device or port, or use separate devices or ports. Start head from its own checkout, replay the action from matching initial state, and save the screenshot to `$evidence_dir/head cart.png`.
+Use the project's pinned tools and documented start commands in the isolated base and head checkouts. Write one replay script with stable checkpoint names such as `open-cart`. Run that same script against each build, using the same fixture data, initial app state, device, OS, viewport and actions. Start each side with fresh test state. Stop base before starting head on the same device or port. Give the script a separate capture directory per side and target.
 
-For Flutter, follow the project's SDK and device instructions. Use `fvm flutter pub get` and `fvm flutter run` when the project uses FVM. Use `sim-use` for device or simulator operations when available. Otherwise use a platform capture tool such as `xcrun simctl io booted screenshot "$path"` on an iOS simulator or `adb exec-out screencap -p > "$path"` on Android, with `$path` set to the desired external PNG path. For web, use the browser's screenshot tool.
+For Flutter, use `fvm flutter pub get` and `fvm flutter run -d <id>`. Open the DevTools URL printed by `fvm flutter run` when required by the project. For mobile automation, check `command -v sim-use` and follow the sim-use skill if available. If the CLI is missing and needed, offer assisted installation as a choice using the [official sim-use instructions](https://github.com/lycorp-jp/sim-use). On macOS use `brew install lycorp-jp/tap/sim-use`. Android needs `sim-use android init --device <serial>` once per supported device to install its bridge. If unavailable or declined, replay using existing UI tests or relevant device tools and capture using `xcrun simctl io "$device_id" screenshot "$path"` or `adb -s "$device_id" exec-out screencap -p > "$path"`. For web, use the browser's screenshot tool.
 
 ```sh
-alibai step --action "Open cart" \
-  --before "$evidence_dir/base cart.png" --after "$evidence_dir/head cart.png" \
-  --form-factor desktop --device "$test_browser" --os "$test_os" --viewport "$test_viewport" \
-  --note "The subtotal rounds to 130 cents." --result pass
+for checkpoint in open-cart confirm-order; do
+  set --
+  for side in base head; do
+    path="$capture_dir/$side/$checkpoint.png"
+    if [ -s "$path" ]; then
+      flag=--after
+      if [ "$side" = base ]; then flag=--before; fi
+      set -- "$@" "$flag" "$path"
+    fi
+  done
+  if [ "$#" -eq 0 ]; then continue; fi
+  note="Screenshots captured by the replay script."
+  if [ "$#" -eq 2 ]; then note="Missing base or final capture for $checkpoint."; fi
+  alibai step --run "$run_id" --action "$checkpoint" "$@" \
+    --form-factor desktop --device "$test_browser" --os "$test_os" --viewport "$test_viewport" \
+    --note "$note" --result info || break
+done
 ```
 
-Set `test_browser`, `test_os`, and `test_viewport` from the selected web environment and use its form factor. Use distinct filenames for each action. Relative paths resolve from the directory where you run `alibai step`. If only one capture is available, pass its flag and explain the gap in `--note`. Each step needs at least one screenshot.
+Batch-register from the script's checkpoint list, using only files acquired during that replay. Set `capture_dir` to a fresh directory for the selected target, `run_id` to the started run, and target fields to observed values. Use the same checkpoint even when one side is missing and record the reason in its note or run summary. If neither side exists, record the gap in the summary. Independently acquired screenshots can have identical pixels. Keep both and never copy a capture into a missing side. `alibai step` records manually supplied images and does not verify their build identity.
 
 ## Record each changed logic check
 
