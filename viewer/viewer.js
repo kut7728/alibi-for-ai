@@ -1022,23 +1022,55 @@ function screenshotUrl(runId, path) {
   return `./screenshots/${runId}/${encodeURIComponent(path.split("/")[1])}`;
 }
 
+function screenshotComparisons(step) {
+  if (step.reference) return [{ title: "referenceCapture", sides: [["referenceImage", step.reference]] }];
+  const comparisons = [];
+  if (step.capture) comparisons.push({ title: "codeComparison", sides: [["baseBuild", step.before], ["finalBuild", step.after]] });
+  if (step.design) comparisons.push({ title: "designComparison", sides: [
+    [step.design.frameUrl ? "figmaFrame" : "designImage", step.design.image], [step.capture ? "finalBuild" : "currentApp", step.after],
+  ] });
+  return comparisons.length ? comparisons : [{ title: "manualScreenshots", sides: [["before", step.before], ["after", step.after]] }];
+}
+
+function captureDetails(step, expanded) {
+  const details = el("details", "capture-details muted", el("summary", "", t("captureDetails")),
+    el("p", "", [step.device, step.os, step.viewport].join(" · ")));
+  details.open = Boolean(expanded);
+  for (const [key, label] of [["base", "baseBuild"], ["final", "finalBuild"]]) {
+    const acquisition = step.capture[key];
+    if (!acquisition) continue;
+    const { sha, dirty, diffSha256, artifactSha256, capturedAt } = acquisition;
+    details.append(el("dl", "", el("dt", "label", t(label)),
+      el("dd", "", formats.timestamp.format(new Date(capturedAt))),
+      el("dd", "", t(dirty ? "dirtySource" : "cleanSource"), " ", el("code", "", sha)),
+      ...(diffSha256 ? [el("dd", "", t("sourceFingerprint"), " ", el("code", "", diffSha256))] : []),
+      el("dd", "", t("artifactFingerprint"), " ", el("code", "", artifactSha256))));
+  }
+  return details;
+}
+
 function renderScreenshots(runId, step, reportImages) {
+  return el("div", "exhibit-body", ...screenshotComparisons(step).map((comparison) =>
+    renderScreenshotPair(runId, step, reportImages, comparison)));
+}
+
+function renderScreenshotPair(runId, step, reportImages, { title, sides }) {
   const screenshots = el("div", "screenshots");
   const pair = el("div", "screenshot-pair");
-  if (!step.before || !step.after) pair.classList.add("single");
+  if (sides.some(([, path]) => !path) || sides.length === 1) pair.classList.add("single");
   let toggle;
   let comparison;
-  const pictures = ["before", "after"].map((side) => {
+  const pictures = sides.map(([side, path]) => {
     const label = t(side);
     const thumb = el("div", "thumb");
     pair.append(el("figure", "", el("figcaption", "label", label), thumb));
-    if (!step[side]) {
+    if (!path) {
       thumb.append(el("div", "missing", t("noScreenshot")));
       return null;
     }
 
     if (reportImages) {
-      const source = reportImages.get(step[side]);
+      const source = reportImages.get(path);
       if (source) {
         const image = el("img", "shot");
         image.alt = t("screenshotAlt", { label, action: step.action });
@@ -1064,7 +1096,7 @@ function renderScreenshots(runId, step, reportImages) {
       const img = el("img", "shot");
       img.alt = t("screenshotAlt", { label, action: step.action });
       img.addEventListener("error", unavailable, { once: true });
-      img.src = screenshotUrl(runId, step[side]);
+      img.src = screenshotUrl(runId, path);
       return img;
     };
     const image = picture();
@@ -1089,21 +1121,27 @@ function renderScreenshots(runId, step, reportImages) {
 
   screenshots.tabIndex = -1;
   screenshots.setAttribute("role", "group");
-  screenshots.setAttribute("aria-label", t("screenshots"));
-  screenshots.append(pair);
-  if (step.note) screenshots.append(el("p", "note", step.note));
-  if (pictures.every(Boolean)) {
+  screenshots.setAttribute("aria-label", t(title));
+  screenshots.append(el("h4", "screenshot-title label", t(title)), pair);
+  if (title === "designComparison" && step.design.frameUrl) {
+    const frame = link(t("figmaLink"), step.design.frameUrl);
+    frame.rel = "noreferrer";
+    screenshots.append(el("p", "capture-details muted", frame));
+  }
+  if (step.note && title !== "designComparison") screenshots.append(el("p", "note", step.note));
+  if (title === "codeComparison") screenshots.append(captureDetails(step, reportImages));
+  if (pictures.length === 2 && pictures.every(Boolean)) {
     toggle = iconControl(el("button", "icon-control compare-toggle"), t("showSlider"),
       "M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5m8-11v16");
     toggle.type = "button";
     toggle.setAttribute("aria-haspopup", "dialog");
     toggle.addEventListener("click", () => showScreenshotDialog(screenshots,
-      comparison ??= renderComparison(step.action, pictures.map((picture) => picture())), toggle));
+      comparison ??= renderComparison(step.action, pictures.map((picture) => picture()), sides.map(([side]) => side)), toggle));
     // Without a note, the toggle joins the After caption instead of taking a row of its own.
     if (step.note) screenshots.append(toggle);
     else pair.querySelectorAll("figcaption")[1].append(toggle);
   }
-  return el("div", "exhibit-body", screenshots);
+  return screenshots;
 }
 
 function showScreenshotDialog(container, dialog, trigger) {
@@ -1131,14 +1169,18 @@ function screenshotDialog(label, title, closeLabel, ...content) {
   return dialog;
 }
 
-function renderComparison(action, images) {
-  const dialog = screenshotDialog(t("comparison", { action }), action, "closeComparison", ...comparisonContent(action, images));
+function comparisonLabel(action, labels) {
+  return labels[0] === "before" ? t("comparison", { action }) : t("namedComparison", { action, left: t(labels[0]), right: t(labels[1]) });
+}
+
+function renderComparison(action, images, labels) {
+  const dialog = screenshotDialog(comparisonLabel(action, labels), action, "closeComparison", ...comparisonContent(action, images, labels));
   dialog.classList.add("compare-dialog");
   return dialog;
 }
 
-function comparisonContent(action, images) {
-  const label = t("comparison", { action });
+function comparisonContent(action, images, labels = ["before", "after"]) {
+  const label = comparisonLabel(action, labels);
   const handle = el("span", "handle");
   handle.setAttribute("aria-hidden", "true");
   const slider = el("input", "");
@@ -1153,8 +1195,9 @@ function comparisonContent(action, images) {
   const update = () => {
     comparison.style.setProperty("--position", `${slider.value}%`);
     const position = Number(slider.value) / 100;
-    slider.setAttribute("aria-valuetext", t("position", {
+    slider.setAttribute("aria-valuetext", t(labels[0] === "before" ? "position" : "namedPosition", {
       before: formats.percent.format(position), after: formats.percent.format(1 - position),
+      left: t(labels[0]), right: t(labels[1]),
     }));
   };
   const sizeFrame = () => {
@@ -1167,7 +1210,7 @@ function comparisonContent(action, images) {
   slider.addEventListener("input", update);
   update();
   return [
-    el("div", "compare-captions label", el("span", "", t("before")), el("span", "", t("after"))),
+    el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side)))),
     el("div", "compare-viewport", comparison),
   ];
 }

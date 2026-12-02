@@ -2,8 +2,8 @@ import { constants, type BigIntStats, type Dirent } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { hasCode, readOptionalFile, readOptionalJson, saveJson, withDirectoryLock } from "./files";
-import { assertRun, parseJson, runId, type Run } from "./report";
-import { screenshotViewport } from "./screenshot";
+import { assertRun, parseJson, runId, stepScreenshots, type Run } from "./report";
+import { imageViewport, screenshotViewport, type ImageFile } from "./screenshot";
 
 async function requireDirectory(path: string): Promise<void> {
   if (!(await lstat(path)).isDirectory()) throw new Error(`Expected a directory at ${path}.`);
@@ -164,7 +164,7 @@ export class RunStore {
       for (const path of [this.home, this.runs, directory, screenshots]) await requireDirectory(path);
       const { run } = await this.read(directory, id);
       const reference = `screenshots/${name}`;
-      if (!run.steps.some(({ before, after }) => before === reference || after === reference)) return;
+      if (!run.steps.some((step) => stepScreenshots(step).includes(reference))) return;
       const path = join(screenshots, name);
       if (!(await lstat(path)).isFile()) return;
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -299,7 +299,7 @@ export class RunStore {
   async mutate(
     id: string,
     edit: (run: Run, screenshot: (
-      source: string | Buffer, name: string, inferViewport: boolean,
+      source: string | ImageFile, name: string, inferViewport: boolean,
     ) => Promise<{ path: string; viewport?: string }>) => Promise<void>,
   ): Promise<StoredRun> {
     if (!runId.test(id)) throw new Error("--run must be a run UUID.");
@@ -313,13 +313,13 @@ export class RunStore {
         if (stored.run.verdict !== undefined) throw new Error(`Run ${id} is already completed.`);
         await edit(stored.run, async (source, name, inferViewport) => {
           await requireDirectory(join(directory, "screenshots"));
-          if (Buffer.isBuffer(source)) {
-            const relative = `screenshots/${name}.png`;
+          if (typeof source !== "string") {
+            const relative = `screenshots/${name}${source.extension}`;
             const destination = join(directory, relative);
             const file = await open(destination, "wx", 0o600);
             copied.push(destination);
-            try { await file.writeFile(source); } finally { await file.close(); }
-            return { path: relative };
+            try { await file.writeFile(source.bytes); } finally { await file.close(); }
+            return { path: relative, viewport: inferViewport ? imageViewport(source.bytes) : undefined };
           }
           const sourceStat = await stat(source).catch((error: unknown) => {
             if (!hasCode(error, "ENOENT")) throw error;

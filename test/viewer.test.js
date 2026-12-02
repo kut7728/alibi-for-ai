@@ -604,6 +604,55 @@ async function connectChromium(t, root, onEvent) {
   return { send, evaluate, waitFor };
 }
 
+test("typed checkpoint images render in timeline, grouped view, HTML and PDF", { skip: !chromium, timeout: 20000 }, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const [code, design, reference] = run.steps;
+  const { before, after } = code;
+  const frameUrl = "https://www.figma.com/design/TestFixtureOnly123?node-id=123-456";
+  const acquisition = (id, sha, byte) => ({ id, sha, dirty: false, capturedAt: run.createdAt, artifactSha256: byte.repeat(64) });
+  run.git = { baseSha: "a".repeat(40), headSha: "b".repeat(40), branch: "main", dirty: false };
+  code.checkpoint = design.checkpoint = reference.checkpoint = "open-cart";
+  code.action = design.action = reference.action = "Same checkpoint";
+  Object.assign(code, { device: "HeadlessChrome/159.0.0.0", os: "Test OS", design: { image: reference.after, frameUrl }, capture: {
+    adapter: "chromium-html", entry: "index.html", replaySha256: "c".repeat(64),
+    base: acquisition(invalidId, run.git.baseSha, "a"), final: acquisition(otherId, run.git.headSha, "b"),
+  } });
+  delete design.before;
+  design.design = { image: before, frameUrl };
+  reference.reference = reference.after;
+  delete reference.before;
+  delete reference.after;
+  run.steps = [code, design, reference];
+  run.checks = [];
+  await writeFile(join(directory, "run.json"), JSON.stringify(run));
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelectorAll(".screenshot-title").length === 4');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".screenshot-title")].map(node => node.textContent)`),
+    ["Code comparison", "Design comparison", "Design comparison", "Reference capture"]);
+  const shared = `./screenshots/${run.id}/${after.split("/")[1]}`;
+  assert.equal(await evaluate(`document.querySelectorAll('.exhibit:first-child img[src="${shared}"]').length`), 2);
+  await evaluate(`history.replaceState(null, "", "#case/${run.id}?view=grouped"); render();`);
+  await waitFor('document.querySelectorAll(".grouped-cell").length === 3');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".grouped-cell .grouped-captures > .label")].map(node => node.textContent)`),
+    ["Code comparison", "Design comparison", "Design comparison", "Reference capture"]);
+  assert.equal(await (await fetch(`${url}screenshots/${run.id}/${code.design.image.split("/")[1]}`)).arrayBuffer().then((image) => image.byteLength > 0), true);
+
+  const report = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(${JSON.stringify(run.steps.map(({ id }) => id))}), "width")`);
+  assert.match(report, /@page \{ size: A4 landscape; \}/);
+  assert.match(report, /Figma frame \(supplied export\)/);
+  assert.match(report, /Current app \(supplied\)/);
+  assert.ok(report.includes(`href="${frameUrl}"`));
+  assert.doesNotMatch(report, /<iframe|<script|<img[^>]+src="https?:/);
+  assert.equal((report.match(/<img[^>]+src="data:image\//g) ?? []).length, 7);
+  await writeFile(join(root, "report.html"), report);
+  const exported = await serveSite(t, root);
+  await send("Page.navigate", { url: `${exported}report.html` });
+  await waitFor('document.readyState === "complete" && document.querySelector(".grouped-report") && [...document.images].every(image => image.naturalWidth > 0)');
+  const { data } = await send("Page.printToPDF", { preferCSSPageSize: true, printBackground: true });
+  assert.equal(Buffer.from(data, "base64").subarray(0, 4).toString(), "%PDF");
+});
+
 test("local case deletion stays inline, preserves list state, and refreshes usage on demand", {
   skip: !chromium, timeout: 18000,
 }, async (t) => {

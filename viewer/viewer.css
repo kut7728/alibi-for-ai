@@ -627,6 +627,11 @@ tr + tr td { border-top: 1px solid var(--al-line); }
 .comment-form.compact .comment-hint { display: none; }
 
 .screenshots { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; row-gap: 10px; }
+.screenshots + .screenshots { margin-block-start: 16px; }
+.screenshot-title, .capture-details { grid-column: 1 / -1; }
+.capture-details { margin-block: 4px; font-size: var(--al-text-xs); overflow-wrap: anywhere; }
+.capture-details summary { cursor: pointer; }
+.capture-details dl { margin-block: 8px; }
 .screenshots > .note { grid-column: 1; }
 .compare-toggle { grid-column: 2; width: 36px; height: 36px; margin-inline-start: 12px; }
 .screenshot-pair figcaption { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
@@ -1404,6 +1409,7 @@ table.target-matrix {
 }
 .grouped-cell-top time { margin-inline-start: auto; color: var(--al-muted); font-size: var(--al-text-xs); order: 1; }
 .grouped-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.grouped-captures { display: grid; gap: 6px; }
 .grouped-thumb {
   display: grid;
   position: relative;

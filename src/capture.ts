@@ -104,7 +104,7 @@ export async function recordCapture(store: RunStore, id: string, runRoot: string
       current.steps.push(step);
     }
     const field = side === "base" ? "before" : "after";
-    step[field] = (await screenshot(image, `${step.id}-${field}`, false)).path;
+    step[field] = (await screenshot({ bytes: image, extension: ".png" }, `${step.id}-${field}`, false)).path;
     step.capture![side] = { id: acquisitionId, capturedAt, artifactSha256, ...source };
   });
 }

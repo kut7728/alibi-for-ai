@@ -57,25 +57,27 @@ function groupedRowHeader(row, columns, names, selectRow) {
     ...(outlier === undefined ? [] : [el("span", "grouped-difference", t("differsOnTarget", { target: names[outlier] }))]));
 }
 
-function groupedImage(run, item, side) {
+function groupedImage(run, item, side, path = item[side]) {
   const image = el("img", "shot");
   image.alt = t("screenshotAlt", { label: t(side), action: item.action });
-  image.src = screenshotUrl(run.id, item[side]);
+  image.src = screenshotUrl(run.id, path);
   return image;
 }
 
 function groupedThumbs(run, item) {
-  return el("span", `grouped-pair${run.platform !== "web" && item.formFactor === "tablet" ? " tablet" : ""}`, ...["before", "after"].map((side) => {
-    const preview = el("span", "grouped-thumb");
-    if (item[side]) {
-      const image = groupedImage(run, item, side);
-      image.loading = "lazy";
-      image.addEventListener("error", () => image.replaceWith(el("span", "grouped-absent", t("screenshotError"))));
-      preview.append(image);
-    } else preview.append(el("span", "grouped-absent", t("noScreenshot")));
-    preview.append(el("span", "grouped-thumb-caption label", t(side)));
-    return preview;
-  }));
+  return el("span", "grouped-captures", ...screenshotComparisons(item).map(({ title, sides }) => el("span", "grouped-captures",
+    el("span", "label", t(title)),
+    el("span", `grouped-pair${run.platform !== "web" && item.formFactor === "tablet" ? " tablet" : ""}`, ...sides.map(([side, path]) => {
+      const preview = el("span", "grouped-thumb");
+      if (path) {
+        const image = groupedImage(run, item, side, path);
+        image.loading = "lazy";
+        image.addEventListener("error", () => image.replaceWith(el("span", "grouped-absent", t("screenshotError"))));
+        preview.append(image);
+      } else preview.append(el("span", "grouped-absent", t("noScreenshot")));
+      preview.append(el("span", "grouped-thumb-caption label", t(side)));
+      return preview;
+    })))));
 }
 
 function groupedCell(run, row, index, names, open) {
@@ -166,9 +168,15 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
     nav.update(current, targets.length);
     chips.forEach((chip, index) => chip.setAttribute("aria-pressed", String(index === current)));
     note.textContent = kind === "ui" ? item.note ?? "" : "";
-    body.classList.toggle("logic-body", kind === "logic");
+    const typedCapture = kind === "ui" && (item.capture || item.design || item.reference);
+    body.classList.toggle("logic-body", kind === "logic" || Boolean(typedCapture));
     if (kind === "logic") {
       body.replaceChildren(renderCheck(item));
+      return;
+    }
+    if (typedCapture) {
+      note.textContent = "";
+      body.replaceChildren(renderScreenshots(run.id, item));
       return;
     }
     const sides = ["before", "after"].filter((side) => item[side]);

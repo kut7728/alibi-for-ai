@@ -43,6 +43,8 @@ export type Step = EvidenceTarget & {
   after?: string;
   checkpoint?: string;
   capture?: Capture;
+  design?: { image: string; frameUrl?: string };
+  reference?: string;
   note: string;
   result: Result;
 };
@@ -73,6 +75,11 @@ export type Run = {
 
 export const runId = new RegExp(schema.$defs.id.pattern);
 export const checkpointName = new RegExp(schema.$defs.checkpoint.pattern);
+export const figmaFrameUrl = new RegExp(schema.$defs.figmaFrameUrl.pattern);
+
+export function stepScreenshots({ before, after, design, reference }: Step): string[] {
+  return [before, after, design?.image, reference].filter((path): path is string => path !== undefined);
+}
 let validate: ReturnType<Ajv["compile"]> | undefined;
 
 export function matchesCaptureSource(git: GitMetadata, side: CaptureSide, source: SourceIdentity): boolean {
@@ -98,7 +105,10 @@ export function assertRun(value: unknown, label: string): asserts value is Run {
     if (ids.has(id)) throw new Error(`${label}: invalid run format (duplicate exhibit id ${id}).`);
     ids.add(id);
   }
-  for (const { capture, before, after } of steps) {
+  for (const { capture, before, after, design } of steps) {
+    if (design && (design.image === before || design.image === after)) {
+      throw new Error(`${label}: design evidence needs a separate frame image.`);
+    }
     if (!capture) continue;
     const { base, final } = capture;
     if (platform !== "web" || (git.baseSha === git.headSha && !git.dirty) ||

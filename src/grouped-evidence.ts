@@ -7,7 +7,7 @@ type Column = { key: string; target: Target | null; os: string | null };
 type Result = "pass" | "fail" | "info";
 type Timed = { createdAt?: string };
 type Evidence = Timed & EvidenceTarget & { id: string; result: Result };
-type StepEvidence = Evidence & { action: string; order: number };
+type StepEvidence = Evidence & { action: string; order: number; checkpoint?: string; capture?: unknown; design?: unknown; reference?: string };
 type CheckEvidence = Evidence & { target: string; input: unknown };
 type Exhibit<Step, Check> = { kind: "ui"; item: Step } | { kind: "logic"; item: Check };
 
@@ -68,7 +68,8 @@ export function groupEvidence<Step extends StepEvidence, Check extends CheckEvid
       continue;
     }
     columnsByKey.set(column.key, column);
-    const key = exhibit.kind === "ui" ? JSON.stringify(["ui", exhibit.item.action]) :
+    const key = exhibit.kind === "ui" ? JSON.stringify(["ui", exhibit.item.checkpoint ?? exhibit.item.action,
+      exhibit.item.capture ? "code" : exhibit.item.design ? "design" : exhibit.item.reference ? "reference" : "manual"]) :
       JSON.stringify(["logic", exhibit.item.target, exhibit.item.input], (_key, value: unknown) =>
         value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(
           Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : value);
