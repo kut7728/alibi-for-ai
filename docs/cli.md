@@ -47,7 +47,7 @@ alibai run end --verdict pass --summary "Login succeeds with a valid email."
 - **Run selection.** Recording commands and `run end` use the most recently started open run unless you specify `--run <id>`. Ended runs cannot accept new exhibits.
 - **Screenshots.** Supported extensions are PNG, JPG, JPEG, and WebP, regardless of case. Step numbering starts at 1. Omit `--note` to leave it blank.
 - **Check values.** Use a JSON value, including `null` when you mean an explicit null result. Quote JSON strings as in `--after '"ok"'` and pass negative numbers as in `--before=-1`. To preserve integers outside JavaScript’s safe range (±9,007,199,254,740,991), pass them as JSON strings.
-- **Results and verdicts.** Use `pass`, `fail`, or `info`. Exhibit results default to `info`. The run verdict is required and Alibai generates a one-line summary if you omit `--summary`.
+- **Results and verdicts.** Use `pass`, `fail`, or `info`. Exhibit results default to `info`. The run verdict is required and Alibai generates a one-line summary if you omit `--summary`. Use one or two sentences on one line for observed results and important verification gaps. Leave out metadata already shown elsewhere in the viewer.
 
 For a check that threw an exception, record the error code, name, or message.
 
