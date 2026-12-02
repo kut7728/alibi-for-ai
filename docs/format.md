@@ -12,6 +12,12 @@ UI steps and logic checks may include `formFactor`, `device`, `os`, and `viewpor
 
 The viewer orders UI steps by `order` and logic checks by recording order. It merges the two sequences by comparing the timestamps of their next entries. A UI step comes first when the timestamps match or either timestamp is missing. The case list also reports unreadable runs.
 
+## Checkpoint evidence
+
+New typed UI steps have a stable `checkpoint`. The optional `capture` object records the `chromium-html` adapter, its worktree-relative `entry`, a `replaySha256`, and the present `base` and `final` acquisitions. Each acquisition has its own UUID and UTC `capturedAt`. Its `sha`, `dirty`, and optional `diffSha256` identify the source snapshot. `artifactSha256` identifies the actual bytes served to Chromium. The step's `before` and `after` paths point to images acquired for `base` and `final`, respectively. A missing acquisition has no image path for that side. Git metadata on its own describes a worktree snapshot.
+
+`design.image` points to the original locally supplied frame image and `design.frameUrl`, when present, holds an HTTPS Figma Design file and node link. The design comparison uses the same `after` path as the verified capture when both are on one step. A stand-alone design comparison has `design` and a manually supplied `after` image. `reference` points to an independent image and has no `before`, `after`, `design`, or `capture` fields. Steps with no typed evidence retain their manual screenshot behavior. Use an Alibai viewer that supports typed evidence to open a record that includes these optional fields.
+
 ## Git baseline and snapshots
 
 Alibai captures the branch, HEAD commit, baseline commit, and working tree state when a run starts. `git.dirty` is true when Git porcelain status reports any changes, including untracked files.

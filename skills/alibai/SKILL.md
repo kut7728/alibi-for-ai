@@ -55,6 +55,8 @@ Use the project's pinned tools and documented start commands in the isolated bas
 
 For Flutter, use `fvm flutter pub get` and `fvm flutter run -d <id>`. Open the DevTools URL printed by `fvm flutter run` when required by the project. For mobile automation, check `command -v sim-use` and follow the sim-use skill if available. If the CLI is missing and needed, offer assisted installation as a choice using the [official sim-use instructions](https://github.com/lycorp-jp/sim-use). On macOS use `brew install lycorp-jp/tap/sim-use`. Android needs `sim-use android init --device <serial>` once per supported device to install its bridge. If unavailable or declined, replay using existing UI tests or relevant device tools and capture using `xcrun simctl io "$device_id" screenshot "$path"` or `adb -s "$device_id" exec-out screencap -p > "$path"`. For web, use the browser's screenshot tool.
 
+For a tracked, self-contained HTML web app, use `alibai capture` with the same checkpoint, viewport, and replay selectors on each side. Select the base worktree with `--source` and use the final checkout for the other acquisition. Attach a supplied design export with `alibai design` so the design comparison can reuse the final image. Use `alibai reference` for material that does not belong to a code or design pair. For other apps, batch-register the manually captured files as below. [Capture and comparison commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints)
+
 ```sh
 for checkpoint in open-cart confirm-order; do
   set --

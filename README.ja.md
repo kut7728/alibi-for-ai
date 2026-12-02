@@ -123,6 +123,14 @@ Node.js 22 以降と Git が必要です。
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="カートの丸め処理を 375px と 1440px で比較するグループ表示" width="860">
 
+## チェックポイントの撮影とデザイン比較
+
+`alibai capture` で、Git が追跡している単一 HTML のアプリを Chromium で実行します。基準と最終のワークツリーで、同じ名前のチェックポイントを同じビューポートで再現します。Alibai は実行したビルドのフィンガープリントを記録し、未撮影の側を表示します。`--chromium` にインストール済みの Chromium 実行ファイルを指定するか、`npx playwright install chromium --only-shell` で Chromium Headless Shell を入手します。
+
+`alibai design --checkpoint <名前> --frame <ファイル> --figma <フレームURL>` で、Figma から書き出した画像とリンクを登録します。デザイン比較にはチェックポイントの最終画像が使われます。デザインだけをレビューする場合は、`--app <ファイル>` でアプリの画像を登録します。`alibai reference` では参考画像を個別に記録できます。
+
+ネイティブアプリや対応範囲外のウェブビルドは、テストで撮影した画像を `alibai step` で登録します。モバイル操作にはインストール済みの [sim-use](https://github.com/lycorp-jp/sim-use) を利用でき、macOS では `brew install lycorp-jp/tap/sim-use` で導入できます。既存の UI テストや `simctl`、`adb` でも撮影できます。 [キャプチャコマンドと代替手段](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints) · [サンプルデモ](https://kut7728.github.io/alibi-for-ai/?lang=ja#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
+
 ## 証拠を共有する
 
 1. **証拠にコメントを書きます。** **コメントする** または **⌘/Ctrl+Enter** で投稿し、**⋯** メニューから編集・削除できます。コメントには**太字**、コード、リンクを使えます。
@@ -139,6 +147,9 @@ Node.js 22 以降と Git が必要です。
 | --- | --- |
 | `alibai run start` | テストケースの記録を開始します。 |
 | `alibai step` | UI の操作とスクリーンショットを記録します。 |
+| `alibai capture` | ブラウザーで検証したチェックポイントを撮影して比較します。 |
+| `alibai design` | 登録したデザインフレームとアプリ画像を比較します。 |
+| `alibai reference` | 参考画像を個別に記録します。 |
 | `alibai check` | ロジックの検証結果を記録します。 |
 | `alibai run end` | 判定と概要を保存します。 |
 | `alibai list` | 記録したケースを一覧表示します。 |

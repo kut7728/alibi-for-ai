@@ -121,6 +121,14 @@ Open a case with multiple recorded targets and select **Grouped** in the evidenc
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="Grouped evidence comparing the basket rounding test at 375px and 1440px" width="860">
 
+## Capture checkpoints and compare designs
+
+Use `alibai capture` to run a tracked, self-contained HTML app in Chromium. Replay the same named checkpoint in the base and final Git worktrees at the same viewport. Alibai records each rendered build’s fingerprint and shows any missing side. Pass an installed Chromium executable with `--chromium`, or install Chromium Headless Shell with `npx playwright install chromium --only-shell`.
+
+Use `alibai design --checkpoint <name> --frame <file> --figma <frame-url>` to attach a supplied Figma export and link. The comparison reuses the checkpoint’s final image. Add `--app <file>` for a stand-alone, manually recorded design review. `alibai reference` records a separate reference image.
+
+For native apps and web builds outside this adapter, register screenshots from your tests with `alibai step`. For mobile automation, you can use [sim-use](https://github.com/lycorp-jp/sim-use) if installed or choose to install it with `brew install lycorp-jp/tap/sim-use` on macOS. Existing UI tests, `simctl`, and `adb` can also capture images. [Capture commands and fallback](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints) · [Synthetic demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
+
 ## Share evidence
 
 1. **Comment on an exhibit.** Use **Comment** or **⌘/Ctrl+Enter** to post. The **⋯** menu lets you edit or delete comments. Comments support **bold**, code, and links.
@@ -137,6 +145,9 @@ To share the case itself, copy its whole directory from `.alibai/runs/`, includi
 | --- | --- |
 | `alibai run start` | Start a test case. |
 | `alibai step` | Record a UI step with screenshots. |
+| `alibai capture` | Capture and pair verified browser checkpoints. |
+| `alibai design` | Compare a supplied design frame and an app capture. |
+| `alibai reference` | Record a separate reference image. |
 | `alibai check` | Record a logic check. |
 | `alibai run end` | Save the verdict and summary. |
 | `alibai list` | List recorded cases. |

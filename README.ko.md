@@ -123,6 +123,14 @@ Node.js 22 이상과 Git이 필요합니다.
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="장바구니 반올림 테스트의 375px와 1440px 결과를 비교하는 화면" width="860">
 
+## 체크포인트 캡처와 디자인 비교
+
+`alibai capture`로 Git에서 추적하는 단일 HTML 앱을 Chromium에서 실행합니다. 기준과 최종 작업 트리에서 같은 이름의 체크포인트를 같은 뷰포트로 재현합니다. Alibai는 실행한 빌드의 지문을 기록하고 누락된 캡처를 표시합니다. 설치된 Chromium 실행 파일을 `--chromium`으로 지정하거나 `npx playwright install chromium --only-shell`로 Chromium Headless Shell을 설치합니다.
+
+`alibai design --checkpoint <이름> --frame <파일> --figma <프레임-URL>`로 Figma 내보내기 이미지와 링크를 등록합니다. 디자인 비교는 같은 체크포인트의 최종 이미지를 재사용합니다. 디자인만 검토할 때는 `--app <파일>`로 앱 이미지를 직접 등록합니다. `alibai reference`는 참고 이미지를 별도로 기록합니다.
+
+네이티브 앱이나 이 캡처 방식의 지원 범위를 벗어나는 웹 빌드는 테스트에서 얻은 스크린샷을 `alibai step`으로 등록합니다. 모바일 자동화에는 설치된 [sim-use](https://github.com/lycorp-jp/sim-use)를 쓰거나 macOS에서 `brew install lycorp-jp/tap/sim-use`로 설치할 수 있습니다. 기존 UI 테스트, `simctl`, `adb`로도 캡처할 수 있습니다. [캡처 명령과 대체 방법](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints) · [합성 데이터 데모](https://kut7728.github.io/alibi-for-ai/?lang=ko#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
+
 ## 증거 공유
 
 1. **증거에 댓글을 답니다.** **댓글 달기** 버튼이나 **⌘/Ctrl+Enter**로 등록하고, **⋯** 메뉴로 수정하거나 삭제합니다. 댓글에는 **굵은 글씨**, 코드, 링크를 넣을 수 있습니다.
@@ -139,6 +147,9 @@ Node.js 22 이상과 Git이 필요합니다.
 | --- | --- |
 | `alibai run start` | 테스트 기록을 시작합니다. |
 | `alibai step` | UI 단계와 스크린샷을 기록합니다. |
+| `alibai capture` | 브라우저에서 검증된 체크포인트를 캡처하고 짝을 맞춥니다. |
+| `alibai design` | 직접 등록한 디자인 프레임과 앱 캡처를 비교합니다. |
+| `alibai reference` | 참고 이미지를 별도로 기록합니다. |
 | `alibai check` | 로직 검사 결과를 기록합니다. |
 | `alibai run end` | 판정과 요약을 저장합니다. |
 | `alibai list` | 저장한 기록을 나열합니다. |
