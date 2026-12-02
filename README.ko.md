@@ -22,11 +22,13 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="375px와 1440px를 첫 웹 테스트 프리셋으로 저장하고, 열어 둔 사건에 증거가 추가되고 판정이 갱신되는 모습을 봅니다. 예시 기록으로 로컬 삭제 확인과 저장공간 사용량을 살펴보고, 예약 증거의 댓글과 전후 비교 슬라이더를 확인한 뒤 Flutter 사건을 기기별 또는 OS별로 묶어 봅니다." width="960"></a>
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38?view=grouped&amp;by=device"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="Studio Times의 iOS 예약 상세 화면입니다. 코드 비교 슬라이더로 기준과 최종 빌드를 살펴보고, 디자인 비교에서 같은 최종 앱 화면을 확인합니다." width="960" height="688"></a>
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">라이브 데모</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38">Studio Times 모바일 데모 (iOS)</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/7d7e02ab-6381-46b9-a08d-f2ed4065e594">Android 데모</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped">Studio Times 웹 데모</a> ·
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko">데모 사례 목록</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">이전 증거 살펴보기 영상 (MP4)</a>
 </p>
@@ -123,13 +125,23 @@ Node.js 22 이상과 Git이 필요합니다.
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="장바구니 반올림 테스트의 375px와 1440px 결과를 비교하는 화면" width="860">
 
+## 체크포인트 캡처와 디자인 비교
+
+`alibai capture start`로 빌드한 `.app`을 iOS 시뮬레이터에, 단일 APK를 Android 에뮬레이터에 설치하고 실행합니다. 앱을 조작한 뒤 `alibai capture --session <ID> --checkpoint <이름>`으로 체크포인트를 기록합니다. Alibai는 캡처 직전과 직후에 설치 파일의 내용과 실행한 프로세스가 포그라운드에 있는지 확인합니다. 선택한 Git 스냅샷도 확인하며, 빌드 파일을 어느 소스에서 만들었는지는 기록자가 지정합니다. [모바일 명령과 Flutter 데모](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-ios-simulators-and-android-emulators)
+
+`alibai capture`로 Git에서 추적하는 단일 HTML 앱을 Chromium에서 실행합니다. 기준과 최종 작업 트리에서 같은 이름의 체크포인트를 같은 뷰포트로 재현합니다. Alibai는 실행한 빌드의 지문을 기록하고 누락된 캡처를 표시합니다. 설치된 Chromium 실행 파일을 `--chromium`으로 지정하거나 `npx playwright install chromium --only-shell`로 Chromium Headless Shell을 설치합니다.
+
+`alibai design --checkpoint <이름> --frame <파일> --figma <프레임-URL>`로 Figma 내보내기 이미지와 링크를 등록합니다. 디자인 비교는 같은 체크포인트의 최종 이미지를 재사용합니다. 디자인만 검토할 때는 `--app <파일>`로 앱 이미지를 직접 등록합니다. `alibai reference`는 참고 이미지를 별도로 기록합니다.
+
+실기기, 분할 APK, 로컬 또는 호스팅 서버에서 실행하는 웹 앱은 기존 브라우저나 기기 도구로 화면을 캡처한 뒤 `alibai step`으로 등록합니다. 검증 캡처에는 iOS에서 `simctl`과 [sim-use](https://github.com/lycorp-jp/sim-use), Android에서 `adb`를 사용합니다. macOS에서는 `brew install lycorp-jp/tap/sim-use`로 sim-use를 설치할 수 있습니다. [캡처 요구사항과 수동 등록 방법](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints)
+
 ## 증거 공유
 
 1. **증거에 댓글을 답니다.** **댓글 달기** 버튼이나 **⌘/Ctrl+Enter**로 등록하고, **⋯** 메뉴로 수정하거나 삭제합니다. 댓글에는 **굵은 글씨**, 코드, 링크를 넣을 수 있습니다.
 2. **공유할 증거를 선택합니다.** 개별 증거에 체크하거나 타임라인 위에서 **전체 선택**을 누릅니다. 화면 하단에 고정된 도구 모음에서 선택 개수를 확인하거나 선택을 해제할 수 있습니다.
 3. **보고서를 내보냅니다.** **HTML 보고서**는 사건 요약과 선택한 스크린샷, 로직 검사, 댓글을 한 파일에 담습니다. **PDF**를 누르면 브라우저의 인쇄 창에서 **PDF로 저장**을 선택할 수 있습니다.
 
-기록 자체를 공유하려면 `.alibai/runs/`에서 스크린샷과 댓글을 포함한 실행 디렉터리 전체를 복사합니다. 받는 사람은 자신의 Git 작업 트리에서 같은 위치에 넣고 `alibai open`으로 열 수 있습니다. 라이브 데모에 작성한 댓글은 사용 중인 브라우저에 저장됩니다.
+기록을 공유하려면 `.alibai/runs/<실행-ID>/`에서 `run.json`, `screenshots/`, 그리고 있다면 `comments.json`을 복사합니다. 받는 사람은 자신의 Git 작업 트리에서 같은 위치에 넣고 `alibai open`으로 열 수 있습니다. 라이브 데모에 작성한 댓글은 사용 중인 브라우저에 저장됩니다.
 
 <a name="기록하기"></a>
 
@@ -139,6 +151,10 @@ Node.js 22 이상과 Git이 필요합니다.
 | --- | --- |
 | `alibai run start` | 테스트 기록을 시작합니다. |
 | `alibai step` | UI 단계와 스크린샷을 기록합니다. |
+| `alibai capture start` | 시뮬레이터 또는 에뮬레이터에 앱을 설치하고 실행합니다. |
+| `alibai capture` | 검증된 모바일 또는 브라우저 캡처를 기록하고 짝을 맞춥니다. |
+| `alibai design` | 직접 등록한 디자인 프레임과 앱 캡처를 비교합니다. |
+| `alibai reference` | 참고 이미지를 별도로 기록합니다. |
 | `alibai check` | 로직 검사 결과를 기록합니다. |
 | `alibai run end` | 판정과 요약을 저장합니다. |
 | `alibai list` | 저장한 기록을 나열합니다. |

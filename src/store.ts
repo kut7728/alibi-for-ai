@@ -1,9 +1,9 @@
 import { constants, type BigIntStats, type Dirent } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { hasCode, readOptionalFile, readOptionalJson, saveJson, withDirectoryLock } from "./files";
-import { assertRun, parseJson, runId, type Run } from "./report";
-import { screenshotViewport } from "./screenshot";
+import { assertRun, parseJson, runId, stepScreenshots, type Run } from "./report";
+import { imageViewport, screenshotViewport, type ImageFile } from "./screenshot";
 
 async function requireDirectory(path: string): Promise<void> {
   if (!(await lstat(path)).isDirectory()) throw new Error(`Expected a directory at ${path}.`);
@@ -164,7 +164,7 @@ export class RunStore {
       for (const path of [this.home, this.runs, directory, screenshots]) await requireDirectory(path);
       const { run } = await this.read(directory, id);
       const reference = `screenshots/${name}`;
-      if (!run.steps.some(({ before, after }) => before === reference || after === reference)) return;
+      if (!run.steps.some((step) => stepScreenshots(step).includes(reference))) return;
       const path = join(screenshots, name);
       if (!(await lstat(path)).isFile()) return;
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -296,10 +296,34 @@ export class RunStore {
     return withDirectoryLock(join(directory, ".lock"), `Run ${id}`, "this run", action, wait);
   }
 
+  async openRecord(id: string): Promise<StoredRun> {
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new Error(`Open run ${id} was not found.`);
+    const record = await this.read(directory, id);
+    if (record.run.verdict !== undefined) throw new Error(`Open run ${id} was not found.`);
+    return record;
+  }
+
+  async saveCaptureSession(id: string, sessionId: string, value: unknown): Promise<void> {
+    if (!runId.test(sessionId)) throw new Error("Invalid capture session ID.");
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new Error(`Open run ${id} was not found.`);
+    await this.withRunLock(directory, id, async () => {
+      await this.openRecord(id);
+      await saveJson(directory, `capture-${sessionId}.json`, value);
+    });
+  }
+
+  async captureSession(id: string, sessionId: string): Promise<unknown> {
+    if (!runId.test(sessionId)) throw new Error("--session must be a capture session UUID.");
+    const { path } = await this.openRecord(id);
+    return readOptionalJson(join(dirname(path), `capture-${sessionId}.json`));
+  }
+
   async mutate(
     id: string,
     edit: (run: Run, screenshot: (
-      source: string, name: string, inferViewport: boolean,
+      source: string | ImageFile, name: string, inferViewport: boolean,
     ) => Promise<{ path: string; viewport?: string }>) => Promise<void>,
   ): Promise<StoredRun> {
     if (!runId.test(id)) throw new Error("--run must be a run UUID.");
@@ -312,12 +336,20 @@ export class RunStore {
         const stored = { path, run: structuredClone(run) };
         if (stored.run.verdict !== undefined) throw new Error(`Run ${id} is already completed.`);
         await edit(stored.run, async (source, name, inferViewport) => {
+          await requireDirectory(join(directory, "screenshots"));
+          if (typeof source !== "string") {
+            const relative = `screenshots/${name}${source.extension}`;
+            const destination = join(directory, relative);
+            const file = await open(destination, "wx", 0o600);
+            copied.push(destination);
+            try { await file.writeFile(source.bytes); } finally { await file.close(); }
+            return { path: relative, viewport: inferViewport ? imageViewport(source.bytes) : undefined };
+          }
           const sourceStat = await stat(source).catch((error: unknown) => {
             if (!hasCode(error, "ENOENT")) throw error;
             throw new Error(`Screenshot was not found: ${source}`);
           });
           if (!sourceStat.isFile()) throw new Error(`Screenshot must be a regular file: ${source}`);
-          await requireDirectory(join(directory, "screenshots"));
           const relative = `screenshots/${name}${extname(source).toLowerCase()}`;
           const destination = join(directory, relative);
           await copyFile(source, destination, constants.COPYFILE_EXCL);

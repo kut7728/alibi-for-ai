@@ -36,10 +36,15 @@ alibai run end --verdict pass --summary "Login succeeds with a valid email."
 | --- | --- | --- |
 | `alibai run start` | `--title <title>` | `--platform <flutter\|ios\|android\|web>` (default `web`), `--agent <name>`, `--base <ref>`, `--preset <name>` to record the preset used |
 | `alibai step` | `--action <action>` and at least one of `--before <file>` and `--after <file>` | `--note <text>`, `--result <result>`, `--run <id>` |
+| `alibai capture` | `--checkpoint <name>`, `--side <base\|final>`, `--entry <file>`, `--viewport <WxH>`, `--chromium <executable>` | `--source <worktree>`, `--replay <selectors.json>`, `--run <id>` |
+| `alibai capture start` | `--platform <ios\|android>`, `--side <base\|final>`, `--device <id>`, `--app-id <id>`, `--artifact <app-or-apk>` | `--source <worktree>`, `--aapt <aapt2-executable>` for Android, `--run <id>` |
+| `alibai capture` with a mobile session | `--session <id>`, `--checkpoint <name>` | `--run <id>` |
+| `alibai design` | `--checkpoint <name>`, `--frame <file>` | `--figma <frame-url>`, `--app <file>` for a stand-alone comparison, target flags, `--run <id>` |
+| `alibai reference` | `--checkpoint <name>`, `--image <file>` | Target flags, `--run <id>` |
 | `alibai check` | `--target <target>`, `--input <json>`, `--before <json>`, and at least one of `--after <json>` and `--error <text>` | `--expected <json>`, `--result <result>`, `--run <id>` |
 | `alibai run end` | `--verdict <result>` | `--summary <text>`, `--run <id>` |
 
-- **Run selection.** `step`, `check`, and `run end` use the most recently started open run unless you specify `--run <id>`. Ended runs cannot accept new exhibits.
+- **Run selection.** Recording commands and `run end` use the most recently started open run unless you specify `--run <id>`. Ended runs cannot accept new exhibits.
 - **Screenshots.** Supported extensions are PNG, JPG, JPEG, and WebP, regardless of case. Step numbering starts at 1. Omit `--note` to leave it blank.
 - **Check values.** Use a JSON value, including `null` when you mean an explicit null result. Quote JSON strings as in `--after '"ok"'` and pass negative numbers as in `--before=-1`. To preserve integers outside JavaScript’s safe range (±9,007,199,254,740,991), pass them as JSON strings.
 - **Results and verdicts.** Use `pass`, `fail`, or `info`. Exhibit results default to `info`. The run verdict is required and Alibai generates a one-line summary if you omit `--summary`.
@@ -53,6 +58,113 @@ alibai check --target parseAge --input '"invalid"' --before null --error TypeErr
 Use `--form-factor`, `--device`, `--os`, and `--viewport` to record the target for a UI step or logic check. Form factors are `small-phone`, `large-phone`, `tablet`, `foldable`, `desktop`, and `custom`. Use an OS label such as `"iOS 17.5"` or `"Android 14 (API 34)"`. The viewport can be dimensions such as `375x667` or a label such as `"mobile 375px"`. When a step omits it, Alibai uses the after screenshot's pixel dimensions when readable, then the before screenshot's. The viewer filters web evidence by viewport and app evidence by device or OS. It displays stored viewport labels as recorded and converts dimensions such as `375x667` to `375px`. The platform set by `alibai run start --platform` determines how all evidence in a case is displayed. Select All applies to the visible exhibits when a filter is active.
 
 See the [run format](format.md#git-baseline-and-snapshots) for baseline selection and the Git data captured at run start and end.
+
+## Capture and compare checkpoints
+
+`alibai capture` runs a tracked, self-contained UTF-8 HTML app in a fresh Chromium profile with external resources blocked. It supports inline CSS and JavaScript and inlined images and fonts. The HTML file can be up to 4 MiB. Use an installed Chromium executable, such as Chrome, or download the [Playwright Chromium Headless Shell](https://playwright.dev/docs/browsers#chromium-headless-shell) with `npx playwright install chromium --only-shell`. Set `chromium` to the absolute path to the executable. Alibai keeps the browser sandbox enabled.
+
+Run these commands in the final worktree. This example assumes both revisions contain a tracked `index.html` with a `#booking` button. Choose a baseline commit that differs from the final source. Keep the final snapshot stable from `run start` through capture. Store replay files outside the worktree if you generate them after starting a run.
+
+```sh
+base_sha=$(git merge-base HEAD origin/main)
+scratch=$(mktemp -d)
+git worktree add --detach "$scratch/base" "$base_sha"
+printf '%s\n' '["#booking"]' > "$scratch/replay.json"
+alibai run start --title "Review booking" --platform web --base "$base_sha"
+alibai capture --checkpoint open-booking --side base --source "$scratch/base" \
+  --entry index.html --viewport 375x640 --chromium "$chromium" --replay "$scratch/replay.json"
+alibai capture --checkpoint open-booking --side final \
+  --entry index.html --viewport 375x640 --chromium "$chromium" --replay "$scratch/replay.json"
+```
+
+Checkpoint names use lowercase letters, digits, hyphens, and underscores. The optional replay file lists CSS selectors to click in order. Each selector must match one visible, enabled element when the click runs. Omit `--replay` to capture the initial screen. Use the same replay bytes for both sides. The adapter uses a CSS-pixel viewport with device pixel ratio 1 and supports sides of 10–2560 pixels. A narrow viewport tests responsive width on the host browser.
+
+Alibai checks the clean base commit and the final commit plus any recorded dirty fingerprint against the actual worktrees. For an unchanged file, the checkout bytes must match the committed file. It records a SHA-256 fingerprint of the HTML Chromium executed, capture time, browser version, host kernel and architecture, and viewport. Matching checkpoint and target captures share one exhibit. A different target or absent side shows missing evidence. Identical screenshot pixels are valid when independently captured from distinct build artifacts. An exact retry keeps the first saved acquisition. A changed snapshot, build artifact, or replay for that target is rejected. Verification describes the browser acquisition and its executed file. Use `--verdict` separately to report the outcome of your test.
+
+To compare the same final image to a design, attach the original local export to the capture checkpoint. Use the exact `--viewport`, `--device`, or `--os` if needed to select a target. Use Figma Design’s **Copy link to selection** on the frame and pass the resulting URL as `frame_url`. Alibai stores only the file and node identifiers from the supplied link. It stores the original raster image bytes and labels both the link and image as supplied. Opening the link requires the viewer to click it. [Figma frame sharing](https://help.figma.com/hc/en-us/articles/360040531773-Share-files-and-prototypes)
+
+```sh
+alibai design --checkpoint open-booking --viewport 375x640 --frame frame.png --figma "$frame_url"
+alibai reference --checkpoint open-booking --image initial-state.png --viewport 375x640
+alibai run end --verdict info --summary "Booking evidence is ready for review."
+git worktree remove "$scratch/base"
+```
+
+For a design-only run, use `alibai design --checkpoint open-booking --frame frame.png --app current.png --figma "$frame_url"`. Omit `--figma` for a locally supplied design image without a Figma link. Supply PNG, JPEG, or WebP files up to 32 MiB. A reference is a separate exhibit and cannot complete a code pair. `alibai step` continues to register manually supplied screenshots, including one-sided screenshots, for any platform.
+
+For hosted web apps, multi-file web builds, and other unsupported targets, replay with your existing UI tests or browser/device tools. Register their saved screenshots using `alibai step`.
+
+### Capture iOS simulators and Android emulators
+
+Build the base and final apps independently. From the final worktree, start a `flutter`, `ios`, or `android` run. Use a booted iOS simulator UUID or an online Android emulator serial. `capture start` installs or updates the supplied app on that target and starts a new app process. Pick a test target with suitable app data and replay equivalent initial state on both sides.
+
+On iOS, the session uses Xcode’s `simctl` and `sim-use` with a working bundle identifier in the structured foreground response. On Android, put `adb` on `PATH` and set `ANDROID_HOME` to an SDK that includes Android build-tools, or pass `--aapt` with the path to `aapt2`. The Android adapter handles a single APK for the emulator's primary user. Check `command -v sim-use` when using mobile automation. If needed, choose whether to install [sim-use](https://github.com/lycorp-jp/sim-use) with `brew install lycorp-jp/tap/sim-use` on macOS. For Android interaction through sim-use, run `sim-use android init --device <serial>` once on the selected emulator. The Android capture adapter uses `adb` and works independently of that bridge.
+
+```sh
+run_id=$(alibai run start --platform flutter --base "$base_sha" --title "Review booking" --json | jq -r .id)
+base_session=$(alibai capture start --run "$run_id" --platform ios --side base \
+  --source "$base_worktree" --device "$simulator_uuid" --app-id "$bundle_id" --artifact "$base_app")
+sim-use ui --device "$simulator_uuid"
+sim-use tap --label 'Show booking details' --device "$simulator_uuid" --wait-timeout 3
+sim-use ui --device "$simulator_uuid"
+alibai capture --run "$run_id" --session "$base_session" --checkpoint open-booking
+
+final_session=$(alibai capture start --run "$run_id" --platform ios --side final \
+  --device "$simulator_uuid" --app-id "$bundle_id" --artifact "$final_app")
+sim-use ui --device "$simulator_uuid"
+sim-use tap --label 'Show booking details' --device "$simulator_uuid" --wait-timeout 3
+sim-use ui --device "$simulator_uuid"
+alibai capture --run "$run_id" --session "$final_session" --checkpoint open-booking
+alibai design --run "$run_id" --checkpoint open-booking --frame frame.png
+```
+
+For an Android run, use `--platform android` on `capture start`, `--device <emulator-serial>`, `--app-id <package-id>`, and the single APK on each side. If driving it with sim-use, omit `--wait-timeout` for Android taps. The agent or tester controls builds, input data, and actions. Pairing uses the same checkpoint, actual app ID, device identity and OS build, and observed screenshot dimensions. Android combines the emulator serial and AVD name with a fingerprint of its persisted userdata ID. Record a usable side even if the other is missing.
+
+The session attests the selected worktree’s commit and dirty fingerprint at session creation and checks that snapshot again when capturing. **The artifact’s origin from that worktree is supplied by the recorder.** Alibai observes the local artifact, matches the installed bytes, and checks the installation and foreground process before and after acquisition. iOS uses the file paths and contents in the `simctl` app bundle. Android fingerprints the installed base APK found by the package manager. Installation and process identities invalidate old sessions after detectable reinstalls, relaunches or reboots. These are sampled checks around a device screenshot. Keep the app active and restart the session after a rebuild, reload or relaunch. Flutter hot reload and live updates can change running state without changing the installed artifact and fall outside the verification scope.
+
+Use `alibai step` for physical devices, split APKs, unsupported app or window states, and environments without usable verification tools. Replay with existing UI tests or available device tools, then save PNGs with `xcrun simctl io "$device_id" screenshot "$path"` or `adb -s "$device_id" exec-out screencap -p > "$path"`. If launching manually in an FVM project, use `fvm flutter run -d <id>` and the DevTools URL printed by Flutter.
+
+### Reproduce the Studio Times mobile demo
+
+The public iOS and Android cases come from separate recordings with their own base and final commits. Their device and session identifiers use public aliases. Both cases compare the booking screen with the same locally supplied synthetic design. [iOS demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38) · [Android demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/7d7e02ab-6381-46b9-a08d-f2ed4065e594) · [Web demo](https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
+
+Use a fresh test simulator or emulator. Set `repo` to this clone’s absolute path. Install FVM’s Flutter `3.50.1` with `fvm install 3.50.1` if it is missing, then prepare two Git worktrees from the synthetic app source.
+
+```sh
+npm ci
+npm run build
+demo=$(node scripts/prepare-mobile-demo.js)
+project=$(printf '%s' "$demo" | jq -r .root)
+base_worktree=$(printf '%s' "$demo" | jq -r .base)
+base_sha=$(printf '%s' "$demo" | jq -r .baseSha)
+xcconfig=$(printf '%s' "$demo" | jq -r .xcodeConfig)
+```
+
+For iOS on Apple Silicon with Xcode 27.2, build both artifacts before starting a case. The supplied Xcode configuration selects ARM64 for the simulator.
+
+```sh
+(cd "$base_worktree" && XCODE_XCCONFIG_FILE="$xcconfig" fvm flutter build ios --simulator --debug --no-codesign)
+(cd "$project" && XCODE_XCCONFIG_FILE="$xcconfig" fvm flutter build ios --simulator --debug --no-codesign)
+base_app="$base_worktree/build/ios/iphonesimulator/Runner.app"
+final_app="$project/build/ios/iphonesimulator/Runner.app"
+bundle_id=org.alibai.studioTimes
+```
+
+For Android, run `fvm flutter build apk --debug` in both worktrees. Use `build/app/outputs/flutter-apk/app-debug.apk` and `org.alibai.studio_times`. From `$project`, run the capture commands above with `node "$repo/dist/cli.js"` in place of `alibai`. Record `initial-screen` before opening the booking details and `open-booking` after opening them. Attach the repo’s [supplied synthetic design image](https://github.com/kut7728/alibi-for-ai/blob/main/examples/studio-times-capture/screenshots/7f97e6fe-367c-4aaa-92df-2964b239d6de-design.png) at `open-booking` without a Figma URL. End the run and open it with `node "$repo/dist/cli.js" open` from `$project`. This supplies original mobile evidence for recording while keeping the web demo runnable.
+
+### Reproduce the Studio Times demo
+
+From a clone of this repository with Node.js 22 or later, run the following commands. The script creates a temporary Git project and prints its `root`, run `id`, and `path`. Use `node /absolute/path/to/alibi-for-ai/dist/cli.js open` from that project root to open the actual recorded case.
+
+```sh
+npm ci
+npm run build
+npx playwright install chromium --only-shell
+chromium=/absolute/path/to/chrome-headless-shell
+node scripts/record-capture-demo.js "$chromium"
+```
+
+The demo uses an original synthetic app and a locally rendered design image. A public Figma frame can be added after an original Studio Times frame is approved for public sharing. Verify its share link in a signed-out browser, then attach its original raster export with `alibai design` before ending the run. [Studio Times demo case](https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped)
 
 ## Discover and save test targets
 

@@ -1,6 +1,6 @@
 const { lstat, mkdir, readFile, realpath, rm, writeFile } = require("node:fs/promises");
 const { dirname, join } = require("node:path");
-const { assertRun, parseJson, runId } = require("../dist/report");
+const { assertRun, parseJson, runId, stepScreenshots } = require("../dist/report");
 
 const examples = [
   ["examples/cart-rounding", "en"],
@@ -8,6 +8,9 @@ const examples = [
   ["examples/workshop-booking", "ko"],
   ["examples/offline-favorite-routes", "ko"],
   ["examples/warehouse-shipping-fee", "ko"],
+  ["examples/studio-times-capture", "en"],
+  ["examples/studio-times-mobile/ios", "en"],
+  ["examples/studio-times-mobile/android", "en"],
 ];
 const assets = [
   "index.html", "favicon.svg", "tokens.css", "viewer.css", "messages.js", "evidence.js", "devices.js", "targets.js", "grouped-view.js", "viewer.js",
@@ -92,7 +95,7 @@ async function buildPages(directory) {
     const seeds = parseJson((await readSource(sidecar)).toString("utf8"), sidecar);
     assertDemoComments(seeds, run, sidecar);
     comments[run.id] = seeds;
-    for (const name of new Set(run.steps.flatMap(({ before, after }) => [before, after]).filter(Boolean))) {
+    for (const name of new Set(run.steps.flatMap(stepScreenshots))) {
       if (!/\.(png|webp)$/.test(name)) throw new Error(`Expected a PNG or WebP demo screenshot: ${name}`);
       files.set(`screenshots/${run.id}/${name.split("/")[1]}`, await readSource(`${example}/${name}`));
     }

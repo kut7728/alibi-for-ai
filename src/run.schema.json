@@ -65,11 +65,74 @@
     "result": { "enum": ["pass", "fail", "info"] },
     "formFactor": { "enum": ["small-phone", "large-phone", "tablet", "foldable", "desktop", "custom"] },
     "screenshot": { "type": "string", "pattern": "^screenshots/[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9]+)?$" },
+    "checkpoint": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,79}$" },
+    "figmaFrameUrl": { "type": "string", "pattern": "^https://www\\.figma\\.com/(?:design|file)/[A-Za-z0-9]+\\?node-id=[0-9]+-[0-9]+(?![\\s\\S])" },
+    "design": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image"],
+      "properties": {
+        "image": { "$ref": "#/$defs/screenshot" },
+        "frameUrl": { "$ref": "#/$defs/figmaFrameUrl" }
+      }
+    },
+    "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "acquisition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "capturedAt", "sha", "dirty", "artifactSha256"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "capturedAt": { "$ref": "#/$defs/timestamp" },
+        "sha": { "type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$" },
+        "dirty": { "type": "boolean" },
+        "diffSha256": { "$ref": "#/$defs/digest" },
+        "artifactSha256": { "$ref": "#/$defs/digest" },
+        "sessionId": { "$ref": "#/$defs/id" }
+      },
+      "if": { "properties": { "dirty": { "const": true } } },
+      "then": { "required": ["diffSha256"] },
+      "else": { "not": { "required": ["diffSha256"] } }
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter"],
+      "anyOf": [{ "required": ["base"] }, { "required": ["final"] }],
+      "if": { "properties": { "adapter": { "const": "chromium-html" } } },
+      "then": { "required": ["entry", "replaySha256"], "properties": { "appId": false, "targetId": false, "osBuild": false } },
+      "else": { "required": ["appId", "targetId", "osBuild"], "properties": { "entry": false, "replaySha256": false } },
+      "properties": {
+        "adapter": { "enum": ["chromium-html", "ios-simulator", "android-emulator"] },
+        "entry": { "$ref": "#/$defs/text" },
+        "replaySha256": { "$ref": "#/$defs/digest" },
+        "appId": { "$ref": "#/$defs/text" },
+        "targetId": { "$ref": "#/$defs/text" },
+        "osBuild": { "$ref": "#/$defs/text" },
+        "base": { "$ref": "#/$defs/acquisition" },
+        "final": { "$ref": "#/$defs/acquisition" }
+      }
+    },
     "step": {
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "order", "action", "note", "result"],
-      "anyOf": [{ "required": ["before"] }, { "required": ["after"] }],
+      "anyOf": [{ "required": ["before"] }, { "required": ["after"] }, { "required": ["reference"] }],
+      "dependentRequired": {
+        "capture": ["checkpoint", "device", "os", "viewport", "formFactor"],
+        "design": ["checkpoint"],
+        "reference": ["checkpoint"]
+      },
+      "allOf": [
+        {
+          "if": { "required": ["reference"] },
+          "then": { "not": { "anyOf": [{ "required": ["before"] }, { "required": ["after"] }, { "required": ["design"] }, { "required": ["capture"] }] } }
+        },
+        {
+          "if": { "required": ["design"], "not": { "required": ["capture"] } },
+          "then": { "required": ["after"], "not": { "required": ["before"] } }
+        }
+      ],
       "properties": {
         "id": { "$ref": "#/$defs/id" },
         "order": { "type": "integer", "minimum": 1 },
@@ -77,6 +140,10 @@
         "createdAt": { "$ref": "#/$defs/timestamp" },
         "before": { "$ref": "#/$defs/screenshot" },
         "after": { "$ref": "#/$defs/screenshot" },
+        "checkpoint": { "$ref": "#/$defs/checkpoint" },
+        "capture": { "$ref": "#/$defs/capture" },
+        "design": { "$ref": "#/$defs/design" },
+        "reference": { "$ref": "#/$defs/screenshot" },
         "formFactor": { "$ref": "#/$defs/formFactor" },
         "device": { "$ref": "#/$defs/text" },
         "os": { "$ref": "#/$defs/text" },

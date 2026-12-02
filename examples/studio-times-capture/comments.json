@@ -1,0 +1,24 @@
+{
+  "7f97e6fe-367c-4aaa-92df-2964b239d6de": [
+    {
+      "id": "2c6dcddd-f011-49d7-b71e-33e34babb201",
+      "createdAt": "2026-12-02T02:24:00.000Z",
+      "text": "The code and design comparisons share the same final capture. The supplied design image is synthetic.",
+      "translations": {
+        "ko": "코드 비교와 디자인 비교는 같은 최종 캡처를 사용합니다. 등록한 디자인 이미지는 합성 예제입니다.",
+        "ja": "コード比較とデザイン比較では同じ最終キャプチャを使います。登録したデザイン画像はサンプル用に作成しました。"
+      }
+    }
+  ],
+  "d9a633f3-f7a1-4db2-8853-cea2d1ddfb5d": [
+    {
+      "id": "2c6dcddd-f011-49d7-b71e-33e34babb202",
+      "createdAt": "2026-12-02T02:24:00.000Z",
+      "text": "Only the final build was captured at this checkpoint.",
+      "translations": {
+        "ko": "이 체크포인트에서는 최종 빌드만 캡처했습니다.",
+        "ja": "このチェックポイントでは最終ビルドのみを撮影しました。"
+      }
+    }
+  ]
+}

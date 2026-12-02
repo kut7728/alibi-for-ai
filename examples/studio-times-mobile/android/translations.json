@@ -1,0 +1,22 @@
+{
+  "Studio Times booking on Android": {
+    "ko": "Studio Times Android 예약 화면",
+    "ja": "Studio Times の Android 予約画面"
+  },
+  "Two builds of a synthetic Flutter app, captured on an Android emulator. Device and session identifiers use public aliases.": {
+    "ko": "예제 Flutter 앱의 두 빌드를 Android 에뮬레이터에서 캡처했습니다. 기기와 세션 식별자에는 공개용 별칭을 사용합니다.",
+    "ja": "サンプルの Flutter アプリの2つのビルドを Android エミュレーターで撮影しました。デバイスとセッションの識別子には公開用の別名を使っています。"
+  },
+  "Review the initial screen": {
+    "ko": "초기 화면 확인",
+    "ja": "初期画面を確認"
+  },
+  "Open booking details": {
+    "ko": "예약 상세 열기",
+    "ja": "予約の詳細を開く"
+  },
+  "The code and design comparisons share the same final screenshot. The design is an original synthetic image.": {
+    "ko": "코드 비교와 디자인 비교에서 같은 최종 스크린샷을 사용합니다. 디자인 이미지는 이 예제를 위해 만들었습니다.",
+    "ja": "コード比較とデザイン比較で同じ最終スクリーンショットを使っています。デザイン画像はこのサンプル用に制作したものです。"
+  }
+}

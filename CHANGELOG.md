@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-02
+
+### Added
+
+- Pair named checkpoints on iOS simulators, Android emulators with a single APK, or Chromium running a tracked, self-contained HTML app. Mobile sessions verify the installed files and foreground launch around capture. The recorder declares the artifact’s build origin. [#56](https://github.com/kut7728/alibi-for-ai/pull/56)
+- Review code comparisons, supplied design images with optional Figma links, and separate reference captures. Design comparisons can reuse the final app screenshot. [#56](https://github.com/kut7728/alibi-for-ai/pull/56)
+- Explore Studio Times on iOS, Android, and web in the public demo, and follow the iOS comparison in the English, Korean, and Japanese README recordings. [#56](https://github.com/kut7728/alibi-for-ai/pull/56)
+
+### Changed
+
+- Replay matching checkpoints across Git worktrees with the bundled skill. The mobile workflow covers sim-use setup and manual capture when verification is unavailable. [#56](https://github.com/kut7728/alibi-for-ai/pull/56)
+
 ## [0.7.0] - 2026-12-01
 
 ### Added
@@ -122,7 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Accept loopback Host headers on the viewer port, show a browser tab icon, recognize regional language tags, and distinguish an omitted expectation from an explicit JSON `null` in exception evidence. [#6](https://github.com/kut7728/alibi-for-ai/pull/6)
 
-[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.1...v0.6.2

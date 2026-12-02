@@ -22,11 +22,13 @@
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Save 375px and 1440px as the first web test preset, then watch evidence appear and the verdict update in an open case. See a local deletion confirmation and storage usage on sample records, inspect a booking evidence comment and before-and-after slider, and group a Flutter case by device or OS." width="960"></a>
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38?view=grouped&amp;by=device"><img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Studio Times booking details on iOS. The code comparison slider shows the base and final builds, then the design comparison reuses the final app screenshot." width="960" height="688"></a>
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/ed073185-0276-4b23-b574-bc89c0f1d33f?view=grouped">Live demo</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/fdeda722-dc13-4712-b87c-ffbd3de5ff38">Studio Times mobile demo (iOS)</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/7d7e02ab-6381-46b9-a08d-f2ed4065e594">Android demo</a> ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en#case/c76817ea-45af-4e20-b4f9-bce210824973?view=grouped">Studio Times web demo</a> ·
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=en">Browse demo cases</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">Earlier evidence walkthrough (MP4)</a>
 </p>
@@ -121,13 +123,23 @@ Open a case with multiple recorded targets and select **Grouped** in the evidenc
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/grouped-view-1280-light.png" alt="Grouped evidence comparing the basket rounding test at 375px and 1440px" width="860">
 
+## Capture checkpoints and compare designs
+
+Use `alibai capture start` to install and launch a built `.app` on an iOS simulator or a single APK on an Android emulator. Drive the app and record a named checkpoint with `alibai capture --session <id> --checkpoint <name>`. Alibai checks the installed file contents and observes the launched process in the foreground before and after each screenshot. It also checks the selected Git snapshot. The recorder declares which source produced the build artifact. [Mobile commands and Flutter demo](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-ios-simulators-and-android-emulators)
+
+Use `alibai capture` to run a tracked, self-contained HTML app in Chromium. Replay the same named checkpoint in the base and final Git worktrees at the same viewport. Alibai records each rendered build’s fingerprint and shows any missing side. Pass an installed Chromium executable with `--chromium`, or install Chromium Headless Shell with `npx playwright install chromium --only-shell`.
+
+Use `alibai design --checkpoint <name> --frame <file> --figma <frame-url>` to attach a supplied Figma export and link. The comparison reuses the checkpoint’s final image. Add `--app <file>` for a stand-alone, manually recorded design review. `alibai reference` records a separate reference image.
+
+For physical devices, split APKs, and web apps served by a local or hosted server, capture screenshots with your usual browser or device tools and attach them with `alibai step`. Verified iOS capture uses `simctl` and [sim-use](https://github.com/lycorp-jp/sim-use), available on macOS with `brew install lycorp-jp/tap/sim-use`. Android uses `adb`. [Capture requirements and manual workflow](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints)
+
 ## Share evidence
 
 1. **Comment on an exhibit.** Use **Comment** or **⌘/Ctrl+Enter** to post. The **⋯** menu lets you edit or delete comments. Comments support **bold**, code, and links.
 2. **Choose what to share.** Check individual exhibits or use **Select all** above the timeline. The sticky toolbar at the bottom shows the selection count and lets you clear it.
 3. **Export the report.** Choose **HTML report** to download a self-contained file with the case summary, selected screenshots, logic checks, and comments. Choose **PDF**, then **Save as PDF** in the browser’s print dialog.
 
-To share the case itself, copy its whole directory from `.alibai/runs/`, including screenshots and comments. The recipient can place it in the same location in their Git working tree and run `alibai open`. Comments you write in the live demo stay in your browser.
+To share the case itself, copy its `run.json`, `screenshots/`, and any `comments.json` from `.alibai/runs/<run-id>/`. The recipient can place them in the same location in their Git working tree and run `alibai open`. Comments you write in the live demo stay in your browser.
 
 <a name="record-test-evidence"></a>
 
@@ -137,6 +149,10 @@ To share the case itself, copy its whole directory from `.alibai/runs/`, includi
 | --- | --- |
 | `alibai run start` | Start a test case. |
 | `alibai step` | Record a UI step with screenshots. |
+| `alibai capture start` | Install and launch an app on a simulator or emulator. |
+| `alibai capture` | Capture and pair verified mobile or browser checkpoints. |
+| `alibai design` | Compare a supplied design frame and an app capture. |
+| `alibai reference` | Record a separate reference image. |
 | `alibai check` | Record a logic check. |
 | `alibai run end` | Save the verdict and summary. |
 | `alibai list` | List recorded cases. |

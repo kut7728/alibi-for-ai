@@ -2,6 +2,8 @@
 import { randomUUID } from "node:crypto";
 import { extname } from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import { recordCapture } from "./capture";
+import { recordMobileCapture, startMobileCapture } from "./mobile-capture";
 import { formFactors } from "./device-state";
 import { listDevices, pickDevices, saveDevices } from "./devices-cli";
 import { gitChanges, gitMetadata, gitRoot } from "./git";
@@ -10,11 +12,16 @@ import { parseJson, type Platform, type Result, type Step } from "./report";
 import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
 import { openViewer } from "./viewer";
+import { recordDesign, recordReference } from "./visual-evidence";
 
 const targetFlags = ["form-factor", "device", "os", "viewport"] as const;
 const flagNames = {
   "run start": ["title", "platform", "agent", "base", "preset"],
   step: ["run", "action", "before", "after", "note", "result", ...targetFlags],
+  capture: ["run", "checkpoint", "side", "source", "entry", "viewport", "chromium", "replay", "session"],
+  "capture start": ["run", "platform", "side", "source", "device", "artifact", "app-id", "aapt"],
+  design: ["run", "checkpoint", "frame", "figma", "app", ...targetFlags],
+  reference: ["run", "checkpoint", "image", ...targetFlags],
   check: ["run", "target", "input", "before", "after", "expected", "error", "result", ...targetFlags],
   "run end": ["run", "verdict", "summary"],
   list: [],
@@ -30,6 +37,13 @@ const usage = `Usage
   alibai run start --title <title> [--platform <platform>] [--agent <name>] [--base <ref>] [--preset <name>]
   alibai step --action <action> [--before <file>] [--after <file>] [--note <text>] [--result <result>] [--run <id>]
               [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
+  alibai capture --checkpoint <name> --side <base|final> --entry <tracked.html> --viewport <WxH>
+                 --chromium <executable> [--source <worktree>] [--replay <selectors.json>] [--run <id>]
+  alibai capture start --platform <ios|android> --side <base|final> --device <id> --app-id <id>
+                       --artifact <app-or-apk> [--source <worktree>] [--aapt <executable>] [--run <id>]
+  alibai capture --session <id> --checkpoint <name> [--run <id>]
+  alibai design --checkpoint <name> --frame <file> [--figma <frame-url>] [--app <file>] [--run <id>]
+  alibai reference --checkpoint <name> --image <file> [--run <id>]
   alibai check --target <target> --input <json> --before <json> [--after <json>]
                [--expected <json>] [--error <text>] [--result <result>] [--run <id>]
                [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
@@ -98,7 +112,8 @@ async function main(): Promise<void> {
   }
 
   const [first, second] = positionals;
-  const grouped = first === "run" || first === "skill" || (first === "devices" && (second === "pick" || second === "save"));
+  const grouped = first === "run" || first === "skill" || (first === "capture" && second === "start") ||
+    (first === "devices" && (second === "pick" || second === "save"));
   const command = grouped ? `${first} ${second ?? ""}` : first;
   if (!command || !Object.hasOwn(flagNames, command)) {
     throw new Error(`Unknown command "${command?.trim()}". See alibai --help.`);
@@ -261,6 +276,47 @@ async function main(): Promise<void> {
         }
         run.steps.push(step);
       }));
+      break;
+    }
+    case "capture start": {
+      const platform = choice(flags.platform, "platform", ["ios", "android"]);
+      const session = await startMobileCapture(store, await selectRun(), root, {
+        adapter: platform === "ios" ? "ios-simulator" : "android-emulator",
+        appId: textFlag(flags["app-id"], "app-id"), device: textFlag(flags.device, "device"),
+        artifact: textFlag(flags.artifact, "artifact"), aapt: flags.aapt, source: flags.source,
+        side: choice(flags.side, "side", ["base", "final"]),
+      });
+      console.log(json ? JSON.stringify(session) : session.session);
+      break;
+    }
+    case "capture": {
+      if (flags.session !== undefined) {
+        if (optionNames.some((flag) => !["session", "run", "checkpoint"].includes(flag))) {
+          throw new Error("A mobile capture uses only --session, --checkpoint and the optional --run.");
+        }
+        printMutation(await recordMobileCapture(store, await selectRun(), root, textFlag(flags.session, "session"), textFlag(flags.checkpoint, "checkpoint")));
+        break;
+      }
+      printMutation(await recordCapture(store, await selectRun(), root, {
+        checkpoint: textFlag(flags.checkpoint, "checkpoint"),
+        side: choice(flags.side, "side", ["base", "final"]),
+        source: flags.source,
+        entry: textFlag(flags.entry, "entry"),
+        viewport: textFlag(flags.viewport, "viewport"),
+        chromium: textFlag(flags.chromium, "chromium"),
+        replay: flags.replay,
+      }));
+      break;
+    }
+    case "design": {
+      printMutation(await recordDesign(store, await selectRun(), textFlag(flags.checkpoint, "checkpoint"), evidenceTarget(), {
+        frame: textFlag(flags.frame, "frame"), figma: flags.figma, app: flags.app,
+      }));
+      break;
+    }
+    case "reference": {
+      printMutation(await recordReference(store, await selectRun(), textFlag(flags.checkpoint, "checkpoint"),
+        evidenceTarget(), textFlag(flags.image, "image")));
       break;
     }
     case "check": {

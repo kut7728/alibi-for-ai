@@ -1,0 +1,24 @@
+{
+  "eaeab54a-bec6-413b-aad1-a4f27b337237": [
+    {
+      "id": "dee33021-2783-41eb-987e-cd81f38267c9",
+      "createdAt": "2026-12-02T03:00:00.000Z",
+      "text": "The seat count appears after opening the booking details.",
+      "translations": {
+        "ko": "예약 상세를 열면 남은 좌석 수가 표시됩니다.",
+        "ja": "予約の詳細を開くと残席数が表示されます。"
+      }
+    }
+  ],
+  "ae3dd92a-a43a-473b-84ba-979123083a87": [
+    {
+      "id": "faca4444-62cf-4b67-b31f-f7dabec01817",
+      "createdAt": "2026-12-02T03:00:00.000Z",
+      "text": "The final booking card shows 2 seats left.",
+      "translations": {
+        "ko": "최종 예약 카드에 남은 좌석이 2개로 표시됩니다.",
+        "ja": "最終ビルドの予約カードには残席が2席と表示されます。"
+      }
+    }
+  ]
+}

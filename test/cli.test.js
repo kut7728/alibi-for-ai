@@ -75,6 +75,111 @@ function assertTimestamp(value) {
   assert.equal(new Date(value).toISOString(), value);
 }
 
+test("Chromium acquires, pairs and retains independent checkpoint captures", {
+  skip: !process.env.ALIBAI_TEST_CHROMIUM, timeout: 90_000,
+}, async (t) => {
+  const cwd = repo(t);
+  const base = mkdtempSync(join(tmpdir(), "alibai-base-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const app = '<!doctype html><title>Cart</title><button id="cart" onclick="this.textContent=\'Cart open\'">Cart</button>';
+  writeFileSync(join(cwd, "app.html"), app);
+  writeFileSync(join(cwd, "other.html"), '<!doctype html><title>Other app</title>');
+  writeFileSync(join(cwd, "external.html"), '<!doctype html><img src="https://example.invalid/elsewhere.png">');
+  writeFileSync(join(cwd, "replay.json"), '["#cart"]');
+  writeFileSync(join(cwd, "other-replay.json"), '[]');
+  git(cwd, "add", ".");
+  const baseSha = commit(cwd, "Base app");
+  git(cwd, "worktree", "add", "--detach", base, baseSha);
+  const same = run(cwd, "run", "start", "--base", baseSha, "--title", "Same source");
+
+  const capture = (side, checkpoint, viewport = "375x600", entry = "app.html", replay = "replay.json") => [
+    "capture", "--side", side, "--source", side === "base" ? base : cwd, "--checkpoint", checkpoint,
+    "--entry", entry, "--viewport", viewport, "--chromium", process.env.ALIBAI_TEST_CHROMIUM, "--replay", replay,
+  ];
+  fail(cwd, [...capture("final", "open-cart"), "--run", same.id], /same source snapshot/);
+  writeFileSync(join(cwd, "app.html"), `${app}\n<!-- distinct artifact, identical pixels -->`);
+  const recording = run(cwd, "run", "start", "--base", baseSha, "--title", "Capture provenance");
+  const image = join(__dirname, "fixtures", "cart-after.png");
+  const args = (...options) => [...capture(...options), "--run", recording.id];
+  const acquire = (...options) => exec(process.execPath, [cli, ...args(...options), "--json"], { cwd });
+  const reversed = args("base", "open-cart");
+  reversed[reversed.indexOf("--source") + 1] = cwd;
+  fail(cwd, reversed, /does not match the run's base snapshot/);
+  const wrongFinal = args("final", "open-cart");
+  wrongFinal[wrongFinal.indexOf("--source") + 1] = base;
+  fail(cwd, wrongFinal, /does not match the run's final snapshot/);
+  git(base, "update-index", "--assume-unchanged", "app.html");
+  writeFileSync(join(base, "app.html"), "Locally replaced base artifact");
+  fail(cwd, args("base", "open-cart"), /hidden Git changes/);
+  writeFileSync(join(base, "app.html"), app);
+  git(base, "update-index", "--no-assume-unchanged", "app.html");
+  fail(cwd, args("final", "open-cart", "375x600", "external.html", "other-replay.json"), /original self-contained app document/);
+  writeFileSync(join(cwd, "app.html"), "The source changed after the run started");
+  fail(cwd, args("final", "open-cart"), /does not match the run's final snapshot/);
+  writeFileSync(join(cwd, "app.html"), `${app}\n<!-- distinct artifact, identical pixels -->`);
+
+  await Promise.all([acquire("base", "open-cart"), acquire("final", "open-cart")]);
+  const [pair] = read(recording.path).steps;
+  const folder = dirname(recording.path);
+  assert.equal(pair.capture.base.sha, baseSha);
+  assert.equal(pair.capture.base.dirty, false);
+  assert.equal(pair.capture.final.sha, baseSha);
+  assert.equal(pair.capture.final.dirty, true);
+  assert.match(pair.capture.final.diffSha256, /^[a-f0-9]{64}$/);
+  assert.notEqual(pair.capture.base.artifactSha256, pair.capture.final.artifactSha256);
+  assert.notEqual(pair.capture.base.id, pair.capture.final.id);
+  assert.notEqual(pair.before, pair.after);
+  assert.deepEqual(readFileSync(join(folder, pair.before)), readFileSync(join(folder, pair.after)));
+  assert.match(pair.device, /(?:Chrome|HeadlessChrome)\//);
+  assert.equal(pair.viewport, "375x600");
+
+  await acquire("base", "open-cart");
+  assert.deepEqual(read(recording.path).steps, [pair]);
+  fail(cwd, args("final", "open-cart", "375x600", "app.html", "other-replay.json"), /Replay script changed/);
+  fail(cwd, args("final", "open-cart", "375x600", "other.html", "other-replay.json"), /different capture entry/);
+  await acquire("final", "open-cart", "1024x600");
+  const [, missing] = read(recording.path).steps;
+  assert.equal(missing.checkpoint, pair.checkpoint);
+  assert.equal(missing.before, undefined);
+  assert.ok(missing.after && missing.capture.final);
+  assert.equal(missing.capture.base, undefined);
+  assert.equal(missing.viewport, "1024x600");
+  run(cwd, "reference", "--run", recording.id, "--checkpoint", "open-cart", "--viewport", "1024x600", "--image", image);
+  run(cwd, "design", "--run", recording.id, "--checkpoint", "open-cart", "--viewport", "375x600", "--frame", image);
+  const [withDesign, stillMissing, reference] = read(recording.path).steps;
+  assert.equal(withDesign.after, pair.after);
+  assert.deepEqual(readFileSync(join(folder, withDesign.design.image)), readFileSync(image));
+  assert.deepEqual(stillMissing, missing);
+  assert.ok(reference.reference);
+  assert.equal(reference.before, undefined);
+  assert.equal(reference.after, undefined);
+  assert.equal(reference.capture, undefined);
+});
+
+test("a design-only checkpoint preserves originals and safely records a supplied Figma link", (t) => {
+  const cwd = repo(t);
+  const sha = commit(cwd, "Design review");
+  const recording = run(cwd, "run", "start", "--base", sha, "--title", "Design without code changes");
+  const frame = join(__dirname, "fixtures", "cart-after.png");
+  const app = join(__dirname, "../examples/cart-rounding/screenshots/phone-after.webp");
+  const args = ["design", "--checkpoint", "cart-layout", "--frame", frame, "--app", app];
+  for (const url of ["javascript:alert(1)", "https://www.figma.com.evil.invalid/design/Fake?node-id=1-2",
+    "https://user:password@www.figma.com/design/Fake?node-id=1-2", "https://www.figma.com/design/Fake",
+    "https://www.figma.com/design/Fake?node-id=1-2&node-id=3-4", "https://www.figma.com/design/Fake?node-id=1-2%0A"]) {
+    fail(cwd, [...args, "--figma", url], /HTTPS Figma Design link/);
+  }
+  writeFileSync(join(cwd, "fake.png"), "<svg>Invalid image</svg>");
+  fail(cwd, ["reference", "--checkpoint", "cart-layout", "--image", "fake.png"], /Evidence image is invalid/);
+  assert.deepEqual(read(recording.path).steps, []);
+  run(cwd, ...args, "--figma", "https://www.figma.com/design/TestFixtureOnly123/fixture-title?node-id=123%3A456&t=excluded#fragment");
+  const [design] = read(recording.path).steps;
+  assert.equal(design.design.frameUrl, "https://www.figma.com/design/TestFixtureOnly123?node-id=123-456");
+  assert.equal(design.capture, undefined);
+  assert.equal(design.before, undefined);
+  assert.deepEqual(readFileSync(join(dirname(recording.path), design.design.image)), readFileSync(frame));
+  assert.deepEqual(readFileSync(join(dirname(recording.path), design.after)), readFileSync(app));
+});
+
 function addUntrackedToHash(hash, path, bytes, kind = "f") {
   return hash.update(`${kind}${Buffer.byteLength(path)}\n`).update(path)
     .update(createHash("sha256").update(bytes).digest());
