@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ja.gif" alt="Studio Times の iOS 予約詳細画面です。コード比較スライダーで基準と最終のビルドを切り替え、デザイン比較では同じ最終ビルドの画像を使います。" width="960" height="688">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ja.gif" alt="Studio Times の iOS 予約詳細画面。左に登録されたデザイン画像、右にベースビルドと最終ビルドを比較するスライダーが表示されています。" width="960" height="920">
 </p>
 
 <p align="center">

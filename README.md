@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Studio Times booking details on iOS. The code comparison slider shows the base and final builds, then the design comparison reuses the final app screenshot." width="960" height="688">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Studio Times booking details on iOS, with the supplied design on the left and a slider comparing the base and final builds on the right." width="960" height="920">
 </p>
 
 <p align="center">
