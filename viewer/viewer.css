@@ -677,6 +677,7 @@ tr + tr td { border-top: 1px solid var(--al-line); }
 .capture-toolbar button { min-height: 44px; }
 .capture-layout { display: grid; gap: 12px; align-content: start; }
 .capture-trio { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.capture-stills.capture-trio { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
 .capture-panel {
   display: grid;
   align-content: start;
@@ -720,6 +721,9 @@ tr + tr td { border-top: 1px solid var(--al-line); }
 .capture-panel .thumb.portrait { --capture-width: 288px; }
 .capture-panel figure:only-child:has(.portrait) { width: min(100%, 288px); justify-self: center; }
 .capture-panel .shot-open:not(.icon-control) { display: block; min-height: 0; }
+.capture-stills figure { text-align: center; }
+.capture-stills figure > :is(figcaption, .thumb) { width: min(100%, var(--capture-width, 100%)); margin-inline: auto; }
+.capture-stills figcaption { justify-content: center; }
 .screenshot-pair { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .screenshot-pair.single { grid-template-columns: repeat(2, minmax(0, 280px)); row-gap: 4px; }
 .screenshot-pair figure { display: grid; grid-template-rows: auto 1fr; gap: 4px; min-width: 0; }
@@ -933,9 +937,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .run-cleanup-table .case-title { grid-column: 2 / -1; }
   .table-box .run-cleanup-table tbody tr:has(.run-select:checked) { background: color-mix(in srgb, var(--al-tape) 12%, var(--al-surface)); }
   .table-box .run-cleanup-table tbody tr:has(.run-select:checked) td { background: none; box-shadow: none; }
-  .capture-trio { grid-template-columns: minmax(0, 1fr); }
+  .capture-trio, .capture-stills.capture-trio { grid-template-columns: minmax(0, 1fr); }
   .capture-trio .capture-jump { display: block; }
-  .capture-panel .screenshot-pair.single { grid-template-columns: minmax(0, 1fr); }
+  .capture-panel .screenshot-pair.single, .capture-stills .screenshot-pair { grid-template-columns: minmax(0, 1fr); }
   .result-cell { grid-column: 2; grid-row: 3; }
   .branch-cell { min-width: 0; }
   .branch-cell .branch { max-width: 100%; }

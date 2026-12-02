@@ -1181,14 +1181,12 @@ function renderScreenshots(runId, step, reportImages) {
 }
 
 function renderLiveScreenshots(runId, step, sides) {
-  const layout = el("div", "capture-layout");
-  const gallery = el("div", "exhibit-body capture-gallery", layout);
   const loading = el("p", "muted", t("loadingScreenshots"));
   loading.setAttribute("role", "status");
-  layout.append(loading);
+  const gallery = el("div", "exhibit-body capture-gallery", loading);
+  if (step.note) gallery.append(el("p", "note", step.note));
   const pictures = new Map();
-  const assets = Object.values(sides);
-  Promise.all(assets.map(async (side) => {
+  Promise.all(Object.values(sides).map(async (side) => {
     if (!side[1]) return;
     const image = screenshotImage(runId, step, side);
     try {
@@ -1199,40 +1197,56 @@ function renderLiveScreenshots(runId, step, sides) {
     }
   })).then(() => {
     const groups = screenshotGroups(sides, (side) => pictures.has(side));
-    const sections = groups.map(({ title, sides }) => {
-      const images = sides.map((side) => pictures.get(side));
-      const paired = images.length === 2 && images.every(Boolean);
-      const content = paired
-        ? [el("div", "capture-frame", ...comparisonContent(step.action, images, sides.map(([side]) => side)),
-            el("div", "capture-actions", ...images.map((image, i) => el("div", "", ...screenshotActions(gallery, step.action, sides[i][0], image)))))]
-        : [el("div", "screenshot-pair single", ...sides.map(([side, path], i) => {
+    const trio = pictures.size === 3 && groups.length === 2;
+
+    function renderLayout(sliderPosition) {
+      const interactive = sliderPosition !== undefined;
+      const layout = el("div", interactive ? "capture-layout" : "capture-layout capture-stills");
+      layout.classList.toggle("capture-trio", trio);
+      for (const { title, sides } of groups) {
+        const images = sides.map((side) => pictures.get(side));
+        const paired = images.length === 2 && images.every(Boolean);
+        const section = el("section", "capture-panel", el("h4", "screenshot-title", t(title)));
+        if (paired && interactive) {
+          section.append(el("div", "capture-frame", ...comparisonContent(step.action, images, sides.map(([side]) => side), sliderPosition),
+            el("div", "capture-actions", ...images.map((image, i) =>
+              el("div", "", ...screenshotActions(gallery, step.action, sides[i][0], image))))));
+        } else {
+          const pair = el("div", paired ? "screenshot-pair" : "screenshot-pair single");
+          sides.forEach(([side, path], i) => {
             const image = images[i];
             const thumb = el("div", "thumb");
             if (image) {
               thumb.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
               thumb.append(...screenshotActions(gallery, step.action, side, image, true));
             } else thumb.append(el("div", "missing", t(path ? "screenshotError" : "noScreenshot")));
-            return el("figure", "", el("figcaption", "label", t(side)), thumb);
-          }))];
-      const section = el("section", "capture-panel", el("h4", "screenshot-title", t(title)), ...content);
-      const metadata = captureMetadata(step, title);
-      if (metadata) section.append(metadata);
-      return section;
-    });
-    const trio = pictures.size === 3 && sections.length === 2;
-    const slider = sections.map((section) => section.querySelector(".comparison input")).find(Boolean);
-    if (trio && slider) {
-      const jump = targetButton(t("jumpToCodeComparison"), "capture-jump", () => slider.focus());
-      sections.unshift(jump);
+            pair.append(el("figure", "", el("figcaption", "label", t(side)), thumb));
+          });
+          section.append(pair);
+        }
+        const metadata = captureMetadata(step, title);
+        if (metadata) section.append(metadata);
+        layout.append(section);
+      }
+      const slider = layout.querySelector(".comparison input");
+      if (trio && slider) layout.prepend(targetButton(t("jumpToCodeComparison"), "capture-jump", () => slider.focus()));
+      return layout;
     }
-    layout.classList.toggle("capture-trio", trio);
-    layout.replaceChildren(...sections);
+
+    const stills = renderLayout();
+    loading.replaceWith(stills);
     if (pictures.size > 1) {
+      let position = "50";
       const enlarge = targetButton(t("enlargeComparison"), "compare-toggle", () => {
+        stills.style.minHeight = `${stills.offsetHeight}px`;
+        const mounts = [...pictures.values()].map((image) => [image, image.parentNode]);
+        const layout = renderLayout(position);
         const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
         dialog.classList.add("compare-dialog");
         dialog.addEventListener("close", () => {
-          gallery.insertBefore(layout, note);
+          position = layout.querySelector(".comparison input")?.value ?? position;
+          for (const [image, mount] of mounts) mount.append(image);
+          stills.style.minHeight = "";
           dialog.remove();
         }, { once: true });
         enlarge.focus({ preventScroll: true });
@@ -1242,8 +1256,6 @@ function renderLiveScreenshots(runId, step, sides) {
       gallery.prepend(el("div", "capture-toolbar", enlarge));
     }
   });
-  const note = step.note ? el("p", "note", step.note) : null;
-  if (note) gallery.append(note);
   return gallery;
 }
 
@@ -1304,7 +1316,7 @@ function comparisonLabel(action, labels) {
   return labels[0] === "before" ? t("comparison", { action }) : t("namedComparison", { action, left: t(labels[0]), right: t(labels[1]) });
 }
 
-function comparisonContent(action, images, labels) {
+function comparisonContent(action, images, labels, position) {
   const label = comparisonLabel(action, labels);
   const handle = el("span", "handle");
   handle.setAttribute("aria-hidden", "true");
@@ -1312,7 +1324,7 @@ function comparisonContent(action, images, labels) {
   slider.type = "range";
   slider.min = "0";
   slider.max = "100";
-  slider.value = "50";
+  slider.value = position;
   slider.setAttribute("aria-label", label);
   const [before, after] = images;
   after.classList.add("after");

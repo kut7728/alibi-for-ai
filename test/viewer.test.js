@@ -446,13 +446,12 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(detail, /<\/h1><p class="case-targets">.*?375px · 1440px.*?<\/p><p class="note">[^<]+<\/p><details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<p class="note">The basket count increases and the confirmation appears\.<\/p>/);
-  assert.match(detail, /class="compare-captions label"><span>Before<\/span><span>After<\/span>/);
+  assert.match(detail, /<figcaption class="label">Before<\/figcaption>.*?<figcaption class="label">After<\/figcaption>/s);
   assert.match(detail, /aria-label="Enlarge Before screenshot — [^"]*"[^>]*aria-haspopup="dialog"/);
-  assert.doesNotMatch(detail, /<dialog/);
+  assert.doesNotMatch(detail, /<dialog|type="range"|role="slider"/);
   assert.match(detail, /<time class="exhibit-time mono" datetime="2026-11-26T04:05:00.800Z" title="[^"]+">04:05:00<\/time><span class="badge pass">/);
   assert.match(detail, /class="screenshot-pair single"/);
   assert.equal((detail.match(/class="compare-toggle"/g) ?? []).length, 5);
-  assert.equal((detail.match(/type="range"/g) ?? []).length, 5);
   assert.equal((detail.match(/\bshot-open"/g) ?? []).length, 11);
   assert.match(detail, /No screenshot recorded/);
   assert.doesNotMatch(detail, /class="git-changes"/);
@@ -639,55 +638,113 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
     ["Design comparison", "Code comparison", "Design comparison", "Reference capture"]);
   const shared = "./screenshots/" + run.id + "/" + after.split("/")[1];
   assert.equal(await evaluate('document.querySelectorAll(\'.exhibit:first-child img[src="' + shared + '"]\').length'), 1);
-  const trio = ".exhibit:first-child .capture-trio";
-  assert.deepEqual(await evaluate('(() => { const layout = document.querySelector(' + JSON.stringify(trio) + '); return [layout.querySelectorAll("img").length, layout.querySelectorAll("input[type=range]").length, layout.querySelector(".capture-panel a").href]; })()'),
-    [3, 1, frameUrl]);
+  await evaluate('window.gallery = document.querySelector(".exhibit:first-child .capture-gallery");');
+  const sliderSelector = 'input[type=range], [role=slider]';
   const press = async (key, code, windowsVirtualKeyCode) => {
     await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key, code, windowsVirtualKeyCode });
     await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
   };
-  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
-  await evaluate('window.gallery = document.querySelector(".exhibit:first-child .capture-gallery"); gallery.querySelector(".capture-jump").click();');
-  assert.equal(await evaluate('document.activeElement === gallery.querySelector("input[type=range]")'), true);
-  const { nodes } = await send("Accessibility.getFullAXTree");
-  assert.ok(nodes.some(({ role, name }) => role?.value === "slider" && name?.value === "Same checkpoint — Base build and Final build"));
-  await press("Home", "Home", 36);
-  assert.equal(await evaluate("document.activeElement.value"), "0");
-  await press("ArrowRight", "ArrowRight", 39);
-  assert.equal(await evaluate("document.activeElement.value"), "1");
-  await press("End", "End", 35);
-  assert.equal(await evaluate("document.activeElement.value"), "100");
-  const { x, y, end } = await evaluate('(() => { const slider = document.activeElement; slider.scrollIntoView({ block: "center" }); const { left, top, width, height } = slider.getBoundingClientRect(); return { x: left + width / 4, y: top + height / 2, end: left + width * .75 }; })()');
-  await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
-  assert.ok(Math.abs(Number(await evaluate("document.activeElement.value")) - 25) < 3);
-  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: end, y, button: "left", buttons: 1 });
-  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: end, y, button: "left", clickCount: 1 });
-  assert.ok(Math.abs(Number(await evaluate("document.activeElement.value")) - 75) < 3);
-  await evaluate('gallery.querySelector(".compare-toggle").click()');
-  assert.equal(await evaluate('gallery.querySelectorAll("input[type=range]").length'), 1);
-  assert.equal(await evaluate('gallery.querySelectorAll("dialog .capture-trio img").length'), 3);
-  const enlarged = await evaluate('gallery.querySelector("dialog input").value');
-  await evaluate('gallery.querySelector("dialog .dialog-close").click()');
-  await waitFor('!gallery.querySelector("dialog")');
-  assert.deepEqual(await evaluate('[gallery.querySelector("input[type=range]").value, document.activeElement === gallery.querySelector(".compare-toggle")]'), [enlarged, true]);
+  let position = "50";
+  for (const [width, height] of [[1280, 900], [390, 844]]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
+    const details = await evaluate(`(() => {
+      const figures = [...gallery.querySelectorAll(".capture-stills figure")];
+      const bounds = figures.map((figure) => figure.querySelector("img").getBoundingClientRect());
+      const captions = (container) => [...container.querySelectorAll("figcaption")].map((item) => item.textContent);
+      return {
+        viewport: innerWidth,
+        captions: captions(gallery),
+        designPair: captions(document.querySelector(".exhibit:nth-child(2)")),
+        count: gallery.querySelectorAll("img").length,
+        sliders: document.querySelectorAll(${JSON.stringify(sliderSelector)}).length,
+        frameHref: gallery.querySelector(".capture-panel a").href,
+        row: bounds.every((image, i) => i === 0 || (image.left > bounds[i - 1].right && Math.abs(image.top - bounds[0].top) < 1)),
+        touch: bounds.every((image) => image.width > 240 && image.right < innerWidth),
+      };
+    })()`);
+    assert.deepEqual(details, {
+      viewport: width, captions: ["Figma frame (supplied export)", "Base build", "Final build"],
+      designPair: ["Figma frame (supplied export)", "Current app (supplied)"],
+      count: 3, sliders: 0, frameHref: frameUrl, row: width === 1280, touch: true,
+    });
+    await evaluate('gallery.querySelector(".compare-toggle").click(); window.large = gallery.querySelector(".compare-dialog");');
+    assert.deepEqual(await evaluate(`[
+      large.querySelectorAll(${JSON.stringify(sliderSelector)}).length,
+      large.querySelectorAll(".capture-trio img").length,
+      large.querySelector(".capture-panel:first-of-type img").alt,
+      large.querySelector("input").value,
+    ]`), [1, 3, "Figma frame (supplied export) — Same checkpoint", position]);
+    if (width === 390) await evaluate('large.querySelector(".capture-jump").click()');
+    else await evaluate('large.querySelector("input").focus()');
+    assert.equal(await evaluate('document.activeElement === large.querySelector("input")'), true);
+    const { nodes } = await send("Accessibility.getFullAXTree");
+    assert.ok(nodes.some(({ role, name }) => role?.value === "slider" && name?.value === "Same checkpoint — Base build and Final build"));
+    await press("Home", "Home", 36);
+    assert.equal(await evaluate("document.activeElement.value"), "0");
+    await press("ArrowRight", "ArrowRight", 39);
+    assert.equal(await evaluate("document.activeElement.value"), "1");
+    await press("End", "End", 35);
+    assert.equal(await evaluate("document.activeElement.value"), "100");
+    const { x, y, end } = await evaluate(`(() => {
+      const slider = document.activeElement;
+      slider.scrollIntoView({ block: "center" });
+      const { left, top, width, height } = slider.getBoundingClientRect();
+      return { x: left + width / 4, y: top + height / 2, end: left + width * .75 };
+    })()`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+    assert.ok(Math.abs(Number(await evaluate("document.activeElement.value")) - 25) < 3);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: end, y, button: "left", buttons: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: end, y, button: "left", clickCount: 1 });
+    position = await evaluate("document.activeElement.value");
+    assert.ok(Math.abs(Number(position) - 75) < 3);
+    await evaluate('large.querySelector(".dialog-close").click()');
+    await waitFor('!large.isConnected');
+    assert.deepEqual(await evaluate(`[
+      gallery.querySelectorAll(${JSON.stringify(sliderSelector)}).length,
+      gallery.querySelectorAll(".capture-stills img").length,
+      document.activeElement === gallery.querySelector(".compare-toggle"),
+    ]`), [0, 3, true]);
+  }
+  await evaluate(`window.codePair = renderScreenshots("${run.id}", { ...files.runs[0].steps[0], design: undefined });
+    app.append(codePair);`);
+  await waitFor('codePair.querySelector(".compare-toggle")');
+  assert.deepEqual(await evaluate(`[
+    [...codePair.querySelectorAll("figure")].map((item) => [item.firstChild.textContent, Boolean(item.querySelector("img"))]),
+    codePair.querySelector(${JSON.stringify(sliderSelector)}) === null,
+  ]`), [[["Base build", true], ["Final build", true]], true]);
+  await evaluate('codePair.querySelector(".compare-toggle").click()');
+  assert.deepEqual(await evaluate(`[
+    codePair.querySelectorAll(".compare-dialog img").length,
+    codePair.querySelectorAll(${JSON.stringify(sliderSelector)}).length,
+  ]`), [2, 1]);
+  await evaluate('codePair.remove()');
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await evaluate('history.replaceState(null, "", "#case/' + run.id + '?view=grouped"); render();');
   await waitFor('document.querySelector(".grouped-cell .grouped-capture-summary .muted")?.textContent === "Captures: 3"');
   assert.deepEqual(await evaluate('[...document.querySelectorAll(".grouped-cell .grouped-capture-summary > .label")].map(node => node.textContent)'),
     ["Design comparison + Code comparison", "Design comparison", "Reference capture"]);
   await evaluate('document.querySelector(".grouped-cell").click()');
-  await waitFor('document.querySelector(".grouped-dialog .capture-trio input")');
-  assert.equal(await evaluate('document.querySelectorAll(".grouped-dialog img").length'), 3);
+  await waitFor('document.querySelector(".grouped-dialog .compare-toggle")');
+  assert.deepEqual(await evaluate(`[
+    document.querySelectorAll(".grouped-dialog img").length,
+    document.querySelector(".grouped-dialog").querySelector(${JSON.stringify(sliderSelector)}) === null,
+  ]`), [3, true]);
+  await evaluate('document.querySelector(".grouped-dialog .compare-toggle").click()');
+  assert.equal(await evaluate('document.querySelectorAll(".grouped-dialog .compare-dialog input[type=range]").length'), 1);
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
+  await waitFor('!document.querySelector(".compare-dialog")');
   await evaluate('document.querySelector(".grouped-dialog .dialog-close").click()');
   for (const [missingSide, captions] of [
-    ["before", ["Figma frame (supplied export)Final build"]],
-    ["after", []],
+    ["before", ["Figma frame (supplied export)", "Final build", "Base build"]],
+    ["after", ["Figma frame (supplied export)", "Base build", "Final build"]],
   ]) {
     await evaluate(`window.fallback = renderScreenshots("${run.id}", {
       ...files.runs[0].steps[0], [${JSON.stringify(missingSide)}]: "screenshots/unavailable.png",
     }); app.append(fallback);`);
     await waitFor('fallback.querySelector(".missing")');
-    assert.deepEqual(await evaluate('[...fallback.querySelectorAll(".compare-captions")].map(({ textContent }) => textContent)'), captions);
+    assert.deepEqual(await evaluate('[...fallback.querySelectorAll("figcaption")].map(({ textContent }) => textContent)'), captions);
+    assert.match(await evaluate('fallback.querySelector(".missing").textContent'), /Screenshot could not load/);
+    assert.equal(await evaluate(`fallback.querySelector(${JSON.stringify(sliderSelector)}) === null`), true);
     assert.equal(await evaluate('fallback.querySelectorAll("img").length'), 2);
     await evaluate('fallback.remove()');
   }
@@ -996,7 +1053,8 @@ test("live grouped view keeps the grid scroll and open comparison while evidence
     window.pageScroll = scrollY;
     grid.querySelector(".grouped-cell").click();
     window.modal = document.querySelector(".grouped-dialog[open]");`);
-  await waitFor('modal.querySelector("input[type=range]")');
+  await waitFor('modal.querySelector(".compare-toggle")');
+  await evaluate('modal.querySelector(".compare-toggle").click()');
   await evaluate(`window.range = modal.querySelector("input[type=range]");
     range.value = 29;
     range.dispatchEvent(new Event("input"));
@@ -1756,8 +1814,14 @@ test("grouped evidence keeps its filters and shares row selections across layout
     failed.focus();
     failed.click();
     const dialog = $(".grouped-dialog");
-    while (!dialog.querySelector("input[type=range]")) await new Promise((resolve) => setTimeout(resolve, 10));
-    const overlay = [dialog.querySelector(".grouped-dialog-meta b").textContent, dialog.querySelector("input[type=range]").value];
+    while (!dialog.querySelector(".compare-toggle")) await new Promise((resolve) => setTimeout(resolve, 10));
+    dialog.querySelector(".compare-toggle").click();
+    const comparisonDialog = dialog.querySelector(".compare-dialog");
+    const overlay = [dialog.querySelector(".grouped-dialog-meta b").textContent, comparisonDialog.querySelector("input[type=range]").value];
+    await new Promise((resolve) => {
+      comparisonDialog.addEventListener("close", resolve, { once: true });
+      comparisonDialog.close();
+    });
     arrow(".grouped-dialog .dialog-close", "ArrowRight");
     overlay.push(dialog.querySelector(".grouped-dialog-meta b").textContent);
     arrow(".grouped-dialog .dialog-close", "ArrowRight");
@@ -1871,15 +1935,18 @@ test("grouped comparison survives layout changes and keeps an available capture"
   })()`);
   await waitFor('app.querySelector(".grouped-pager")');
   await open("375px");
-  await waitFor('app.querySelector(".grouped-dialog input[type=range]")');
+  await waitFor('app.querySelector(".grouped-dialog .compare-toggle")');
   await evaluate(`window.mobileDialog = app.querySelector(".grouped-dialog");
-    window.focusedSlider = mobileDialog.querySelector("input[type=range]");
+    mobileDialog.querySelector(".compare-toggle").click();
+    window.focusedSlider = mobileDialog.querySelector(".compare-dialog input[type=range]");
     focusedSlider.value = "73";
     focusedSlider.dispatchEvent(new Event("input"));
     focusedSlider.focus();`);
   await resize(844, 390, ".grouped-grid");
   assert.equal(await evaluate(`mobileDialog.open && app.querySelector(".grouped-dialog") === mobileDialog &&
     document.activeElement === focusedSlider && focusedSlider.value === "73"`), true);
+  await evaluate('mobileDialog.querySelector(".compare-dialog .dialog-close").click()');
+  await waitFor('!mobileDialog.querySelector(".compare-dialog")');
   await close();
   assert.equal(await evaluate(`document.activeElement === ${coupon("375px")}`), true);
 
@@ -2308,7 +2375,7 @@ test("full-screen screenshot dialogs fit extreme images and survive rapid reopen
       dialog.close();
     });
     trigger.click();
-    const reopened = card.querySelector("dialog[open] input") === slider && slider.value === "70";
+    const reopened = card.querySelector("dialog[open] input").value === "70";
     card.querySelector("dialog[open]").close();
     const previews = [];
     for (const dimensions of [[390, 5000], [5000, 100]]) {
@@ -2424,7 +2491,7 @@ test("screenshot copy feedback stays visible and an available image can still op
     }
     let release;
     const hold = new Promise((resolve) => { release = resolve; });
-    const heldImage = gallery.querySelector(".comparison img");
+    const heldImage = gallery.querySelector(".capture-stills img");
     screenshotPng = (image) => image === heldImage ? hold : Promise.resolve(payload);
     const writes = [];
     const copied = [];
