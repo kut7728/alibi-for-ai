@@ -45,8 +45,13 @@ export function gitCommonDir(root: string): string {
 }
 
 export function isSourceFile(root: string, path: string): boolean {
-  const files = gitBytes(gitCommand(root, "--literal-pathspecs", "ls-files", "--cached", "-z", "--", path));
-  return files?.toString("utf8").split("\0").includes(path) === true;
+  const files = gitBytes(gitCommand(root, "--literal-pathspecs", "ls-files", "--cached", "-v", "-z", "--", path));
+  // A hidden worktree change may be absent from Git status and the dirty fingerprint.
+  return files?.toString("utf8") === `H ${path}\0`;
+}
+
+export function committedSourceFile(root: string, sha: string, path: string): Buffer | null {
+  return gitBytes(gitCommand(root, "cat-file", "blob", `${sha}:${path}`));
 }
 
 function untrackedDigest(file: Buffer, rootPrefix: Buffer) {

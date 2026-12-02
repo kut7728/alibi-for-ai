@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { captureBrowser } from "./browser-capture";
 import { classify } from "./devices";
 import { readOptionalFile } from "./files";
-import { gitCommonDir, gitMetadata, gitRoot, isSourceFile } from "./git";
+import { committedSourceFile, gitCommonDir, gitMetadata, gitRoot, isSourceFile } from "./git";
 import { checkpointName, matchesCaptureSource, parseJson, type CaptureSide, type Run, type SourceIdentity, type Step } from "./report";
 import type { RunStore } from "./store";
 
@@ -18,7 +18,7 @@ const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).di
 async function artifact(root: string, entry: string) {
   const path = join(root, entry);
   if (await realpath(path) !== path || !isSourceFile(root, entry.split(sep).join("/"))) {
-    throw new Error("Capture entry must be a tracked file inside the source worktree without symlinks.");
+    throw new Error("Capture entry must be a tracked file inside the source worktree without symlinks or hidden Git changes.");
   }
   // shortcut: capture one self-contained HTML artifact up to 4 MiB, add a bundled-assets adapter for larger apps.
   const file = await lstat(path);
@@ -64,6 +64,11 @@ export async function recordCapture(store: RunStore, id: string, runRoot: string
   if (!run || run.verdict !== undefined) throw new Error(`Open run ${id} was not found.`);
   verifyRole(run, side, source);
   const html = await artifact(root, entry);
+  const entryName = entry.split(sep).join("/");
+  const entryChanged = side === "final" && run.git.startChanges?.paths.includes(entryName);
+  if (!entryChanged && !committedSourceFile(root, source.sha, entryName)?.equals(html)) {
+    throw new Error("Capture entry bytes differ from the selected commit without a recorded change.");
+  }
   const artifactSha256 = digest(html);
   const script = replay === undefined ? Buffer.from("[]") : await readOptionalFile(replay);
   if (!script || script.length > 65_536) throw new Error("--replay must be a local JSON file up to 64 KiB.");
@@ -72,7 +77,6 @@ export async function recordCapture(store: RunStore, id: string, runRoot: string
     throw new Error("--replay must contain up to 100 non-empty CSS selectors to click in order.");
   }
   const replaySha256 = digest(script);
-  const entryName = entry.split(sep).join("/");
   const acquisitionId = randomUUID();
   const { image, product } = await captureBrowser(resolve(chromium), html, clicks as string[], width, height);
   const capturedAt = new Date().toISOString();

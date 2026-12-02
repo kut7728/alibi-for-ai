@@ -66,7 +66,7 @@
     "formFactor": { "enum": ["small-phone", "large-phone", "tablet", "foldable", "desktop", "custom"] },
     "screenshot": { "type": "string", "pattern": "^screenshots/[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9]+)?$" },
     "checkpoint": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,79}$" },
-    "figmaFrameUrl": { "type": "string", "pattern": "^https://www\\.figma\\.com/(?:design|file)/[A-Za-z0-9]+\\?node-id=[0-9]+-[0-9]+$" },
+    "figmaFrameUrl": { "type": "string", "pattern": "^https://www\\.figma\\.com/(?:design|file)/[A-Za-z0-9]+\\?node-id=[0-9]+-[0-9]+(?![\\s\\S])" },
     "design": {
       "type": "object",
       "additionalProperties": false,

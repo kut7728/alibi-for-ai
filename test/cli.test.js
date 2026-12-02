@@ -108,6 +108,11 @@ test("Chromium acquires, pairs and retains independent checkpoint captures", {
   const wrongFinal = args("final", "open-cart");
   wrongFinal[wrongFinal.indexOf("--source") + 1] = base;
   fail(cwd, wrongFinal, /does not match the run's final snapshot/);
+  git(base, "update-index", "--assume-unchanged", "app.html");
+  writeFileSync(join(base, "app.html"), "Locally replaced base artifact");
+  fail(cwd, args("base", "open-cart"), /hidden Git changes/);
+  writeFileSync(join(base, "app.html"), app);
+  git(base, "update-index", "--no-assume-unchanged", "app.html");
   fail(cwd, args("final", "open-cart", "375x600", "external.html", "other-replay.json"), /original self-contained app document/);
   writeFileSync(join(cwd, "app.html"), "The source changed after the run started");
   fail(cwd, args("final", "open-cart"), /does not match the run's final snapshot/);
@@ -160,7 +165,7 @@ test("a design-only checkpoint preserves originals and safely records a supplied
   const args = ["design", "--checkpoint", "cart-layout", "--frame", frame, "--app", app];
   for (const url of ["javascript:alert(1)", "https://www.figma.com.evil.invalid/design/Fake?node-id=1-2",
     "https://user:password@www.figma.com/design/Fake?node-id=1-2", "https://www.figma.com/design/Fake",
-    "https://www.figma.com/design/Fake?node-id=1-2&node-id=3-4"]) {
+    "https://www.figma.com/design/Fake?node-id=1-2&node-id=3-4", "https://www.figma.com/design/Fake?node-id=1-2%0A"]) {
     fail(cwd, [...args, "--figma", url], /HTTPS Figma Design link/);
   }
   writeFileSync(join(cwd, "fake.png"), "<svg>Invalid image</svg>");
