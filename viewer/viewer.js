@@ -1184,7 +1184,6 @@ function renderLiveScreenshots(runId, step, sides) {
   const loading = el("p", "muted", t("loadingScreenshots"));
   loading.setAttribute("role", "status");
   const gallery = el("div", "exhibit-body capture-gallery", loading);
-  if (step.note) gallery.append(el("p", "note", step.note));
   const pictures = new Map();
   Promise.all(Object.values(sides).map(async (side) => {
     if (!side[1]) return;
@@ -1197,69 +1196,71 @@ function renderLiveScreenshots(runId, step, sides) {
     }
   })).then(() => {
     const groups = screenshotGroups(sides, (side) => pictures.has(side));
-    const trio = pictures.size === 3 && groups.length === 2;
+    const ordered = groups.flatMap(({ sides }) => sides);
+    const pair = groups.find(({ sides }) => sides.length === 2 && sides.every((side) => pictures.has(side)))?.sides;
+    const frameUrl = (side) => side === sides.design ? step.design.frameUrl : undefined;
 
-    function renderLayout(sliderPosition) {
-      const interactive = sliderPosition !== undefined;
-      const layout = el("div", interactive ? "capture-layout" : "capture-layout capture-stills");
-      layout.classList.toggle("capture-trio", trio);
-      for (const { title, sides } of groups) {
-        const images = sides.map((side) => pictures.get(side));
-        const paired = images.length === 2 && images.every(Boolean);
-        const section = el("section", "capture-panel", el("h4", "screenshot-title", t(title)));
-        if (paired && interactive) {
-          section.append(el("div", "capture-frame", ...comparisonContent(step.action, images, sides.map(([side]) => side), sliderPosition),
-            el("div", "capture-actions", ...images.map((image, i) =>
-              el("div", "", ...screenshotActions(gallery, step.action, sides[i][0], image))))));
-        } else {
-          const pair = el("div", paired ? "screenshot-pair" : "screenshot-pair single");
-          sides.forEach(([side, path], i) => {
-            const image = images[i];
-            const thumb = el("div", "thumb");
-            if (image) {
-              thumb.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
-              thumb.append(...screenshotActions(gallery, step.action, side, image, true));
-            } else thumb.append(el("div", "missing", t(path ? "screenshotError" : "noScreenshot")));
-            pair.append(el("figure", "", el("figcaption", "label", t(side)), thumb));
-          });
-          section.append(pair);
-        }
-        const metadata = captureMetadata(step, title);
-        if (metadata) section.append(metadata);
-        layout.append(section);
-      }
-      const slider = layout.querySelector(".comparison input");
-      if (trio && slider) layout.prepend(targetButton(t("jumpToCodeComparison"), "capture-jump", () => slider.focus()));
-      return layout;
+    function still(side) {
+      const [label, path] = side;
+      const image = pictures.get(side);
+      const thumb = el("div", "thumb");
+      if (image) {
+        thumb.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
+        thumb.append(...screenshotActions(gallery, step.action, label, image, frameUrl(side)));
+      } else thumb.append(el("div", "missing", t(path ? "screenshotError" : "noScreenshot")));
+      return el("figure", "", el("figcaption", "label", t(label)), thumb);
     }
 
-    const stills = renderLayout();
+    const stills = el("div", "screenshot-pair capture-stills", ...ordered.map(still));
+    stills.classList.toggle("capture-trio", ordered.length === 3);
+    stills.classList.toggle("single", pictures.size < 2);
     loading.replaceWith(stills);
-    if (pictures.size > 1) {
-      let position = "50";
-      const enlarge = targetButton(t("enlargeComparison"), "compare-toggle", () => {
-        stills.style.minHeight = `${stills.offsetHeight}px`;
-        const mounts = [...pictures.values()].map((image) => [image, image.parentNode]);
-        const layout = renderLayout(position);
-        const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
-        dialog.classList.add("compare-dialog");
-        dialog.addEventListener("close", () => {
-          position = layout.querySelector(".comparison input")?.value ?? position;
-          for (const [image, mount] of mounts) mount.append(image);
-          stills.style.minHeight = "";
-          dialog.remove();
-        }, { once: true });
-        enlarge.focus({ preventScroll: true });
-        showScreenshotDialog(gallery, dialog, enlarge);
-      });
-      enlarge.setAttribute("aria-haspopup", "dialog");
-      gallery.prepend(el("div", "capture-toolbar", enlarge));
+    const note = step.note ? el("p", "note", step.note) : null;
+    const browserCapture = step.capture?.adapter === "chromium-html";
+    if (browserCapture) gallery.append(captureDetails(step, false));
+    if (!pair) {
+      if (note) gallery.append(note);
+      return;
     }
+
+    let position = "50";
+    const enlarge = iconControl(el("button", "icon-control compare-toggle"), t("enlargeComparison"),
+      "M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5m8-11v16");
+    enlarge.type = "button";
+    enlarge.setAttribute("aria-haspopup", "dialog");
+    enlarge.addEventListener("click", () => {
+      stills.style.minHeight = `${stills.offsetHeight}px`;
+      const mounts = [...pictures.values()].map((image) => [image, image.parentNode]);
+      const images = pair.map((side) => pictures.get(side));
+      const frame = el("div", "capture-frame", ...comparisonContent(step.action, images, pair.map(([label]) => label), position),
+        el("div", "capture-actions", ...pair.map(([label], index) => {
+          const image = images[index];
+          return el("div", "", ...screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false));
+        })));
+      const layout = el("div", "capture-layout", ...groups.flatMap(({ sides }) => sides === pair ? [frame] : sides.map(still)));
+      if (browserCapture) layout.append(captureDetails(step, false));
+      const slider = frame.querySelector("input");
+      if (pictures.size === 3) {
+        layout.classList.add("capture-trio");
+        layout.prepend(targetButton(t("jumpToCodeComparison"), "capture-jump", () => slider.focus()));
+      }
+      const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
+      dialog.classList.add("compare-dialog");
+      dialog.addEventListener("close", () => {
+        position = slider.value;
+        for (const [image, mount] of mounts) mount.append(image);
+        stills.style.minHeight = "";
+        dialog.remove();
+      }, { once: true });
+      enlarge.focus({ preventScroll: true });
+      showScreenshotDialog(gallery, dialog, enlarge);
+    });
+    gallery.append(el("div", "capture-footer", ...(note ? [note] : []), enlarge));
   });
   return gallery;
 }
 
-function screenshotActions(container, action, side, image, standalone = false) {
+function screenshotActions(container, action, side, image, frameUrl, standalone = true) {
   const label = t(side);
   const enlargeLabel = t("enlargeScreenshot", { label, action });
   const enlarge = standalone ? el("button", "shot-open", image)
@@ -1271,16 +1272,30 @@ function screenshotActions(container, action, side, image, standalone = false) {
     const picture = image.cloneNode();
     picture.classList.remove("after");
     const viewport = el("div", "image-viewport", picture);
-    picture.addEventListener("error", () => viewport.replaceChildren(el("p", "missing", t("screenshotError"))), { once: true });
+    if (frameUrl) viewport.append(screenshotTools(action, side, picture, frameUrl));
+    picture.addEventListener("error", () => picture.replaceWith(el("p", "missing", t("screenshotError"))), { once: true });
     const dialog = screenshotDialog(image.alt, image.alt, "closeScreenshot", viewport);
     dialog.addEventListener("close", () => dialog.remove(), { once: true });
     showScreenshotDialog(enlarge.closest("dialog") ?? container, dialog, enlarge);
   });
+  return [enlarge, screenshotTools(action, side, image, frameUrl)];
+}
+
+function screenshotTools(action, side, image, frameUrl) {
+  const label = t(side);
   const copy = iconControl(el("button", "icon-control shot-copy"), t("copyScreenshot", { label, action }),
     "M8 8h12v12H8z M16 8V4H4v12h4");
   copy.type = "button";
   copy.addEventListener("click", () => copyScreenshot(image, copy, label));
-  return [enlarge, copy];
+  const tools = el("div", "shot-tools", copy);
+  if (frameUrl) {
+    const frame = iconControl(link("", frameUrl, "icon-control shot-link"), t("figmaLink"),
+      "M13 5h6v6m0-6-9 9m7-1v6H5V7h6");
+    frame.target = "_blank";
+    frame.rel = "noopener noreferrer";
+    tools.append(frame);
+  }
+  return tools;
 }
 
 function showScreenshotDialog(container, dialog, trigger) {

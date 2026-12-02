@@ -450,8 +450,8 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(detail, /aria-label="Enlarge Before screenshot — [^"]*"[^>]*aria-haspopup="dialog"/);
   assert.doesNotMatch(detail, /<dialog|type="range"|role="slider"/);
   assert.match(detail, /<time class="exhibit-time mono" datetime="2026-11-26T04:05:00.800Z" title="[^"]+">04:05:00<\/time><span class="badge pass">/);
-  assert.match(detail, /class="screenshot-pair single"/);
-  assert.equal((detail.match(/class="compare-toggle"/g) ?? []).length, 5);
+  assert.match(detail, /class="screenshot-pair capture-stills single"/);
+  assert.equal((detail.match(/class="icon-control compare-toggle"/g) ?? []).length, 5);
   assert.equal((detail.match(/\bshot-open"/g) ?? []).length, 11);
   assert.match(detail, /No screenshot recorded/);
   assert.doesNotMatch(detail, /class="git-changes"/);
@@ -471,7 +471,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(ko, /aria-expanded="false" aria-label="설정"/);
   assert.match(ko, /id="settings-language">언어<\/h2>/);
   assert.match(ko, /한국어" aria-pressed="true"/);
-  assert.match(ko, /class="compare-toggle"[^>]*>비교 크게 보기</);
+  assert.match(ko, /class="icon-control compare-toggle"[^>]*aria-label="비교 크게 보기"[^>]*><svg/);
   assert.match(ko, /aria-label="사건 기록으로 돌아가기"/);
   assert.match(ko, /증거 타임라인/);
   assert.match(ko, /기댓값이 설정되지 않음/);
@@ -479,7 +479,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(ja, /aria-expanded="false" aria-label="設定"/);
   assert.match(ja, /id="settings-theme">テーマ<\/h2>/);
   assert.match(ja, /日本語" aria-pressed="true"/);
-  assert.match(ja, /class="compare-toggle"[^>]*>比較を拡大</);
+  assert.match(ja, /class="icon-control compare-toggle"[^>]*aria-label="比較を拡大"[^>]*><svg/);
   assert.match(ja, /aria-label="事件記録に戻る"/);
   assert.match(ja, /証拠のタイムライン/);
   assert.match(ja, /期待値が設定されていません/);
@@ -633,15 +633,15 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
   await writeFile(join(directory, "run.json"), JSON.stringify(run));
   const { send, evaluate, waitFor } = await connectChromium(t, root);
   await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
-  await waitFor('document.querySelectorAll(".screenshot-title").length === 4');
-  assert.deepEqual(await evaluate('[...document.querySelectorAll(".screenshot-title")].map(node => node.textContent)'),
-    ["Design comparison", "Code comparison", "Design comparison", "Reference capture"]);
+  await waitFor('document.querySelectorAll(".capture-stills").length === 3');
+  assert.equal(await evaluate('document.querySelector(".screenshot-title, .capture-panel")'), null);
   const shared = "./screenshots/" + run.id + "/" + after.split("/")[1];
   assert.equal(await evaluate('document.querySelectorAll(\'.exhibit:first-child img[src="' + shared + '"]\').length'), 1);
   await evaluate('window.gallery = document.querySelector(".exhibit:first-child .capture-gallery");');
   const sliderSelector = 'input[type=range], [role=slider]';
   const press = async (key, code, windowsVirtualKeyCode) => {
-    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key, code, windowsVirtualKeyCode });
+    await send("Input.dispatchKeyEvent", { type: key === "Enter" ? "keyDown" : "rawKeyDown", key, code, windowsVirtualKeyCode,
+      ...(key === "Enter" ? { text: "\r" } : {}) });
     await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
   };
   let position = "50";
@@ -657,7 +657,9 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
         designPair: captions(document.querySelector(".exhibit:nth-child(2)")),
         count: gallery.querySelectorAll("img").length,
         sliders: document.querySelectorAll(${JSON.stringify(sliderSelector)}).length,
-        frameHref: gallery.querySelector(".capture-panel a").href,
+        frameHref: gallery.querySelector("figure:first-child .shot-copy + .shot-link").href,
+        frameLinks: gallery.querySelectorAll(".shot-link").length,
+        footerIcon: Boolean(gallery.querySelector(".capture-stills ~ .capture-footer button.icon-control svg")),
         row: bounds.every((image, i) => i === 0 || (image.left > bounds[i - 1].right && Math.abs(image.top - bounds[0].top) < 1)),
         touch: bounds.every((image) => image.width > 240 && image.right < innerWidth),
       };
@@ -665,15 +667,19 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
     assert.deepEqual(details, {
       viewport: width, captions: ["Figma frame (supplied export)", "Base build", "Final build"],
       designPair: ["Figma frame (supplied export)", "Current app (supplied)"],
-      count: 3, sliders: 0, frameHref: frameUrl, row: width === 1280, touch: true,
+      count: 3, sliders: 0, frameHref: frameUrl, frameLinks: 1, footerIcon: true, row: width === 1280, touch: true,
     });
-    await evaluate('gallery.querySelector(".compare-toggle").click(); window.large = gallery.querySelector(".compare-dialog");');
+    await evaluate('gallery.querySelector(".compare-toggle").focus()');
+    await press("Enter", "Enter", 13);
+    await evaluate('window.large = gallery.querySelector(".compare-dialog");');
     assert.deepEqual(await evaluate(`[
       large.querySelectorAll(${JSON.stringify(sliderSelector)}).length,
       large.querySelectorAll(".capture-trio img").length,
-      large.querySelector(".capture-panel:first-of-type img").alt,
+      large.querySelector("figure img").alt,
+      large.querySelector("figure .shot-copy + .shot-link").href,
+      large.querySelector(".screenshot-title, .capture-panel") === null,
       large.querySelector("input").value,
-    ]`), [1, 3, "Figma frame (supplied export) — Same checkpoint", position]);
+    ]`), [1, 3, "Figma frame (supplied export) — Same checkpoint", frameUrl, true, position]);
     if (width === 390) await evaluate('large.querySelector(".capture-jump").click()');
     else await evaluate('large.querySelector("input").focus()');
     assert.equal(await evaluate('document.activeElement === large.querySelector("input")'), true);
@@ -705,6 +711,22 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
       document.activeElement === gallery.querySelector(".compare-toggle"),
     ]`), [0, 3, true]);
   }
+  await evaluate('window.designGallery = document.querySelector(".exhibit:nth-child(2) .capture-gallery"); designGallery.querySelector(".compare-toggle").click()');
+  const designActions = await evaluate(`(() => {
+    const dialog = designGallery.querySelector(".compare-dialog");
+    const frame = dialog.querySelector(".capture-actions .shot-copy + .shot-link");
+    frame.addEventListener("click", (event) => {
+      event.preventDefault();
+      window.frameActivated = true;
+    });
+    frame.focus();
+    return [frame.href, frame.target, dialog.querySelectorAll(".shot-link").length];
+  })()`);
+  assert.deepEqual(designActions, [frameUrl, "_blank", 1]);
+  await press("Enter", "Enter", 13);
+  assert.equal(await evaluate("window.frameActivated"), true);
+  await evaluate('designGallery.querySelector(".compare-dialog .dialog-close").click()');
+  await waitFor('!designGallery.querySelector(".compare-dialog")');
   await evaluate(`window.codePair = renderScreenshots("${run.id}", { ...files.runs[0].steps[0], design: undefined });
     app.append(codePair);`);
   await waitFor('codePair.querySelector(".compare-toggle")');
@@ -859,6 +881,13 @@ test("Pages exposes neither record deletion nor local storage usage", { skip: !c
   await evaluate('settings.hidePopover(); app.querySelector(".case-title a").click()');
   await waitFor('app.querySelector(".summary")');
   assert.equal(await evaluate('app.querySelector(".summary .run-delete-toggle")'), null);
+  const studio = require("../examples/studio-times-mobile/ios/run.json");
+  await send("Page.navigate", { url: `${site}?lang=en#case/${studio.id}` });
+  await waitFor('app.querySelector(".capture-trio .shot")');
+  await evaluate('window.mobileGallery = app.querySelector(".capture-trio").closest(".capture-gallery")');
+  assert.equal(await evaluate('mobileGallery.querySelector(".capture-details, .shot-link")'), null);
+  await evaluate('mobileGallery.querySelector(".compare-toggle").click()');
+  assert.deepEqual(await evaluate('(() => { const dialog = mobileGallery.querySelector(".compare-dialog"); return [dialog.querySelectorAll("img").length, Boolean(dialog.querySelector(".capture-details, .shot-link"))]; })()'), [3, false]);
   assert.ok(!requests.some((path) => /\/api\/(usage|runs\/delete)$/.test(path)));
 });
 
@@ -1825,9 +1854,9 @@ test("grouped evidence keeps its filters and shares row selections across layout
     arrow(".grouped-dialog .dialog-close", "ArrowRight");
     overlay.push(dialog.querySelector(".grouped-dialog-meta b").textContent);
     arrow(".grouped-dialog .dialog-close", "ArrowRight");
-    while (!dialog.querySelector(".capture-panel figure")) await new Promise((resolve) => setTimeout(resolve, 10));
+    while (!dialog.querySelector(".capture-stills figure")) await new Promise((resolve) => setTimeout(resolve, 10));
     overlay.push(dialog.querySelector(".grouped-dialog-meta b").textContent,
-      [...dialog.querySelectorAll(".capture-panel figure")].find((figure) => figure.querySelector("img")).firstChild.textContent);
+      [...dialog.querySelectorAll(".capture-stills figure")].find((figure) => figure.querySelector("img")).firstChild.textContent);
     await new Promise((resolve) => {
       dialog.addEventListener("close", resolve, { once: true });
       dialog.querySelector(".dialog-close").click();
@@ -2321,7 +2350,7 @@ test("one-sided screenshots align captions, thumbnails and missing text across v
         const thumb = bounds(image.closest(".thumb"));
         cases.push({ side, report,
           aligned: !report && innerWidth <= 760
-            ? near(bounds(first).left, bounds(second).left) && right.top > left.bottom
+            ? near(centerX(bounds(first)), centerX(bounds(second))) && right.top > left.bottom
             : near(bounds(first).top, bounds(second).top) && right.left > left.right,
           textCentered: near(centerX(bounds(text)), centerX(empty)) && near(centerY(bounds(text)), centerY(empty)),
           solid: getComputedStyle(missing.parentElement).borderTopStyle === "solid",
