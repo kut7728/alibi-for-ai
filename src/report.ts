@@ -24,13 +24,22 @@ export type Acquisition = {
   dirty: boolean;
   diffSha256?: string;
   artifactSha256: string;
+  sessionId?: string;
 };
 export type CaptureSide = "base" | "final";
 export type SourceIdentity = Pick<Acquisition, "sha" | "dirty" | "diffSha256">;
-export type Capture = {
+export type MobileAdapter = "ios-simulator" | "android-emulator";
+export type CaptureIdentity = {
   adapter: "chromium-html";
   entry: string;
   replaySha256: string;
+} | {
+  adapter: MobileAdapter;
+  appId: string;
+  targetId: string;
+  osBuild: string;
+};
+export type Capture = CaptureIdentity & {
   base?: Acquisition;
   final?: Acquisition;
 };
@@ -88,6 +97,11 @@ export function matchesCaptureSource(git: GitMetadata, side: CaptureSide, source
     source.diffSha256 === (git.startChanges?.diffSha256 ?? undefined);
 }
 
+export function capturePlatformMatches(platform: Platform, adapter: CaptureIdentity["adapter"]): boolean {
+  if (adapter === "chromium-html") return platform === "web";
+  return platform === "flutter" || platform === (adapter === "ios-simulator" ? "ios" : "android");
+}
+
 export function assertRun(value: unknown, label: string): asserts value is Run {
   validate ??= new Ajv({ strictRequired: false })
     .addFormat("date-time", (value: string) => {
@@ -111,7 +125,7 @@ export function assertRun(value: unknown, label: string): asserts value is Run {
     }
     if (!capture) continue;
     const { base, final } = capture;
-    if (platform !== "web" || (git.baseSha === git.headSha && !git.dirty) ||
+    if (!capturePlatformMatches(platform, capture.adapter) || (git.baseSha === git.headSha && !git.dirty) ||
         Boolean(base) !== Boolean(before) || Boolean(final) !== Boolean(after) ||
         (base && !matchesCaptureSource(git, "base", base)) || (final && !matchesCaptureSource(git, "final", final)) ||
         (base && final && (before === after || base.artifactSha256 === final.artifactSha256))) {
@@ -119,6 +133,9 @@ export function assertRun(value: unknown, label: string): asserts value is Run {
     }
     for (const acquisition of [base, final]) {
       if (!acquisition) continue;
+      if (Boolean(acquisition.sessionId) !== (capture.adapter !== "chromium-html")) {
+        throw new Error(`${label}: invalid managed session for a verified capture.`);
+      }
       if (ids.has(acquisition.id)) throw new Error(`${label}: duplicate capture acquisition id ${acquisition.id}.`);
       ids.add(acquisition.id);
     }

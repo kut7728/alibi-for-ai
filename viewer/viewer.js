@@ -1033,9 +1033,11 @@ function screenshotComparisons(step) {
 }
 
 function captureDetails(step, expanded) {
-  const details = el("details", "capture-details muted", el("summary", "", t("captureDetails")),
+  const mobile = step.capture.adapter !== "chromium-html";
+  const details = el("details", "capture-details muted", el("summary", "", t(mobile ? "mobileCaptureDetails" : "captureDetails")),
     el("p", "", [step.device, step.os, step.viewport].join(" · ")));
   details.open = Boolean(expanded);
+  if (mobile) details.append(el("p", "mono", `${step.capture.appId} · ${step.capture.osBuild}`), el("p", "", t("declaredMobileSource")));
   for (const [key, label] of [["base", "baseBuild"], ["final", "finalBuild"]]) {
     const acquisition = step.capture[key];
     if (!acquisition) continue;
@@ -1044,7 +1046,7 @@ function captureDetails(step, expanded) {
       el("dd", "", formats.timestamp.format(new Date(capturedAt))),
       el("dd", "", t(dirty ? "dirtySource" : "cleanSource"), " ", el("code", "", sha)),
       ...(diffSha256 ? [el("dd", "", t("sourceFingerprint"), " ", el("code", "", diffSha256))] : []),
-      el("dd", "", t("artifactFingerprint"), " ", el("code", "", artifactSha256))));
+      el("dd", "", t(mobile ? "installedFingerprint" : "artifactFingerprint"), " ", el("code", "", artifactSha256))));
   }
   return details;
 }

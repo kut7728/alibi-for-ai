@@ -87,7 +87,8 @@
         "sha": { "type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$" },
         "dirty": { "type": "boolean" },
         "diffSha256": { "$ref": "#/$defs/digest" },
-        "artifactSha256": { "$ref": "#/$defs/digest" }
+        "artifactSha256": { "$ref": "#/$defs/digest" },
+        "sessionId": { "$ref": "#/$defs/id" }
       },
       "if": { "properties": { "dirty": { "const": true } } },
       "then": { "required": ["diffSha256"] },
@@ -96,12 +97,18 @@
     "capture": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["adapter", "entry", "replaySha256"],
+      "required": ["adapter"],
       "anyOf": [{ "required": ["base"] }, { "required": ["final"] }],
+      "if": { "properties": { "adapter": { "const": "chromium-html" } } },
+      "then": { "required": ["entry", "replaySha256"], "properties": { "appId": false, "targetId": false, "osBuild": false } },
+      "else": { "required": ["appId", "targetId", "osBuild"], "properties": { "entry": false, "replaySha256": false } },
       "properties": {
-        "adapter": { "const": "chromium-html" },
+        "adapter": { "enum": ["chromium-html", "ios-simulator", "android-emulator"] },
         "entry": { "$ref": "#/$defs/text" },
         "replaySha256": { "$ref": "#/$defs/digest" },
+        "appId": { "$ref": "#/$defs/text" },
+        "targetId": { "$ref": "#/$defs/text" },
+        "osBuild": { "$ref": "#/$defs/text" },
         "base": { "$ref": "#/$defs/acquisition" },
         "final": { "$ref": "#/$defs/acquisition" }
       }

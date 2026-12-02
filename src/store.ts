@@ -1,6 +1,6 @@
 import { constants, type BigIntStats, type Dirent } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { hasCode, readOptionalFile, readOptionalJson, saveJson, withDirectoryLock } from "./files";
 import { assertRun, parseJson, runId, stepScreenshots, type Run } from "./report";
 import { imageViewport, screenshotViewport, type ImageFile } from "./screenshot";
@@ -294,6 +294,30 @@ export class RunStore {
 
   private withRunLock<T>(directory: string, id: string, action: (markLockMoved: () => void) => Promise<T>, wait = true): Promise<T> {
     return withDirectoryLock(join(directory, ".lock"), `Run ${id}`, "this run", action, wait);
+  }
+
+  async openRecord(id: string): Promise<StoredRun> {
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new Error(`Open run ${id} was not found.`);
+    const record = await this.read(directory, id);
+    if (record.run.verdict !== undefined) throw new Error(`Open run ${id} was not found.`);
+    return record;
+  }
+
+  async saveCaptureSession(id: string, sessionId: string, value: unknown): Promise<void> {
+    if (!runId.test(sessionId)) throw new Error("Invalid capture session ID.");
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new Error(`Open run ${id} was not found.`);
+    await this.withRunLock(directory, id, async () => {
+      await this.openRecord(id);
+      await saveJson(directory, `capture-${sessionId}.json`, value);
+    });
+  }
+
+  async captureSession(id: string, sessionId: string): Promise<unknown> {
+    if (!runId.test(sessionId)) throw new Error("--session must be a capture session UUID.");
+    const { path } = await this.openRecord(id);
+    return readOptionalJson(join(dirname(path), `capture-${sessionId}.json`));
   }
 
   async mutate(

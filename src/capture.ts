@@ -5,10 +5,12 @@ import { arch, release, type } from "node:os";
 import { isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { captureBrowser } from "./browser-capture";
+import type { EvidenceTarget } from "./device-state";
 import { classify } from "./devices";
 import { readOptionalFile } from "./files";
 import { committedSourceFile, gitCommonDir, gitMetadata, gitRoot, isSourceFile } from "./git";
-import { checkpointName, matchesCaptureSource, parseJson, type CaptureSide, type Run, type SourceIdentity, type Step } from "./report";
+import { capturePlatformMatches, checkpointName, matchesCaptureSource, parseJson, type Acquisition,
+  type CaptureIdentity, type CaptureSide, type Run, type SourceIdentity, type Step } from "./report";
 import type { RunStore } from "./store";
 
 type CaptureOptions = { source?: string; entry: string; viewport: string; chromium: string; replay?: string; side: CaptureSide; checkpoint: string };
@@ -30,18 +32,66 @@ async function artifact(root: string, entry: string) {
   return bytes;
 }
 
-function sourceIdentity(root: string): SourceIdentity {
+export async function sourceWorktree(runRoot: string, source?: string): Promise<string> {
+  const root = await realpath(gitRoot(resolve(source ?? runRoot)));
+  if (gitCommonDir(root) !== gitCommonDir(runRoot)) throw new Error("Capture source must be a worktree of this repository.");
+  return root;
+}
+
+export function sourceIdentity(root: string): SourceIdentity {
   const { headSha: sha, dirty, startChanges } = gitMetadata(root);
   const diffSha256 = startChanges?.diffSha256;
   if (!sha || dirty === undefined || (dirty && !diffSha256)) throw new Error("The capture source snapshot is unavailable.");
-  return { sha, dirty, diffSha256: diffSha256 ?? undefined };
+  return { sha, dirty, ...(diffSha256 ? { diffSha256 } : {}) };
 }
 
-function verifyRole(run: Run, side: CaptureSide, source: SourceIdentity) {
-  if (run.platform !== "web") throw new Error("Verified Chromium capture requires a web run.");
+export function verifyRole(run: Run, side: CaptureSide, source: SourceIdentity, adapter: CaptureIdentity["adapter"]) {
+  if (!capturePlatformMatches(run.platform, adapter)) throw new Error(`The run platform does not match the ${adapter} capture adapter.`);
   const { baseSha, headSha, dirty } = run.git;
   if (!matchesCaptureSource(run.git, side, source)) throw new Error(`Capture source does not match the run's ${side} snapshot.`);
   if (baseSha === headSha && !dirty) throw new Error("The run has the same source snapshot for base and final.");
+}
+
+export function verifyCaptureArtifact(run: Run, identity: CaptureIdentity, side: CaptureSide, digest: string) {
+  for (const { capture } of run.steps) {
+    if (!capture || capture.adapter !== identity.adapter) continue;
+    if (capture.adapter === "chromium-html" && identity.adapter === "chromium-html" && capture.entry !== identity.entry) {
+      throw new Error("This run already records a different capture entry.");
+    }
+    if (capture.adapter !== "chromium-html" && identity.adapter !== "chromium-html" && capture.appId !== identity.appId) {
+      throw new Error("This run already records a different application for this platform.");
+    }
+    if (capture[side] && capture[side].artifactSha256 !== digest) {
+      throw new Error(`The ${side} capture artifact changed within this run.`);
+    }
+    if (capture[side === "base" ? "final" : "base"]?.artifactSha256 === digest) {
+      throw new Error("Base and final use the same capture artifact.");
+    }
+  }
+}
+
+export async function saveCapture(store: RunStore, id: string, checkpoint: string, side: CaptureSide, identity: CaptureIdentity,
+  target: EvidenceTarget, acquisition: Acquisition, image: Buffer, verifySource: () => Promise<void>) {
+  return store.mutate(id, async (current, screenshot) => {
+    verifyRole(current, side, acquisition, identity.adapter);
+    await verifySource();
+    verifyCaptureArtifact(current, identity, side, acquisition.artifactSha256);
+    let step = current.steps.find(({ capture, checkpoint: key, device, os, viewport }) =>
+      capture && key === checkpoint && device === target.device && os === target.os && viewport === target.viewport &&
+      (capture.adapter === "chromium-html" ? identity.adapter === capture.adapter : identity.adapter === capture.adapter &&
+        capture.targetId === identity.targetId && capture.osBuild === identity.osBuild));
+    if (step?.capture?.adapter === "chromium-html" && identity.adapter === "chromium-html" &&
+        step.capture.replaySha256 !== identity.replaySha256) throw new Error("Replay script changed for this checkpoint and target.");
+    if (step?.capture?.[side]) return;
+    if (!step) {
+      step = { id: randomUUID(), order: current.steps.length + 1, checkpoint, action: checkpoint,
+        createdAt: acquisition.capturedAt, note: "", result: "info", ...target, capture: { ...identity } } satisfies Step;
+      current.steps.push(step);
+    }
+    const field = side === "base" ? "before" : "after";
+    step[field] = (await screenshot({ bytes: image, extension: ".png" }, `${step.id}-${field}`, false)).path;
+    step.capture![side] = acquisition;
+  });
 }
 
 export async function recordCapture(store: RunStore, id: string, runRoot: string, options: CaptureOptions) {
@@ -56,13 +106,10 @@ export async function recordCapture(store: RunStore, id: string, runRoot: string
   if (isAbsolute(entry) || entry.startsWith(`..${sep}`) || !/\.html?$/i.test(entry)) {
     throw new Error("--entry must be an HTML path relative to the source worktree.");
   }
-  const root = await realpath(gitRoot(resolve(options.source ?? runRoot)));
-  if (gitCommonDir(root) !== gitCommonDir(runRoot)) throw new Error("Capture source must be a worktree of this repository.");
+  const root = await sourceWorktree(runRoot, options.source);
   const source = sourceIdentity(root);
-  const { runs } = await store.list();
-  const run = runs.find(({ run }) => run.id === id)?.run;
-  if (!run || run.verdict !== undefined) throw new Error(`Open run ${id} was not found.`);
-  verifyRole(run, side, source);
+  const { run } = await store.openRecord(id);
+  verifyRole(run, side, source, "chromium-html");
   const html = await artifact(root, entry);
   const entryName = entry.split(sep).join("/");
   const entryChanged = side === "final" && run.git.startChanges?.paths.includes(entryName);
@@ -82,33 +129,10 @@ export async function recordCapture(store: RunStore, id: string, runRoot: string
   const capturedAt = new Date().toISOString();
   const os = `${type()} ${release()} (${arch()})`;
   const target = { device: product, os, viewport, formFactor: classify(width >= 1024 ? "desktop" : product, width) };
-  return store.mutate(id, async (current, screenshot) => {
-    verifyRole(current, side, source);
+  return saveCapture(store, id, checkpoint, side, { adapter: "chromium-html", entry: entryName, replaySha256 }, target,
+    { id: acquisitionId, capturedAt, artifactSha256, ...source }, image, async () => {
     if (!isDeepStrictEqual(source, sourceIdentity(root)) || artifactSha256 !== digest(await artifact(root, entry))) {
       throw new Error("Capture source or artifact changed during acquisition. Replay from the matching snapshot.");
     }
-    for (const { capture } of current.steps) {
-      if (!capture) continue;
-      if (capture.entry !== entryName) throw new Error("This run already records a different capture entry.");
-      if (capture[side] && capture[side].artifactSha256 !== artifactSha256) {
-        throw new Error(`The ${side} capture artifact changed within this run.`);
-      }
-      const opposite = capture[side === "base" ? "final" : "base"];
-      if (opposite?.artifactSha256 === artifactSha256) throw new Error("Base and final use the same capture artifact.");
-    }
-    let step = current.steps.find((step) => step.capture && step.checkpoint === checkpoint &&
-      step.device === product && step.os === os && step.viewport === viewport);
-    if (step?.capture && step.capture.replaySha256 !== replaySha256) throw new Error("Replay script changed for this checkpoint and target.");
-    if (step?.capture?.[side]) return;
-    if (!step) {
-      step = {
-        id: randomUUID(), order: current.steps.length + 1, checkpoint, action: checkpoint, createdAt: capturedAt,
-        note: "", result: "info", ...target, capture: { adapter: "chromium-html", entry: entryName, replaySha256 },
-      } satisfies Step;
-      current.steps.push(step);
-    }
-    const field = side === "base" ? "before" : "after";
-    step[field] = (await screenshot({ bytes: image, extension: ".png" }, `${step.id}-${field}`, false)).path;
-    step.capture![side] = { id: acquisitionId, capturedAt, artifactSha256, ...source };
   });
 }
