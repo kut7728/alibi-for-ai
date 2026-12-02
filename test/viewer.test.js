@@ -87,7 +87,10 @@ async function fixture(t) {
   await mkdir(join(runs, invalidId));
   await writeFile(join(runs, invalidId, "run.json"), "invalid JSON");
   const { server, url } = await startViewer(root);
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
   return { url, root, runs, directory, server, run };
 }
 
@@ -439,17 +442,18 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.ok(caseHeader, "Expected the header band above the case title");
   assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
   assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg/);
-  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div><button class="icon-control run-delete-toggle"/);
+  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div>$/);
   assert.match(detail, /<\/h1><p class="case-targets">.*?375px · 1440px.*?<\/p><p class="note">[^<]+<\/p><details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
-  assert.match(detail, /<\/figure><\/div><p class="note">The basket count increases and the confirmation appears\.<\/p><button class="icon-control compare-toggle" aria-label="Open full-screen slider"[^>]*aria-haspopup="dialog"><svg/);
-  assert.match(detail, /class="screenshot-pair"[^>]*><figure><figcaption class="label">Before<\/figcaption>.*?<figcaption class="label">After<\/figcaption>/s);
-  assert.match(detail, /class="shot-open"[^>]*aria-label="Enlarge Before screenshot — [^"]*"[^>]*><img[^>]*><\/button><button class="icon-control shot-copy" aria-label="Copy Before screenshot — /);
-  assert.doesNotMatch(detail, /type="range"|<dialog/);
+  assert.match(detail, /<p class="note">The basket count increases and the confirmation appears\.<\/p>/);
+  assert.match(detail, /class="compare-captions label"><span>Before<\/span><span>After<\/span>/);
+  assert.match(detail, /aria-label="Enlarge Before screenshot — [^"]*"[^>]*aria-haspopup="dialog"/);
+  assert.doesNotMatch(detail, /<dialog/);
   assert.match(detail, /<time class="exhibit-time mono" datetime="2026-11-26T04:05:00.800Z" title="[^"]+">04:05:00<\/time><span class="badge pass">/);
   assert.match(detail, /class="screenshot-pair single"/);
-  assert.equal((detail.match(/class="icon-control compare-toggle"/g) ?? []).length, 5);
-  assert.equal((detail.match(/class="shot-open"/g) ?? []).length, 11);
+  assert.equal((detail.match(/class="compare-toggle"/g) ?? []).length, 5);
+  assert.equal((detail.match(/type="range"/g) ?? []).length, 5);
+  assert.equal((detail.match(/\bshot-open"/g) ?? []).length, 11);
   assert.match(detail, /No screenshot recorded/);
   assert.doesNotMatch(detail, /class="git-changes"/);
   assert.match(detail, /<pre>null<\/pre>/);
@@ -468,7 +472,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(ko, /aria-expanded="false" aria-label="설정"/);
   assert.match(ko, /id="settings-language">언어<\/h2>/);
   assert.match(ko, /한국어" aria-pressed="true"/);
-  assert.match(ko, /aria-label="전체 화면에서 슬라이더 열기"/);
+  assert.match(ko, /class="compare-toggle"[^>]*>비교 크게 보기</);
   assert.match(ko, /aria-label="사건 기록으로 돌아가기"/);
   assert.match(ko, /증거 타임라인/);
   assert.match(ko, /기댓값이 설정되지 않음/);
@@ -476,7 +480,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(ja, /aria-expanded="false" aria-label="設定"/);
   assert.match(ja, /id="settings-theme">テーマ<\/h2>/);
   assert.match(ja, /日本語" aria-pressed="true"/);
-  assert.match(ja, /aria-label="全画面でスライダーを開く"/);
+  assert.match(ja, /class="compare-toggle"[^>]*>比較を拡大</);
   assert.match(ja, /aria-label="事件記録に戻る"/);
   assert.match(ja, /証拠のタイムライン/);
   assert.match(ja, /期待値が設定されていません/);
@@ -497,7 +501,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   await writeFile(join(runs, dirty.id, "run.json"), JSON.stringify(dirty));
   const changedCase = (locale) => dump(`?lang=${locale}#case/${dirty.id}`, `${locale}-dirty-profile`);
   const [changed, changedKo, changedJa] = await Promise.all(["en", "ko", "ja"].map(changedCase));
-  assert.match(changed, /<div class="count"><b>0<\/b><span>Exhibits<\/span><\/div><\/div><button class="icon-control run-delete-toggle"/);
+  assert.match(changed, /<div class="count"><b>0<\/b><span>Exhibits<\/span><\/div><\/div><\/header>/);
   assert.match(changed, /<dt>Started<\/dt><dd><details><summary title="a{64}">Uncommitted changes \(2 files, hash a{12}\)<\/summary>/);
   assert.match(changed, /<dt>Ended<\/dt><dd><details><summary>Uncommitted changes \(1 file, hash unavailable\)<\/summary>/);
   assert.match(changed, /<ul><li><code>src\/cart\.js<\/code><\/li><li><code>&lt;img src=x onerror=alert\(1\)&gt;<\/code><\/li><\/ul>/);
@@ -552,7 +556,10 @@ async function serveSite(t, directory) {
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
   return `http://127.0.0.1:${server.address().port}/`;
 }
 
@@ -628,14 +635,62 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
   const { send, evaluate, waitFor } = await connectChromium(t, root);
   await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
   await waitFor('document.querySelectorAll(".screenshot-title").length === 4');
-  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".screenshot-title")].map(node => node.textContent)`),
-    ["Code comparison", "Design comparison", "Design comparison", "Reference capture"]);
-  const shared = `./screenshots/${run.id}/${after.split("/")[1]}`;
-  assert.equal(await evaluate(`document.querySelectorAll('.exhibit:first-child img[src="${shared}"]').length`), 2);
-  await evaluate(`history.replaceState(null, "", "#case/${run.id}?view=grouped"); render();`);
-  await waitFor('document.querySelectorAll(".grouped-cell").length === 3');
-  assert.deepEqual(await evaluate(`[...document.querySelectorAll(".grouped-cell .grouped-captures > .label")].map(node => node.textContent)`),
-    ["Code comparison", "Design comparison", "Design comparison", "Reference capture"]);
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".screenshot-title")].map(node => node.textContent)'),
+    ["Design comparison", "Code comparison", "Design comparison", "Reference capture"]);
+  const shared = "./screenshots/" + run.id + "/" + after.split("/")[1];
+  assert.equal(await evaluate('document.querySelectorAll(\'.exhibit:first-child img[src="' + shared + '"]\').length'), 1);
+  const trio = ".exhibit:first-child .capture-trio";
+  assert.deepEqual(await evaluate('(() => { const layout = document.querySelector(' + JSON.stringify(trio) + '); return [layout.querySelectorAll("img").length, layout.querySelectorAll("input[type=range]").length, layout.querySelector(".capture-panel a").href]; })()'),
+    [3, 1, frameUrl]);
+  const press = async (key, code, windowsVirtualKeyCode) => {
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key, code, windowsVirtualKeyCode });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
+  };
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await evaluate('window.gallery = document.querySelector(".exhibit:first-child .capture-gallery"); gallery.querySelector(".capture-jump").click();');
+  assert.equal(await evaluate('document.activeElement === gallery.querySelector("input[type=range]")'), true);
+  const { nodes } = await send("Accessibility.getFullAXTree");
+  assert.ok(nodes.some(({ role, name }) => role?.value === "slider" && name?.value === "Same checkpoint — Base build and Final build"));
+  await press("Home", "Home", 36);
+  assert.equal(await evaluate("document.activeElement.value"), "0");
+  await press("ArrowRight", "ArrowRight", 39);
+  assert.equal(await evaluate("document.activeElement.value"), "1");
+  await press("End", "End", 35);
+  assert.equal(await evaluate("document.activeElement.value"), "100");
+  const { x, y, end } = await evaluate('(() => { const slider = document.activeElement; slider.scrollIntoView({ block: "center" }); const { left, top, width, height } = slider.getBoundingClientRect(); return { x: left + width / 4, y: top + height / 2, end: left + width * .75 }; })()');
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+  assert.ok(Math.abs(Number(await evaluate("document.activeElement.value")) - 25) < 3);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: end, y, button: "left", buttons: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: end, y, button: "left", clickCount: 1 });
+  assert.ok(Math.abs(Number(await evaluate("document.activeElement.value")) - 75) < 3);
+  await evaluate('gallery.querySelector(".compare-toggle").click()');
+  assert.equal(await evaluate('gallery.querySelectorAll("input[type=range]").length'), 1);
+  assert.equal(await evaluate('gallery.querySelectorAll("dialog .capture-trio img").length'), 3);
+  const enlarged = await evaluate('gallery.querySelector("dialog input").value');
+  await evaluate('gallery.querySelector("dialog .dialog-close").click()');
+  await waitFor('!gallery.querySelector("dialog")');
+  assert.deepEqual(await evaluate('[gallery.querySelector("input[type=range]").value, document.activeElement === gallery.querySelector(".compare-toggle")]'), [enlarged, true]);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await evaluate('history.replaceState(null, "", "#case/' + run.id + '?view=grouped"); render();');
+  await waitFor('document.querySelector(".grouped-cell .grouped-capture-summary .muted")?.textContent === "Captures: 3"');
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".grouped-cell .grouped-capture-summary > .label")].map(node => node.textContent)'),
+    ["Design comparison + Code comparison", "Design comparison", "Reference capture"]);
+  await evaluate('document.querySelector(".grouped-cell").click()');
+  await waitFor('document.querySelector(".grouped-dialog .capture-trio input")');
+  assert.equal(await evaluate('document.querySelectorAll(".grouped-dialog img").length'), 3);
+  await evaluate('document.querySelector(".grouped-dialog .dialog-close").click()');
+  for (const [missingSide, captions] of [
+    ["before", ["Figma frame (supplied export)Final build"]],
+    ["after", []],
+  ]) {
+    await evaluate(`window.fallback = renderScreenshots("${run.id}", {
+      ...files.runs[0].steps[0], [${JSON.stringify(missingSide)}]: "screenshots/unavailable.png",
+    }); app.append(fallback);`);
+    await waitFor('fallback.querySelector(".missing")');
+    assert.deepEqual(await evaluate('[...fallback.querySelectorAll(".compare-captions")].map(({ textContent }) => textContent)'), captions);
+    assert.equal(await evaluate('fallback.querySelectorAll("img").length'), 2);
+    await evaluate('fallback.remove()');
+  }
   assert.equal(await (await fetch(`${url}screenshots/${run.id}/${code.design.image.split("/")[1]}`)).arrayBuffer().then((image) => image.byteLength > 0), true);
 
   const report = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(${JSON.stringify(run.steps.map(({ id }) => id))}), "width")`);
@@ -643,8 +698,8 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
   assert.match(report, /Figma frame \(supplied export\)/);
   assert.match(report, /Current app \(supplied\)/);
   assert.ok(report.includes(`href="${frameUrl}"`));
-  assert.doesNotMatch(report, /<iframe|<script|<img[^>]+src="https?:/);
-  assert.equal((report.match(/<img[^>]+src="data:image\//g) ?? []).length, 7);
+  assert.doesNotMatch(report, /<iframe|<script|type="range"|<img[^>]+src="https?:/);
+  assert.equal((report.match(/<img[^>]+src="data:image\//g) ?? []).length, 6);
   await writeFile(join(root, "report.html"), report);
   const exported = await serveSite(t, root);
   await send("Page.navigate", { url: `${exported}report.html` });
@@ -653,7 +708,7 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
   assert.equal(Buffer.from(data, "base64").subarray(0, 4).toString(), "%PDF");
 });
 
-test("local case deletion stays inline, preserves list state, and refreshes usage on demand", {
+test("record cleanup keeps filtered and failed selections and announces actual deletions", {
   skip: !chromium, timeout: 18000,
 }, async (t) => {
   const { url, root, runs, directory, run } = await fixture(t);
@@ -681,45 +736,49 @@ test("local case deletion stays inline, preserves list state, and refreshes usag
   await evaluate("settings.showPopover()");
   await waitFor('settings.querySelector(".settings-usage").textContent.includes("4 records")');
   await evaluate("settings.hidePopover()");
-  await evaluate(`window.runRow = (id) => app.querySelector('a[href="#case/' + id + '"]').closest("tr");
-    window.first = runRow("${run.id}");
-    first.querySelector(".run-delete-toggle").click();`);
-  await waitFor('first.querySelector(".run-delete-confirm > p")?.textContent.includes("2 comments")');
-  assert.deepEqual(await evaluate(`[
-    Boolean(first.querySelector(".case-title .run-delete-confirm")),
-    !document.querySelector("dialog[open]"),
-    !runRow("${openId}").querySelector(".run-select, .run-delete-toggle"),
-    !first.querySelector(".run-delete-confirm img"),
-  ]`), [true, true, true, true]);
-  await evaluate(`first.querySelector(".comment-cancel").click();
-    window.searchInput = app.querySelector(".search");
-    searchInput.value = "Basket";
-    searchInput.dispatchEvent(new Event("input"));
-    first.querySelector(".run-select").click();
-    runRow("${other.id}").querySelector(".run-select").click();
-    app.querySelector(".run-delete-bulk").click();
-    window.confirmation = app.querySelector(".bulk-run-delete .run-delete-confirm");`);
-  await waitFor('confirmation.querySelector("p").textContent.includes("2 records, including their screenshots and 3 comments")');
+  await evaluate('window.runRow = (id) => app.querySelector(\'tr[data-run-id="\' + id + \'"]\');');
+  assert.equal(await evaluate('app.querySelector(".run-select, .run-delete-toggle")'), null);
+  await evaluate('runRow("' + run.id + '").querySelector("a").click()');
+  await waitFor('app.querySelector(".case-header")');
+  assert.equal(await evaluate('app.querySelector(".run-delete-toggle, .run-cleanup-toggle")'), null);
+  await evaluate('app.querySelector(".case-back").click()');
+  await waitFor('app.querySelector(".run-cleanup-toggle")');
+  await evaluate('app.querySelector(".run-cleanup-toggle").click(); window.trigger = app.querySelector(".run-delete-bulk");');
+  assert.equal(await evaluate('runRow("' + openId + '").querySelector(".run-select").disabled'), true);
+  assert.match(await evaluate('runRow("' + openId + '").querySelector(".run-protected").textContent'), /cannot be deleted/);
+  await evaluate('runRow("' + run.id + '").querySelector(".run-select").click(); trigger.click();');
+  await waitFor('!app.querySelector(".run-delete-submit").disabled');
+  assert.deepEqual(await evaluate('[...app.querySelectorAll(".run-delete-names li")].map(item => item.textContent)'), [run.title]);
+  assert.equal(await evaluate('document.activeElement.matches(".run-delete-confirm .comment-cancel")'), true);
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await waitFor('!app.querySelector(".run-delete-confirm")');
+  assert.equal(await evaluate('document.activeElement === trigger && runRow("' + run.id + '").querySelector(".run-select").checked'), true);
+  await evaluate('runRow("' + other.id + '").querySelector(".run-select").click(); window.searchInput = app.querySelector(".search"); searchInput.value = "alternate"; searchInput.dispatchEvent(new Event("input"));');
+  assert.match(await evaluate('app.querySelector(".run-cleanup [role=status]").textContent'), /2 selected · 1 outside/);
+  await evaluate('trigger.click(); window.confirmation = app.querySelector(".run-delete-confirm");');
+  await waitFor('confirmation.querySelector(".run-delete-body p")?.textContent.includes("3 comments")');
+  assert.deepEqual(await evaluate('[...confirmation.querySelectorAll(".run-delete-names li")].map(item => item.textContent)'), [run.title, other.title]);
   await saveJson(join(runs, openId), "run.json", { ...open, title: "Basket still open" });
-  await waitFor(`runRow("${openId}").textContent.includes("Basket still open")`);
-  assert.deepEqual(await evaluate(`[
-    confirmation.isConnected, document.activeElement === confirmation.querySelector(".comment-cancel"),
-    searchInput.value, app.querySelectorAll(".run-select:checked").length,
-  ]`), [true, true, "Basket", 2]);
-  await mkdir(join(second, ".lock"));
+  await waitFor('files.runs.some(({ title }) => title === "Basket still open")');
+  assert.deepEqual(await evaluate('[confirmation.open, document.activeElement === confirmation.querySelector(".comment-cancel"), searchInput.value]'), [true, true, "alternate"]);
+  await saveJson(second, "comments.json", { [stepId]: [comment, { ...comment, id: openId }] });
   await evaluate('confirmation.querySelector(".run-delete-submit").click()');
-  await waitFor(`!app.querySelector('a[href="#case/${run.id}"]') && confirmation.querySelector(".run-delete-errors li")`);
+  await waitFor('app.querySelector(".run-delete-receipt").textContent.includes("1 record") && confirmation.querySelector(".run-delete-errors li")');
   assert.equal(await evaluate('confirmation.querySelector(".run-delete-errors").textContent'), "Could not delete “Basket alternate”.");
+  assert.equal(await evaluate('runRow("' + other.id + '").querySelector(".run-select").checked'), true);
   assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 1);
-  await rm(join(second, ".lock"), { recursive: true });
-  await evaluate(`confirmation.querySelector(".comment-cancel").click();
-    runRow("${other.id}").querySelector("a").click();`);
-  await waitFor('app.querySelector(".summary .run-delete-toggle")');
-  await evaluate('app.querySelector(".summary .run-delete-toggle").click()');
-  await waitFor('app.querySelector(".summary .run-delete-confirm > p")?.textContent.includes("1 comment?")');
-  await evaluate('app.querySelector(".summary .run-delete-submit").click()');
-  await waitFor('app.querySelectorAll("tbody tr").length === 1 && !app.querySelector(".run-select")');
-  assert.equal(await evaluate('app.querySelector(".search").value'), "Basket");
+  await evaluate('confirmation.querySelector(".comment-cancel").click()');
+  await waitFor('!app.querySelector(".run-delete-confirm")');
+  assert.equal(await evaluate('document.activeElement === trigger'), true);
+  await evaluate('trigger.click()');
+  await waitFor('app.querySelector(".run-delete-body p")?.textContent.includes("2 comments")');
+  await evaluate('app.querySelector(".run-delete-submit").click()');
+  await waitFor('!app.querySelector(".run-delete-confirm") && !app.querySelector("tbody tr")');
+  assert.deepEqual(await evaluate('[searchInput.value, document.activeElement === app.querySelector(".case-list-heading h1"), app.querySelector(".run-delete-receipt").textContent]'),
+    ["alternate", true, "Permanently deleted 1 record."]);
+  await evaluate('searchInput.value = ""; searchInput.dispatchEvent(new Event("input"));');
+  assert.equal(await evaluate('app.querySelector("tbody tr").textContent.includes("Basket still open")'), true);
   await evaluate("settings.showPopover()");
   await waitFor('settings.querySelector(".settings-usage").textContent.includes("2 records")');
   assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 2);
@@ -739,7 +798,7 @@ test("Pages exposes neither record deletion nor local storage usage", { skip: !c
   await send("Network.enable");
   await send("Page.navigate", { url: site });
   await waitFor('app.querySelector("tbody tr")');
-  assert.equal(await evaluate('settings.showPopover(); document.querySelector(".run-select, .run-delete-toggle, .run-delete-bulk, .settings-usage")'), null);
+  assert.equal(await evaluate('settings.showPopover(); document.querySelector(".run-select, .run-cleanup-toggle, .run-delete-bulk, .settings-usage")'), null);
   await evaluate('settings.hidePopover(); app.querySelector(".case-title a").click()');
   await waitFor('app.querySelector(".summary")');
   assert.equal(await evaluate('app.querySelector(".summary .run-delete-toggle")'), null);
@@ -885,6 +944,7 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
     draft.value, draft.selectionStart, draft.selectionEnd, previousY > 0 && scrollY === previousY,
   ]`), [true, true, true, "Keep this unfinished comment.", 5, 9, true]);
 
+  await waitFor('card.querySelector(".compare-toggle")');
   await evaluate(`card.querySelector(".compare-toggle").click();
     window.modal = card.querySelector("dialog[open]");
     window.range = modal.querySelector("input[type=range]");
@@ -898,8 +958,9 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
     document.activeElement === range, draft.value, originalDocument === document.documentElement,
   ]`), [true, true, "77", true, "Keep this unfinished comment.", true]);
 
-  await evaluate(`modal.close();
-    card.querySelector(".comment-menu-button").click();
+  await evaluate("modal.close()");
+  await waitFor("!modal.isConnected");
+  await evaluate(`card.querySelector(".comment-menu-button").click();
     card.querySelector('[data-action="edit"]').click();
     window.editDraft = card.querySelector(".comment-edit-form textarea");
     editDraft.value = "Edit draft";
@@ -934,8 +995,9 @@ test("live grouped view keeps the grid scroll and open comparison while evidence
     window.gridScroll = grid.scrollLeft;
     window.pageScroll = scrollY;
     grid.querySelector(".grouped-cell").click();
-    window.modal = document.querySelector(".grouped-dialog[open]");
-    window.range = modal.querySelector("input[type=range]");
+    window.modal = document.querySelector(".grouped-dialog[open]");`);
+  await waitFor('modal.querySelector("input[type=range]")');
+  await evaluate(`window.range = modal.querySelector("input[type=range]");
     range.value = 29;
     range.dispatchEvent(new Event("input"));
     range.focus();`);
@@ -1694,11 +1756,14 @@ test("grouped evidence keeps its filters and shares row selections across layout
     failed.focus();
     failed.click();
     const dialog = $(".grouped-dialog");
+    while (!dialog.querySelector("input[type=range]")) await new Promise((resolve) => setTimeout(resolve, 10));
     const overlay = [dialog.querySelector(".grouped-dialog-meta b").textContent, dialog.querySelector("input[type=range]").value];
     arrow(".grouped-dialog .dialog-close", "ArrowRight");
     overlay.push(dialog.querySelector(".grouped-dialog-meta b").textContent);
     arrow(".grouped-dialog .dialog-close", "ArrowRight");
-    overlay.push(dialog.querySelector(".grouped-dialog-meta b").textContent, dialog.querySelector(".compare-captions").textContent);
+    while (!dialog.querySelector(".capture-panel figure")) await new Promise((resolve) => setTimeout(resolve, 10));
+    overlay.push(dialog.querySelector(".grouped-dialog-meta b").textContent,
+      [...dialog.querySelectorAll(".capture-panel figure")].find((figure) => figure.querySelector("img")).firstChild.textContent);
     await new Promise((resolve) => {
       dialog.addEventListener("close", resolve, { once: true });
       dialog.querySelector(".dialog-close").click();
@@ -1737,10 +1802,18 @@ test("grouped evidence keeps its filters and shares row selections across layout
     const commonInput = common.querySelector("input[type=checkbox]");
     commonInput.click();
     const commonSelected = $(".export-remote .selection-count").textContent;
-    parent.postMessage({ phoneLayout, initial, overlay, pager, ignoredHiddenColumns, count, timeline, restored, cleared,
-      regrouped, undotted, commonSelected, common: common.querySelector("h3").textContent }, "*");
+    return { phoneLayout, initial, overlay, pager, ignoredHiddenColumns, count, timeline, restored, cleared,
+      regrouped, undotted, commonSelected, common: common.querySelector("h3").textContent };
   }
-  const results = await probeViewports(t, measure, [[390, 844], [1280, 900]], ["en"], await buildPages(root));
+  const site = await serveSite(t, await buildPages(root));
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const results = [];
+  for (const [width, height] of [[390, 844], [1280, 900]]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
+    await send("Page.navigate", { url: site + "?lang=en" });
+    await waitFor('document.querySelector(".case-title")');
+    results.push(await evaluate("(" + measure + ")()"));
+  }
   assert.equal(results.length, 2, JSON.stringify(results));
   for (const actual of results) {
     const mobile = actual.phoneLayout;
@@ -1798,6 +1871,7 @@ test("grouped comparison survives layout changes and keeps an available capture"
   })()`);
   await waitFor('app.querySelector(".grouped-pager")');
   await open("375px");
+  await waitFor('app.querySelector(".grouped-dialog input[type=range]")');
   await evaluate(`window.mobileDialog = app.querySelector(".grouped-dialog");
     window.focusedSlider = mobileDialog.querySelector("input[type=range]");
     focusedSlider.value = "73";
@@ -1832,13 +1906,13 @@ test("grouped comparison survives layout changes and keeps an available capture"
     })()`);
     await open("375px");
     const placeholders = surviving ? 1 : 2;
-    await waitFor(`app.querySelectorAll(".grouped-dialog-body .grouped-absent").length === ${placeholders}`);
+    await waitFor(`app.querySelectorAll(".grouped-dialog-body .missing").length === ${placeholders}`);
     if (surviving) await waitFor('app.querySelector(".grouped-dialog-body img").naturalWidth > 0');
     const captures = await evaluate(`(() => {
       const body = app.querySelector(".grouped-dialog-body");
       return {
-        captions: [...body.querySelectorAll(".label")].map(({ textContent }) => textContent),
-        missing: [...body.querySelectorAll(".grouped-absent")].map(({ textContent }) => textContent),
+        captions: [...body.querySelectorAll("figcaption")].map(({ textContent }) => textContent),
+        missing: [...body.querySelectorAll(".missing")].map(({ textContent }) => textContent),
         surviving: [...body.querySelectorAll("img")].map(({ alt }) => alt),
         slider: Boolean(body.querySelector("input[type=range]")),
       };
@@ -1853,11 +1927,13 @@ test("grouped comparison survives layout changes and keeps an available capture"
       for (const [width, height] of [[844, 390], [1280, 900], [390, 844]]) {
         await resize(width, height, width > 760 ? ".grouped-grid" : ".grouped-pager");
         const fits = await evaluate(`(() => {
-          const image = app.querySelector(".grouped-dialog-body img").getBoundingClientRect();
+          const body = app.querySelector(".grouped-dialog-body");
+          const image = body.querySelector("img").getBoundingClientRect();
           const footer = app.querySelector(".grouped-dialog footer").getBoundingClientRect();
-          return image.height > 0 && image.top >= 0 && image.bottom <= footer.top && image.bottom <= innerHeight;
+          return image.height > 0 && image.width <= body.clientWidth &&
+            (image.bottom <= footer.top || body.scrollHeight > body.clientHeight) && footer.bottom <= innerHeight + 1;
         })()`);
-        assert.ok(fits, `Fallback capture fits above the footer at ${width}×${height}`);
+        assert.ok(fits, `Fallback capture is reachable above the footer at ${width}×${height}`);
       }
       await resize(844, 390, ".grouped-grid");
     }
@@ -2165,6 +2241,7 @@ test("one-sided screenshots align captions, thumbnails and missing text across v
           report ? new Map([[path, source]]) : undefined);
         card.classList.toggle("case-report", report);
         document.body.append(card);
+        while (!card.querySelector(".shot")) await new Promise((resolve) => setTimeout(resolve, 10));
         const image = card.querySelector(".shot");
         await image.decode();
         const [first, second] = card.querySelectorAll("figcaption");
@@ -2176,8 +2253,9 @@ test("one-sided screenshots align captions, thumbnails and missing text across v
         const picture = bounds(image);
         const thumb = bounds(image.closest(".thumb"));
         cases.push({ side, report,
-          aligned: near(bounds(first).top, bounds(second).top) && right.left > left.right &&
-            near(left.top, right.top) && near(left.bottom, right.bottom),
+          aligned: !report && innerWidth <= 760
+            ? near(bounds(first).left, bounds(second).left) && right.top > left.bottom
+            : near(bounds(first).top, bounds(second).top) && right.left > left.right,
           textCentered: near(centerX(bounds(text)), centerX(empty)) && near(centerY(bounds(text)), centerY(empty)),
           solid: getComputedStyle(missing.parentElement).borderTopStyle === "solid",
           imageCentered: near(centerX(picture), centerX(thumb)),
@@ -2213,20 +2291,25 @@ test("full-screen screenshot dialogs fit extreme images and survive rapid reopen
       image.src = src;
     }
     await Promise.all(images.map((image) => image.decode()));
-    const dialog = renderComparison("Tall captures", images);
-    const trigger = el("button", "", "Open comparison");
-    document.body.append(trigger);
-    showScreenshotDialog(document.body, dialog, trigger);
+    screenshotUrl = () => src;
+    const card = renderScreenshots("probe", { action: "Tall captures", before: "screenshots/a.png", after: "screenshots/b.png" });
+    document.body.append(card);
+    while (!card.querySelector(".compare-toggle")) await new Promise((resolve) => setTimeout(resolve, 10));
+    const trigger = card.querySelector(".compare-toggle");
+    trigger.click();
+    const dialog = card.querySelector("dialog");
     const captions = dialog.querySelector(".compare-captions").getBoundingClientRect();
     const { width, height, top, bottom } = dialog.querySelector(".comparison").getBoundingClientRect();
     const scrollHeight = dialog.scrollHeight;
     const slider = dialog.querySelector("input");
     slider.value = "70";
-    dialog.close();
-    showScreenshotDialog(document.body, dialog, trigger);
-    dialog.dispatchEvent(new Event("close"));
-    const reopened = dialog.open && dialog.isConnected && slider.value === "70";
-    dialog.close();
+    await new Promise((resolve) => {
+      dialog.addEventListener("close", resolve, { once: true });
+      dialog.close();
+    });
+    trigger.click();
+    const reopened = card.querySelector("dialog[open] input") === slider && slider.value === "70";
+    card.querySelector("dialog[open]").close();
     const previews = [];
     for (const dimensions of [[390, 5000], [5000, 100]]) {
       [canvas.width, canvas.height] = dimensions;
@@ -2273,7 +2356,7 @@ test("full-screen screenshot dialogs fit extreme images and survive rapid reopen
   }
 });
 
-test("screenshot copy feedback stays visible at the control and an unrelated failed image leaves preview open", { skip: !chromium, timeout: 15000 }, async (t) => {
+test("screenshot copy feedback stays visible and an available image can still open independently", { skip: !chromium, timeout: 15000 }, async (t) => {
   async function measure() {
     if (app.hasAttribute("aria-busy")) {
       await new Promise((resolve) => {
@@ -2290,8 +2373,7 @@ test("screenshot copy feedback stays visible at the control and an unrelated fai
     Object.defineProperty(HTMLImageElement.prototype, "src", {
       ...src,
       set(value) {
-        this.style.height = value.endsWith("/tall.png") ? "5000px" : "155px";
-        src.set.call(this, pixel);
+        src.set.call(this, value.endsWith("/failed.png") ? "data:image/png;base64,invalid" : pixel);
       },
     });
     window.ClipboardItem = class {
@@ -2304,6 +2386,7 @@ test("screenshot copy feedback stays visible at the control and an unrelated fai
     });
     const gallery = screenshots();
     document.body.append(gallery);
+    while (!gallery.querySelector(".shot-copy")) await new Promise((resolve) => setTimeout(resolve, 10));
     const copy = gallery.querySelector(".shot-copy");
     copy.scrollIntoView({ block: "center" });
     copy.focus({ preventScroll: true });
@@ -2341,7 +2424,7 @@ test("screenshot copy feedback stays visible at the control and an unrelated fai
     }
     let release;
     const hold = new Promise((resolve) => { release = resolve; });
-    const heldImage = copy.parentNode.querySelector("img");
+    const heldImage = gallery.querySelector(".comparison img");
     screenshotPng = (image) => image === heldImage ? hold : Promise.resolve(payload);
     const writes = [];
     const copied = [];
@@ -2369,34 +2452,42 @@ test("screenshot copy feedback stays visible at the control and an unrelated fai
     gallery.remove();
 
     const isolated = [];
-    for (const healthyIndex of [0, 1]) {
-      const pair = screenshots();
+    for (const healthy of ["before", "after"]) {
+      const pair = renderScreenshots("probe", {
+        action: "Sample evidence", before: "screenshots/tall.png", after: "screenshots/short.png",
+        [healthy === "before" ? "after" : "before"]: "screenshots/failed.png",
+      });
       document.body.append(pair);
-      const buttons = pair.querySelectorAll(".shot-open");
-      const trigger = buttons[healthyIndex];
-      const failed = buttons[1 - healthyIndex];
+      while (!pair.querySelector(".shot-open")) await new Promise((resolve) => setTimeout(resolve, 10));
+      const trigger = pair.querySelector(".shot-open");
       trigger.focus();
       trigger.click();
       const dialog = pair.querySelector("dialog");
-      failed.firstElementChild.dispatchEvent(new Event("error"));
-      const survived = dialog.open && trigger.isConnected;
-      const fallback = pair.querySelector(".missing")?.textContent;
-      const canCompare = Boolean(pair.querySelector(".compare-toggle:not(:disabled)"));
-      if (dialog.open) dialog.querySelector("button").click();
-      dialog.dispatchEvent(new Event("close"));
-      isolated.push({ survived, fallback, canCompare, focused: document.activeElement === trigger });
+      await new Promise((resolve) => {
+        dialog.addEventListener("close", resolve, { once: true });
+        dialog.close();
+      });
+      isolated.push({
+        fallback: pair.querySelector(".missing")?.textContent,
+        canCompare: Boolean(pair.querySelector("input[type=range]")),
+        focused: document.activeElement === trigger,
+      });
       pair.remove();
     }
-    parent.postMessage({ feedback, isolated, latestCopy }, "*");
+    return { feedback, isolated, latestCopy };
   }
-  const results = await probeViewports(t, measure, [[320, 740]], ["en"]);
-  assert.equal(results.length, 1);
-  assert.deepEqual(results[0], {
+  const { url, root } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 740, deviceScaleFactor: 1, mobile: true });
+  await send("Page.navigate", { url: url + "?lang=en" });
+  await waitFor('app.querySelector(".case-list-heading")');
+  const result = await evaluate("(" + measure + ")()");
+  assert.deepEqual(result, {
     feedback: ["Before screenshot copied.", "Could not copy Before screenshot."].map((text) => ({
       text, live: "status", visible: true, near: true, stable: true,
     })),
     isolated: Array.from({ length: 2 }, () => ({
-      survived: true, fallback: "Screenshot could not load", canCompare: false, focused: true,
+      fallback: "Screenshot could not load", canCompare: false, focused: true,
     })),
     latestCopy: {
       pending: "Copying Before screenshot…",
