@@ -1173,7 +1173,7 @@ function comparisonLabel(action, labels) {
   return labels[0] === "before" ? t("comparison", { action }) : t("namedComparison", { action, left: t(labels[0]), right: t(labels[1]) });
 }
 
-function renderComparison(action, images, labels) {
+function renderComparison(action, images, labels = ["before", "after"]) {
   const dialog = screenshotDialog(comparisonLabel(action, labels), action, "closeComparison", ...comparisonContent(action, images, labels));
   dialog.classList.add("compare-dialog");
   return dialog;
