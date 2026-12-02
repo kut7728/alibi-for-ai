@@ -9,7 +9,9 @@ const ios = require("../examples/kanjiyomi-design-refresh/run.json");
 const booking = require("../examples/workshop-booking/run.json");
 const routes = require("../examples/offline-favorite-routes/run.json");
 const shipping = require("../examples/warehouse-shipping-fee/run.json");
-const exampleNames = ["cart-rounding", "kanjiyomi-design-refresh", "workshop-booking", "offline-favorite-routes", "warehouse-shipping-fee"];
+const capture = require("../examples/studio-times-capture/run.json");
+const { stepScreenshots } = require("../dist/report");
+const exampleNames = ["cart-rounding", "kanjiyomi-design-refresh", "workshop-booking", "offline-favorite-routes", "warehouse-shipping-fee", "studio-times-capture"];
 
 test("Pages builds the public run and only its referenced evidence", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-pages-"));
@@ -27,13 +29,13 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   assert.match(html, /data-runs-url="\.\/runs\.json"/);
   assert.match(html, /<script src="\.\/evidence.js" defer>/);
   const data = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
-  const runs = [run, ios, booking, routes, shipping];
+  const runs = [run, ios, booking, routes, shipping, capture];
   const comments = Object.fromEntries(runs.map(({ id }, i) => [id, require(`../examples/${exampleNames[i]}/comments.json`)]));
   const runTranslations = Object.fromEntries(runs.map(({ id }, i) => [id, require(`../examples/${exampleNames[i]}/translations.json`)]));
   assert.deepEqual(data, { project: "alibai demo", runs, runTranslations, comments, invalidRuns: [] });
   for (const example of runs) {
-    const originalLocale = example === run ? "en" : "ko";
-    for (const text of [example.title, example.summary, ...example.steps.flatMap(({ action, note }) => [action, note])]) {
+    const originalLocale = example === run || example === capture ? "en" : "ko";
+    for (const text of [example.title, example.summary, ...example.steps.flatMap(({ action, note }) => [action, note])].filter(Boolean)) {
       const translations = data.runTranslations[example.id][text];
       for (const locale of ["en", "ko", "ja"]) {
         const copy = locale === originalLocale ? text : translations[locale];
@@ -60,8 +62,11 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
     join("screenshots", run.id, `${target}-${state}.webp`)))
     .concat(ios.steps.flatMap(({ before, after }) => [before, after]).map((name) => join("screenshots", ios.id, name.split("/")[1])));
   assert.equal(existing.length, 8 + 28);
-  const expected = existing.concat([booking, routes, shipping].flatMap(({ id, steps }) =>
-    steps.flatMap(({ before, after }) => [before, after].map((name) => join("screenshots", id, name.split("/")[1])))));
+  const expected = existing.concat([booking, routes, shipping, capture].flatMap(({ id, steps }) =>
+    steps.flatMap(stepScreenshots).map((name) => join("screenshots", id, name.split("/")[1]))));
+  assert.ok(capture.steps[0].design.image && capture.steps[0].capture.final && capture.steps[0].after);
+  assert.equal(capture.steps[0].design.frameUrl, undefined);
+  assert.ok(capture.steps[2].reference && !capture.steps[2].capture);
   const outputFiles = (await readdir(output, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));

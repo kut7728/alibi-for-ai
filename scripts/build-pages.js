@@ -8,6 +8,7 @@ const examples = [
   ["examples/workshop-booking", "ko"],
   ["examples/offline-favorite-routes", "ko"],
   ["examples/warehouse-shipping-fee", "ko"],
+  ["examples/studio-times-capture", "en"],
 ];
 const assets = [
   "index.html", "favicon.svg", "tokens.css", "viewer.css", "messages.js", "evidence.js", "devices.js", "targets.js", "grouped-view.js", "viewer.js",

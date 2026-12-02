@@ -1,0 +1,127 @@
+{
+  "formatVersion": 1,
+  "id": "c76817ea-45af-4e20-b4f9-bce210824973",
+  "title": "Review Studio Times booking",
+  "createdAt": "2026-12-02T02:24:04.533Z",
+  "platform": "web",
+  "git": {
+    "branch": "main",
+    "headSha": "81caecd525c0520510b32d537cdc7597205787a0",
+    "dirty": false,
+    "baseSha": "fa80e716fa20187b2de55ece4d02fe236defa609"
+  },
+  "steps": [
+    {
+      "id": "7f97e6fe-367c-4aaa-92df-2964b239d6de",
+      "order": 1,
+      "checkpoint": "open-booking",
+      "action": "open-booking",
+      "createdAt": "2026-12-02T02:24:04.941Z",
+      "note": "",
+      "result": "info",
+      "device": "HeadlessChrome/159.0.8154.6",
+      "os": "Darwin 27.2.0 (arm64)",
+      "viewport": "375x640",
+      "formFactor": "small-phone",
+      "capture": {
+        "adapter": "chromium-html",
+        "entry": "index.html",
+        "replaySha256": "f048f5b546719d760868810e3560d9da20f17a42e132a999244fc1535df9cc98",
+        "base": {
+          "id": "c8ad6ca2-c474-4c4a-85e3-933d96d927b3",
+          "capturedAt": "2026-12-02T02:24:04.941Z",
+          "artifactSha256": "07c716fc7b559136b6c0a8b29fba4b9208cf86a9f911b49d79033524b99da075",
+          "sha": "fa80e716fa20187b2de55ece4d02fe236defa609",
+          "dirty": false
+        },
+        "final": {
+          "id": "5cf92cff-afec-40fb-b476-88b5f9146174",
+          "capturedAt": "2026-12-02T02:24:05.357Z",
+          "artifactSha256": "2ec4073436e29bfd3fcb12843cef2a5095103e9ec91c41175cec6069c3d51f81",
+          "sha": "81caecd525c0520510b32d537cdc7597205787a0",
+          "dirty": false
+        }
+      },
+      "before": "screenshots/7f97e6fe-367c-4aaa-92df-2964b239d6de-before.png",
+      "after": "screenshots/7f97e6fe-367c-4aaa-92df-2964b239d6de-after.png",
+      "design": {
+        "image": "screenshots/7f97e6fe-367c-4aaa-92df-2964b239d6de-design.png"
+      }
+    },
+    {
+      "id": "469ce948-55ca-4cc5-9f0d-9861d9d5806c",
+      "order": 2,
+      "checkpoint": "open-booking",
+      "action": "open-booking",
+      "createdAt": "2026-12-02T02:24:05.838Z",
+      "note": "",
+      "result": "info",
+      "device": "HeadlessChrome/159.0.8154.6",
+      "os": "Darwin 27.2.0 (arm64)",
+      "viewport": "1120x720",
+      "formFactor": "desktop",
+      "capture": {
+        "adapter": "chromium-html",
+        "entry": "index.html",
+        "replaySha256": "f048f5b546719d760868810e3560d9da20f17a42e132a999244fc1535df9cc98",
+        "base": {
+          "id": "7c561eb1-d6c0-4022-b81b-729c2858763a",
+          "capturedAt": "2026-12-02T02:24:05.838Z",
+          "artifactSha256": "07c716fc7b559136b6c0a8b29fba4b9208cf86a9f911b49d79033524b99da075",
+          "sha": "fa80e716fa20187b2de55ece4d02fe236defa609",
+          "dirty": false
+        },
+        "final": {
+          "id": "90b4e856-ab5a-452c-9b6f-622df9c4fc58",
+          "capturedAt": "2026-12-02T02:24:06.258Z",
+          "artifactSha256": "2ec4073436e29bfd3fcb12843cef2a5095103e9ec91c41175cec6069c3d51f81",
+          "sha": "81caecd525c0520510b32d537cdc7597205787a0",
+          "dirty": false
+        }
+      },
+      "before": "screenshots/469ce948-55ca-4cc5-9f0d-9861d9d5806c-before.png",
+      "after": "screenshots/469ce948-55ca-4cc5-9f0d-9861d9d5806c-after.png"
+    },
+    {
+      "id": "69b28190-601d-457e-aaea-1582eceb9fad",
+      "order": 3,
+      "action": "open-booking",
+      "checkpoint": "open-booking",
+      "createdAt": "2026-12-02T02:24:06.843Z",
+      "note": "",
+      "result": "info",
+      "viewport": "375x640",
+      "reference": "screenshots/69b28190-601d-457e-aaea-1582eceb9fad-reference.png"
+    },
+    {
+      "id": "d9a633f3-f7a1-4db2-8853-cea2d1ddfb5d",
+      "order": 4,
+      "checkpoint": "booking-closed",
+      "action": "booking-closed",
+      "createdAt": "2026-12-02T02:24:07.200Z",
+      "note": "",
+      "result": "info",
+      "device": "HeadlessChrome/159.0.8154.6",
+      "os": "Darwin 27.2.0 (arm64)",
+      "viewport": "1120x720",
+      "formFactor": "desktop",
+      "capture": {
+        "adapter": "chromium-html",
+        "entry": "index.html",
+        "replaySha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "final": {
+          "id": "cf6e87c8-de13-4d27-bba4-9e289c467833",
+          "capturedAt": "2026-12-02T02:24:07.200Z",
+          "artifactSha256": "2ec4073436e29bfd3fcb12843cef2a5095103e9ec91c41175cec6069c3d51f81",
+          "sha": "81caecd525c0520510b32d537cdc7597205787a0",
+          "dirty": false
+        }
+      },
+      "after": "screenshots/d9a633f3-f7a1-4db2-8853-cea2d1ddfb5d-after.png"
+    }
+  ],
+  "checks": [],
+  "verdict": "info",
+  "summary": "Synthetic booking review with a local design image, an initial-state reference, and one missing base capture.",
+  "endedAt": "2026-12-02T02:24:07.349Z"
+}
