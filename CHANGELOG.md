@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-04
+
+### Changed
+
+- Refresh the English, Korean, and Japanese README hero recordings with Kanjiyomi’s dark mode scan home changes. [#58](https://github.com/kut7728/alibi-for-ai/pull/58)
+
+### Fixed
+
+- Match exported standalone HTML and PDF reports to the live viewer UI: keep timeline captures in a single horizontal row across wide, narrow, and print widths, collapse metadata and capture detail toggles by default while keeping them interactive in exported HTML, and preserve the active light or dark theme when printing. [#59](https://github.com/kut7728/alibi-for-ai/pull/59)
+- Keep live viewer timeline captures on a single horizontal row with aligned captions and thumbnails and no horizontal overflow at narrow widths. [#60](https://github.com/kut7728/alibi-for-ai/pull/60)
+- Restore user-facing verified-capture copy to Before/After across English, Korean, and Japanese in the live viewer, comparison sliders, capture details, exported reports, demo fixtures, and READMEs. [#61](https://github.com/kut7728/alibi-for-ai/pull/61)
+
 ## [0.8.1] - 2026-12-02
 
 ### Changed
@@ -142,7 +154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Accept loopback Host headers on the viewer port, show a browser tab icon, recognize regional language tags, and distinguish an omitted expectation from an explicit JSON `null` in exception evidence. [#6](https://github.com/kut7728/alibi-for-ai/pull/6)
 
-[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.6.3...v0.7.0
