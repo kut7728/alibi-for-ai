@@ -22,11 +22,12 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="Kanjiyomi 스캔 홈. 슬라이더를 움직이면 밝은 화면이 다크 모드로 바뀌고 촬영·앨범 버튼이 한 줄로 정리됩니다." width="960" height="920">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="Alibai의 Flutter 알림 화면 검수 예시: 타임라인에서 직접 등록한 Figma 프레임과 변경 전·후 스크린샷을 나란히 보고, 확대 비교 화면에서 왼쪽 Figma 프레임과 오른쪽 변경 전·후 슬라이더로 비교합니다." width="1120" height="960">
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko">데모 보기</a> ·
+  위 영상은 별도 샘플 녹화 ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko">공개 데모 케이스 보기</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">이전 증거 살펴보기 영상 (MP4)</a>
 </p>
 

@@ -22,11 +22,12 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ja.gif" alt="Kanjiyomiのスキャンホーム。スライダーを動かすとダークモードに切り替わり、撮影とアルバムのボタンが横一列に並びます。" width="960" height="920">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ja.gif" alt="Alibai の Flutter 通知画面レビューのサンプル: タイムラインで手動登録した Figma フレームと変更前後のスクリーンショットを並べて確認し、拡大比較で左に Figma フレーム、右に変更前後スライダーを表示します。" width="1120" height="960">
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja">デモを見る</a> ·
+  上は別サンプルの録画 ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=ja">公開デモケースを見る</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">以前の証拠閲覧デモ（MP4）</a>
 </p>
 
