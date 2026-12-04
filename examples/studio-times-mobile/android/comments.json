@@ -3,10 +3,10 @@
     {
       "id": "d6ea6d53-6d6e-4983-b693-e8e57f83f75d",
       "createdAt": "2026-12-02T03:04:00.000Z",
-      "text": "The Android recording has its own base and final source snapshots.",
+      "text": "The Android recording has its own before and after source snapshots.",
       "translations": {
-        "ko": "Android 기록에는 별도의 기준 및 최종 소스 스냅샷이 있습니다.",
-        "ja": "Android の記録には、専用の基準と最終のソーススナップショットがあります。"
+        "ko": "Android 기록에는 별도의 변경 전·후 소스 스냅샷이 있습니다.",
+        "ja": "Android の記録には、専用の変更前後のソーススナップショットがあります。"
       }
     }
   ],
@@ -14,10 +14,10 @@
     {
       "id": "87864e37-a229-45c2-91bb-e47470c02489",
       "createdAt": "2026-12-02T03:04:00.000Z",
-      "text": "The final build replaces the booking status with the remaining seat count.",
+      "text": "After the change, the booking status is replaced with the remaining seat count.",
       "translations": {
-        "ko": "최종 빌드에서는 예약 상태 대신 남은 좌석 수를 표시합니다.",
-        "ja": "最終ビルドでは予約状況に代わり、残席数が表示されます。"
+        "ko": "변경 후에는 예약 상태 대신 남은 좌석 수를 표시합니다.",
+        "ja": "変更後は予約状況に代わり、残席数が表示されます。"
       }
     }
   ]

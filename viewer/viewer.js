@@ -1351,8 +1351,13 @@ function screenshotDialog(label, title, closeLabel, ...content) {
   return dialog;
 }
 
+function isBeforeAfter(labels) {
+  return (labels[0] === "before" && labels[1] === "after") ||
+    (labels[0] === "baseBuild" && labels[1] === "finalBuild");
+}
+
 function comparisonLabel(action, labels) {
-  return labels[0] === "before" ? t("comparison", { action }) : t("namedComparison", { action, left: t(labels[0]), right: t(labels[1]) });
+  return isBeforeAfter(labels) ? t("comparison", { action }) : t("namedComparison", { action, left: t(labels[0]), right: t(labels[1]) });
 }
 
 function comparisonContent(action, images, labels, position) {
@@ -1374,7 +1379,7 @@ function comparisonContent(action, images, labels, position) {
     comparison.style.setProperty("--position", `${slider.value}%`);
     const position = Number(slider.value) / 100;
     proportion.textContent = `${formats.percent.format(position)} / ${formats.percent.format(1 - position)}`;
-    slider.setAttribute("aria-valuetext", t(labels[0] === "before" ? "position" : "namedPosition", {
+    slider.setAttribute("aria-valuetext", t(isBeforeAfter(labels) ? "position" : "namedPosition", {
       before: formats.percent.format(position), after: formats.percent.format(1 - position),
       left: t(labels[0]), right: t(labels[1]),
     }));

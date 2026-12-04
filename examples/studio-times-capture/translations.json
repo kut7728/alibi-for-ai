@@ -3,9 +3,9 @@
     "ko": "Studio Times 예약 화면 검토",
     "ja": "Studio Times の予約画面をレビュー"
   },
-  "Synthetic booking review with a local design image, an initial-state reference, and one missing base capture.": {
-    "ko": "로컬 디자인 이미지, 초기 화면 참고 캡처, 기준 캡처가 없는 항목을 포함한 합성 예약 예제입니다.",
-    "ja": "ローカルのデザイン画像、初期画面の参考キャプチャ、基準画像が欠けた項目を含む架空の予約レビューです。"
+  "Synthetic booking review with a local design image, an initial-state reference, and one missing before capture.": {
+    "ko": "로컬 디자인 이미지, 초기 화면 참고 캡처, 변경 전 캡처가 없는 항목을 포함한 합성 예약 예제입니다.",
+    "ja": "ローカルのデザイン画像、初期画面の参考キャプチャ、変更前画像が欠けた項目を含む架空の予約レビューです。"
   },
   "open-booking": {
     "ko": "예약 상세 열기",

@@ -666,7 +666,7 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
       };
     })()`);
     assert.deepEqual(details, {
-      viewport: width, captions: ["Figma frame (supplied export)", "Base build", "Final build"],
+      viewport: width, captions: ["Figma frame (supplied export)", "Before", "After"],
       designPair: ["Figma frame (supplied export)", "Current app (supplied)"],
       count: 3, sliders: 0, frameHref: frameUrl, frameLinks: 1, footerIcon: true, row: true, fit: true,
     });
@@ -708,7 +708,7 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
     else await evaluate('large.querySelector("input").focus()');
     assert.equal(await evaluate('document.activeElement === large.querySelector("input")'), true);
     const { nodes } = await send("Accessibility.getFullAXTree");
-    assert.ok(nodes.some(({ role, name }) => role?.value === "slider" && name?.value === "Same checkpoint — Base build and Final build"));
+    assert.ok(nodes.some(({ role, name }) => role?.value === "slider" && name?.value === "Before and after comparison for Same checkpoint"));
     await press("Home", "Home", 36);
     assert.equal(await evaluate("document.activeElement.value"), "0");
     await press("ArrowRight", "ArrowRight", 39);
@@ -767,7 +767,7 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
   assert.deepEqual(await evaluate(`[
     [...codePair.querySelectorAll("figure")].map((item) => [item.firstChild.textContent, Boolean(item.querySelector("img"))]),
     codePair.querySelector(${JSON.stringify(sliderSelector)}) === null,
-  ]`), [[["Base build", true], ["Final build", true]], true]);
+  ]`), [[["Before", true], ["After", true]], true]);
   await evaluate('codePair.querySelector(".compare-toggle").click()');
   assert.deepEqual(await evaluate(`[
     codePair.querySelectorAll(".compare-dialog img").length,
@@ -791,8 +791,8 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
   await waitFor('!document.querySelector(".compare-dialog")');
   await evaluate('document.querySelector(".grouped-dialog .dialog-close").click()');
   for (const [missingSide, captions] of [
-    ["before", ["Figma frame (supplied export)", "Final build", "Base build"]],
-    ["after", ["Figma frame (supplied export)", "Base build", "Final build"]],
+    ["before", ["Figma frame (supplied export)", "After", "Before"]],
+    ["after", ["Figma frame (supplied export)", "Before", "After"]],
   ]) {
     await evaluate(`window.fallback = renderScreenshots("${run.id}", {
       ...files.runs[0].steps[0], [${JSON.stringify(missingSide)}]: "screenshots/unavailable.png",
@@ -809,7 +809,9 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
   const report = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(${JSON.stringify(run.steps.map(({ id }) => id))}), "width")`);
   assert.match(report, /@page \{ size: A4 landscape; \}/);
   assert.match(report, /Figma frame \(supplied export\)/);
+  assert.match(report, /<figcaption class="label">Before<\/figcaption>.*?<figcaption class="label">After<\/figcaption>/s);
   assert.match(report, /Current app \(supplied\)/);
+  assert.doesNotMatch(report, /Base build|Final build/);
   assert.ok(report.includes(`href="${frameUrl}"`));
   assert.doesNotMatch(report, /<iframe|<script|type="range"|<img[^>]+src="https?:/);
   assert.equal((report.match(/<img[^>]+src="data:image\//g) ?? []).length, 6);
@@ -819,6 +821,79 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
   await waitFor('document.readyState === "complete" && document.querySelector(".grouped-report") && [...document.images].every(image => image.naturalWidth > 0)');
   const { data } = await send("Page.printToPDF", { preferCSSPageSize: true, printBackground: true });
   assert.equal(Buffer.from(data, "base64").subarray(0, 4).toString(), "%PDF");
+});
+
+test("verified capture UI and HTML reports use localized Before/After copy across en, ko, and ja", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const [paired, afterOnly] = run.steps;
+  const frameUrl = "https://www.figma.com/design/TestFixtureOnly123?node-id=123-456";
+  const acquisition = (id, sha, byte) => ({ id, sha, dirty: false, capturedAt: run.createdAt, artifactSha256: byte.repeat(64) });
+  run.git = { baseSha: "a".repeat(40), headSha: "b".repeat(40), branch: "main", dirty: false };
+  paired.checkpoint = "open-cart";
+  paired.action = "Same checkpoint";
+  Object.assign(paired, { device: "HeadlessChrome/159.0.0.0", os: "Test OS", design: { image: afterOnly.after, frameUrl }, capture: {
+    adapter: "chromium-html", entry: "index.html", replaySha256: "c".repeat(64),
+    base: acquisition(invalidId, run.git.baseSha, "a"), final: acquisition(otherId, run.git.headSha, "b"),
+  } });
+  afterOnly.checkpoint = "after-only";
+  afterOnly.action = "After only checkpoint";
+  delete afterOnly.before;
+  Object.assign(afterOnly, { device: "HeadlessChrome/159.0.0.0", os: "Test OS", capture: {
+    adapter: "chromium-html", entry: "index.html", replaySha256: "d".repeat(64),
+    final: acquisition("30000000-0000-0000-0000-000000000000", run.git.headSha, "d"),
+  } });
+  run.steps = [paired, afterOnly];
+  run.checks = [];
+  await writeFile(join(directory, "run.json"), JSON.stringify(run));
+  const forbidden = /Base build|Final build|기준 빌드|최종 빌드|ベースビルド|基準ビルド|最終ビルド/i;
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const cases = [
+    ["en", "Before", "After", "Figma frame (supplied export)", "Before and after comparison for Same checkpoint", "50% before, 50% after"],
+    ["ko", "변경 전", "변경 후", "Figma 프레임 (직접 등록한 내보내기 이미지)", "Same checkpoint의 변경 전후 비교", "변경 전 50%, 변경 후 50%"],
+    ["ja", "変更前", "変更後", "Figmaフレーム（手動登録の書き出し画像）", "Same checkpointの変更前後を比較", "変更前 50%、変更後 50%"],
+  ];
+  for (const [lang, before, after, figma, sliderName, sliderValue] of cases) {
+    await send("Page.navigate", { url: `${url}?lang=${lang}#case/${run.id}` });
+    await waitFor(`document.documentElement.lang === "${lang}" && document.querySelectorAll(".capture-stills").length === 2`);
+    const snapshot = await evaluate(`(() => {
+      const [first, second] = [...document.querySelectorAll(".exhibit")];
+      const captions = (node) => [...node.querySelectorAll(".capture-stills figcaption")].map((item) => item.textContent);
+      const detailTerms = (node) => [...node.querySelectorAll(".capture-details dt")].map((item) => item.textContent);
+      first.querySelector(".compare-toggle").click();
+      const dialog = first.querySelector(".compare-dialog");
+      const slider = dialog.querySelector("input[type=range]");
+      const result = {
+        pairedCaptions: captions(first),
+        pairedDetails: detailTerms(first),
+        afterOnlyCaptions: captions(second),
+        afterOnlyDetails: detailTerms(second),
+        sliderCaptions: [...dialog.querySelectorAll(".compare-captions span")].map((item) => item.textContent),
+        sliderLabel: slider.getAttribute("aria-label"),
+        sliderValue: slider.getAttribute("aria-valuetext"),
+        allMessages: Object.values(messages[${JSON.stringify(lang)}]).join("\\n"),
+        bodyText: document.body.textContent,
+      };
+      dialog.querySelector(".dialog-close").click();
+      return result;
+    })()`);
+    assert.deepEqual(snapshot.pairedCaptions, [figma, before, after]);
+    assert.deepEqual(snapshot.pairedDetails, [before, after]);
+    assert.deepEqual(snapshot.afterOnlyCaptions, [before, after]);
+    assert.deepEqual(snapshot.afterOnlyDetails, [after]);
+    assert.deepEqual(snapshot.sliderCaptions, [before, after]);
+    assert.equal(snapshot.sliderLabel, sliderName);
+    assert.equal(snapshot.sliderValue, sliderValue);
+    assert.doesNotMatch(snapshot.allMessages, forbidden);
+    assert.doesNotMatch(snapshot.bodyText, forbidden);
+    const report = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(${JSON.stringify(run.steps.map(({ id }) => id))}))`);
+    assert.ok(report.includes(`<figcaption class="label">${before}</figcaption>`));
+    assert.ok(report.includes(`<figcaption class="label">${after}</figcaption>`));
+    assert.ok(report.includes(`<dt class="label">${before}</dt>`));
+    assert.ok(report.includes(`<dt class="label">${after}</dt>`));
+    assert.doesNotMatch(report, forbidden);
+  }
 });
 
 test("record cleanup keeps filtered and failed selections and announces actual deletions", {

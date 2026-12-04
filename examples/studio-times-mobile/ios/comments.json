@@ -14,10 +14,10 @@
     {
       "id": "faca4444-62cf-4b67-b31f-f7dabec01817",
       "createdAt": "2026-12-02T03:00:00.000Z",
-      "text": "The final booking card shows 2 seats left.",
+      "text": "After the change, the booking card shows 2 seats left.",
       "translations": {
-        "ko": "최종 예약 카드에 남은 좌석이 2개로 표시됩니다.",
-        "ja": "最終ビルドの予約カードには残席が2席と表示されます。"
+        "ko": "변경 후 예약 카드에는 남은 좌석이 2개로 표시됩니다.",
+        "ja": "変更後の予約カードには残席が2席と表示されます。"
       }
     }
   ]
