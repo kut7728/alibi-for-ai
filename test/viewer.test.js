@@ -661,13 +661,14 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
         frameLinks: gallery.querySelectorAll(".shot-link").length,
         footerIcon: Boolean(gallery.querySelector(".capture-stills ~ .capture-footer button.icon-control svg")),
         row: bounds.every((image, i) => i === 0 || (image.left > bounds[i - 1].right && Math.abs(image.top - bounds[0].top) < 1)),
-        touch: bounds.every((image) => image.width > 240 && image.right < innerWidth),
+        fit: document.documentElement.scrollWidth <= innerWidth &&
+          bounds.every((image) => image.width > 0 && image.left >= 0 && image.right <= innerWidth),
       };
     })()`);
     assert.deepEqual(details, {
       viewport: width, captions: ["Figma frame (supplied export)", "Base build", "Final build"],
       designPair: ["Figma frame (supplied export)", "Current app (supplied)"],
-      count: 3, sliders: 0, frameHref: frameUrl, frameLinks: 1, footerIcon: true, row: width === 1280, touch: true,
+      count: 3, sliders: 0, frameHref: frameUrl, frameLinks: 1, footerIcon: true, row: true, fit: true,
     });
     const scroll = await evaluate('gallery.querySelector(".compare-toggle").scrollIntoView({ block: "center" }); gallery.querySelector(".compare-toggle").focus({ preventScroll: true }); [scrollX, scrollY]');
     assert.ok(scroll[1] > 0);
@@ -2382,9 +2383,7 @@ test("one-sided screenshots align captions, thumbnails and missing text across v
         const picture = bounds(image);
         const thumb = bounds(image.closest(".thumb"));
         cases.push({ side, report,
-          aligned: !report && innerWidth <= 760
-            ? near(centerX(bounds(first)), centerX(bounds(second))) && right.top > left.bottom
-            : near(bounds(first).top, bounds(second).top) && right.left > left.right,
+          aligned: near(bounds(first).top, bounds(second).top) && near(left.top, right.top) && right.left > left.right,
           textCentered: near(centerX(bounds(text)), centerX(empty)) && near(centerY(bounds(text)), centerY(empty)),
           solid: getComputedStyle(missing.parentElement).borderTopStyle === "solid",
           imageCentered: near(centerX(picture), centerX(thumb)),
@@ -2632,7 +2631,8 @@ test("export styles guard print media and image orientation detection handles PN
   assert.doesNotMatch(css, /@media\s*\(max-width:\s*(?:760|640|480)px\)\s*\{/);
   assert.match(css, /@media print\s*\{[\s\S]*?:root,\s*body\s*\{[\s\S]*?background:\s*var\(--al-paper\);[\s\S]*?print-color-adjust:\s*exact;[\s\S]*?-webkit-print-color-adjust:\s*exact;/);
   assert.match(css, /\.case-report\s+\.summary\s*\{[^}]*grid-row:\s*auto/);
-  assert.match(css, /\.case-report\s+\.screenshot-pair\.capture-trio\s*\{\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(css, /\.screenshot-pair\.capture-trio\s*\{\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+  assert.doesNotMatch(css, /\.capture-stills\.screenshot-pair\s*\{/);
 
   const source = await readFile(join(viewer, "evidence.js"), "utf8");
   const isPortraitImage = runInNewContext(source + "\nisPortraitImage");
@@ -2796,4 +2796,61 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
   await send("Emulation.setEmulatedMedia", { media: "" });
   const { data } = await send("Page.printToPDF", { preferCSSPageSize: true, printBackground: false });
   assert.equal(Buffer.from(data, "base64").subarray(0, 4).toString(), "%PDF");
+});
+
+test("live viewer timeline keeps trio, pair, single, and one-sided captures on one row at 390px", {
+  skip: !chromium, timeout: 25000,
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-live-single-row-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const captureRun = require("../examples/studio-times-capture/run.json");
+  await cp(join(__dirname, "../examples/studio-times-capture"), join(root, ".alibai", "runs", captureRun.id), { recursive: true });
+  await cp(join(__dirname, "../examples/cart-rounding"), join(root, ".alibai", "runs", sample.id), { recursive: true });
+  const { server, url } = await startViewer(root);
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+
+  const inspectLive = async (runId, expectedCount, width, theme) => {
+    await send("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: width <= 760 });
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+    await send("Page.navigate", { url: `${url}?lang=en#case/${runId}` });
+    await waitFor(`document.querySelectorAll(".capture-stills").length === ${expectedCount} && [...document.images].every(i => i.complete && i.naturalWidth > 0)`);
+    return evaluate(`(async () => {
+      await document.fonts.ready;
+      const rows = [...document.querySelectorAll(".capture-stills")].map((pair) => {
+        const figs = [...pair.querySelectorAll("figure")];
+        const rects = figs.map((figure) => figure.getBoundingClientRect());
+        const thumbs = figs.map((figure) => figure.querySelector(".thumb").getBoundingClientRect());
+        return {
+          count: figs.length,
+          sameRow: rects.every((rect, i) => i === 0 || (Math.abs(rect.top - rects[0].top) <= 2 && rect.left >= rects[i - 1].right)),
+          thumbsAligned: thumbs.every((rect, i) => i === 0 || Math.abs(rect.top - thumbs[0].top) <= 2),
+          inBounds: thumbs.every((rect) => rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth),
+        };
+      });
+      return { overflow: document.documentElement.scrollWidth > innerWidth, rows };
+    })()`);
+  };
+
+  for (const [width, theme] of [[390, "light"], [390, "dark"], [1280, "light"]]) {
+    const capture = await inspectLive(captureRun.id, 4, width, theme);
+    assert.equal(capture.overflow, false, `studio-times-capture overflow at ${width}px (${theme})`);
+    assert.deepEqual(capture.rows, [
+      { count: 3, sameRow: true, thumbsAligned: true, inBounds: true },
+      { count: 2, sameRow: true, thumbsAligned: true, inBounds: true },
+      { count: 1, sameRow: true, thumbsAligned: true, inBounds: true },
+      { count: 2, sameRow: true, thumbsAligned: true, inBounds: true },
+    ]);
+  }
+
+  for (const [width, theme] of [[390, "light"], [390, "dark"]]) {
+    const cart = await inspectLive(sample.id, 6, width, theme);
+    assert.equal(cart.overflow, false, `cart-rounding overflow at ${width}px (${theme})`);
+    assert.deepEqual(cart.rows, Array.from({ length: 6 }, () => ({
+      count: 2, sameRow: true, thumbsAligned: true, inBounds: true,
+    })));
+  }
 });
