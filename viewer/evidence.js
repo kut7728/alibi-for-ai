@@ -567,6 +567,62 @@ function renderGroupedReport(run, { columns, rows, withoutTarget }, images, comm
   return tables;
 }
 
+function isPortraitImage(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ascii = (start, end) => String.fromCharCode(...bytes.subarray(start, end));
+  let width = 0;
+  let height = 0;
+  if (bytes.length >= 24 && view.getUint32(0) === 0x89504e47 && view.getUint32(4) === 0x0d0a1a0a && ascii(12, 16) === "IHDR") {
+    width = view.getUint32(16);
+    height = view.getUint32(20);
+  } else if (bytes.length >= 30 && ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") {
+    const chunk = ascii(12, 16);
+    if (chunk === "VP8X") {
+      width = (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)) + 1;
+      height = (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16)) + 1;
+    } else if (chunk === "VP8L" && bytes[20] === 0x2f) {
+      const packed = view.getUint32(21, true);
+      width = (packed & 0x3fff) + 1;
+      height = ((packed >>> 14) & 0x3fff) + 1;
+    } else if (chunk === "VP8 " && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      width = view.getUint16(26, true) & 0x3fff;
+      height = view.getUint16(28, true) & 0x3fff;
+    }
+  } else if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    for (let offset = 2; offset + 3 < bytes.length && bytes[offset] === 0xff;) {
+      while (bytes[offset] === 0xff) offset++;
+      const marker = bytes[offset++];
+      if (marker === 0xda || marker === 0xd9 || offset + 2 > bytes.length) break;
+      const length = view.getUint16(offset);
+      if (length < 2 || offset + length > bytes.length) break;
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker) && length >= 8) {
+        height = view.getUint16(offset + 3);
+        width = view.getUint16(offset + 5);
+        break;
+      }
+      offset += length;
+    }
+  }
+  return width > 0 && width < height;
+}
+
+async function inlineScreenshot(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(String(response.status));
+  const blob = await response.blob();
+  if (!/^image\/(?:png|jpeg|webp)$/.test(blob.type)) throw new Error("Unexpected asset type.");
+  const [src, header] = await Promise.all([
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    }),
+    blob.slice(0, 256 * 1024).arrayBuffer(),
+  ]);
+  return { src, portrait: isPortraitImage(new Uint8Array(header)) };
+}
+
 async function buildReport(run, exhibits, selected, groupBy) {
   const included = exhibits.map((exhibit, index) => ({ exhibit, index }))
     .filter(({ exhibit }) => selected.has(exhibit.item.id));
@@ -577,13 +633,17 @@ async function buildReport(run, exhibits, selected, groupBy) {
     inlineReportStyles(),
     loadComments(run.id).catch(() => null),
     Promise.all([...paths].map(async (path) => {
-      const data = await inlineAsset(screenshotUrl(run.id, path), /^image\/(?:png|jpeg|webp)$/).catch(() => null);
+      const data = await inlineScreenshot(screenshotUrl(run.id, path)).catch(() => null);
       return [path, data];
     })).then((entries) => new Map(entries)),
   ]);
   const report = document.implementation.createHTMLDocument(`${run.title} · alibai`);
   report.documentElement.lang = locale;
-  report.documentElement.dataset.theme = grouped ? "light" : document.documentElement.dataset.theme;
+  const activeTheme = document.documentElement.dataset.theme;
+  const resolvedTheme = activeTheme === "light" || activeTheme === "dark"
+    ? activeTheme
+    : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  report.documentElement.dataset.theme = grouped ? "light" : resolvedTheme;
   const charset = el("meta", "");
   charset.setAttribute("charset", "utf-8");
   const viewport = el("meta", "");
@@ -607,6 +667,7 @@ async function buildReport(run, exhibits, selected, groupBy) {
   }
   if (cards.length) evidence.append(el("ol", "timeline", ...cards));
   report.body.append(el("main", "case-report", summary, evidence));
+  for (const details of report.querySelectorAll("details")) details.open = false;
   return "<!doctype html>\n" + report.documentElement.outerHTML;
 }
 
