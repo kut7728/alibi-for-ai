@@ -55,7 +55,7 @@
       "checkpoint": "open-booking",
       "action": "Open booking details",
       "createdAt": "2026-12-02T02:58:38.633Z",
-      "note": "The code and design comparisons share the same final screenshot. The design is an original synthetic image.",
+      "note": "The code and design comparisons share the same after screenshot. The design is an original synthetic image.",
       "result": "info",
       "formFactor": "large-phone",
       "device": "Android Emulator",

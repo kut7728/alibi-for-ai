@@ -19,16 +19,16 @@
     "ko": "예약 상세 열기",
     "ja": "予約の詳細を開く"
   },
-  "The code and design comparisons share the same final screenshot. The design is an original synthetic image.": {
-    "ko": "코드 비교와 디자인 비교에서 같은 최종 스크린샷을 사용합니다. 디자인 이미지는 이 예제를 위해 만들었습니다.",
-    "ja": "コード比較とデザイン比較で同じ最終スクリーンショットを使っています。デザイン画像はこのサンプル用に制作したものです。"
+  "The code and design comparisons share the same after screenshot. The design is an original synthetic image.": {
+    "ko": "코드 비교와 디자인 비교에서 같은 변경 후 스크린샷을 사용합니다. 디자인 이미지는 이 예제를 위해 만들었습니다.",
+    "ja": "コード比較とデザイン比較で同じ変更後のスクリーンショットを使っています。デザイン画像はこのサンプル用に制作したものです。"
   },
-  "Inspect the final booking screen": {
-    "ko": "최종 예약 화면 확인",
-    "ja": "最終ビルドの予約画面を確認"
+  "Inspect the booking screen after the change": {
+    "ko": "변경 후 예약 화면 확인",
+    "ja": "変更後の予約画面を確認"
   },
-  "Only the final build was captured at this checkpoint.": {
-    "ko": "이 체크포인트에서는 최종 빌드만 캡처했습니다.",
-    "ja": "このチェックポイントでは最終ビルドのみを撮影しました。"
+  "Only the after state was captured at this checkpoint.": {
+    "ko": "이 체크포인트에서는 변경 후 화면만 캡처했습니다.",
+    "ja": "このチェックポイントでは変更後のみを撮影しました。"
   }
 }

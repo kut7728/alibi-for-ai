@@ -91,7 +91,7 @@ async function main() {
     run("capture", "--run", id, "--checkpoint", "booking-closed", "--side", "final", "--entry", entry,
       "--viewport", "1120x720", "--chromium", resolve(chromium));
     run("run", "end", "--run", id, "--verdict", "info", "--summary",
-      "Synthetic booking review with a local design image, an initial-state reference, and one missing base capture.");
+      "Synthetic booking review with a local design image, an initial-state reference, and one missing before capture.");
     git("worktree", "remove", worktree);
     console.log(JSON.stringify({ root, id, path }));
   } catch (error) {

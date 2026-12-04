@@ -36,6 +36,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   const comments = Object.fromEntries(runs.map(({ id }, i) => [id, require(`../examples/${exampleNames[i]}/comments.json`)]));
   const runTranslations = Object.fromEntries(runs.map(({ id }, i) => [id, require(`../examples/${exampleNames[i]}/translations.json`)]));
   assert.deepEqual(data, { project: "alibai demo", runs, runTranslations, comments, invalidRuns: [] });
+  const forbiddenCopy = /base build|final build|기준 빌드|최종 빌드|ベースビルド|基準ビルド|最終ビルド/i;
   for (const example of runs) {
     const originalLocale = [run, capture, mobileIos, mobileAndroid].includes(example) ? "en" : "ko";
     for (const text of [example.title, example.summary, ...example.steps.flatMap(({ action, note }) => [action, note])].filter(Boolean)) {
@@ -43,6 +44,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
       for (const locale of ["en", "ko", "ja"]) {
         const copy = locale === originalLocale ? text : translations[locale];
         assert.ok(copy.trim());
+        assert.doesNotMatch(copy, forbiddenCopy);
         if (locale !== "ko") assert.doesNotMatch(copy, /\p{Script=Hangul}/u);
       }
     }
@@ -50,6 +52,11 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   for (const threads of Object.values(comments)) {
     const count = Object.values(threads).flat().length;
     assert.ok(count >= 2 && count <= 3);
+    for (const comment of Object.values(threads).flat()) {
+      for (const copy of [comment.text, comment.translations.ko, comment.translations.ja]) {
+        assert.doesNotMatch(copy, forbiddenCopy);
+      }
+    }
   }
   const demo = JSON.parse(await readFile(join(output, "devices.json"), "utf8"));
   assert.deepEqual(demo.discovery.targets.filter(({ width }) => width).map(({ width }) => width), [375, 768, 1440]);

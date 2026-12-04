@@ -15,8 +15,8 @@
     "ko": "예약 상세 열기",
     "ja": "予約の詳細を開く"
   },
-  "The code and design comparisons share the same final screenshot. The design is an original synthetic image.": {
-    "ko": "코드 비교와 디자인 비교에서 같은 최종 스크린샷을 사용합니다. 디자인 이미지는 이 예제를 위해 만들었습니다.",
-    "ja": "コード比較とデザイン比較で同じ最終スクリーンショットを使っています。デザイン画像はこのサンプル用に制作したものです。"
+  "The code and design comparisons share the same after screenshot. The design is an original synthetic image.": {
+    "ko": "코드 비교와 디자인 비교에서 같은 변경 후 스크린샷을 사용합니다. 디자인 이미지는 이 예제를 위해 만들었습니다.",
+    "ja": "コード比較とデザイン比較で同じ変更後のスクリーンショットを使っています。デザイン画像はこのサンプル用に制作したものです。"
   }
 }
