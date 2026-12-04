@@ -2626,3 +2626,174 @@ test("screenshot copy feedback stays visible and an available image can still op
     },
   });
 });
+
+test("export styles guard print media and image orientation detection handles PNG and WebP", async () => {
+  const css = await readFile(join(viewer, "viewer.css"), "utf8");
+  assert.doesNotMatch(css, /@media\s*\(max-width:\s*(?:760|640|480)px\)\s*\{/);
+  assert.match(css, /@media print\s*\{[\s\S]*?:root,\s*body\s*\{[\s\S]*?background:\s*var\(--al-paper\);[\s\S]*?print-color-adjust:\s*exact;[\s\S]*?-webkit-print-color-adjust:\s*exact;/);
+  assert.match(css, /\.case-report\s+\.summary\s*\{[^}]*grid-row:\s*auto/);
+  assert.match(css, /\.case-report\s+\.screenshot-pair\.capture-trio\s*\{\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+
+  const source = await readFile(join(viewer, "evidence.js"), "utf8");
+  const isPortraitImage = runInNewContext(source + "\nisPortraitImage");
+  const portraitPng = await readFile(join(__dirname, "../examples/studio-times-capture/screenshots/7f97e6fe-367c-4aaa-92df-2964b239d6de-design.png"));
+  const landscapePng = await readFile(join(__dirname, "../examples/studio-times-capture/screenshots/469ce948-55ca-4cc5-9f0d-9861d9d5806c-after.png"));
+  const portraitWebp = await readFile(join(__dirname, "../examples/cart-rounding/screenshots/phone-after.webp"));
+  const landscapeWebp = await readFile(join(__dirname, "../examples/cart-rounding/screenshots/desktop-after.webp"));
+  assert.equal(isPortraitImage(new Uint8Array(portraitPng)), true);
+  assert.equal(isPortraitImage(new Uint8Array(landscapePng)), false);
+  assert.equal(isPortraitImage(new Uint8Array(portraitWebp)), true);
+  assert.equal(isPortraitImage(new Uint8Array(landscapeWebp)), false);
+});
+
+test("timeline HTML and PDF exports match viewer styling, keep captures on one row, and default toggles closed", {
+  skip: !chromium, timeout: 25000,
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-export-parity-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const captureExample = join(__dirname, "../examples/studio-times-capture");
+  const captureRun = require("../examples/studio-times-capture/run.json");
+  await cp(captureExample, join(root, ".alibai", "runs", captureRun.id), { recursive: true });
+  const { server, url } = await startViewer(root);
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+  await send("Page.navigate", { url: `${url}?lang=en#case/${captureRun.id}` });
+  await waitFor('document.querySelectorAll(".capture-stills").length === 4 && [...document.images].every(i => i.complete && i.naturalWidth > 0)');
+
+  const viewerStyles = await evaluate(`(async () => {
+    await document.fonts.ready;
+    const body = getComputedStyle(document.body);
+    const summary = getComputedStyle(document.querySelector(".summary"));
+    const head = getComputedStyle(document.querySelector(".exhibit-head"));
+    const caption = getComputedStyle(document.querySelector(".capture-stills figcaption"));
+    const h2 = getComputedStyle(document.querySelector(".evidence-head h2"));
+    return {
+      bg: body.backgroundColor, color: body.color, font: body.fontFamily,
+      summaryBg: summary.backgroundColor, summaryPadding: summary.padding,
+      headPadding: head.padding, captionAlign: caption.textAlign, h2Size: h2.fontSize,
+    };
+  })()`);
+
+  const exportedHtml = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(files.runs[0].steps.map(({ id }) => id)))`);
+  assert.doesNotMatch(exportedHtml, /<details\b[^>]*\bopen\b/i);
+  assert.doesNotMatch(exportedHtml, /class="screenshot-title"/);
+  assert.match(exportedHtml, /data-theme="dark"/);
+  assert.match(exportedHtml, /class="thumb portrait"/);
+
+  await writeFile(join(root, "timeline-export.html"), exportedHtml, "utf8");
+  const exportedSite = await serveSite(t, root);
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+  await send("Page.navigate", { url: `${exportedSite}timeline-export.html` });
+  await waitFor('document.readyState === "complete" && document.querySelectorAll(".capture-stills").length === 4 && [...document.images].every(i => i.complete && i.naturalWidth > 0)');
+
+  const inspectLayout = (width) => evaluate(`(async () => {
+    await document.fonts.ready;
+    const body = getComputedStyle(document.body);
+    const summaryEl = document.querySelector(".summary");
+    const evidenceEl = document.querySelector(".report-evidence");
+    const summary = getComputedStyle(summaryEl);
+    const head = getComputedStyle(document.querySelector(".exhibit-head"));
+    const caption = getComputedStyle(document.querySelector(".capture-stills figcaption"));
+    const h2 = getComputedStyle(document.querySelector(".report-evidence > h2"));
+    const details = [...document.querySelectorAll("details")].map((node) => node.open);
+    const rows = [...document.querySelectorAll(".capture-stills")].map((pair) => {
+      const figs = [...pair.querySelectorAll("figure")];
+      const rects = figs.map((figure) => figure.getBoundingClientRect());
+      const thumbs = figs.map((figure) => figure.querySelector(".thumb").getBoundingClientRect());
+      return {
+        count: figs.length,
+        sameRow: rects.every((rect, i) => i === 0 || (Math.abs(rect.top - rects[0].top) <= 2 && rect.left >= rects[i - 1].right)),
+        thumbsAligned: thumbs.every((rect, i) => i === 0 || Math.abs(rect.top - thumbs[0].top) <= 2),
+      };
+    });
+    return {
+      width: ${width},
+      theme: document.documentElement.dataset.theme,
+      styles: {
+        bg: body.backgroundColor, color: body.color, font: body.fontFamily,
+        summaryBg: summary.backgroundColor, summaryPadding: summary.padding,
+        headPadding: head.padding, captionAlign: caption.textAlign, h2Size: h2.fontSize,
+      },
+      summaryAboveEvidence: summaryEl.getBoundingClientRect().bottom <= evidenceEl.getBoundingClientRect().top,
+      overflow: document.documentElement.scrollWidth > innerWidth,
+      detailsCount: details.length,
+      allClosed: details.every((open) => !open),
+      rows,
+    };
+  })()`);
+
+  const wide = await inspectLayout(1280);
+  assert.deepEqual(wide.styles, viewerStyles);
+  assert.equal(wide.theme, "dark");
+  assert.equal(wide.summaryAboveEvidence, true);
+  assert.equal(wide.overflow, false);
+  assert.equal(wide.detailsCount, 4);
+  assert.equal(wide.allClosed, true);
+  assert.deepEqual(wide.rows, [
+    { count: 3, sameRow: true, thumbsAligned: true },
+    { count: 2, sameRow: true, thumbsAligned: true },
+    { count: 1, sameRow: true, thumbsAligned: true },
+    { count: 2, sameRow: true, thumbsAligned: true },
+  ]);
+
+  // Verify toggles remain interactive in exported HTML and reset back to closed.
+  const interactive = await evaluate(`(() => {
+    const results = [];
+    for (const details of document.querySelectorAll("details")) {
+      const before = details.open;
+      details.querySelector("summary").click();
+      const opened = details.open;
+      details.querySelector("summary").click();
+      const closed = details.open;
+      results.push({ before, opened, closed });
+    }
+    return results;
+  })()`);
+  assert.deepEqual(interactive, Array.from({ length: 4 }, () => ({ before: false, opened: true, closed: false })));
+
+  // Narrow viewport (390px): captures still stay in 1 horizontal row and summary stays on top.
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  const narrow = await inspectLayout(390);
+  assert.equal(narrow.summaryAboveEvidence, true);
+  assert.equal(narrow.overflow, false);
+  assert.equal(narrow.allClosed, true);
+  assert.deepEqual(narrow.rows, [
+    { count: 3, sameRow: true, thumbsAligned: true },
+    { count: 2, sameRow: true, thumbsAligned: true },
+    { count: 1, sameRow: true, thumbsAligned: true },
+    { count: 2, sameRow: true, thumbsAligned: true },
+  ]);
+
+  // Print media at A4 portrait printable width (718px): desktop padding, single-row captures, closed toggles, exact colors.
+  await send("Emulation.setDeviceMetricsOverride", { width: 718, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setEmulatedMedia", { media: "print" });
+  const printed = await inspectLayout(718);
+  assert.equal(printed.styles.bg, viewerStyles.bg);
+  assert.equal(printed.styles.summaryBg, viewerStyles.summaryBg);
+  assert.equal(printed.styles.headPadding, viewerStyles.headPadding);
+  assert.equal(printed.summaryAboveEvidence, true);
+  assert.equal(printed.allClosed, true);
+  assert.deepEqual(printed.rows, [
+    { count: 3, sameRow: true, thumbsAligned: true },
+    { count: 2, sameRow: true, thumbsAligned: true },
+    { count: 1, sameRow: true, thumbsAligned: true },
+    { count: 2, sameRow: true, thumbsAligned: true },
+  ]);
+  const printMetaCols = await evaluate(`(() => {
+    const details = document.querySelector(".case-metadata");
+    details.open = true;
+    const cols = getComputedStyle(details.querySelector(".meta")).gridTemplateColumns.split(" ").length;
+    details.open = false;
+    return [cols, getComputedStyle(document.documentElement).printColorAdjust];
+  })()`);
+  assert.deepEqual(printMetaCols, [2, "exact"]);
+
+  await send("Emulation.setEmulatedMedia", { media: "" });
+  const { data } = await send("Page.printToPDF", { preferCSSPageSize: true, printBackground: false });
+  assert.equal(Buffer.from(data, "base64").subarray(0, 4).toString(), "%PDF");
+});
