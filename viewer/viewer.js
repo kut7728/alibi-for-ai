@@ -650,7 +650,6 @@ function renderCaseSummary(run, exhibits, back) {
   }
   if (run.summary) summary.append(el("p", "note", run.summary));
   const details = el("details", "case-metadata", el("summary", "", t("details")), meta);
-  details.open = !back;
   summary.append(details);
   return { summary, title };
 }
@@ -1128,14 +1127,6 @@ function screenshotImage(runId, step, [side, path], lazy = false) {
   return image;
 }
 
-function captureMetadata(step, title, expanded = false) {
-  if (title === "codeComparison") return captureDetails(step, expanded);
-  if (title !== "designComparison" || !step.design.frameUrl) return null;
-  const frame = link(t("figmaLink"), step.design.frameUrl);
-  frame.rel = "noreferrer";
-  return el("p", "capture-details muted", frame);
-}
-
 function captureDetails(step, expanded) {
   const mobile = step.capture.adapter !== "chromium-html";
   const details = el("details", "capture-details muted", el("summary", "", t(mobile ? "mobileCaptureDetails" : "captureDetails")),
@@ -1158,26 +1149,40 @@ function captureDetails(step, expanded) {
 function renderScreenshots(runId, step, reportImages) {
   const sides = screenshotSides(step);
   if (!reportImages) return renderLiveScreenshots(runId, step, sides);
-  const groups = screenshotGroups(sides, ([, path]) => Boolean(reportImages.get(path)));
-  return el("div", "exhibit-body", ...groups.map(({ title, sides }) => {
-    const pair = el("div", "screenshot-pair");
-    if (sides.filter(([, path]) => reportImages.get(path)).length < 2) pair.classList.add("single");
-    for (const [side, path] of sides) {
-      const label = t(side);
-      const source = reportImages.get(path);
-      const content = source ? el("img", "shot") : el("div", "missing", t(path ? "screenshotError" : "noScreenshot"));
-      if (source) {
-        content.alt = t("screenshotAlt", { label, action: step.action });
-        content.src = source;
-      }
-      pair.append(el("figure", "", el("figcaption", "label", label), el("div", "thumb", content)));
+  const imageEntry = (path) => {
+    const entry = reportImages.get(path);
+    return typeof entry === "string" ? { src: entry, portrait: false } : entry ?? null;
+  };
+  const groups = screenshotGroups(sides, ([, path]) => Boolean(imageEntry(path)?.src));
+  const ordered = groups.flatMap(({ sides }) => sides);
+  const availableCount = ordered.filter(([, path]) => Boolean(imageEntry(path)?.src)).length;
+  const stills = el("div", "screenshot-pair capture-stills");
+  stills.classList.toggle("capture-trio", ordered.length === 3);
+  stills.classList.toggle("single", availableCount < 2);
+  for (const [side, path] of ordered) {
+    const label = t(side);
+    const entry = imageEntry(path);
+    const thumb = el("div", "thumb");
+    if (entry?.src) {
+      thumb.classList.toggle("portrait", Boolean(entry.portrait));
+      const image = el("img", "shot");
+      image.alt = t("screenshotAlt", { label, action: step.action });
+      image.src = entry.src;
+      thumb.append(image);
+    } else {
+      thumb.append(el("div", "missing", t(path ? "screenshotError" : "noScreenshot")));
     }
-    const section = el("div", "screenshots", el("h4", "screenshot-title label", t(title)), pair);
-    const metadata = captureMetadata(step, title, true);
-    if (metadata) section.append(metadata);
-    if (step.note && (title !== "designComparison" || groups.length === 1)) section.append(el("p", "note", step.note));
-    return section;
-  }));
+    stills.append(el("figure", "", el("figcaption", "label", label), thumb));
+  }
+  const gallery = el("div", "exhibit-body capture-gallery", stills);
+  if (step.capture?.adapter === "chromium-html") gallery.append(captureDetails(step, false));
+  if (step.design?.frameUrl) {
+    const frame = link(t("figmaLink"), step.design.frameUrl);
+    frame.rel = "noreferrer";
+    gallery.append(el("p", "capture-details muted", frame));
+  }
+  if (step.note) gallery.append(el("p", "note", step.note));
+  return gallery;
 }
 
 function renderLiveScreenshots(runId, step, sides) {
