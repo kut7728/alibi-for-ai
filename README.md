@@ -22,11 +22,12 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Kanjiyomi scan home. Moving the slider reveals dark mode and places the camera and photo library buttons side by side." width="960" height="920">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Sample Flutter notifications screen review in Alibai: the timeline shows a supplied Figma frame alongside Before and After screenshots, then opens a full-screen view with the Figma frame on the left and a Before/After slider on the right." width="1120" height="960">
 </p>
 
 <p align="center">
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en">View demo</a> ·
+  Sample recording above ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en">Explore public demo cases</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">Earlier evidence walkthrough (MP4)</a>
 </p>
 

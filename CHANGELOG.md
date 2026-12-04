@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Refresh the English, Korean, and Japanese README hero recordings with Kanjiyomi’s dark mode scan home changes. [#58](https://github.com/kut7728/alibi-for-ai/pull/58)
+- Refresh the English, Korean, and Japanese README hero recordings with a localized Flutter notifications sample showing a supplied Figma frame alongside Before/After comparisons in the timeline and full-screen slider, and clarify that the README demo links open the separate public demo cases.
 
 ### Fixed
 
