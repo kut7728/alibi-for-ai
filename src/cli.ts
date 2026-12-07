@@ -293,16 +293,18 @@ async function main(): Promise<void> {
           step.after = after.path;
           afterDimensions = after.dimensions;
         }
-        if (beforeDimensions && afterDimensions && !dimensionsMatch(beforeDimensions, afterDimensions)) {
+        if (beforeDimensions && afterDimensions && !dimensionsMatch(beforeDimensions, afterDimensions, viewport, dpr)) {
           throw new Error(
             `Screenshot dimensions do not match: --before is ${beforeDimensions.width}x${beforeDimensions.height}px ` +
-            `and --after is ${afterDimensions.width}x${afterDimensions.height}px. Capture both sides at the same viewport and DPR.`,
+            `and --after is ${afterDimensions.width}x${afterDimensions.height}px. Capture both sides at the same logical viewport.`,
           );
         }
         if (viewport !== undefined) {
           for (const [side, dims] of [["before", beforeDimensions], ["after", afterDimensions]] as const) {
             if (dims && !matchesViewportDimensions(dims, viewport, dpr)) {
-              const dprNote = dpr !== undefined ? ` at --dpr ${dpr}` : "";
+              const dprNote = dpr !== undefined
+                ? ` at --dpr ${dpr}`
+                : dims.dpr !== undefined ? ` at ${dims.dpr}x (from PNG pHYs)` : "";
               throw new Error(
                 `Screenshot --${side} is ${dims.width}x${dims.height}px, which does not match --viewport ${viewport}${dprNote}. ` +
                 `Verify the capture viewport (use CDP emulation instead of --window-size on macOS) or pass the matching --viewport.`,
@@ -310,7 +312,11 @@ async function main(): Promise<void> {
             }
           }
         } else {
-          const primary = afterDimensions ?? beforeDimensions;
+          const primary = beforeDimensions && afterDimensions
+            ? (afterDimensions.dpr !== undefined ? afterDimensions
+              : beforeDimensions.dpr !== undefined ? beforeDimensions
+              : afterDimensions.width <= beforeDimensions.width ? afterDimensions : beforeDimensions)
+            : (afterDimensions ?? beforeDimensions);
           if (primary) {
             const inferred = logicalViewport(primary, dpr);
             step.viewport = inferred.viewport;

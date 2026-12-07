@@ -56,8 +56,8 @@ function pngPhysDpr(data: Buffer): number | undefined {
         const dpi = ppuX * 0.0254;
         if (Math.abs(dpi - 108) <= 2) return 1.5;
         if (Math.abs(dpi - 144) <= 2 || Math.abs(dpi - 192) <= 2) return 2;
-        if (Math.abs(dpi - 216) <= 2) return 3;
-        if (Math.abs(dpi - 288) <= 2) return 4;
+        if (Math.abs(dpi - 216) <= 2 || Math.abs(dpi - 288) <= 2) return 3;
+        if (Math.abs(dpi - 384) <= 2) return 4;
       }
       return undefined;
     }
@@ -153,20 +153,57 @@ export function parseViewportSpec(viewport: string): ParsedViewport | undefined 
   return undefined;
 }
 
+function matchesScale(actual: ImageDimensions, spec: ParsedViewport, scale: number): boolean {
+  if (Math.abs(actual.width - spec.width * scale) > dimensionTolerance) return false;
+  if (spec.kind === "dimensions" && actual.height < spec.height * scale - dimensionTolerance) return false;
+  return true;
+}
+
+function matchingViewportScales(actual: ImageDimensions, spec: ParsedViewport, dpr?: number): number[] {
+  const effectiveDpr = dpr ?? actual.dpr;
+  const scales: readonly number[] = effectiveDpr !== undefined ? [effectiveDpr] : validDprs;
+  return scales.filter((scale) => matchesScale(actual, spec, scale));
+}
+
 export function matchesViewportDimensions(actual: ImageDimensions, viewport: string, dpr?: number): boolean {
   const spec = parseViewportSpec(viewport);
   if (!spec) return true;
-  const scales: readonly number[] = dpr !== undefined ? [dpr] : validDprs;
-  return scales.some((scale) => {
-    if (Math.abs(actual.width - spec.width * scale) > dimensionTolerance) return false;
-    if (spec.kind === "dimensions" && actual.height < spec.height * scale - dimensionTolerance) return false;
-    return true;
-  });
+  return matchingViewportScales(actual, spec, dpr).length > 0;
 }
 
-export function dimensionsMatch(a: ImageDimensions, b: ImageDimensions): boolean {
-  return Math.abs(a.width - b.width) <= dimensionTolerance &&
-    Math.abs(a.height - b.height) <= dimensionTolerance;
+function logicalDimensionsMatch(a: ImageDimensions, scaleA: number, b: ImageDimensions, scaleB: number): boolean {
+  return Math.abs(a.width / scaleA - b.width / scaleB) <= dimensionTolerance &&
+    Math.abs(a.height / scaleA - b.height / scaleB) <= dimensionTolerance;
+}
+
+export function dimensionsMatch(a: ImageDimensions, b: ImageDimensions, viewport?: string, dpr?: number): boolean {
+  const effectiveA = dpr ?? a.dpr;
+  const effectiveB = dpr ?? b.dpr;
+  if (effectiveA !== undefined && effectiveB !== undefined) {
+    return logicalDimensionsMatch(a, effectiveA, b, effectiveB);
+  }
+  const spec = viewport !== undefined ? parseViewportSpec(viewport) : undefined;
+  if (spec) {
+    const scalesA = matchingViewportScales(a, spec, dpr);
+    const scalesB = matchingViewportScales(b, spec, dpr);
+    if (scalesA.length > 0 && scalesB.length > 0) {
+      return scalesA.some((scaleA) => scalesB.some((scaleB) => logicalDimensionsMatch(a, scaleA, b, scaleB)));
+    }
+    if (scalesA.length === 0 && scalesB.length === 0 && effectiveA === undefined && effectiveB === undefined) {
+      return logicalDimensionsMatch(a, 1, b, 1);
+    }
+    return false;
+  }
+  if (effectiveA !== undefined) {
+    return validDprs.some((scaleB) => logicalDimensionsMatch(a, effectiveA, b, scaleB));
+  }
+  if (effectiveB !== undefined) {
+    return validDprs.some((scaleA) => logicalDimensionsMatch(a, scaleA, b, effectiveB));
+  }
+  const [smaller, larger] = a.width <= b.width ? [a, b] : [b, a];
+  return validDprs.some((scale) =>
+    Math.abs(larger.width - smaller.width * scale) <= dimensionTolerance &&
+    Math.abs(larger.height - smaller.height * scale) <= dimensionTolerance);
 }
 
 export function logicalViewport(actual: ImageDimensions, dpr?: number): { viewport: string; scaled: boolean } {

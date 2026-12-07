@@ -1195,13 +1195,17 @@ test("step validates screenshot dimensions against --viewport and before/after c
   const phone1x = writePng("phone-1x.png", 375, 812);
   const phone2x = writePng("phone-2x.png", 750, 1624);
   const phone3x = writePng("phone-3x.png", 1125, 2436);
+  const phone2xPhys = writePng("phone-2x-phys.png", 750, 1624, 5669); // 144 DPI -> 2x
+  const phone3x288 = writePng("phone-3x-288.png", 1125, 2436, 11339); // 288 DPI (96*3) -> 3x
   const phoneTall = writePng("phone-tall.png", 375, 2400);
+  const phoneTall2x = writePng("phone-tall-2x.png", 750, 4800);
+  const phoneShort2xTall = writePng("phone-mid-2x.png", 750, 2400);
   const clamped = writePng("clamped.png", 500, 725);
   const wrongHalfHeight = writePng("wrong-half.png", 750, 812);
   const desktop1x = writePng("desktop-1x.png", 1440, 900);
   const desktop2x = writePng("desktop-2x.png", 2880, 1800);
 
-  // Reject clamped, mislabeled, and mismatched before/after pairs without leaving orphan files.
+  // Reject clamped, mislabeled, pHYs-mismatched, and mismatched before/after pairs without leaving orphan files.
   fail(cwd, ["step", "--run", id, "--action", "Clamped", "--before", clamped, "--after", clamped, "--viewport", "375x812"],
     /500x725px.*does not match --viewport 375x812/);
   fail(cwd, ["step", "--run", id, "--action", "Clamped px", "--after", clamped, "--viewport", "375px"],
@@ -1210,25 +1214,77 @@ test("step validates screenshot dimensions against --viewport and before/after c
     /1440x900px.*does not match --viewport 375x812/);
   fail(cwd, ["step", "--run", id, "--action", "Short 2x width", "--after", wrongHalfHeight, "--viewport", "375x812"],
     /750x812px.*does not match --viewport 375x812/);
+  fail(cwd, ["step", "--run", id, "--action", "pHYs 2x as physical", "--after", phone2xPhys, "--viewport", "750x1624"],
+    /750x1624px.*does not match --viewport 750x1624 at 2x \(from PNG pHYs\)/);
+  fail(cwd, ["step", "--run", id, "--action", "pHYs 288 as physical", "--after", phone3x288, "--viewport", "1125x2436"],
+    /1125x2436px.*does not match --viewport 1125x2436 at 3x \(from PNG pHYs\)/);
   fail(cwd, ["step", "--run", id, "--action", "Mismatch pair", "--before", phone1x, "--after", desktop1x, "--viewport", "375x812"],
     /Screenshot dimensions do not match.*375x812px.*1440x900px/);
+  fail(cwd, ["step", "--run", id, "--action", "Mismatch clamped pair", "--before", phone1x, "--after", clamped, "--viewport", "375x812"],
+    /Screenshot dimensions do not match.*375x812px.*500x725px/);
+  fail(cwd, ["step", "--run", id, "--action", "Mismatch tall height pair", "--before", phone1x, "--after", phoneShort2xTall, "--viewport", "375x812"],
+    /Screenshot dimensions do not match.*375x812px.*750x2400px/);
+  fail(cwd, ["step", "--run", id, "--action", "Mixed DPR with fixed --dpr", "--before", phone1x, "--after", phone2x, "--viewport", "375x812", "--dpr", "2"],
+    /Screenshot dimensions do not match.*375x812px.*750x1624px/);
   fail(cwd, ["step", "--run", id, "--action", "Wrong dpr", "--after", phone1x, "--viewport", "375x812", "--dpr", "2"],
     /375x812px.*does not match --viewport 375x812 at --dpr 2/);
   fail(cwd, ["step", "--run", id, "--action", "Bad dpr", "--after", phone1x, "--dpr", "0"], /--dpr must be a positive number/);
   assert.deepEqual(read(path).steps, []);
   assert.deepEqual(readdirSync(screenshots), []);
 
-  // Accept valid 1x, 2x, 3x, full-page, width-only, and custom labels.
+  // Accept valid 1x, 2x, 3x, mixed-DPR logical pairs, pHYs logical matches, full-page, width-only, and custom labels.
   run(cwd, "step", "--run", id, "--action", "Phone 1x", "--before", phone1x, "--after", phone1x, "--viewport", "375x812");
   run(cwd, "step", "--run", id, "--action", "Phone 2x", "--before", phone2x, "--after", phone2x, "--viewport", "375x812", "--dpr", "2");
+  run(cwd, "step", "--run", id, "--action", "Phone 1x+2x mixed DPR", "--before", phone1x, "--after", phone2x, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone 1x+3x 288 DPI", "--before", phone1x, "--after", phone3x288, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone pHYs 2x", "--after", phone2xPhys, "--viewport", "375x812");
   run(cwd, "step", "--run", id, "--action", "Phone 3x", "--after", phone3x, "--viewport", "375x812");
-  run(cwd, "step", "--run", id, "--action", "Phone tall", "--after", phoneTall, "--viewport", "375x812");
-  run(cwd, "step", "--run", id, "--action", "Phone px", "--after", phone2x, "--viewport", "375px");
+  run(cwd, "step", "--run", id, "--action", "Phone tall", "--before", phoneTall, "--after", phoneTall2x, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone px", "--before", phone1x, "--after", phone2x, "--viewport", "375px");
   run(cwd, "step", "--run", id, "--action", "Desktop 2x", "--before", desktop2x, "--after", desktop2x, "--viewport", "1440x900");
   run(cwd, "step", "--run", id, "--action", "Custom label", "--after", desktop1x, "--viewport", "custom desktop");
   assert.deepEqual(read(path).steps.map(({ viewport }) => viewport), [
-    "375x812", "375x812", "375x812", "375x812", "375px", "1440x900", "custom desktop",
+    "375x812", "375x812", "375x812", "375x812", "375x812", "375x812", "375x812", "375px", "1440x900", "custom desktop",
   ]);
+});
+
+test("screenshot helpers map pHYs DPI accurately and validate logical dimensions", () => {
+  const { dimensionsMatch, imageDimensions, logicalViewport, matchesViewportDimensions } = require("../dist/screenshot");
+
+  const phys144 = imageDimensions(minimalPng(750, 1624, 5669)); // 144 DPI (72*2) -> 2x
+  const phys192 = imageDimensions(minimalPng(750, 1624, 7559)); // 192 DPI (96*2) -> 2x
+  const phys216 = imageDimensions(minimalPng(1125, 2436, 8504)); // 216 DPI (72*3) -> 3x
+  const phys288 = imageDimensions(minimalPng(1125, 2436, 11339)); // 288 DPI (96*3) -> 3x
+  const phys384 = imageDimensions(minimalPng(1500, 3248, 15118)); // 384 DPI (96*4) -> 4x
+
+  assert.equal(phys144.dpr, 2);
+  assert.equal(phys192.dpr, 2);
+  assert.equal(phys216.dpr, 3);
+  assert.equal(phys288.dpr, 3);
+  assert.equal(phys384.dpr, 4);
+  assert.deepEqual(logicalViewport(phys288), { viewport: "375x812", scaled: true });
+  assert.deepEqual(logicalViewport(phys384), { viewport: "375x812", scaled: true });
+
+  // pHYs DPR is enforced against --viewport unless overridden by explicit --dpr.
+  assert.equal(matchesViewportDimensions(phys144, "750x1624"), false);
+  assert.equal(matchesViewportDimensions(phys144, "375x812"), true);
+  assert.equal(matchesViewportDimensions(phys144, "750x1624", 1), true);
+  assert.equal(matchesViewportDimensions(phys288, "1125x2436"), false);
+  assert.equal(matchesViewportDimensions(phys288, "281x609"), false);
+  assert.equal(matchesViewportDimensions(phys288, "375x812"), true);
+
+  // Logical before/after comparison allows mixed valid DPRs for the same logical viewport and rejects mismatches.
+  const plain1x = { width: 375, height: 812 };
+  const plain2x = { width: 750, height: 1624 };
+  assert.equal(dimensionsMatch(plain1x, plain2x, "375x812"), true);
+  assert.equal(dimensionsMatch(plain1x, plain2x, "375px"), true);
+  assert.equal(dimensionsMatch(plain1x, plain2x), true);
+  assert.equal(dimensionsMatch(plain1x, phys288, "375x812"), true);
+  assert.equal(dimensionsMatch(plain1x, plain2x, "375x812", 2), false);
+  assert.equal(dimensionsMatch(plain1x, { width: 1440, height: 900 }, "375x812"), false);
+  assert.equal(dimensionsMatch(plain1x, { width: 500, height: 725 }, "375x812"), false);
+  assert.equal(dimensionsMatch(plain1x, { width: 750, height: 2400 }, "375x812"), false);
+  assert.equal(dimensionsMatch(plain1x, { width: 450, height: 974 }), false);
 });
 
 test("step infers logical Retina viewport from PNG pHYs or --dpr and warns on unscaled web inference", (t) => {
@@ -1238,9 +1294,11 @@ test("step infers logical Retina viewport from PNG pHYs or --dpr and warns on un
   const plain2x = join(cwd, "plain-2x.png");
   const phys2x = join(cwd, "phys-2x.png");
   const phys3x = join(cwd, "phys-3x.png");
+  const phys3x288 = join(cwd, "phys-3x-288.png");
   writeFileSync(plain2x, minimalPng(750, 1624));
   writeFileSync(phys2x, minimalPng(750, 1624, 5669)); // 144 DPI -> 2x
   writeFileSync(phys3x, minimalPng(1125, 2436, 8504)); // 216 DPI -> 3x
+  writeFileSync(phys3x288, minimalPng(1125, 2436, 11339)); // 288 DPI -> 3x
 
   const invoke = (...args) => spawnSync(process.execPath, [cli, "--json", ...args], { cwd, encoding: "utf8" });
 
@@ -1254,7 +1312,7 @@ test("step infers logical Retina viewport from PNG pHYs or --dpr and warns on un
   assert.equal(withDpr.status, 0, withDpr.stderr);
   assert.equal(withDpr.stderr, "");
 
-  // Web run with PNG pHYs 144 DPI / 216 DPI derives logical 375x812 with no warning.
+  // Web run with PNG pHYs 144 DPI / 216 DPI / 288 DPI derives logical 375x812 with no warning.
   const withPhys2x = invoke("step", "--run", webRun.id, "--action", "pHYs 2x", "--after", phys2x);
   assert.equal(withPhys2x.status, 0, withPhys2x.stderr);
   assert.equal(withPhys2x.stderr, "");
@@ -1263,8 +1321,12 @@ test("step infers logical Retina viewport from PNG pHYs or --dpr and warns on un
   assert.equal(withPhys3x.status, 0, withPhys3x.stderr);
   assert.equal(withPhys3x.stderr, "");
 
+  const withPhys3x288 = invoke("step", "--run", webRun.id, "--action", "pHYs 3x 288 DPI", "--after", phys3x288);
+  assert.equal(withPhys3x288.status, 0, withPhys3x288.stderr);
+  assert.equal(withPhys3x288.stderr, "");
+
   assert.deepEqual(read(webRun.path).steps.map(({ viewport }) => viewport), [
-    "750x1624", "375x812", "375x812", "375x812",
+    "750x1624", "375x812", "375x812", "375x812", "375x812",
   ]);
 
   // Non-web run omitting --viewport does not emit the web physical-pixel warning.
