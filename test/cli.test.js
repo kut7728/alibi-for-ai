@@ -113,7 +113,8 @@ test("Chromium acquires, pairs and retains independent checkpoint captures", {
   fail(cwd, args("base", "open-cart"), /hidden Git changes/);
   writeFileSync(join(base, "app.html"), app);
   git(base, "update-index", "--no-assume-unchanged", "app.html");
-  fail(cwd, args("final", "open-cart", "375x600", "external.html", "other-replay.json"), /original self-contained app document/);
+  fail(cwd, args("final", "open-cart", "375x600", "external.html", "other-replay.json"),
+    /original self-contained app document.*https:\/\/example\.invalid\/elsewhere\.png.*alibai step/);
   writeFileSync(join(cwd, "app.html"), "The source changed after the run started");
   fail(cwd, args("final", "open-cart"), /does not match the run's final snapshot/);
   writeFileSync(join(cwd, "app.html"), `${app}\n<!-- distinct artifact, identical pixels -->`);
@@ -154,6 +155,44 @@ test("Chromium acquires, pairs and retains independent checkpoint captures", {
   assert.equal(reference.before, undefined);
   assert.equal(reference.after, undefined);
   assert.equal(reference.capture, undefined);
+});
+
+test("Chromium capture sets screen metrics, supports --mobile touch media queries, and reports relative blocked paths", {
+  skip: !process.env.ALIBAI_TEST_CHROMIUM, timeout: 60_000,
+}, async (t) => {
+  const cwd = repo(t);
+  const base = mkdtempSync(join(tmpdir(), "alibai-mobile-base-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const html = (color) => `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>
+      body { margin: 0; width: 375px; height: 600px; background: ${color}; }
+      @media (pointer: coarse) and (hover: none) { body { background: rgb(0, 180, 0); } }
+    </style>
+    <script>
+      if (screen.width !== 375 || screen.height !== 600) throw new Error("unexpected screen " + screen.width + "x" + screen.height);
+    </script>`;
+  writeFileSync(join(cwd, "app.html"), html("rgb(20, 40, 200)"));
+  writeFileSync(join(cwd, "vite.html"), '<!doctype html><script type="module" src="/src/main.js"></script>');
+  git(cwd, "add", ".");
+  const baseSha = commit(cwd, "Base metrics app");
+  git(cwd, "worktree", "add", "--detach", base, baseSha);
+  writeFileSync(join(cwd, "app.html"), html("rgb(200, 40, 20)"));
+  const recording = run(cwd, "run", "start", "--base", baseSha, "--title", "Capture metrics and mobile");
+  const common = ["--run", recording.id, "--side", "final", "--viewport", "375x600", "--chromium", process.env.ALIBAI_TEST_CHROMIUM];
+
+  fail(cwd, ["capture", ...common, "--checkpoint", "multi-file", "--entry", "vite.html"],
+    /original self-contained app document.*Blocked request: \/src\/main\.js.*alibai step/);
+  fail(cwd, ["capture", ...common, "--checkpoint", "bad-mobile", "--entry", "app.html", "--mobile=true"],
+    /--mobile does not take a value/);
+
+  run(cwd, "capture", ...common, "--checkpoint", "desktop-metrics", "--entry", "app.html");
+  run(cwd, "capture", ...common, "--checkpoint", "mobile-metrics", "--entry", "app.html", "--mobile");
+  const folder = dirname(recording.path);
+  const [desktopStep, mobileStep] = read(recording.path).steps;
+  assert.equal(desktopStep.viewport, "375x600");
+  assert.equal(mobileStep.viewport, "375x600");
+  // Mobile emulation activates (pointer: coarse) and (hover: none), producing distinct pixels from default desktop emulation.
+  assert.notDeepEqual(readFileSync(join(folder, desktopStep.after)), readFileSync(join(folder, mobileStep.after)));
 });
 
 test("a design-only checkpoint preserves originals and safely records a supplied Figma link", (t) => {

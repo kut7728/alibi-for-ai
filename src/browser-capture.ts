@@ -15,7 +15,9 @@ type Reply = {
   error?: { code: number };
 };
 
-export async function captureBrowser(chromium: string, html: Buffer, clicks: string[], width: number, height: number) {
+export async function captureBrowser(
+  chromium: string, html: Buffer, clicks: string[], width: number, height: number, mobile = false,
+) {
   const profile = await mkdtemp(join(tmpdir(), "alibai-chromium-"));
   const browser = spawn(chromium, ["--headless", "--disable-background-networking", "--no-first-run",
     "--no-default-browser-check", "--remote-debugging-pipe", `--user-data-dir=${profile}`, "about:blank"],
@@ -25,9 +27,12 @@ export async function captureBrowser(chromium: string, html: Buffer, clicks: str
   const output = browser.stdio[4] as Readable;
   const pending = new Map<number, (reply: Reply) => void>();
   let serial = 0;
+  const url = "https://alibai-capture.invalid/";
+  const formatBlockedUrl = (raw: string) => raw.startsWith(url) ? `/${raw.slice(url.length)}` : raw;
   let sessionId: string | undefined;
   let paused: ((params: Paused) => void) | undefined;
   let unboundRequest = false;
+  let blockedRequest: string | undefined;
   const timeout = AbortSignal.timeout(20_000);
   const exit = new AbortController();
   const signal = AbortSignal.any([timeout, exit.signal]);
@@ -68,7 +73,11 @@ export async function captureBrowser(chromium: string, html: Buffer, clicks: str
       } else if (reply.method === "Fetch.requestPaused") paused?.(reply.params as Paused);
       else if (reply.method === "Log.entryAdded") {
         const { entry } = reply.params as { entry: { source: string; text: string } };
-        if (entry.source === "security" && /Content Security Policy/i.test(entry.text)) unboundRequest = true;
+        if (entry.source === "security" && /Content Security Policy/i.test(entry.text)) {
+          unboundRequest = true;
+          const quoted = /'([^']+)'/.exec(entry.text)?.[1];
+          blockedRequest ??= quoted ? formatBlockedUrl(quoted) : entry.text.replace(/\.$/, "");
+        }
       }
     }
   });
@@ -80,10 +89,12 @@ export async function captureBrowser(chromium: string, html: Buffer, clicks: str
     ({ sessionId } = await send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true }));
     await page("Page.enable");
     await page("Log.enable");
-    await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    await page("Emulation.setDeviceMetricsOverride", {
+      width, height, deviceScaleFactor: 1, mobile, screenWidth: width, screenHeight: height,
+    });
+    if (mobile) await page("Emulation.setTouchEmulationEnabled", { enabled: true });
     await page("Fetch.enable");
 
-    const url = "https://alibai-capture.invalid/";
     let served = false;
     paused = ({ requestId, request, resourceType }) => {
       if (!served && request.url === url && resourceType === "Document") {
@@ -95,7 +106,10 @@ export async function captureBrowser(chromium: string, html: Buffer, clicks: str
           ],
         }).catch((error: unknown) => exit.abort(error));
       } else {
-        if (request.url !== `${url}favicon.ico` || resourceType !== "Other") unboundRequest = true;
+        if (request.url !== `${url}favicon.ico` || resourceType !== "Other") {
+          unboundRequest = true;
+          blockedRequest ??= formatBlockedUrl(request.url);
+        }
         void page("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }).catch((error: unknown) => exit.abort(error));
       }
     };
@@ -106,7 +120,11 @@ export async function captureBrowser(chromium: string, html: Buffer, clicks: str
       const { frameTree } = await page<{ frameTree: { frame: { loaderId: string; url: string }; childFrames?: unknown[] } }>("Page.getFrameTree");
       if (frameTree.frame.loaderId !== navigation.loaderId || frameTree.frame.url !== url ||
           frameTree.childFrames?.length || unboundRequest) {
-        throw new Error("Capture left the original self-contained app document.");
+        const detail = blockedRequest ? ` Blocked request: ${blockedRequest}.` : "";
+        throw new Error(
+          `Capture left the original self-contained app document.${detail} ` +
+          `For server-backed or multi-file web apps, capture screenshots from your running app and register them with alibai step.`,
+        );
       }
     }
     async function evaluate(expression: string) {

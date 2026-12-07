@@ -13,7 +13,7 @@ import { capturePlatformMatches, checkpointName, matchesCaptureSource, parseJson
   type CaptureIdentity, type CaptureSide, type Run, type SourceIdentity, type Step } from "./report";
 import type { RunStore } from "./store";
 
-type CaptureOptions = { source?: string; entry: string; viewport: string; chromium: string; replay?: string; side: CaptureSide; checkpoint: string };
+type CaptureOptions = { source?: string; entry: string; viewport: string; chromium: string; replay?: string; mobile?: boolean; side: CaptureSide; checkpoint: string };
 
 const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 
@@ -125,7 +125,7 @@ export async function recordCapture(store: RunStore, id: string, runRoot: string
   }
   const replaySha256 = digest(script);
   const acquisitionId = randomUUID();
-  const { image, product } = await captureBrowser(resolve(chromium), html, clicks as string[], width, height);
+  const { image, product } = await captureBrowser(resolve(chromium), html, clicks as string[], width, height, Boolean(options.mobile));
   const capturedAt = new Date().toISOString();
   const os = `${type()} ${release()} (${arch()})`;
   const target = { device: product, os, viewport, formFactor: classify(width >= 1024 ? "desktop" : product, width) };

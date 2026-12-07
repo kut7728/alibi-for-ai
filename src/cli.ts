@@ -19,7 +19,7 @@ const targetFlags = ["form-factor", "device", "os", "viewport"] as const;
 const flagNames = {
   "run start": ["title", "platform", "agent", "base", "preset"],
   step: ["run", "action", "before", "after", "note", "result", "dpr", ...targetFlags],
-  capture: ["run", "checkpoint", "side", "source", "entry", "viewport", "chromium", "replay", "session"],
+  capture: ["run", "checkpoint", "side", "source", "entry", "viewport", "chromium", "replay", "session", "mobile"],
   "capture start": ["run", "platform", "side", "source", "device", "artifact", "app-id", "aapt"],
   design: ["run", "checkpoint", "frame", "figma", "app", ...targetFlags],
   reference: ["run", "checkpoint", "image", ...targetFlags],
@@ -39,7 +39,7 @@ const usage = `Usage
   alibai step --action <action> [--before <file>] [--after <file>] [--note <text>] [--result <result>] [--run <id>]
               [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>] [--dpr <number>]
   alibai capture --checkpoint <name> --side <base|final> --entry <tracked.html> --viewport <WxH>
-                 --chromium <executable> [--source <worktree>] [--replay <selectors.json>] [--run <id>]
+                 --chromium <executable> [--source <worktree>] [--replay <selectors.json>] [--mobile] [--run <id>]
   alibai capture start --platform <ios|android> --side <base|final> --device <id> --app-id <id>
                        --artifact <app-or-apk> [--source <worktree>] [--aapt <executable>] [--run <id>]
   alibai capture --session <id> --checkpoint <name> [--run <id>]
@@ -72,6 +72,7 @@ const options: ParseArgsOptionsConfig = {
   project: { type: "boolean" },
   force: { type: "boolean" },
   default: { type: "boolean" },
+  mobile: { type: "boolean" },
   "dry-run": { type: "boolean" },
   yes: { type: "boolean" },
   json: { type: "boolean" },
@@ -352,6 +353,7 @@ async function main(): Promise<void> {
         viewport: textFlag(flags.viewport, "viewport"),
         chromium: textFlag(flags.chromium, "chromium"),
         replay: flags.replay,
+        mobile: values.mobile === true,
       }));
       break;
     }
