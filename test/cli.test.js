@@ -178,21 +178,104 @@ test("Chromium capture sets screen metrics, supports --mobile touch media querie
   git(cwd, "worktree", "add", "--detach", base, baseSha);
   writeFileSync(join(cwd, "app.html"), html("rgb(200, 40, 20)"));
   const recording = run(cwd, "run", "start", "--base", baseSha, "--title", "Capture metrics and mobile");
-  const common = ["--run", recording.id, "--side", "final", "--viewport", "375x600", "--chromium", process.env.ALIBAI_TEST_CHROMIUM];
+  const common = ["--run", recording.id, "--viewport", "375x600", "--chromium", process.env.ALIBAI_TEST_CHROMIUM];
+  const finalArgs = [...common, "--side", "final"];
+  const baseArgs = [...common, "--side", "base", "--source", base];
 
-  fail(cwd, ["capture", ...common, "--checkpoint", "multi-file", "--entry", "vite.html"],
+  fail(cwd, ["capture", ...finalArgs, "--checkpoint", "multi-file", "--entry", "vite.html"],
     /original self-contained app document.*Blocked request: \/src\/main\.js.*alibai step/);
-  fail(cwd, ["capture", ...common, "--checkpoint", "bad-mobile", "--entry", "app.html", "--mobile=true"],
+  fail(cwd, ["capture", ...finalArgs, "--checkpoint", "bad-mobile", "--entry", "app.html", "--mobile=true"],
     /--mobile does not take a value/);
 
-  run(cwd, "capture", ...common, "--checkpoint", "desktop-metrics", "--entry", "app.html");
-  run(cwd, "capture", ...common, "--checkpoint", "mobile-metrics", "--entry", "app.html", "--mobile");
+  run(cwd, "capture", ...finalArgs, "--checkpoint", "desktop-metrics", "--entry", "app.html");
+  run(cwd, "capture", ...finalArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html", "--mobile");
   const folder = dirname(recording.path);
-  const [desktopStep, mobileStep] = read(recording.path).steps;
+  let [desktopStep, mobileStep] = read(recording.path).steps;
   assert.equal(desktopStep.viewport, "375x600");
   assert.equal(mobileStep.viewport, "375x600");
+  assert.equal(Object.hasOwn(desktopStep.capture, "mobile"), false);
+  assert.equal(mobileStep.capture.mobile, true);
   // Mobile emulation activates (pointer: coarse) and (hover: none), producing distinct pixels from default desktop emulation.
   assert.notDeepEqual(readFileSync(join(folder, desktopStep.after)), readFileSync(join(folder, mobileStep.after)));
+
+  // Reject mismatched --mobile across base/final and same-side re-captures.
+  fail(cwd, ["capture", ...baseArgs, "--checkpoint", "desktop-metrics", "--entry", "app.html", "--mobile"],
+    /Mobile emulation mode changed/);
+  fail(cwd, ["capture", ...baseArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html"],
+    /Mobile emulation mode changed/);
+  fail(cwd, ["capture", ...finalArgs, "--checkpoint", "desktop-metrics", "--entry", "app.html", "--mobile"],
+    /Mobile emulation mode changed/);
+  fail(cwd, ["capture", ...finalArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html"],
+    /Mobile emulation mode changed/);
+
+  // Matching --mobile merges base and final cleanly, and same-side retries stay idempotent.
+  run(cwd, "capture", ...baseArgs, "--checkpoint", "desktop-metrics", "--entry", "app.html");
+  run(cwd, "capture", ...baseArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html", "--mobile");
+  run(cwd, "capture", ...finalArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html", "--mobile");
+  [desktopStep, mobileStep] = read(recording.path).steps;
+  assert.equal(read(recording.path).steps.length, 2);
+  assert.equal(Object.hasOwn(desktopStep.capture, "mobile"), false);
+  assert.ok(desktopStep.before && desktopStep.after);
+  assert.equal(mobileStep.capture.mobile, true);
+  assert.ok(mobileStep.before && mobileStep.after);
+});
+
+test("saveCapture records mobile only when true and rejects mismatched mobile emulation", async (t) => {
+  const { saveCapture } = require("../dist/capture");
+  const { RunStore } = require("../dist/store");
+  const cwd = repo(t);
+  const baseSha = commit(cwd, "Base");
+  writeFileSync(join(cwd, "app.html"), "<!doctype html><p>final</p>");
+  git(cwd, "add", "app.html");
+  const headSha = commit(cwd, "Final");
+  const { id, path } = run(cwd, "run", "start", "--base", baseSha, "--title", "Mobile capture identity");
+  const store = new RunStore(cwd);
+  const target = { device: "HeadlessChrome/130", os: "Darwin", viewport: "375x600", formFactor: "small-phone" };
+  const png = minimalPng(375, 600);
+  const acq = (side) => ({
+    id: randomUUID(),
+    capturedAt: new Date().toISOString(),
+    sha: side === "base" ? baseSha : headSha,
+    dirty: false,
+    artifactSha256: (side === "base" ? "1" : "2").repeat(64),
+  });
+  const idFor = (mobile) => ({
+    adapter: "chromium-html", entry: "app.html", replaySha256: "a".repeat(64),
+    ...(mobile !== undefined ? { mobile } : {}),
+  });
+
+  // Omit mobile when false/undefined, reject opposite mobile on other side or same side.
+  await saveCapture(store, id, "desktop-step", "base", idFor(false), target, acq("base"), png, async () => {});
+  assert.equal(Object.hasOwn(read(path).steps[0].capture, "mobile"), false);
+  await assert.rejects(
+    saveCapture(store, id, "desktop-step", "final", idFor(true), target, acq("final"), png, async () => {}),
+    /Mobile emulation mode changed/,
+  );
+  await assert.rejects(
+    saveCapture(store, id, "desktop-step", "base", idFor(true), target, acq("base"), png, async () => {}),
+    /Mobile emulation mode changed/,
+  );
+  await saveCapture(store, id, "desktop-step", "final", idFor(undefined), target, acq("final"), png, async () => {});
+
+  // Record mobile: true when enabled, reject non-mobile pair or retry, and merge matching --mobile base+final.
+  await saveCapture(store, id, "mobile-step", "base", idFor(true), target, acq("base"), png, async () => {});
+  assert.equal(read(path).steps[1].capture.mobile, true);
+  await assert.rejects(
+    saveCapture(store, id, "mobile-step", "final", idFor(false), target, acq("final"), png, async () => {}),
+    /Mobile emulation mode changed/,
+  );
+  await assert.rejects(
+    saveCapture(store, id, "mobile-step", "base", idFor(undefined), target, acq("base"), png, async () => {}),
+    /Mobile emulation mode changed/,
+  );
+  await saveCapture(store, id, "mobile-step", "final", idFor(true), target, acq("final"), png, async () => {});
+
+  const [desktopStep, mobileStep] = read(path).steps;
+  assert.equal(read(path).steps.length, 2);
+  assert.equal(Object.hasOwn(desktopStep.capture, "mobile"), false);
+  assert.ok(desktopStep.before && desktopStep.after);
+  assert.equal(mobileStep.capture.mobile, true);
+  assert.ok(mobileStep.before && mobileStep.after);
 });
 
 test("a design-only checkpoint preserves originals and safely records a supplied Figma link", (t) => {

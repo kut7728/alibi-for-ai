@@ -33,6 +33,7 @@ export type CaptureIdentity = {
   adapter: "chromium-html";
   entry: string;
   replaySha256: string;
+  mobile?: boolean;
 } | {
   adapter: MobileAdapter;
   appId: string;

@@ -101,11 +101,12 @@
       "anyOf": [{ "required": ["base"] }, { "required": ["final"] }],
       "if": { "properties": { "adapter": { "const": "chromium-html" } } },
       "then": { "required": ["entry", "replaySha256"], "properties": { "appId": false, "targetId": false, "osBuild": false } },
-      "else": { "required": ["appId", "targetId", "osBuild"], "properties": { "entry": false, "replaySha256": false } },
+      "else": { "required": ["appId", "targetId", "osBuild"], "properties": { "entry": false, "replaySha256": false, "mobile": false } },
       "properties": {
         "adapter": { "enum": ["chromium-html", "ios-simulator", "android-emulator"] },
         "entry": { "$ref": "#/$defs/text" },
         "replaySha256": { "$ref": "#/$defs/digest" },
+        "mobile": { "type": "boolean" },
         "appId": { "$ref": "#/$defs/text" },
         "targetId": { "$ref": "#/$defs/text" },
         "osBuild": { "$ref": "#/$defs/text" },

@@ -80,12 +80,22 @@ export async function saveCapture(store: RunStore, id: string, checkpoint: strin
       capture && key === checkpoint && device === target.device && os === target.os && viewport === target.viewport &&
       (capture.adapter === "chromium-html" ? identity.adapter === capture.adapter : identity.adapter === capture.adapter &&
         capture.targetId === identity.targetId && capture.osBuild === identity.osBuild));
-    if (step?.capture?.adapter === "chromium-html" && identity.adapter === "chromium-html" &&
-        step.capture.replaySha256 !== identity.replaySha256) throw new Error("Replay script changed for this checkpoint and target.");
+    if (step?.capture?.adapter === "chromium-html" && identity.adapter === "chromium-html") {
+      if (step.capture.replaySha256 !== identity.replaySha256) {
+        throw new Error("Replay script changed for this checkpoint and target.");
+      }
+      if (Boolean(step.capture.mobile) !== Boolean(identity.mobile)) {
+        throw new Error("Mobile emulation mode changed for this checkpoint and target.");
+      }
+    }
     if (step?.capture?.[side]) return;
     if (!step) {
+      const captureIdentity: CaptureIdentity = identity.adapter === "chromium-html"
+        ? { adapter: "chromium-html", entry: identity.entry, replaySha256: identity.replaySha256,
+            ...(identity.mobile ? { mobile: true } : {}) }
+        : { ...identity };
       step = { id: randomUUID(), order: current.steps.length + 1, checkpoint, action: checkpoint,
-        createdAt: acquisition.capturedAt, note: "", result: "info", ...target, capture: { ...identity } } satisfies Step;
+        createdAt: acquisition.capturedAt, note: "", result: "info", ...target, capture: captureIdentity } satisfies Step;
       current.steps.push(step);
     }
     const field = side === "base" ? "before" : "after";
@@ -125,11 +135,13 @@ export async function recordCapture(store: RunStore, id: string, runRoot: string
   }
   const replaySha256 = digest(script);
   const acquisitionId = randomUUID();
-  const { image, product } = await captureBrowser(resolve(chromium), html, clicks as string[], width, height, Boolean(options.mobile));
+  const mobile = Boolean(options.mobile);
+  const { image, product } = await captureBrowser(resolve(chromium), html, clicks as string[], width, height, mobile);
   const capturedAt = new Date().toISOString();
   const os = `${type()} ${release()} (${arch()})`;
   const target = { device: product, os, viewport, formFactor: classify(width >= 1024 ? "desktop" : product, width) };
-  return saveCapture(store, id, checkpoint, side, { adapter: "chromium-html", entry: entryName, replaySha256 }, target,
+  return saveCapture(store, id, checkpoint, side,
+    { adapter: "chromium-html", entry: entryName, replaySha256, ...(mobile ? { mobile: true } : {}) }, target,
     { id: acquisitionId, capturedAt, artifactSha256, ...source }, image, async () => {
     if (!isDeepStrictEqual(source, sourceIdentity(root)) || artifactSha256 !== digest(await artifact(root, entry))) {
       throw new Error("Capture source or artifact changed during acquisition. Replay from the matching snapshot.");
