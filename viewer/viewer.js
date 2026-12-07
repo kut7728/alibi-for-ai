@@ -106,8 +106,8 @@ function targetIconKind(web, hint) {
     ? (hint.target?.[0] === "width" ? hint.target[1] : viewportWidth(hint.viewport))
     : typeof hint === "string" ? viewportWidth(hint) : undefined;
   const width = rawWidth ? Number(rawWidth) : undefined;
-  if (width !== undefined && width <= 480) return "phone";
-  if (width !== undefined && width >= 600 && width < 1024) return "tablet";
+  if (width !== undefined && width < 600) return "phone";
+  if (width !== undefined && width < 1024) return "tablet";
   if (formFactor === "desktop") return "desktop";
   return "desktop";
 }

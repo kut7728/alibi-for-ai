@@ -2958,17 +2958,22 @@ test("grouped desktop thumbnails avoid cropping, web target icons match width, 3
       viewport: "375px", note: "", result: "pass",
     },
     {
-      id: "33333333-3333-4333-8333-333333333333", order: 3, action: "Home", createdAt: run.createdAt,
+      id: "66666666-6666-4666-8666-666666666666", order: 3, action: "Home", createdAt: run.createdAt,
+      before: "screenshots/phone-a.webp", after: "screenshots/phone-b.webp",
+      viewport: "540x960", note: "", result: "pass",
+    },
+    {
+      id: "33333333-3333-4333-8333-333333333333", order: 4, action: "Home", createdAt: run.createdAt,
       before: "screenshots/tablet-a.webp", after: "screenshots/tablet-b.webp",
       viewport: "768x900", formFactor: "tablet", note: "", result: "pass",
     },
     {
-      id: "44444444-4444-4444-8444-444444444444", order: 4, action: "Home", createdAt: run.createdAt,
+      id: "44444444-4444-4444-8444-444444444444", order: 5, action: "Home", createdAt: run.createdAt,
       before: "screenshots/desktop-a.webp", after: "screenshots/desktop-b.webp",
       viewport: "1440x900", formFactor: "desktop", note: "", result: "pass",
     },
     {
-      id: "55555555-5555-4555-8555-555555555555", order: 5, action: "Legacy mismatch", createdAt: run.createdAt,
+      id: "55555555-5555-4555-8555-555555555555", order: 6, action: "Legacy mismatch", createdAt: run.createdAt,
       before: "screenshots/phone-a.webp", after: "screenshots/desktop-b.webp",
       viewport: "375x667", formFactor: "small-phone", note: "", result: "info",
     },
@@ -2977,7 +2982,7 @@ test("grouped desktop thumbnails avoid cropping, web target icons match width, 3
   const { send, evaluate, waitFor } = await connectChromium(t, root);
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
-  await waitFor('document.querySelectorAll(".capture-stills").length === 5 && [...document.images].every(i => i.complete && i.naturalWidth > 0)');
+  await waitFor('document.querySelectorAll(".capture-stills").length === 6 && [...document.images].every(i => i.complete && i.naturalWidth > 0)');
 
   const timelineCheck = await evaluate(`(() => {
     const chips = [...document.querySelectorAll(".target-filter-values .chip")].slice(1).map((chip) => ({
@@ -3007,12 +3012,14 @@ test("grouped desktop thumbnails avoid cropping, web target icons match width, 3
 
   assert.deepEqual(timelineCheck.chips, [
     { text: "375px", icon: "phone" },
+    { text: "540px", icon: "phone" },
     { text: "768px", icon: "tablet" },
     { text: "1440px", icon: "desktop" },
   ]);
   assert.deepEqual(timelineCheck.exhibitIcons, [
     { text: "375px", icon: "phone" },
     { text: "375px", icon: "phone" },
+    { text: "540px", icon: "phone" },
     { text: "768px", icon: "tablet" },
     { text: "1440px", icon: "desktop" },
     { text: "375px", icon: "phone" },
@@ -3025,7 +3032,7 @@ test("grouped desktop thumbnails avoid cropping, web target icons match width, 3
   assert.equal(restored, 2);
 
   await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}?view=grouped` });
-  await waitFor('document.querySelectorAll(".grouped-grid thead .grouped-column").length === 3 && [...document.querySelectorAll(".grouped-thumb img")].every(i => i.complete && i.naturalWidth > 0)');
+  await waitFor('document.querySelectorAll(".grouped-grid thead .grouped-column").length === 4 && [...document.querySelectorAll(".grouped-thumb img")].every(i => i.complete && i.naturalWidth > 0)');
 
   const groupedCheck = await evaluate(`(() => {
     const columns = [...document.querySelectorAll(".grouped-grid thead .grouped-column .exhibit-target")].map((node) => ({
@@ -3046,12 +3053,13 @@ test("grouped desktop thumbnails avoid cropping, web target icons match width, 3
     return {
       columns,
       phone: measureThumb(firstRowCells[0]),
-      desktop: measureThumb(firstRowCells[2]),
+      desktop: measureThumb(firstRowCells[3]),
     };
   })()`);
 
   assert.deepEqual(groupedCheck.columns, [
     { text: "375px", icon: "phone" },
+    { text: "540px", icon: "phone" },
     { text: "768px", icon: "tablet" },
     { text: "1440px", icon: "desktop" },
   ]);
@@ -3064,6 +3072,7 @@ test("grouped desktop thumbnails avoid cropping, web target icons match width, 3
 
   const groupedExport = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(files.runs[0].steps.map(({ id }) => id)), "width")`);
   assert.match(groupedExport, /data-icon="phone"[^>]*>.*?<\/svg>375px/);
+  assert.match(groupedExport, /data-icon="phone"[^>]*>.*?<\/svg>540px/);
   assert.match(groupedExport, /data-icon="tablet"[^>]*>.*?<\/svg>768px/);
   assert.match(groupedExport, /data-icon="desktop"[^>]*>.*?<\/svg>1440px/);
 });
