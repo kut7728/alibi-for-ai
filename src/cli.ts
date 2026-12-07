@@ -9,6 +9,7 @@ import { listDevices, pickDevices, saveDevices } from "./devices-cli";
 import { gitChanges, gitMetadata, gitRoot } from "./git";
 import { prune, pruneFilters } from "./prune";
 import { parseJson, type Platform, type Result, type Step } from "./report";
+import { dimensionsMatch, logicalViewport, matchesViewportDimensions, type ImageDimensions } from "./screenshot";
 import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
 import { openViewer } from "./viewer";
@@ -17,7 +18,7 @@ import { recordDesign, recordReference } from "./visual-evidence";
 const targetFlags = ["form-factor", "device", "os", "viewport"] as const;
 const flagNames = {
   "run start": ["title", "platform", "agent", "base", "preset"],
-  step: ["run", "action", "before", "after", "note", "result", ...targetFlags],
+  step: ["run", "action", "before", "after", "note", "result", "dpr", ...targetFlags],
   capture: ["run", "checkpoint", "side", "source", "entry", "viewport", "chromium", "replay", "session"],
   "capture start": ["run", "platform", "side", "source", "device", "artifact", "app-id", "aapt"],
   design: ["run", "checkpoint", "frame", "figma", "app", ...targetFlags],
@@ -36,7 +37,7 @@ const flagNames = {
 const usage = `Usage
   alibai run start --title <title> [--platform <platform>] [--agent <name>] [--base <ref>] [--preset <name>]
   alibai step --action <action> [--before <file>] [--after <file>] [--note <text>] [--result <result>] [--run <id>]
-              [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
+              [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>] [--dpr <number>]
   alibai capture --checkpoint <name> --side <base|final> --entry <tracked.html> --viewport <WxH>
                  --chromium <executable> [--source <worktree>] [--replay <selectors.json>] [--run <id>]
   alibai capture start --platform <ios|android> --side <base|final> --device <id> --app-id <id>
@@ -81,6 +82,19 @@ function textFlag(value: string | undefined, flag: string): string {
   const trimmed = value?.trim();
   if (!trimmed) throw new Error(`--${flag} requires a non-empty value.`);
   return trimmed;
+}
+
+function dprFlag(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+    throw new Error("--dpr must be a positive number up to 8.");
+  }
+  const dpr = Number(trimmed);
+  if (!Number.isFinite(dpr) || dpr <= 0 || dpr > 8) {
+    throw new Error("--dpr must be a positive number up to 8.");
+  }
+  return dpr;
 }
 
 function choice<T extends string>(value: string | undefined, flag: string, allowed: readonly T[]): T {
@@ -251,6 +265,7 @@ async function main(): Promise<void> {
       const result = choice(flags.result ?? "info", "result", results);
       const target = evidenceTarget();
       const { viewport } = target;
+      const dpr = dprFlag(flags.dpr);
       if (flags.before === undefined && flags.after === undefined) {
         throw new Error("Provide at least one screenshot with --before or --after.");
       }
@@ -259,23 +274,55 @@ async function main(): Promise<void> {
           throw new Error(`Screenshot must use a PNG, JPG, JPEG, or WebP extension: ${source}`);
         }
       }
-      printMutation(await store.mutate(await selectRun(), async (run, screenshot) => {
+      let inferredWebWarning: string | undefined;
+      const saved = await store.mutate(await selectRun(), async (run, screenshot) => {
         const step: Step = {
           id: randomUUID(), order: run.steps.length + 1, action, createdAt: new Date().toISOString(),
           note: flags.note ?? "", result, ...target,
         };
+        let beforeDimensions: ImageDimensions | undefined;
+        let afterDimensions: ImageDimensions | undefined;
         if (flags.before !== undefined) {
-          const before = await screenshot(flags.before, `${step.id}-before`, viewport === undefined);
+          const before = await screenshot(flags.before, `${step.id}-before`, true);
           step.before = before.path;
-          step.viewport ??= before.viewport;
+          beforeDimensions = before.dimensions;
         }
         if (flags.after !== undefined) {
-          const after = await screenshot(flags.after, `${step.id}-after`, viewport === undefined);
+          const after = await screenshot(flags.after, `${step.id}-after`, true);
           step.after = after.path;
-          step.viewport = viewport ?? after.viewport ?? step.viewport;
+          afterDimensions = after.dimensions;
+        }
+        if (beforeDimensions && afterDimensions && !dimensionsMatch(beforeDimensions, afterDimensions)) {
+          throw new Error(
+            `Screenshot dimensions do not match: --before is ${beforeDimensions.width}x${beforeDimensions.height}px ` +
+            `and --after is ${afterDimensions.width}x${afterDimensions.height}px. Capture both sides at the same viewport and DPR.`,
+          );
+        }
+        if (viewport !== undefined) {
+          for (const [side, dims] of [["before", beforeDimensions], ["after", afterDimensions]] as const) {
+            if (dims && !matchesViewportDimensions(dims, viewport, dpr)) {
+              const dprNote = dpr !== undefined ? ` at --dpr ${dpr}` : "";
+              throw new Error(
+                `Screenshot --${side} is ${dims.width}x${dims.height}px, which does not match --viewport ${viewport}${dprNote}. ` +
+                `Verify the capture viewport (use CDP emulation instead of --window-size on macOS) or pass the matching --viewport.`,
+              );
+            }
+          }
+        } else {
+          const primary = afterDimensions ?? beforeDimensions;
+          if (primary) {
+            const inferred = logicalViewport(primary, dpr);
+            step.viewport = inferred.viewport;
+            if (run.platform === "web" && dpr === undefined && !inferred.scaled) {
+              inferredWebWarning = `alibai: Inferred --viewport ${step.viewport} from physical image pixels. ` +
+                `For Retina/HiDPI web captures, pass explicit CSS --viewport (for example --viewport 375x812) or --dpr.`;
+            }
+          }
         }
         run.steps.push(step);
-      }));
+      });
+      if (inferredWebWarning) console.error(inferredWebWarning);
+      printMutation(saved);
       break;
     }
     case "capture start": {

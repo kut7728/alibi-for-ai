@@ -1035,3 +1035,119 @@ test("parallel CLI writers preserve every check and keep step order consecutive"
   assert.deepEqual(recorded.checks.map((check) => Number(check.target)).sort((a, b) => a - b), [1, 3, 5, 7, 9, 11]);
   assert.equal(readdirSync(join(dirname(path), "screenshots")).length, 6);
 });
+
+function minimalPng(width, height, physPpu) {
+  const sig = Buffer.from("89504e470d0a1a0a", "hex");
+  const chunk = (type, data) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt32BE(data.length, 0);
+    header.write(type, 4, "ascii");
+    return Buffer.concat([header, data, Buffer.alloc(4)]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const chunks = [sig, chunk("IHDR", ihdr)];
+  if (physPpu !== undefined) {
+    const phys = Buffer.alloc(9);
+    phys.writeUInt32BE(physPpu, 0);
+    phys.writeUInt32BE(physPpu, 4);
+    phys[8] = 1; // meter
+    chunks.push(chunk("pHYs", phys));
+  }
+  chunks.push(chunk("IDAT", Buffer.alloc(0)), chunk("IEND", Buffer.alloc(0)));
+  return Buffer.concat(chunks);
+}
+
+test("step validates screenshot dimensions against --viewport and before/after consistency", (t) => {
+  const cwd = repo(t);
+  const { id, path } = run(cwd, "run", "start", "--title", "Viewport validation", "--platform", "web");
+  const screenshots = join(dirname(path), "screenshots");
+  const writePng = (name, w, h, ppu) => {
+    const file = join(cwd, name);
+    writeFileSync(file, minimalPng(w, h, ppu));
+    return file;
+  };
+  const phone1x = writePng("phone-1x.png", 375, 812);
+  const phone2x = writePng("phone-2x.png", 750, 1624);
+  const phone3x = writePng("phone-3x.png", 1125, 2436);
+  const phoneTall = writePng("phone-tall.png", 375, 2400);
+  const clamped = writePng("clamped.png", 500, 725);
+  const wrongHalfHeight = writePng("wrong-half.png", 750, 812);
+  const desktop1x = writePng("desktop-1x.png", 1440, 900);
+  const desktop2x = writePng("desktop-2x.png", 2880, 1800);
+
+  // Reject clamped, mislabeled, and mismatched before/after pairs without leaving orphan files.
+  fail(cwd, ["step", "--run", id, "--action", "Clamped", "--before", clamped, "--after", clamped, "--viewport", "375x812"],
+    /500x725px.*does not match --viewport 375x812/);
+  fail(cwd, ["step", "--run", id, "--action", "Clamped px", "--after", clamped, "--viewport", "375px"],
+    /500x725px.*does not match --viewport 375px/);
+  fail(cwd, ["step", "--run", id, "--action", "Mislabeled", "--after", desktop1x, "--viewport", "375x812"],
+    /1440x900px.*does not match --viewport 375x812/);
+  fail(cwd, ["step", "--run", id, "--action", "Short 2x width", "--after", wrongHalfHeight, "--viewport", "375x812"],
+    /750x812px.*does not match --viewport 375x812/);
+  fail(cwd, ["step", "--run", id, "--action", "Mismatch pair", "--before", phone1x, "--after", desktop1x, "--viewport", "375x812"],
+    /Screenshot dimensions do not match.*375x812px.*1440x900px/);
+  fail(cwd, ["step", "--run", id, "--action", "Wrong dpr", "--after", phone1x, "--viewport", "375x812", "--dpr", "2"],
+    /375x812px.*does not match --viewport 375x812 at --dpr 2/);
+  fail(cwd, ["step", "--run", id, "--action", "Bad dpr", "--after", phone1x, "--dpr", "0"], /--dpr must be a positive number/);
+  assert.deepEqual(read(path).steps, []);
+  assert.deepEqual(readdirSync(screenshots), []);
+
+  // Accept valid 1x, 2x, 3x, full-page, width-only, and custom labels.
+  run(cwd, "step", "--run", id, "--action", "Phone 1x", "--before", phone1x, "--after", phone1x, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone 2x", "--before", phone2x, "--after", phone2x, "--viewport", "375x812", "--dpr", "2");
+  run(cwd, "step", "--run", id, "--action", "Phone 3x", "--after", phone3x, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone tall", "--after", phoneTall, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone px", "--after", phone2x, "--viewport", "375px");
+  run(cwd, "step", "--run", id, "--action", "Desktop 2x", "--before", desktop2x, "--after", desktop2x, "--viewport", "1440x900");
+  run(cwd, "step", "--run", id, "--action", "Custom label", "--after", desktop1x, "--viewport", "custom desktop");
+  assert.deepEqual(read(path).steps.map(({ viewport }) => viewport), [
+    "375x812", "375x812", "375x812", "375x812", "375px", "1440x900", "custom desktop",
+  ]);
+});
+
+test("step infers logical Retina viewport from PNG pHYs or --dpr and warns on unscaled web inference", (t) => {
+  const cwd = repo(t);
+  const webRun = run(cwd, "run", "start", "--title", "Web DPR inference", "--platform", "web");
+  const iosRun = run(cwd, "run", "start", "--title", "iOS inference", "--platform", "ios");
+  const plain2x = join(cwd, "plain-2x.png");
+  const phys2x = join(cwd, "phys-2x.png");
+  const phys3x = join(cwd, "phys-3x.png");
+  writeFileSync(plain2x, minimalPng(750, 1624));
+  writeFileSync(phys2x, minimalPng(750, 1624, 5669)); // 144 DPI -> 2x
+  writeFileSync(phys3x, minimalPng(1125, 2436, 8504)); // 216 DPI -> 3x
+
+  const invoke = (...args) => spawnSync(process.execPath, [cli, "--json", ...args], { cwd, encoding: "utf8" });
+
+  // Web run without --viewport or DPR metadata emits stderr warning and stores physical dimensions.
+  const warned = invoke("step", "--run", webRun.id, "--action", "Unscaled", "--after", plain2x);
+  assert.equal(warned.status, 0, warned.stderr);
+  assert.match(warned.stderr, /Inferred --viewport 750x1624 from physical image pixels/);
+
+  // Web run with --dpr 2 derives logical 375x812 with no warning.
+  const withDpr = invoke("step", "--run", webRun.id, "--action", "Explicit dpr", "--after", plain2x, "--dpr", "2");
+  assert.equal(withDpr.status, 0, withDpr.stderr);
+  assert.equal(withDpr.stderr, "");
+
+  // Web run with PNG pHYs 144 DPI / 216 DPI derives logical 375x812 with no warning.
+  const withPhys2x = invoke("step", "--run", webRun.id, "--action", "pHYs 2x", "--after", phys2x);
+  assert.equal(withPhys2x.status, 0, withPhys2x.stderr);
+  assert.equal(withPhys2x.stderr, "");
+
+  const withPhys3x = invoke("step", "--run", webRun.id, "--action", "pHYs 3x", "--after", phys3x);
+  assert.equal(withPhys3x.status, 0, withPhys3x.stderr);
+  assert.equal(withPhys3x.stderr, "");
+
+  assert.deepEqual(read(webRun.path).steps.map(({ viewport }) => viewport), [
+    "750x1624", "375x812", "375x812", "375x812",
+  ]);
+
+  // Non-web run omitting --viewport does not emit the web physical-pixel warning.
+  const iosStep = invoke("step", "--run", iosRun.id, "--action", "iOS", "--after", plain2x);
+  assert.equal(iosStep.status, 0, iosStep.stderr);
+  assert.equal(iosStep.stderr, "");
+  assert.equal(read(iosRun.path).steps[0].viewport, "750x1624");
+});
