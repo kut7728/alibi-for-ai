@@ -2930,3 +2930,140 @@ test("live viewer timeline keeps trio, pair, single, and one-sided captures on o
     })));
   }
 });
+
+test("grouped desktop thumbnails avoid cropping, web target icons match width, 375px merges, and mismatched compare dialogs render side by side", {
+  skip: !chromium, timeout: 25000,
+}, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const phoneShot = join(__dirname, "../examples/cart-rounding/screenshots/phone-after.webp");
+  const tabletShot = join(__dirname, "../examples/workshop-booking/screenshots/b725557c-2234-49b0-bea9-f7b077efb38a-after.webp");
+  const desktopShot = join(__dirname, "../examples/cart-rounding/screenshots/desktop-after.webp");
+  await cp(phoneShot, join(directory, "screenshots/phone-a.webp"));
+  await cp(phoneShot, join(directory, "screenshots/phone-b.webp"));
+  await cp(tabletShot, join(directory, "screenshots/tablet-a.webp"));
+  await cp(tabletShot, join(directory, "screenshots/tablet-b.webp"));
+  await cp(desktopShot, join(directory, "screenshots/desktop-a.webp"));
+  await cp(desktopShot, join(directory, "screenshots/desktop-b.webp"));
+  run.platform = "web";
+  run.checks = [];
+  run.steps = [
+    {
+      id: "11111111-1111-4111-8111-111111111111", order: 1, action: "Home", createdAt: run.createdAt,
+      before: "screenshots/phone-a.webp", after: "screenshots/phone-b.webp",
+      viewport: "375x667", formFactor: "small-phone", note: "", result: "pass",
+    },
+    {
+      id: "22222222-2222-4222-8222-222222222222", order: 2, action: "Details", createdAt: run.createdAt,
+      before: "screenshots/phone-a.webp", after: "screenshots/phone-b.webp",
+      viewport: "375px", note: "", result: "pass",
+    },
+    {
+      id: "33333333-3333-4333-8333-333333333333", order: 3, action: "Home", createdAt: run.createdAt,
+      before: "screenshots/tablet-a.webp", after: "screenshots/tablet-b.webp",
+      viewport: "768x900", formFactor: "tablet", note: "", result: "pass",
+    },
+    {
+      id: "44444444-4444-4444-8444-444444444444", order: 4, action: "Home", createdAt: run.createdAt,
+      before: "screenshots/desktop-a.webp", after: "screenshots/desktop-b.webp",
+      viewport: "1440x900", formFactor: "desktop", note: "", result: "pass",
+    },
+    {
+      id: "55555555-5555-4555-8555-555555555555", order: 5, action: "Legacy mismatch", createdAt: run.createdAt,
+      before: "screenshots/phone-a.webp", after: "screenshots/desktop-b.webp",
+      viewport: "375x667", formFactor: "small-phone", note: "", result: "info",
+    },
+  ];
+  await writeFile(join(directory, "run.json"), JSON.stringify(run));
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelectorAll(".capture-stills").length === 5 && [...document.images].every(i => i.complete && i.naturalWidth > 0)');
+
+  const timelineCheck = await evaluate(`(() => {
+    const chips = [...document.querySelectorAll(".target-filter-values .chip")].slice(1).map((chip) => ({
+      text: chip.childNodes[1]?.textContent,
+      icon: chip.querySelector("svg")?.dataset.icon,
+    }));
+    const exhibitIcons = [...document.querySelectorAll(".exhibit-head .exhibit-target")].map((node) => ({
+      text: node.textContent,
+      icon: node.querySelector("svg")?.dataset.icon,
+    }));
+    const mismatchCard = [...document.querySelectorAll(".exhibit")].at(-1);
+    mismatchCard.querySelector(".compare-toggle").click();
+    const dialog = mismatchCard.querySelector(".compare-dialog");
+    const sideImgs = [...dialog.querySelectorAll(".compare-side-by-side img")];
+    const compare = {
+      banner: dialog.querySelector(".compare-mismatch")?.textContent,
+      sliders: dialog.querySelectorAll("input[type=range]").length,
+      sideImages: sideImgs.length,
+      fits: sideImgs.map((img) => getComputedStyle(img).objectFit),
+      overflow: dialog.scrollHeight > dialog.clientHeight || dialog.scrollWidth > dialog.clientWidth,
+    };
+    dialog.querySelector(".dialog-close").click();
+    return { chips, exhibitIcons, compare };
+  })()`);
+  await waitFor('![...document.querySelectorAll(".exhibit")].at(-1).querySelector(".compare-dialog")');
+  const restored = await evaluate('[...document.querySelectorAll(".exhibit")].at(-1).querySelectorAll(".capture-stills img").length');
+
+  assert.deepEqual(timelineCheck.chips, [
+    { text: "375px", icon: "phone" },
+    { text: "768px", icon: "tablet" },
+    { text: "1440px", icon: "desktop" },
+  ]);
+  assert.deepEqual(timelineCheck.exhibitIcons, [
+    { text: "375px", icon: "phone" },
+    { text: "375px", icon: "phone" },
+    { text: "768px", icon: "tablet" },
+    { text: "1440px", icon: "desktop" },
+    { text: "375px", icon: "phone" },
+  ]);
+  assert.match(timelineCheck.compare.banner, /375×667.*1440×900/);
+  assert.equal(timelineCheck.compare.sliders, 0);
+  assert.equal(timelineCheck.compare.sideImages, 2);
+  assert.deepEqual(timelineCheck.compare.fits, ["contain", "contain"]);
+  assert.equal(timelineCheck.compare.overflow, false);
+  assert.equal(restored, 2);
+
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}?view=grouped` });
+  await waitFor('document.querySelectorAll(".grouped-grid thead .grouped-column").length === 3 && [...document.querySelectorAll(".grouped-thumb img")].every(i => i.complete && i.naturalWidth > 0)');
+
+  const groupedCheck = await evaluate(`(() => {
+    const columns = [...document.querySelectorAll(".grouped-grid thead .grouped-column .exhibit-target")].map((node) => ({
+      text: node.textContent,
+      icon: node.querySelector("svg")?.dataset.icon,
+    }));
+    const firstRowCells = [...document.querySelectorAll(".grouped-grid tbody tr:first-child td")];
+    const measureThumb = (td) => {
+      const thumb = td.querySelector(".grouped-thumb");
+      const img = thumb.querySelector("img");
+      const { width, height } = thumb.getBoundingClientRect();
+      return {
+        ratio: +(width / height).toFixed(2),
+        fit: getComputedStyle(img).objectFit,
+        landscape: thumb.classList.contains("landscape"),
+      };
+    };
+    return {
+      columns,
+      phone: measureThumb(firstRowCells[0]),
+      desktop: measureThumb(firstRowCells[2]),
+    };
+  })()`);
+
+  assert.deepEqual(groupedCheck.columns, [
+    { text: "375px", icon: "phone" },
+    { text: "768px", icon: "tablet" },
+    { text: "1440px", icon: "desktop" },
+  ]);
+  assert.equal(groupedCheck.phone.ratio, 1);
+  assert.equal(groupedCheck.phone.fit, "cover");
+  assert.equal(groupedCheck.phone.landscape, false);
+  assert.ok(Math.abs(groupedCheck.desktop.ratio - 1.6) <= 0.05, JSON.stringify(groupedCheck.desktop));
+  assert.equal(groupedCheck.desktop.fit, "contain");
+  assert.equal(groupedCheck.desktop.landscape, true);
+
+  const groupedExport = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(files.runs[0].steps.map(({ id }) => id)), "width")`);
+  assert.match(groupedExport, /data-icon="phone"[^>]*>.*?<\/svg>375px/);
+  assert.match(groupedExport, /data-icon="tablet"[^>]*>.*?<\/svg>768px/);
+  assert.match(groupedExport, /data-icon="desktop"[^>]*>.*?<\/svg>1440px/);
+});

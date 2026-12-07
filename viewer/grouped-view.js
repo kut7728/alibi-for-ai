@@ -26,7 +26,7 @@ function groupedTally(counts, includeZero = false) {
 }
 
 function groupedHeader(web, column, cells) {
-  const title = targetChip(web, el("b", "", columnLabel(column)));
+  const title = targetChip(web, el("b", "", columnLabel(column)), column);
   return el("div", "grouped-column", title, el("div", "grouped-tally mono", ...groupedTally(groupedCounts(cells), true)));
 }
 
@@ -57,16 +57,31 @@ function groupedRowHeader(row, columns, names, selectRow) {
     ...(outlier === undefined ? [] : [el("span", "grouped-difference", t("differsOnTarget", { target: names[outlier] }))]));
 }
 
+function isLandscapeViewport(viewport) {
+  const match = /^\s*(\d+)\s*[x×]\s*(\d+)\s*$/i.exec(viewport ?? "");
+  return Boolean(match && Number(match[1]) > Number(match[2]));
+}
+
 function groupedThumbs(run, item, button) {
   const sides = screenshotSides(item);
   const total = el("span", "muted");
   const summary = el("span", "grouped-capture-summary", el("span", "label"), total);
-  const grid = el("span", `grouped-pair${item.formFactor === "tablet" ? " tablet" : ""}`);
+  const initialClass = item.formFactor === "tablet" ? " tablet"
+    : item.formFactor === "desktop" || isLandscapeViewport(item.viewport) ? " landscape" : "";
+  const grid = el("span", `grouped-pair${initialClass}`);
   const images = new Map();
   function update() {
     const real = (side) => Boolean(images.get(side)?.naturalWidth);
     const kinds = screenshotGroups(sides, real).map(({ title }) => t(title));
     summary.firstChild.textContent = kinds.join(" + ");
+    for (const image of images.values()) {
+      if (!image.naturalWidth || !image.naturalHeight) continue;
+      const thumb = image.closest(".grouped-thumb");
+      if (!thumb) continue;
+      const landscape = image.naturalWidth > image.naturalHeight;
+      thumb.classList.toggle("landscape", landscape && item.formFactor !== "tablet");
+      thumb.classList.toggle("portrait", !landscape);
+    }
     if ([...images.values()].every((image) => image.complete)) {
       const count = [...images.keys()].filter(real).length;
       total.textContent = t("captureCount", { count: formats.count.format(count) });
@@ -172,7 +187,7 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
     const cell = row.cells[i];
     const { kind, item } = cell.latest;
     const detail = evidenceTargetLabel(run.platform, item);
-    meta.replaceChildren(targetChip(run.platform === "web", el("b", "", detail || names[i])),
+    meta.replaceChildren(targetChip(run.platform === "web", el("b", "", detail || names[i]), item),
       badge(cell.result, cell.result), ...(cell.differs ? [el("span", "grouped-difference", t("differsHere"))] : []));
     position.textContent = t("casePosition", { current: current + 1, total: targets.length });
     nav.update(current, targets.length);
@@ -229,7 +244,7 @@ function renderGroupedView(run, { columns, rows, withoutTarget }, selection, pre
       const value = kind === "logic" ? (Object.hasOwn(item, "after") ? JSON.stringify(item.after) : item.error) : "";
       const target = evidenceTargetLabel(run.platform, item);
       const details = el("details", "", el("summary", "", badge(item.result, item.result), el("b", "", action),
-        ...(target ? [targetChip(run.platform === "web", target)] : []),
+        ...(target ? [targetChip(run.platform === "web", target, item)] : []),
         ...(value ? [el("code", "muted", value)] : [])));
       details.open = previous?.lastChild.open ?? false;
       details.addEventListener("toggle", () => {
