@@ -3,7 +3,7 @@ import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat
 import { dirname, extname, join } from "node:path";
 import { hasCode, readOptionalFile, readOptionalJson, saveJson, withDirectoryLock } from "./files";
 import { assertRun, parseJson, runId, stepScreenshots, type Run } from "./report";
-import { imageViewport, screenshotViewport, type ImageFile } from "./screenshot";
+import { imageDimensions, screenshotDimensions, type ImageDimensions, type ImageFile } from "./screenshot";
 
 async function requireDirectory(path: string): Promise<void> {
   if (!(await lstat(path)).isDirectory()) throw new Error(`Expected a directory at ${path}.`);
@@ -30,6 +30,7 @@ type Cached<T> = { stamp: string; value: T };
 type ExhibitComment = { id: string; text: string; createdAt: string; updatedAt?: string };
 type Comments = Record<string, ExhibitComment[]>;
 export type CommentChange = { id: string } & ({ action: "add" | "edit"; text: string } | { action: "delete" });
+export type StoredScreenshot = { path: string; viewport?: string; dimensions?: ImageDimensions };
 
 function fileStamp(file: BigIntStats): string {
   return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
@@ -324,7 +325,7 @@ export class RunStore {
     id: string,
     edit: (run: Run, screenshot: (
       source: string | ImageFile, name: string, inferViewport: boolean,
-    ) => Promise<{ path: string; viewport?: string }>) => Promise<void>,
+    ) => Promise<StoredScreenshot>) => Promise<void>,
   ): Promise<StoredRun> {
     if (!runId.test(id)) throw new Error("--run must be a run UUID.");
     const directory = await this.existingDirectory(id);
@@ -343,7 +344,8 @@ export class RunStore {
             const file = await open(destination, "wx", 0o600);
             copied.push(destination);
             try { await file.writeFile(source.bytes); } finally { await file.close(); }
-            return { path: relative, viewport: inferViewport ? imageViewport(source.bytes) : undefined };
+            const dimensions = inferViewport ? imageDimensions(source.bytes) : undefined;
+            return { path: relative, viewport: dimensions ? `${dimensions.width}x${dimensions.height}` : undefined, dimensions };
           }
           const sourceStat = await stat(source).catch((error: unknown) => {
             if (!hasCode(error, "ENOENT")) throw error;
@@ -354,7 +356,8 @@ export class RunStore {
           const destination = join(directory, relative);
           await copyFile(source, destination, constants.COPYFILE_EXCL);
           copied.push(destination);
-          return { path: relative, viewport: inferViewport ? await screenshotViewport(destination) : undefined };
+          const dimensions = inferViewport ? await screenshotDimensions(destination) : undefined;
+          return { path: relative, viewport: dimensions ? `${dimensions.width}x${dimensions.height}` : undefined, dimensions };
         });
         await save(directory, stored.run);
         return stored;

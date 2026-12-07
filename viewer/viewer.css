@@ -668,8 +668,6 @@ tr + tr td { border-top: 1px solid var(--al-line); }
 .screenshots + .screenshots { margin-block-start: 16px; }
 .screenshot-title, .capture-details { grid-column: 1 / -1; }
 .capture-details { margin-block: 4px; font-size: var(--al-text-xs); overflow-wrap: anywhere; }
-.capture-details summary { cursor: pointer; }
-.capture-details dl { margin-block: 8px; }
 .screenshots > .note { grid-column: 1 / -1; }
 .screenshot-pair figcaption { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .capture-gallery { display: grid; gap: 10px; }
@@ -835,6 +833,43 @@ html:has(.compare-dialog[open]),
   aspect-ratio: var(--capture-ratio);
 }
 .compare-captions { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 32px; }
+.compare-mismatch {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--al-line);
+  border-radius: var(--al-radius-sm);
+  background: var(--al-surface-2);
+  color: var(--al-ink-2);
+  font-size: var(--al-text-xs);
+}
+.compare-side-by-side {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-height: 0;
+  height: 100%;
+}
+.compare-side-by-side figure {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+}
+.compare-side-by-side figcaption { gap: 6px; }
+.compare-side-by-side .thumb {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.compare-side-by-side .shot {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
 .compare-dialog .compare-viewport > .thumb { border: 0; outline: 1px solid var(--al-line); }
 .comparison {
   position: relative;
@@ -1569,12 +1604,21 @@ table.target-matrix {
   background: var(--al-surface-2);
 }
 .grouped-pair.tablet .grouped-thumb { aspect-ratio: 4 / 3; }
+.grouped-pair.landscape .grouped-thumb,
+.grouped-thumb.landscape { aspect-ratio: 16 / 10; }
+.grouped-pair.landscape .grouped-thumb.portrait { aspect-ratio: 1; }
 .grouped-thumb img {
   position: absolute;
   width: 100%;
   height: 100%;
   object-fit: cover;
   object-position: top;
+}
+.grouped-pair.landscape .grouped-thumb:not(.portrait) img,
+.grouped-thumb.landscape img,
+.grouped-pair.tablet .grouped-thumb:not(.portrait) img {
+  object-fit: contain;
+  object-position: center;
 }
 .grouped-thumb-caption {
   position: absolute;

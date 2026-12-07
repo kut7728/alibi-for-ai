@@ -47,13 +47,14 @@ test("the declared platform controls grouping and preserves stored web labels", 
     { ...step(1, "600x900"), device: "iPhone SE", os: "iOS 16.4" },
     step(2, "375 x 667"), step(3, "375 × 812"),
     step(4, "Desktop 1440"), step(5, "mobile 375px"), step(6, "custom label"),
+    step(7, "375px"), step(8, "375 PX"),
   ];
   const run = { platform: "web", steps, checks: [] };
   const { columns, rows, withoutTarget } = groupEvidence(run, "os");
   assert.deepEqual(columns.map(({ target }) => target), [
     ["width", "375"], ["width", "600"], ["viewport", "custom label"], ["viewport", "Desktop 1440"], ["viewport", "mobile 375px"],
   ]);
-  assert.deepEqual(rows[0].cells[0].exhibits.map(({ item }) => item.id), ["step-2", "step-3"]);
+  assert.deepEqual(rows[0].cells[0].exhibits.map(({ item }) => item.id), ["step-2", "step-3", "step-7", "step-8"]);
   assert.deepEqual(withoutTarget, []);
   for (const platform of ["ios", "android", "flutter"]) {
     const app = groupEvidence({ ...run, platform }, "device");

@@ -87,8 +87,36 @@ function icon(path) {
   return svg;
 }
 
+const deviceIconPaths = {
+  desktop: "M3 4h18v13H3zM8 21h8m-4-4v4",
+  phone: "M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Zm4 17h2",
+  tablet: "M4 3h16a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm7 15h2",
+};
+
 function platformIcon(web) {
-  return icon(web ? "M3 4h18v13H3zM8 21h8m-4-4v4" : "M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Zm4 17h2");
+  return icon(web ? deviceIconPaths.desktop : deviceIconPaths.phone);
+}
+
+function targetIconKind(web, hint) {
+  const formFactor = typeof hint === "object" && hint ? hint.formFactor : undefined;
+  if (!web) return formFactor === "tablet" ? "tablet" : "phone";
+  if (formFactor === "small-phone" || formFactor === "large-phone") return "phone";
+  if (formFactor === "tablet" || formFactor === "foldable") return "tablet";
+  const rawWidth = typeof hint === "object" && hint
+    ? (hint.target?.[0] === "width" ? hint.target[1] : viewportWidth(hint.viewport))
+    : typeof hint === "string" ? viewportWidth(hint) : undefined;
+  const width = rawWidth ? Number(rawWidth) : undefined;
+  if (width !== undefined && width < 600) return "phone";
+  if (width !== undefined && width < 1024) return "tablet";
+  if (formFactor === "desktop") return "desktop";
+  return "desktop";
+}
+
+function targetIcon(web, hint) {
+  const kind = targetIconKind(web, hint);
+  const svg = icon(deviceIconPaths[kind]);
+  svg.dataset.icon = kind;
+  return svg;
 }
 
 function platformBadge(platform) {
@@ -108,8 +136,9 @@ function caseTargetLabels(platform, items) {
   return [...new Set(items.map((item) => evidenceTargetLabel(platform, item)).filter(Boolean))];
 }
 
-function targetChip(web, label) {
-  return el("span", "exhibit-target", platformIcon(web), label);
+function targetChip(web, label, hint) {
+  const iconHint = hint ?? (typeof label === "string" ? label : label?.textContent);
+  return el("span", "exhibit-target", targetIcon(web, iconHint), label);
 }
 
 function iconControl(control, label, path) {
@@ -980,18 +1009,18 @@ function renderExhibitTargetFilters(run, exhibits, state, showView) {
       showView(model);
       return;
     }
-    const entries = new Map([[null, { label: t("all"), items: exhibits.map(({ item }) => item) }],
-      ...model.columns.map((column, i) => [column.key, { label: columnLabel(column),
+    const entries = new Map([[null, { label: t("all"), items: exhibits.map(({ item }) => item), column: null }],
+      ...model.columns.map((column, i) => [column.key, { label: columnLabel(column), column,
         items: model.rows.flatMap(({ cells }) => cells[i]?.exhibits.map(({ item }) => item) ?? []) }])]);
     if (!entries.has(state.value)) state.value = null;
-    const chips = [...entries].map(([key, { label, items }]) => {
+    const chips = [...entries].map(([key, { label, items, column }]) => {
       const fails = items.filter(({ result }) => result === "fail").length;
       const chip = targetButton(label, "chip", () => {
         state.value = key;
         save();
         apply();
       });
-      if (key !== null) chip.prepend(platformIcon(web));
+      if (key !== null) chip.prepend(targetIcon(web, column));
       chip.setAttribute("aria-label", `${label} · ${t("groupEvidenceCount", { count: items.length })}${fails ? ` · ${t("targetFailures", { count: fails })}` : ""}`);
       chip.append(el("span", "target-filter-count mono", formats.count.format(items.length)));
       if (fails) chip.append(el("span", "target-filter-fails mono", formats.count.format(fails)));
@@ -1021,7 +1050,7 @@ function renderExhibit(run, { kind, item }, index, reportImages) {
   const header = el("header", "exhibit-head", el("span", "tag", exhibitTag(index)),
     el("span", "kind mono", t(isStep ? "uiStep" : "logicCheck")), titleNode);
   const target = evidenceTargetLabel(run.platform, item);
-  if (target) header.append(targetChip(run.platform === "web", target));
+  if (target) header.append(targetChip(run.platform === "web", target, item));
   if (item.createdAt) {
     const time = el("time", "exhibit-time mono", formats.time.format(new Date(item.createdAt)));
     time.dateTime = item.createdAt;
@@ -1127,25 +1156,6 @@ function screenshotImage(runId, step, [side, path], lazy = false) {
   return image;
 }
 
-function captureDetails(step, expanded) {
-  const mobile = step.capture.adapter !== "chromium-html";
-  const details = el("details", "capture-details muted", el("summary", "", t(mobile ? "mobileCaptureDetails" : "captureDetails")),
-    el("p", "", [step.device, step.os, step.viewport].join(" · ")));
-  details.open = Boolean(expanded);
-  if (mobile) details.append(el("p", "mono", `${step.capture.appId} · ${step.capture.osBuild}`), el("p", "", t("declaredMobileSource")));
-  for (const [key, label] of [["base", "baseBuild"], ["final", "finalBuild"]]) {
-    const acquisition = step.capture[key];
-    if (!acquisition) continue;
-    const { sha, dirty, diffSha256, artifactSha256, capturedAt } = acquisition;
-    details.append(el("dl", "", el("dt", "label", t(label)),
-      el("dd", "", formats.timestamp.format(new Date(capturedAt))),
-      el("dd", "", t(dirty ? "dirtySource" : "cleanSource"), " ", el("code", "", sha)),
-      ...(diffSha256 ? [el("dd", "", t("sourceFingerprint"), " ", el("code", "", diffSha256))] : []),
-      el("dd", "", t(mobile ? "installedFingerprint" : "artifactFingerprint"), " ", el("code", "", artifactSha256))));
-  }
-  return details;
-}
-
 function renderScreenshots(runId, step, reportImages) {
   const sides = screenshotSides(step);
   if (!reportImages) return renderLiveScreenshots(runId, step, sides);
@@ -1175,7 +1185,6 @@ function renderScreenshots(runId, step, reportImages) {
     stills.append(el("figure", "", el("figcaption", "label", label), thumb));
   }
   const gallery = el("div", "exhibit-body capture-gallery", stills);
-  if (step.capture?.adapter === "chromium-html") gallery.append(captureDetails(step, false));
   if (step.design?.frameUrl) {
     const frame = link(t("figmaLink"), step.design.frameUrl);
     frame.rel = "noreferrer";
@@ -1232,8 +1241,6 @@ function renderLiveScreenshots(runId, step, sides) {
     stills.classList.toggle("single", pictures.size < 2);
     loading.replaceWith(stills);
     const note = step.note ? el("p", "note", step.note) : null;
-    const browserCapture = step.capture?.adapter === "chromium-html";
-    if (browserCapture) gallery.append(captureDetails(step, false));
     if (!pair) {
       if (note) gallery.append(note);
       return;
@@ -1251,25 +1258,46 @@ function renderLiveScreenshots(runId, step, sides) {
       const areaTop = scrollArea?.scrollTop;
       const mounts = [...pictures.values()].map((image) => [image, image.parentNode]);
       const images = pair.map((side) => pictures.get(side));
-      const frame = el("div", "capture-frame", ...comparisonContent(step.action, images, pair.map(([label]) => label), position),
-        el("div", "capture-actions", ...pair.map(([label], index) => {
+      const [leftImage, rightImage] = images;
+      const leftRatio = leftImage.naturalWidth / leftImage.naturalHeight;
+      const rightRatio = rightImage.naturalWidth / rightImage.naturalHeight;
+      const mismatched = Math.abs(leftRatio - rightRatio) / Math.max(leftRatio, rightRatio) > 0.02;
+      const actions = el("div", "capture-actions", ...pair.map(([label], index) => {
+        const image = images[index];
+        return el("div", "", ...screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false));
+      }));
+      let frame;
+      if (mismatched) {
+        const notice = el("p", "compare-mismatch", t("dimensionMismatch", {
+          before: `${leftImage.naturalWidth}×${leftImage.naturalHeight}`,
+          after: `${rightImage.naturalWidth}×${rightImage.naturalHeight}`,
+        }));
+        notice.setAttribute("role", "status");
+        const sideBySide = el("div", "compare-side-by-side", ...pair.map(([label], index) => {
           const image = images[index];
-          return el("div", "", ...screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false));
-        })));
+          image.classList.remove("after");
+          return el("figure", "",
+            el("figcaption", "label", t(label), el("span", "mono muted", `${image.naturalWidth}×${image.naturalHeight}`)),
+            el("div", "thumb", image));
+        }));
+        frame = el("div", "capture-frame capture-mismatched", notice, sideBySide, actions);
+      } else {
+        frame = el("div", "capture-frame", ...comparisonContent(step.action, images, pair.map(([label]) => label), position), actions);
+      }
       const layout = el("div", "capture-layout", ...groups.flatMap(({ sides }) => sides === pair ? [frame] : sides.map(fixedStill)));
       const width = Math.max(...images.map((image) => image.naturalWidth));
       const height = Math.max(...images.map((image) => image.naturalHeight));
       layout.style.setProperty("--capture-ratio", width / height);
-      layout.classList.toggle("portrait", width < height);
+      layout.classList.toggle("portrait", !mismatched && width < height);
       const slider = frame.querySelector("input");
       if (pictures.size === 3) {
         layout.classList.add("capture-trio");
-        layout.prepend(targetButton(t("jumpToCodeComparison"), "capture-jump", () => slider.focus({ preventScroll: true })));
+        layout.prepend(targetButton(t("jumpToCodeComparison"), "capture-jump", () => (slider ?? frame.querySelector("button"))?.focus({ preventScroll: true })));
       }
       const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
       dialog.classList.add("compare-dialog");
       dialog.addEventListener("close", () => {
-        position = slider.value;
+        if (slider) position = slider.value;
         for (const [image, mount] of mounts) mount.append(image);
         stills.style.minHeight = "";
         dialog.remove();

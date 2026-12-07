@@ -552,10 +552,11 @@ test("step stores optional target fields and infers dimensions from PNG, WebP, a
   const { path } = run("run", "start", "--title", "Targets", "--preset", "Small phones");
   const examples = join(__dirname, "../examples");
   const png = join(__dirname, "fixtures/cart-after.png");
+  const webpBefore = join(examples, "kanjiyomi-design-refresh/screenshots/f8e083e2-2721-49bb-847e-44366d88726d-before.webp");
   const webp = join(examples, "kanjiyomi-design-refresh/screenshots/f8e083e2-2721-49bb-847e-44366d88726d-after.webp");
   const jpeg = join(root, "capture.jpg");
   write(jpeg, Buffer.from("ffd8ffc0000b08032004b001011100ffd9", "hex"));
-  run("step", "--action", "Pixel", "--before", png, "--after", webp,
+  run("step", "--action", "Pixel", "--before", webpBefore, "--after", webp,
     "--form-factor", "small-phone", "--device", "iPhone SE", "--os", "iOS 17.5");
   run("step", "--action", "PNG", "--after", png);
   run("step", "--action", "JPEG", "--after", jpeg);

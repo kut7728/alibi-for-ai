@@ -57,7 +57,7 @@ For a booted iOS simulator or Android emulator, build each revision outside the 
 
 For mobile automation, check `command -v sim-use` and follow the sim-use skill if available. If it is missing and needed, offer installation as a choice using the [official instructions](https://github.com/lycorp-jp/sim-use). On macOS use `brew install lycorp-jp/tap/sim-use`. For Android UI control, run `sim-use android init --device <serial>` only on the selected emulator. The iOS verifier needs sim-use; Android verification uses adb. For unsupported targets or unavailable tools, replay with existing UI tests or device tools and register captures from `xcrun simctl io "$device_id" screenshot "$path"` or `adb -s "$device_id" exec-out screencap -p > "$path"`. For manual Flutter launches use `fvm flutter run -d <id>` and open the printed DevTools URL.
 
-For a tracked, self-contained HTML web app, use `alibai capture` with the same checkpoint, viewport, and replay selectors on each side. Select the base worktree with `--source` and use the final checkout for the other acquisition. Attach a supplied design export with `alibai design` so the design comparison can reuse the final image. Use `alibai reference` for material that does not belong to a code or design pair. For other apps, batch-register the manually captured files as below. [Capture and comparison commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints)
+For a tracked, self-contained HTML web app, use `alibai capture` with the same checkpoint, viewport, and replay selectors on each side (add `--mobile` when testing coarse-pointer/touch media queries). Select the base worktree with `--source` and use the final checkout for the other acquisition. Attach a supplied design export with `alibai design` so the design comparison can reuse the final image. Use `alibai reference` for material that does not belong to a code or design pair. For server-backed or multi-file web apps, capture screenshots using CDP device emulation (for example `Emulation.setDeviceMetricsOverride` or Playwright `viewport`) instead of macOS `--window-size`, which clamps narrow windows (such as `375x812` clamped to `500x725`). On Retina/HiDPI displays, always pass explicit CSS `--viewport` dimensions (for example `--viewport 375x812` or `--viewport 1440x900`) or `--dpr <n>` so physical pixels are not misclassified, and batch-register the manually captured files as below. [Capture and comparison commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#capture-and-compare-checkpoints)
 
 ```sh
 for checkpoint in open-cart confirm-order; do
@@ -74,7 +74,7 @@ for checkpoint in open-cart confirm-order; do
   note="Screenshots captured by the replay script."
   if [ "$#" -eq 2 ]; then note="Missing base or final capture for $checkpoint."; fi
   alibai step --run "$run_id" --action "$checkpoint" "$@" \
-    --form-factor desktop --device "$test_browser" --os "$test_os" --viewport "$test_viewport" \
+    --form-factor "$test_form_factor" --device "$test_browser" --os "$test_os" --viewport "$test_viewport" \
     --note "$note" --result info || break
 done
 ```

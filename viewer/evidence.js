@@ -537,7 +537,7 @@ function renderGroupedReport(run, { columns, rows, withoutTarget }, images, comm
   for (let start = 0; start < columns.length; start += 5) {
     const shown = columns.slice(start, start + 5);
     const headers = shown.map((column) =>
-      columnHeader(targetChip(run.platform === "web", columnLabel(column))));
+      columnHeader(targetChip(run.platform === "web", columnLabel(column), column)));
     const body = rows.flatMap(({ heading: { kind, item }, cells }) => {
       const section = cells.slice(start, start + 5);
       if (!section.some(Boolean)) return [];

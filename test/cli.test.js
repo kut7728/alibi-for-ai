@@ -113,7 +113,8 @@ test("Chromium acquires, pairs and retains independent checkpoint captures", {
   fail(cwd, args("base", "open-cart"), /hidden Git changes/);
   writeFileSync(join(base, "app.html"), app);
   git(base, "update-index", "--no-assume-unchanged", "app.html");
-  fail(cwd, args("final", "open-cart", "375x600", "external.html", "other-replay.json"), /original self-contained app document/);
+  fail(cwd, args("final", "open-cart", "375x600", "external.html", "other-replay.json"),
+    /original self-contained app document.*https:\/\/example\.invalid\/elsewhere\.png.*alibai step/);
   writeFileSync(join(cwd, "app.html"), "The source changed after the run started");
   fail(cwd, args("final", "open-cart"), /does not match the run's final snapshot/);
   writeFileSync(join(cwd, "app.html"), `${app}\n<!-- distinct artifact, identical pixels -->`);
@@ -154,6 +155,127 @@ test("Chromium acquires, pairs and retains independent checkpoint captures", {
   assert.equal(reference.before, undefined);
   assert.equal(reference.after, undefined);
   assert.equal(reference.capture, undefined);
+});
+
+test("Chromium capture sets screen metrics, supports --mobile touch media queries, and reports relative blocked paths", {
+  skip: !process.env.ALIBAI_TEST_CHROMIUM, timeout: 60_000,
+}, async (t) => {
+  const cwd = repo(t);
+  const base = mkdtempSync(join(tmpdir(), "alibai-mobile-base-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const html = (color) => `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>
+      body { margin: 0; width: 375px; height: 600px; background: ${color}; }
+      @media (pointer: coarse) and (hover: none) { body { background: rgb(0, 180, 0); } }
+    </style>
+    <script>
+      if (screen.width !== 375 || screen.height !== 600) throw new Error("unexpected screen " + screen.width + "x" + screen.height);
+    </script>`;
+  writeFileSync(join(cwd, "app.html"), html("rgb(20, 40, 200)"));
+  writeFileSync(join(cwd, "vite.html"), '<!doctype html><script type="module" src="/src/main.js"></script>');
+  git(cwd, "add", ".");
+  const baseSha = commit(cwd, "Base metrics app");
+  git(cwd, "worktree", "add", "--detach", base, baseSha);
+  writeFileSync(join(cwd, "app.html"), html("rgb(200, 40, 20)"));
+  const recording = run(cwd, "run", "start", "--base", baseSha, "--title", "Capture metrics and mobile");
+  const common = ["--run", recording.id, "--viewport", "375x600", "--chromium", process.env.ALIBAI_TEST_CHROMIUM];
+  const finalArgs = [...common, "--side", "final"];
+  const baseArgs = [...common, "--side", "base", "--source", base];
+
+  fail(cwd, ["capture", ...finalArgs, "--checkpoint", "multi-file", "--entry", "vite.html"],
+    /original self-contained app document.*Blocked request: \/src\/main\.js.*alibai step/);
+  fail(cwd, ["capture", ...finalArgs, "--checkpoint", "bad-mobile", "--entry", "app.html", "--mobile=true"],
+    /--mobile does not take a value/);
+
+  run(cwd, "capture", ...finalArgs, "--checkpoint", "desktop-metrics", "--entry", "app.html");
+  run(cwd, "capture", ...finalArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html", "--mobile");
+  const folder = dirname(recording.path);
+  let [desktopStep, mobileStep] = read(recording.path).steps;
+  assert.equal(desktopStep.viewport, "375x600");
+  assert.equal(mobileStep.viewport, "375x600");
+  assert.equal(Object.hasOwn(desktopStep.capture, "mobile"), false);
+  assert.equal(mobileStep.capture.mobile, true);
+  // Mobile emulation activates (pointer: coarse) and (hover: none), producing distinct pixels from default desktop emulation.
+  assert.notDeepEqual(readFileSync(join(folder, desktopStep.after)), readFileSync(join(folder, mobileStep.after)));
+
+  // Reject mismatched --mobile across base/final and same-side re-captures.
+  fail(cwd, ["capture", ...baseArgs, "--checkpoint", "desktop-metrics", "--entry", "app.html", "--mobile"],
+    /Mobile emulation mode changed/);
+  fail(cwd, ["capture", ...baseArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html"],
+    /Mobile emulation mode changed/);
+  fail(cwd, ["capture", ...finalArgs, "--checkpoint", "desktop-metrics", "--entry", "app.html", "--mobile"],
+    /Mobile emulation mode changed/);
+  fail(cwd, ["capture", ...finalArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html"],
+    /Mobile emulation mode changed/);
+
+  // Matching --mobile merges base and final cleanly, and same-side retries stay idempotent.
+  run(cwd, "capture", ...baseArgs, "--checkpoint", "desktop-metrics", "--entry", "app.html");
+  run(cwd, "capture", ...baseArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html", "--mobile");
+  run(cwd, "capture", ...finalArgs, "--checkpoint", "mobile-metrics", "--entry", "app.html", "--mobile");
+  [desktopStep, mobileStep] = read(recording.path).steps;
+  assert.equal(read(recording.path).steps.length, 2);
+  assert.equal(Object.hasOwn(desktopStep.capture, "mobile"), false);
+  assert.ok(desktopStep.before && desktopStep.after);
+  assert.equal(mobileStep.capture.mobile, true);
+  assert.ok(mobileStep.before && mobileStep.after);
+});
+
+test("saveCapture records mobile only when true and rejects mismatched mobile emulation", async (t) => {
+  const { saveCapture } = require("../dist/capture");
+  const { RunStore } = require("../dist/store");
+  const cwd = repo(t);
+  const baseSha = commit(cwd, "Base");
+  writeFileSync(join(cwd, "app.html"), "<!doctype html><p>final</p>");
+  git(cwd, "add", "app.html");
+  const headSha = commit(cwd, "Final");
+  const { id, path } = run(cwd, "run", "start", "--base", baseSha, "--title", "Mobile capture identity");
+  const store = new RunStore(cwd);
+  const target = { device: "HeadlessChrome/130", os: "Darwin", viewport: "375x600", formFactor: "small-phone" };
+  const png = minimalPng(375, 600);
+  const acq = (side) => ({
+    id: randomUUID(),
+    capturedAt: new Date().toISOString(),
+    sha: side === "base" ? baseSha : headSha,
+    dirty: false,
+    artifactSha256: (side === "base" ? "1" : "2").repeat(64),
+  });
+  const idFor = (mobile) => ({
+    adapter: "chromium-html", entry: "app.html", replaySha256: "a".repeat(64),
+    ...(mobile !== undefined ? { mobile } : {}),
+  });
+
+  // Omit mobile when false/undefined, reject opposite mobile on other side or same side.
+  await saveCapture(store, id, "desktop-step", "base", idFor(false), target, acq("base"), png, async () => {});
+  assert.equal(Object.hasOwn(read(path).steps[0].capture, "mobile"), false);
+  await assert.rejects(
+    saveCapture(store, id, "desktop-step", "final", idFor(true), target, acq("final"), png, async () => {}),
+    /Mobile emulation mode changed/,
+  );
+  await assert.rejects(
+    saveCapture(store, id, "desktop-step", "base", idFor(true), target, acq("base"), png, async () => {}),
+    /Mobile emulation mode changed/,
+  );
+  await saveCapture(store, id, "desktop-step", "final", idFor(undefined), target, acq("final"), png, async () => {});
+
+  // Record mobile: true when enabled, reject non-mobile pair or retry, and merge matching --mobile base+final.
+  await saveCapture(store, id, "mobile-step", "base", idFor(true), target, acq("base"), png, async () => {});
+  assert.equal(read(path).steps[1].capture.mobile, true);
+  await assert.rejects(
+    saveCapture(store, id, "mobile-step", "final", idFor(false), target, acq("final"), png, async () => {}),
+    /Mobile emulation mode changed/,
+  );
+  await assert.rejects(
+    saveCapture(store, id, "mobile-step", "base", idFor(undefined), target, acq("base"), png, async () => {}),
+    /Mobile emulation mode changed/,
+  );
+  await saveCapture(store, id, "mobile-step", "final", idFor(true), target, acq("final"), png, async () => {});
+
+  const [desktopStep, mobileStep] = read(path).steps;
+  assert.equal(read(path).steps.length, 2);
+  assert.equal(Object.hasOwn(desktopStep.capture, "mobile"), false);
+  assert.ok(desktopStep.before && desktopStep.after);
+  assert.equal(mobileStep.capture.mobile, true);
+  assert.ok(mobileStep.before && mobileStep.after);
 });
 
 test("a design-only checkpoint preserves originals and safely records a supplied Figma link", (t) => {
@@ -1034,4 +1156,182 @@ test("parallel CLI writers preserve every check and keep step order consecutive"
   assert.deepEqual(recorded.steps.map((step) => Number(step.action)).sort((a, b) => a - b), [0, 2, 4, 6, 8, 10]);
   assert.deepEqual(recorded.checks.map((check) => Number(check.target)).sort((a, b) => a - b), [1, 3, 5, 7, 9, 11]);
   assert.equal(readdirSync(join(dirname(path), "screenshots")).length, 6);
+});
+
+function minimalPng(width, height, physPpu) {
+  const sig = Buffer.from("89504e470d0a1a0a", "hex");
+  const chunk = (type, data) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt32BE(data.length, 0);
+    header.write(type, 4, "ascii");
+    return Buffer.concat([header, data, Buffer.alloc(4)]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const chunks = [sig, chunk("IHDR", ihdr)];
+  if (physPpu !== undefined) {
+    const phys = Buffer.alloc(9);
+    phys.writeUInt32BE(physPpu, 0);
+    phys.writeUInt32BE(physPpu, 4);
+    phys[8] = 1; // meter
+    chunks.push(chunk("pHYs", phys));
+  }
+  chunks.push(chunk("IDAT", Buffer.alloc(0)), chunk("IEND", Buffer.alloc(0)));
+  return Buffer.concat(chunks);
+}
+
+test("step validates screenshot dimensions against --viewport and before/after consistency", (t) => {
+  const cwd = repo(t);
+  const { id, path } = run(cwd, "run", "start", "--title", "Viewport validation", "--platform", "web");
+  const screenshots = join(dirname(path), "screenshots");
+  const writePng = (name, w, h, ppu) => {
+    const file = join(cwd, name);
+    writeFileSync(file, minimalPng(w, h, ppu));
+    return file;
+  };
+  const phone1x = writePng("phone-1x.png", 375, 812);
+  const phone2x = writePng("phone-2x.png", 750, 1624);
+  const phone3x = writePng("phone-3x.png", 1125, 2436);
+  const phone2xPhys = writePng("phone-2x-phys.png", 750, 1624, 5669); // 144 DPI -> 2x
+  const phone3x288 = writePng("phone-3x-288.png", 1125, 2436, 11339); // 288 DPI (96*3) -> 3x
+  const phoneTall = writePng("phone-tall.png", 375, 2400);
+  const phoneTall2x = writePng("phone-tall-2x.png", 750, 4800);
+  const phoneShort2xTall = writePng("phone-mid-2x.png", 750, 2400);
+  const clamped = writePng("clamped.png", 500, 725);
+  const wrongHalfHeight = writePng("wrong-half.png", 750, 812);
+  const desktop1x = writePng("desktop-1x.png", 1440, 900);
+  const desktop2x = writePng("desktop-2x.png", 2880, 1800);
+
+  // Reject clamped, mislabeled, pHYs-mismatched, and mismatched before/after pairs without leaving orphan files.
+  fail(cwd, ["step", "--run", id, "--action", "Clamped", "--before", clamped, "--after", clamped, "--viewport", "375x812"],
+    /500x725px.*does not match --viewport 375x812/);
+  fail(cwd, ["step", "--run", id, "--action", "Clamped px", "--after", clamped, "--viewport", "375px"],
+    /500x725px.*does not match --viewport 375px/);
+  fail(cwd, ["step", "--run", id, "--action", "Mislabeled", "--after", desktop1x, "--viewport", "375x812"],
+    /1440x900px.*does not match --viewport 375x812/);
+  fail(cwd, ["step", "--run", id, "--action", "Short 2x width", "--after", wrongHalfHeight, "--viewport", "375x812"],
+    /750x812px.*does not match --viewport 375x812/);
+  fail(cwd, ["step", "--run", id, "--action", "pHYs 2x as physical", "--after", phone2xPhys, "--viewport", "750x1624"],
+    /750x1624px.*does not match --viewport 750x1624 at 2x \(from PNG pHYs\)/);
+  fail(cwd, ["step", "--run", id, "--action", "pHYs 288 as physical", "--after", phone3x288, "--viewport", "1125x2436"],
+    /1125x2436px.*does not match --viewport 1125x2436 at 3x \(from PNG pHYs\)/);
+  fail(cwd, ["step", "--run", id, "--action", "Mismatch pair", "--before", phone1x, "--after", desktop1x, "--viewport", "375x812"],
+    /Screenshot dimensions do not match.*375x812px.*1440x900px/);
+  fail(cwd, ["step", "--run", id, "--action", "Mismatch clamped pair", "--before", phone1x, "--after", clamped, "--viewport", "375x812"],
+    /Screenshot dimensions do not match.*375x812px.*500x725px/);
+  fail(cwd, ["step", "--run", id, "--action", "Mismatch tall height pair", "--before", phone1x, "--after", phoneShort2xTall, "--viewport", "375x812"],
+    /Screenshot dimensions do not match.*375x812px.*750x2400px/);
+  fail(cwd, ["step", "--run", id, "--action", "Mixed DPR with fixed --dpr", "--before", phone1x, "--after", phone2x, "--viewport", "375x812", "--dpr", "2"],
+    /Screenshot dimensions do not match.*375x812px.*750x1624px/);
+  fail(cwd, ["step", "--run", id, "--action", "Wrong dpr", "--after", phone1x, "--viewport", "375x812", "--dpr", "2"],
+    /375x812px.*does not match --viewport 375x812 at --dpr 2/);
+  fail(cwd, ["step", "--run", id, "--action", "Bad dpr", "--after", phone1x, "--dpr", "0"], /--dpr must be a positive number/);
+  assert.deepEqual(read(path).steps, []);
+  assert.deepEqual(readdirSync(screenshots), []);
+
+  // Accept valid 1x, 2x, 3x, mixed-DPR logical pairs, pHYs logical matches, full-page, width-only, and custom labels.
+  run(cwd, "step", "--run", id, "--action", "Phone 1x", "--before", phone1x, "--after", phone1x, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone 2x", "--before", phone2x, "--after", phone2x, "--viewport", "375x812", "--dpr", "2");
+  run(cwd, "step", "--run", id, "--action", "Phone 1x+2x mixed DPR", "--before", phone1x, "--after", phone2x, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone 1x+3x 288 DPI", "--before", phone1x, "--after", phone3x288, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone pHYs 2x", "--after", phone2xPhys, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone 3x", "--after", phone3x, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone tall", "--before", phoneTall, "--after", phoneTall2x, "--viewport", "375x812");
+  run(cwd, "step", "--run", id, "--action", "Phone px", "--before", phone1x, "--after", phone2x, "--viewport", "375px");
+  run(cwd, "step", "--run", id, "--action", "Desktop 2x", "--before", desktop2x, "--after", desktop2x, "--viewport", "1440x900");
+  run(cwd, "step", "--run", id, "--action", "Custom label", "--after", desktop1x, "--viewport", "custom desktop");
+  assert.deepEqual(read(path).steps.map(({ viewport }) => viewport), [
+    "375x812", "375x812", "375x812", "375x812", "375x812", "375x812", "375x812", "375px", "1440x900", "custom desktop",
+  ]);
+});
+
+test("screenshot helpers map pHYs DPI accurately and validate logical dimensions", () => {
+  const { dimensionsMatch, imageDimensions, logicalViewport, matchesViewportDimensions } = require("../dist/screenshot");
+
+  const phys144 = imageDimensions(minimalPng(750, 1624, 5669)); // 144 DPI (72*2) -> 2x
+  const phys192 = imageDimensions(minimalPng(750, 1624, 7559)); // 192 DPI (96*2) -> 2x
+  const phys216 = imageDimensions(minimalPng(1125, 2436, 8504)); // 216 DPI (72*3) -> 3x
+  const phys288 = imageDimensions(minimalPng(1125, 2436, 11339)); // 288 DPI (96*3) -> 3x
+  const phys384 = imageDimensions(minimalPng(1500, 3248, 15118)); // 384 DPI (96*4) -> 4x
+
+  assert.equal(phys144.dpr, 2);
+  assert.equal(phys192.dpr, 2);
+  assert.equal(phys216.dpr, 3);
+  assert.equal(phys288.dpr, 3);
+  assert.equal(phys384.dpr, 4);
+  assert.deepEqual(logicalViewport(phys288), { viewport: "375x812", scaled: true });
+  assert.deepEqual(logicalViewport(phys384), { viewport: "375x812", scaled: true });
+
+  // pHYs DPR is enforced against --viewport unless overridden by explicit --dpr.
+  assert.equal(matchesViewportDimensions(phys144, "750x1624"), false);
+  assert.equal(matchesViewportDimensions(phys144, "375x812"), true);
+  assert.equal(matchesViewportDimensions(phys144, "750x1624", 1), true);
+  assert.equal(matchesViewportDimensions(phys288, "1125x2436"), false);
+  assert.equal(matchesViewportDimensions(phys288, "281x609"), false);
+  assert.equal(matchesViewportDimensions(phys288, "375x812"), true);
+
+  // Logical before/after comparison allows mixed valid DPRs for the same logical viewport and rejects mismatches.
+  const plain1x = { width: 375, height: 812 };
+  const plain2x = { width: 750, height: 1624 };
+  assert.equal(dimensionsMatch(plain1x, plain2x, "375x812"), true);
+  assert.equal(dimensionsMatch(plain1x, plain2x, "375px"), true);
+  assert.equal(dimensionsMatch(plain1x, plain2x), true);
+  assert.equal(dimensionsMatch(plain1x, phys288, "375x812"), true);
+  assert.equal(dimensionsMatch(plain1x, plain2x, "375x812", 2), false);
+  assert.equal(dimensionsMatch(plain1x, { width: 1440, height: 900 }, "375x812"), false);
+  assert.equal(dimensionsMatch(plain1x, { width: 500, height: 725 }, "375x812"), false);
+  assert.equal(dimensionsMatch(plain1x, { width: 750, height: 2400 }, "375x812"), false);
+  assert.equal(dimensionsMatch(plain1x, { width: 450, height: 974 }), false);
+});
+
+test("step infers logical Retina viewport from PNG pHYs or --dpr and warns on unscaled web inference", (t) => {
+  const cwd = repo(t);
+  const webRun = run(cwd, "run", "start", "--title", "Web DPR inference", "--platform", "web");
+  const iosRun = run(cwd, "run", "start", "--title", "iOS inference", "--platform", "ios");
+  const plain2x = join(cwd, "plain-2x.png");
+  const phys2x = join(cwd, "phys-2x.png");
+  const phys3x = join(cwd, "phys-3x.png");
+  const phys3x288 = join(cwd, "phys-3x-288.png");
+  writeFileSync(plain2x, minimalPng(750, 1624));
+  writeFileSync(phys2x, minimalPng(750, 1624, 5669)); // 144 DPI -> 2x
+  writeFileSync(phys3x, minimalPng(1125, 2436, 8504)); // 216 DPI -> 3x
+  writeFileSync(phys3x288, minimalPng(1125, 2436, 11339)); // 288 DPI -> 3x
+
+  const invoke = (...args) => spawnSync(process.execPath, [cli, "--json", ...args], { cwd, encoding: "utf8" });
+
+  // Web run without --viewport or DPR metadata emits stderr warning and stores physical dimensions.
+  const warned = invoke("step", "--run", webRun.id, "--action", "Unscaled", "--after", plain2x);
+  assert.equal(warned.status, 0, warned.stderr);
+  assert.match(warned.stderr, /Inferred --viewport 750x1624 from physical image pixels/);
+
+  // Web run with --dpr 2 derives logical 375x812 with no warning.
+  const withDpr = invoke("step", "--run", webRun.id, "--action", "Explicit dpr", "--after", plain2x, "--dpr", "2");
+  assert.equal(withDpr.status, 0, withDpr.stderr);
+  assert.equal(withDpr.stderr, "");
+
+  // Web run with PNG pHYs 144 DPI / 216 DPI / 288 DPI derives logical 375x812 with no warning.
+  const withPhys2x = invoke("step", "--run", webRun.id, "--action", "pHYs 2x", "--after", phys2x);
+  assert.equal(withPhys2x.status, 0, withPhys2x.stderr);
+  assert.equal(withPhys2x.stderr, "");
+
+  const withPhys3x = invoke("step", "--run", webRun.id, "--action", "pHYs 3x", "--after", phys3x);
+  assert.equal(withPhys3x.status, 0, withPhys3x.stderr);
+  assert.equal(withPhys3x.stderr, "");
+
+  const withPhys3x288 = invoke("step", "--run", webRun.id, "--action", "pHYs 3x 288 DPI", "--after", phys3x288);
+  assert.equal(withPhys3x288.status, 0, withPhys3x288.stderr);
+  assert.equal(withPhys3x288.stderr, "");
+
+  assert.deepEqual(read(webRun.path).steps.map(({ viewport }) => viewport), [
+    "750x1624", "375x812", "375x812", "375x812", "375x812",
+  ]);
+
+  // Non-web run omitting --viewport does not emit the web physical-pixel warning.
+  const iosStep = invoke("step", "--run", iosRun.id, "--action", "iOS", "--after", plain2x);
+  assert.equal(iosStep.status, 0, iosStep.stderr);
+  assert.equal(iosStep.stderr, "");
+  assert.equal(read(iosRun.path).steps[0].viewport, "750x1624");
 });

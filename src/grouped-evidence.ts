@@ -13,7 +13,7 @@ type Exhibit<Step, Check> = { kind: "ui"; item: Step } | { kind: "logic"; item: 
 
 const natural = new Intl.Collator("en", { numeric: true });
 export function viewportWidth(viewport?: string): string | undefined {
-  const match = /^(\d+)\s*[x×]\s*\d+$/i.exec(viewport?.trim() ?? "");
+  const match = /^(\d+)\s*(?:[x×]\s*\d+|px)$/i.exec(viewport?.trim() ?? "");
   const width = Number(match?.[1]);
   if (Number.isSafeInteger(width) && width > 0) return String(width);
 }

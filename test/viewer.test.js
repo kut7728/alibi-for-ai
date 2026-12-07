@@ -785,6 +785,7 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
     document.querySelectorAll(".grouped-dialog img").length,
     document.querySelector(".grouped-dialog").querySelector(${JSON.stringify(sliderSelector)}) === null,
   ]`), [3, true]);
+  assert.equal(await evaluate('document.querySelectorAll(".grouped-dialog details.capture-details").length'), 0);
   await evaluate('document.querySelector(".grouped-dialog .compare-toggle").click()');
   assert.equal(await evaluate('document.querySelectorAll(".grouped-dialog .compare-dialog input[type=range]").length'), 1);
   await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
@@ -860,15 +861,14 @@ test("verified capture UI and HTML reports use localized Before/After copy acros
     const snapshot = await evaluate(`(() => {
       const [first, second] = [...document.querySelectorAll(".exhibit")];
       const captions = (node) => [...node.querySelectorAll(".capture-stills figcaption")].map((item) => item.textContent);
-      const detailTerms = (node) => [...node.querySelectorAll(".capture-details dt")].map((item) => item.textContent);
       first.querySelector(".compare-toggle").click();
       const dialog = first.querySelector(".compare-dialog");
       const slider = dialog.querySelector("input[type=range]");
       const result = {
         pairedCaptions: captions(first),
-        pairedDetails: detailTerms(first),
+        pairedCaptureDetails: first.querySelectorAll("details.capture-details").length,
         afterOnlyCaptions: captions(second),
-        afterOnlyDetails: detailTerms(second),
+        afterOnlyCaptureDetails: second.querySelectorAll("details.capture-details").length,
         sliderCaptions: [...dialog.querySelectorAll(".compare-captions span")].map((item) => item.textContent),
         sliderLabel: slider.getAttribute("aria-label"),
         sliderValue: slider.getAttribute("aria-valuetext"),
@@ -879,9 +879,9 @@ test("verified capture UI and HTML reports use localized Before/After copy acros
       return result;
     })()`);
     assert.deepEqual(snapshot.pairedCaptions, [figma, before, after]);
-    assert.deepEqual(snapshot.pairedDetails, [before, after]);
+    assert.equal(snapshot.pairedCaptureDetails, 0);
     assert.deepEqual(snapshot.afterOnlyCaptions, [before, after]);
-    assert.deepEqual(snapshot.afterOnlyDetails, [after]);
+    assert.equal(snapshot.afterOnlyCaptureDetails, 0);
     assert.deepEqual(snapshot.sliderCaptions, [before, after]);
     assert.equal(snapshot.sliderLabel, sliderName);
     assert.equal(snapshot.sliderValue, sliderValue);
@@ -890,8 +890,7 @@ test("verified capture UI and HTML reports use localized Before/After copy acros
     const report = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(${JSON.stringify(run.steps.map(({ id }) => id))}))`);
     assert.ok(report.includes(`<figcaption class="label">${before}</figcaption>`));
     assert.ok(report.includes(`<figcaption class="label">${after}</figcaption>`));
-    assert.ok(report.includes(`<dt class="label">${before}</dt>`));
-    assert.ok(report.includes(`<dt class="label">${after}</dt>`));
+    assert.doesNotMatch(report, /<details[^>]*class="[^"]*capture-details/);
     assert.doesNotMatch(report, forbidden);
   }
 });
@@ -2755,7 +2754,9 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
   })()`);
 
   const exportedHtml = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(files.runs[0].steps.map(({ id }) => id)))`);
+  assert.equal(await evaluate('document.querySelectorAll("details.capture-details").length'), 0);
   assert.doesNotMatch(exportedHtml, /<details\b[^>]*\bopen\b/i);
+  assert.doesNotMatch(exportedHtml, /<details\b[^>]*class="[^"]*capture-details/i);
   assert.doesNotMatch(exportedHtml, /class="screenshot-title"/);
   assert.match(exportedHtml, /data-theme="dark"/);
   assert.match(exportedHtml, /class="thumb portrait"/);
@@ -2807,7 +2808,7 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
   assert.equal(wide.theme, "dark");
   assert.equal(wide.summaryAboveEvidence, true);
   assert.equal(wide.overflow, false);
-  assert.equal(wide.detailsCount, 4);
+  assert.equal(wide.detailsCount, 1);
   assert.equal(wide.allClosed, true);
   assert.deepEqual(wide.rows, [
     { count: 3, sameRow: true, thumbsAligned: true },
@@ -2829,7 +2830,7 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
     }
     return results;
   })()`);
-  assert.deepEqual(interactive, Array.from({ length: 4 }, () => ({ before: false, opened: true, closed: false })));
+  assert.deepEqual(interactive, Array.from({ length: 1 }, () => ({ before: false, opened: true, closed: false })));
 
   // Narrow viewport (390px): captures still stay in 1 horizontal row and summary stays on top.
   await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
@@ -2928,4 +2929,150 @@ test("live viewer timeline keeps trio, pair, single, and one-sided captures on o
       count: 2, sameRow: true, thumbsAligned: true, inBounds: true,
     })));
   }
+});
+
+test("grouped desktop thumbnails avoid cropping, web target icons match width, 375px merges, and mismatched compare dialogs render side by side", {
+  skip: !chromium, timeout: 25000,
+}, async (t) => {
+  const { url, root, directory, run } = await fixture(t);
+  const phoneShot = join(__dirname, "../examples/cart-rounding/screenshots/phone-after.webp");
+  const tabletShot = join(__dirname, "../examples/workshop-booking/screenshots/b725557c-2234-49b0-bea9-f7b077efb38a-after.webp");
+  const desktopShot = join(__dirname, "../examples/cart-rounding/screenshots/desktop-after.webp");
+  await cp(phoneShot, join(directory, "screenshots/phone-a.webp"));
+  await cp(phoneShot, join(directory, "screenshots/phone-b.webp"));
+  await cp(tabletShot, join(directory, "screenshots/tablet-a.webp"));
+  await cp(tabletShot, join(directory, "screenshots/tablet-b.webp"));
+  await cp(desktopShot, join(directory, "screenshots/desktop-a.webp"));
+  await cp(desktopShot, join(directory, "screenshots/desktop-b.webp"));
+  run.platform = "web";
+  run.checks = [];
+  run.steps = [
+    {
+      id: "11111111-1111-4111-8111-111111111111", order: 1, action: "Home", createdAt: run.createdAt,
+      before: "screenshots/phone-a.webp", after: "screenshots/phone-b.webp",
+      viewport: "375x667", formFactor: "small-phone", note: "", result: "pass",
+    },
+    {
+      id: "22222222-2222-4222-8222-222222222222", order: 2, action: "Details", createdAt: run.createdAt,
+      before: "screenshots/phone-a.webp", after: "screenshots/phone-b.webp",
+      viewport: "375px", note: "", result: "pass",
+    },
+    {
+      id: "66666666-6666-4666-8666-666666666666", order: 3, action: "Home", createdAt: run.createdAt,
+      before: "screenshots/phone-a.webp", after: "screenshots/phone-b.webp",
+      viewport: "540x960", note: "", result: "pass",
+    },
+    {
+      id: "33333333-3333-4333-8333-333333333333", order: 4, action: "Home", createdAt: run.createdAt,
+      before: "screenshots/tablet-a.webp", after: "screenshots/tablet-b.webp",
+      viewport: "768x900", formFactor: "tablet", note: "", result: "pass",
+    },
+    {
+      id: "44444444-4444-4444-8444-444444444444", order: 5, action: "Home", createdAt: run.createdAt,
+      before: "screenshots/desktop-a.webp", after: "screenshots/desktop-b.webp",
+      viewport: "1440x900", formFactor: "desktop", note: "", result: "pass",
+    },
+    {
+      id: "55555555-5555-4555-8555-555555555555", order: 6, action: "Legacy mismatch", createdAt: run.createdAt,
+      before: "screenshots/phone-a.webp", after: "screenshots/desktop-b.webp",
+      viewport: "375x667", formFactor: "small-phone", note: "", result: "info",
+    },
+  ];
+  await writeFile(join(directory, "run.json"), JSON.stringify(run));
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelectorAll(".capture-stills").length === 6 && [...document.images].every(i => i.complete && i.naturalWidth > 0)');
+
+  const timelineCheck = await evaluate(`(() => {
+    const chips = [...document.querySelectorAll(".target-filter-values .chip")].slice(1).map((chip) => ({
+      text: chip.childNodes[1]?.textContent,
+      icon: chip.querySelector("svg")?.dataset.icon,
+    }));
+    const exhibitIcons = [...document.querySelectorAll(".exhibit-head .exhibit-target")].map((node) => ({
+      text: node.textContent,
+      icon: node.querySelector("svg")?.dataset.icon,
+    }));
+    const mismatchCard = [...document.querySelectorAll(".exhibit")].at(-1);
+    mismatchCard.querySelector(".compare-toggle").click();
+    const dialog = mismatchCard.querySelector(".compare-dialog");
+    const sideImgs = [...dialog.querySelectorAll(".compare-side-by-side img")];
+    const compare = {
+      banner: dialog.querySelector(".compare-mismatch")?.textContent,
+      sliders: dialog.querySelectorAll("input[type=range]").length,
+      sideImages: sideImgs.length,
+      fits: sideImgs.map((img) => getComputedStyle(img).objectFit),
+      overflow: dialog.scrollHeight > dialog.clientHeight || dialog.scrollWidth > dialog.clientWidth,
+    };
+    dialog.querySelector(".dialog-close").click();
+    return { chips, exhibitIcons, compare };
+  })()`);
+  await waitFor('![...document.querySelectorAll(".exhibit")].at(-1).querySelector(".compare-dialog")');
+  const restored = await evaluate('[...document.querySelectorAll(".exhibit")].at(-1).querySelectorAll(".capture-stills img").length');
+
+  assert.deepEqual(timelineCheck.chips, [
+    { text: "375px", icon: "phone" },
+    { text: "540px", icon: "phone" },
+    { text: "768px", icon: "tablet" },
+    { text: "1440px", icon: "desktop" },
+  ]);
+  assert.deepEqual(timelineCheck.exhibitIcons, [
+    { text: "375px", icon: "phone" },
+    { text: "375px", icon: "phone" },
+    { text: "540px", icon: "phone" },
+    { text: "768px", icon: "tablet" },
+    { text: "1440px", icon: "desktop" },
+    { text: "375px", icon: "phone" },
+  ]);
+  assert.match(timelineCheck.compare.banner, /375×667.*1440×900/);
+  assert.equal(timelineCheck.compare.sliders, 0);
+  assert.equal(timelineCheck.compare.sideImages, 2);
+  assert.deepEqual(timelineCheck.compare.fits, ["contain", "contain"]);
+  assert.equal(timelineCheck.compare.overflow, false);
+  assert.equal(restored, 2);
+
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}?view=grouped` });
+  await waitFor('document.querySelectorAll(".grouped-grid thead .grouped-column").length === 4 && [...document.querySelectorAll(".grouped-thumb img")].every(i => i.complete && i.naturalWidth > 0)');
+
+  const groupedCheck = await evaluate(`(() => {
+    const columns = [...document.querySelectorAll(".grouped-grid thead .grouped-column .exhibit-target")].map((node) => ({
+      text: node.textContent,
+      icon: node.querySelector("svg")?.dataset.icon,
+    }));
+    const firstRowCells = [...document.querySelectorAll(".grouped-grid tbody tr:first-child td")];
+    const measureThumb = (td) => {
+      const thumb = td.querySelector(".grouped-thumb");
+      const img = thumb.querySelector("img");
+      const { width, height } = thumb.getBoundingClientRect();
+      return {
+        ratio: +(width / height).toFixed(2),
+        fit: getComputedStyle(img).objectFit,
+        landscape: thumb.classList.contains("landscape"),
+      };
+    };
+    return {
+      columns,
+      phone: measureThumb(firstRowCells[0]),
+      desktop: measureThumb(firstRowCells[3]),
+    };
+  })()`);
+
+  assert.deepEqual(groupedCheck.columns, [
+    { text: "375px", icon: "phone" },
+    { text: "540px", icon: "phone" },
+    { text: "768px", icon: "tablet" },
+    { text: "1440px", icon: "desktop" },
+  ]);
+  assert.equal(groupedCheck.phone.ratio, 1);
+  assert.equal(groupedCheck.phone.fit, "cover");
+  assert.equal(groupedCheck.phone.landscape, false);
+  assert.ok(Math.abs(groupedCheck.desktop.ratio - 1.6) <= 0.05, JSON.stringify(groupedCheck.desktop));
+  assert.equal(groupedCheck.desktop.fit, "contain");
+  assert.equal(groupedCheck.desktop.landscape, true);
+
+  const groupedExport = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(files.runs[0].steps.map(({ id }) => id)), "width")`);
+  assert.match(groupedExport, /data-icon="phone"[^>]*>.*?<\/svg>375px/);
+  assert.match(groupedExport, /data-icon="phone"[^>]*>.*?<\/svg>540px/);
+  assert.match(groupedExport, /data-icon="tablet"[^>]*>.*?<\/svg>768px/);
+  assert.match(groupedExport, /data-icon="desktop"[^>]*>.*?<\/svg>1440px/);
 });

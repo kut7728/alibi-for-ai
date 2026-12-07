@@ -3,6 +3,13 @@ import { open } from "node:fs/promises";
 import { extname } from "node:path";
 
 export type ImageFile = { bytes: Buffer; extension: ".png" | ".jpg" | ".jpeg" | ".webp" };
+export type ImageDimensions = { width: number; height: number; dpr?: number };
+export type ParsedViewport =
+  | { kind: "dimensions"; width: number; height: number }
+  | { kind: "width"; width: number };
+
+const validDprs = [1, 1.25, 1.5, 2, 2.5, 2.625, 2.75, 3, 3.5, 4] as const;
+const dimensionTolerance = 2;
 
 export async function readEvidenceImage(path: string): Promise<ImageFile> {
   const extension = extname(path).toLowerCase();
@@ -34,13 +41,40 @@ export async function readEvidenceImage(path: string): Promise<ImageFile> {
   }
 }
 
-export function imageViewport(data: Buffer): string | undefined {
+function pngPhysDpr(data: Buffer): number | undefined {
+  let offset = 8;
+  while (offset + 12 <= data.length) {
+    const length = data.readUInt32BE(offset);
+    const type = data.toString("ascii", offset + 4, offset + 8);
+    const start = offset + 8;
+    if (start + length + 4 > data.length) break;
+    if (type === "pHYs" && length === 9) {
+      const ppuX = data.readUInt32BE(start);
+      const ppuY = data.readUInt32BE(start + 4);
+      const unit = data[start + 8];
+      if (unit === 1 && ppuX > 0 && ppuY > 0 && Math.abs(ppuX - ppuY) / Math.max(ppuX, ppuY) <= 0.02) {
+        const dpi = ppuX * 0.0254;
+        if (Math.abs(dpi - 108) <= 2) return 1.5;
+        if (Math.abs(dpi - 144) <= 2 || Math.abs(dpi - 192) <= 2) return 2;
+        if (Math.abs(dpi - 216) <= 2 || Math.abs(dpi - 288) <= 2) return 3;
+        if (Math.abs(dpi - 384) <= 2) return 4;
+      }
+      return undefined;
+    }
+    if (type === "IDAT" || type === "IEND") break;
+    offset = start + length + 4;
+  }
+}
+
+export function imageDimensions(data: Buffer): ImageDimensions | undefined {
   let width = 0;
   let height = 0;
+  let dpr: number | undefined;
   if (data.length >= 24 && data.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" &&
       data.toString("ascii", 12, 16) === "IHDR") {
     width = data.readUInt32BE(16);
     height = data.readUInt32BE(20);
+    dpr = pngPhysDpr(data);
   } else if (data.length >= 30 && data.toString("ascii", 0, 4) === "RIFF" &&
              data.toString("ascii", 8, 12) === "WEBP") {
     const chunk = data.toString("ascii", 12, 16);
@@ -70,17 +104,22 @@ export function imageViewport(data: Buffer): string | undefined {
       offset += length;
     }
   }
-  return width && height ? `${width}x${height}` : undefined;
+  return width && height ? { width, height, ...(dpr ? { dpr } : {}) } : undefined;
 }
 
-export async function screenshotViewport(path: string): Promise<string | undefined> {
+export function imageViewport(data: Buffer): string | undefined {
+  const dimensions = imageDimensions(data);
+  return dimensions ? `${dimensions.width}x${dimensions.height}` : undefined;
+}
+
+export async function screenshotDimensions(path: string): Promise<ImageDimensions | undefined> {
   try {
     const file = await open(path, "r");
     try {
       // shortcut: inspect only the first 256 KiB, stream JPEG segments if capture metadata grows beyond that.
       const buffer = Buffer.alloc(256 * 1024);
       const { bytesRead } = await file.read(buffer);
-      return imageViewport(buffer.subarray(0, bytesRead));
+      return imageDimensions(buffer.subarray(0, bytesRead));
     } finally {
       await file.close();
     }
@@ -88,4 +127,91 @@ export async function screenshotViewport(path: string): Promise<string | undefin
     // Dimension inference is optional.
     return;
   }
+}
+
+export async function screenshotViewport(path: string): Promise<string | undefined> {
+  const dimensions = await screenshotDimensions(path);
+  return dimensions ? `${dimensions.width}x${dimensions.height}` : undefined;
+}
+
+export function parseViewportSpec(viewport: string): ParsedViewport | undefined {
+  const trimmed = viewport.trim();
+  const dimensions = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(trimmed);
+  if (dimensions) {
+    const width = Number(dimensions[1]);
+    const height = Number(dimensions[2]);
+    if (Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0) {
+      return { kind: "dimensions", width, height };
+    }
+    return undefined;
+  }
+  const pixelWidth = /^(\d+)\s*px$/i.exec(trimmed);
+  if (pixelWidth) {
+    const width = Number(pixelWidth[1]);
+    if (Number.isSafeInteger(width) && width > 0) return { kind: "width", width };
+  }
+  return undefined;
+}
+
+function matchesScale(actual: ImageDimensions, spec: ParsedViewport, scale: number): boolean {
+  if (Math.abs(actual.width - spec.width * scale) > dimensionTolerance) return false;
+  if (spec.kind === "dimensions" && actual.height < spec.height * scale - dimensionTolerance) return false;
+  return true;
+}
+
+function matchingViewportScales(actual: ImageDimensions, spec: ParsedViewport, dpr?: number): number[] {
+  const effectiveDpr = dpr ?? actual.dpr;
+  const scales: readonly number[] = effectiveDpr !== undefined ? [effectiveDpr] : validDprs;
+  return scales.filter((scale) => matchesScale(actual, spec, scale));
+}
+
+export function matchesViewportDimensions(actual: ImageDimensions, viewport: string, dpr?: number): boolean {
+  const spec = parseViewportSpec(viewport);
+  if (!spec) return true;
+  return matchingViewportScales(actual, spec, dpr).length > 0;
+}
+
+function logicalDimensionsMatch(a: ImageDimensions, scaleA: number, b: ImageDimensions, scaleB: number): boolean {
+  return Math.abs(a.width / scaleA - b.width / scaleB) <= dimensionTolerance &&
+    Math.abs(a.height / scaleA - b.height / scaleB) <= dimensionTolerance;
+}
+
+export function dimensionsMatch(a: ImageDimensions, b: ImageDimensions, viewport?: string, dpr?: number): boolean {
+  const effectiveA = dpr ?? a.dpr;
+  const effectiveB = dpr ?? b.dpr;
+  if (effectiveA !== undefined && effectiveB !== undefined) {
+    return logicalDimensionsMatch(a, effectiveA, b, effectiveB);
+  }
+  const spec = viewport !== undefined ? parseViewportSpec(viewport) : undefined;
+  if (spec) {
+    const scalesA = matchingViewportScales(a, spec, dpr);
+    const scalesB = matchingViewportScales(b, spec, dpr);
+    if (scalesA.length > 0 && scalesB.length > 0) {
+      return scalesA.some((scaleA) => scalesB.some((scaleB) => logicalDimensionsMatch(a, scaleA, b, scaleB)));
+    }
+    if (scalesA.length === 0 && scalesB.length === 0 && effectiveA === undefined && effectiveB === undefined) {
+      return logicalDimensionsMatch(a, 1, b, 1);
+    }
+    return false;
+  }
+  if (effectiveA !== undefined) {
+    return validDprs.some((scaleB) => logicalDimensionsMatch(a, effectiveA, b, scaleB));
+  }
+  if (effectiveB !== undefined) {
+    return validDprs.some((scaleA) => logicalDimensionsMatch(a, scaleA, b, effectiveB));
+  }
+  const [smaller, larger] = a.width <= b.width ? [a, b] : [b, a];
+  return validDprs.some((scale) =>
+    Math.abs(larger.width - smaller.width * scale) <= dimensionTolerance &&
+    Math.abs(larger.height - smaller.height * scale) <= dimensionTolerance);
+}
+
+export function logicalViewport(actual: ImageDimensions, dpr?: number): { viewport: string; scaled: boolean } {
+  const scale = dpr ?? actual.dpr;
+  if (scale && scale !== 1) {
+    const width = Math.max(1, Math.round(actual.width / scale));
+    const height = Math.max(1, Math.round(actual.height / scale));
+    return { viewport: `${width}x${height}`, scaled: true };
+  }
+  return { viewport: `${actual.width}x${actual.height}`, scaled: false };
 }
