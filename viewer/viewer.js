@@ -1127,25 +1127,6 @@ function screenshotImage(runId, step, [side, path], lazy = false) {
   return image;
 }
 
-function captureDetails(step, expanded) {
-  const mobile = step.capture.adapter !== "chromium-html";
-  const details = el("details", "capture-details muted", el("summary", "", t(mobile ? "mobileCaptureDetails" : "captureDetails")),
-    el("p", "", [step.device, step.os, step.viewport].join(" · ")));
-  details.open = Boolean(expanded);
-  if (mobile) details.append(el("p", "mono", `${step.capture.appId} · ${step.capture.osBuild}`), el("p", "", t("declaredMobileSource")));
-  for (const [key, label] of [["base", "baseBuild"], ["final", "finalBuild"]]) {
-    const acquisition = step.capture[key];
-    if (!acquisition) continue;
-    const { sha, dirty, diffSha256, artifactSha256, capturedAt } = acquisition;
-    details.append(el("dl", "", el("dt", "label", t(label)),
-      el("dd", "", formats.timestamp.format(new Date(capturedAt))),
-      el("dd", "", t(dirty ? "dirtySource" : "cleanSource"), " ", el("code", "", sha)),
-      ...(diffSha256 ? [el("dd", "", t("sourceFingerprint"), " ", el("code", "", diffSha256))] : []),
-      el("dd", "", t(mobile ? "installedFingerprint" : "artifactFingerprint"), " ", el("code", "", artifactSha256))));
-  }
-  return details;
-}
-
 function renderScreenshots(runId, step, reportImages) {
   const sides = screenshotSides(step);
   if (!reportImages) return renderLiveScreenshots(runId, step, sides);
@@ -1175,7 +1156,6 @@ function renderScreenshots(runId, step, reportImages) {
     stills.append(el("figure", "", el("figcaption", "label", label), thumb));
   }
   const gallery = el("div", "exhibit-body capture-gallery", stills);
-  if (step.capture?.adapter === "chromium-html") gallery.append(captureDetails(step, false));
   if (step.design?.frameUrl) {
     const frame = link(t("figmaLink"), step.design.frameUrl);
     frame.rel = "noreferrer";
@@ -1232,8 +1212,6 @@ function renderLiveScreenshots(runId, step, sides) {
     stills.classList.toggle("single", pictures.size < 2);
     loading.replaceWith(stills);
     const note = step.note ? el("p", "note", step.note) : null;
-    const browserCapture = step.capture?.adapter === "chromium-html";
-    if (browserCapture) gallery.append(captureDetails(step, false));
     if (!pair) {
       if (note) gallery.append(note);
       return;

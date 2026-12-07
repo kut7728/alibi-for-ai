@@ -785,6 +785,7 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
     document.querySelectorAll(".grouped-dialog img").length,
     document.querySelector(".grouped-dialog").querySelector(${JSON.stringify(sliderSelector)}) === null,
   ]`), [3, true]);
+  assert.equal(await evaluate('document.querySelectorAll(".grouped-dialog details.capture-details").length'), 0);
   await evaluate('document.querySelector(".grouped-dialog .compare-toggle").click()');
   assert.equal(await evaluate('document.querySelectorAll(".grouped-dialog .compare-dialog input[type=range]").length'), 1);
   await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
@@ -860,15 +861,14 @@ test("verified capture UI and HTML reports use localized Before/After copy acros
     const snapshot = await evaluate(`(() => {
       const [first, second] = [...document.querySelectorAll(".exhibit")];
       const captions = (node) => [...node.querySelectorAll(".capture-stills figcaption")].map((item) => item.textContent);
-      const detailTerms = (node) => [...node.querySelectorAll(".capture-details dt")].map((item) => item.textContent);
       first.querySelector(".compare-toggle").click();
       const dialog = first.querySelector(".compare-dialog");
       const slider = dialog.querySelector("input[type=range]");
       const result = {
         pairedCaptions: captions(first),
-        pairedDetails: detailTerms(first),
+        pairedCaptureDetails: first.querySelectorAll("details.capture-details").length,
         afterOnlyCaptions: captions(second),
-        afterOnlyDetails: detailTerms(second),
+        afterOnlyCaptureDetails: second.querySelectorAll("details.capture-details").length,
         sliderCaptions: [...dialog.querySelectorAll(".compare-captions span")].map((item) => item.textContent),
         sliderLabel: slider.getAttribute("aria-label"),
         sliderValue: slider.getAttribute("aria-valuetext"),
@@ -879,9 +879,9 @@ test("verified capture UI and HTML reports use localized Before/After copy acros
       return result;
     })()`);
     assert.deepEqual(snapshot.pairedCaptions, [figma, before, after]);
-    assert.deepEqual(snapshot.pairedDetails, [before, after]);
+    assert.equal(snapshot.pairedCaptureDetails, 0);
     assert.deepEqual(snapshot.afterOnlyCaptions, [before, after]);
-    assert.deepEqual(snapshot.afterOnlyDetails, [after]);
+    assert.equal(snapshot.afterOnlyCaptureDetails, 0);
     assert.deepEqual(snapshot.sliderCaptions, [before, after]);
     assert.equal(snapshot.sliderLabel, sliderName);
     assert.equal(snapshot.sliderValue, sliderValue);
@@ -890,8 +890,7 @@ test("verified capture UI and HTML reports use localized Before/After copy acros
     const report = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(${JSON.stringify(run.steps.map(({ id }) => id))}))`);
     assert.ok(report.includes(`<figcaption class="label">${before}</figcaption>`));
     assert.ok(report.includes(`<figcaption class="label">${after}</figcaption>`));
-    assert.ok(report.includes(`<dt class="label">${before}</dt>`));
-    assert.ok(report.includes(`<dt class="label">${after}</dt>`));
+    assert.doesNotMatch(report, /<details[^>]*class="[^"]*capture-details/);
     assert.doesNotMatch(report, forbidden);
   }
 });
@@ -2755,7 +2754,9 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
   })()`);
 
   const exportedHtml = await evaluate(`buildReport(files.runs[0], timeline(files.runs[0]), new Set(files.runs[0].steps.map(({ id }) => id)))`);
+  assert.equal(await evaluate('document.querySelectorAll("details.capture-details").length'), 0);
   assert.doesNotMatch(exportedHtml, /<details\b[^>]*\bopen\b/i);
+  assert.doesNotMatch(exportedHtml, /<details\b[^>]*class="[^"]*capture-details/i);
   assert.doesNotMatch(exportedHtml, /class="screenshot-title"/);
   assert.match(exportedHtml, /data-theme="dark"/);
   assert.match(exportedHtml, /class="thumb portrait"/);
@@ -2807,7 +2808,7 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
   assert.equal(wide.theme, "dark");
   assert.equal(wide.summaryAboveEvidence, true);
   assert.equal(wide.overflow, false);
-  assert.equal(wide.detailsCount, 4);
+  assert.equal(wide.detailsCount, 1);
   assert.equal(wide.allClosed, true);
   assert.deepEqual(wide.rows, [
     { count: 3, sameRow: true, thumbsAligned: true },
@@ -2829,7 +2830,7 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
     }
     return results;
   })()`);
-  assert.deepEqual(interactive, Array.from({ length: 4 }, () => ({ before: false, opened: true, closed: false })));
+  assert.deepEqual(interactive, Array.from({ length: 1 }, () => ({ before: false, opened: true, closed: false })));
 
   // Narrow viewport (390px): captures still stay in 1 horizontal row and summary stays on top.
   await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });

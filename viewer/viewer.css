@@ -668,8 +668,6 @@ tr + tr td { border-top: 1px solid var(--al-line); }
 .screenshots + .screenshots { margin-block-start: 16px; }
 .screenshot-title, .capture-details { grid-column: 1 / -1; }
 .capture-details { margin-block: 4px; font-size: var(--al-text-xs); overflow-wrap: anywhere; }
-.capture-details summary { cursor: pointer; }
-.capture-details dl { margin-block: 8px; }
 .screenshots > .note { grid-column: 1 / -1; }
 .screenshot-pair figcaption { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .capture-gallery { display: grid; gap: 10px; }
