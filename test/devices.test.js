@@ -383,7 +383,7 @@ test("devices save handles mixed, native-only, and web-only presets without a TT
     assert.equal(child.status, 0, child.stderr);
     return JSON.parse(child.stdout);
   };
-  const mobile = [phone, tablet].map(({ platform, formFactor, device, os }) => ({ platform, formFactor, device, os }));
+  const mobile = [phone, tablet].map(({ id, platform, formFactor, device, os }) => ({ id, platform, formFactor, device, os }));
   const mixed = run("save", "--name", "First run", "--target", phone.id, "--target", tablet.device,
     "--target", phone.id, "--web-width", "375", "--web-width", "01440", "--default");
   assert.deepEqual(mixed, { name: "First run", preset: { targets: mobile, web: { widths: [375, 1440] } }, setDefault: true });
@@ -594,14 +594,43 @@ test("step stores optional target fields and infers dimensions from PNG, WebP, a
   assert.match(invalid.stderr.toString(), /--form-factor must be one of/);
 });
 
-test("sharedConfigDir resolves ALIBAI_CONFIG_DIR, XDG_CONFIG_HOME, and default paths", () => {
+test("sharedConfigDir resolves ALIBAI_CONFIG_DIR, XDG_CONFIG_HOME, and default paths, and rejects relative ALIBAI_CONFIG_DIR", async (t) => {
   const custom = join(tmpdir(), "alibai-override");
   assert.equal(sharedConfigDir({ ALIBAI_CONFIG_DIR: custom }), custom);
+  for (const relative of ["relative/path", ".", "./local-config", "../up", "   "]) {
+    assert.throws(() => sharedConfigDir({ ALIBAI_CONFIG_DIR: relative }), /ALIBAI_CONFIG_DIR must be an absolute path/);
+  }
   if (process.platform !== "win32") {
     const xdg = join(tmpdir(), "alibai-xdg");
     assert.equal(sharedConfigDir({ XDG_CONFIG_HOME: xdg }), join(xdg, "alibai"));
     assert.notEqual(sharedConfigDir({ XDG_CONFIG_HOME: "relative/path" }), join("relative/path", "alibai"));
   }
+  const root = repository(t);
+  const relEnv = { ...process.env, ALIBAI_CONFIG_DIR: "./relative-alibai-config" };
+  for (const args of [
+    ["devices"],
+    ["devices", "save", "--name", "rel", "--web-width", "375"],
+    ["devices", "import", "--from", join(root, "alibai.config.json")],
+  ]) {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd: root, env: relEnv, encoding: "utf8" });
+    assert.equal(child.status, 1, args.join(" "));
+    assert.match(JSON.parse(child.stderr).error, /ALIBAI_CONFIG_DIR must be an absolute path/);
+  }
+  const previous = process.env.ALIBAI_CONFIG_DIR;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = previous;
+  });
+  process.env.ALIBAI_CONFIG_DIR = "relative-viewer-config";
+  await assert.rejects(startViewer(root), /ALIBAI_CONFIG_DIR must be an absolute path/);
+  const { configDir } = isolatedConfig(t);
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  const { server, url } = await startViewer(root);
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  process.env.ALIBAI_CONFIG_DIR = "relative-after-start";
+  const failedGet = await fetch(url + "api/devices");
+  assert.equal(failedGet.status, 500);
+  assert.match(await failedGet.text(), /ALIBAI_CONFIG_DIR must be an absolute path/);
 });
 
 test("fresh install outside any Git repo starts empty, creates shared config on first save, and has no preset count limit", (t) => {
@@ -890,4 +919,285 @@ test("devices import copies legacy presets once, preserves originals, handles id
   const invalidImport = invoke(outside, "devices", "import", "--from", badLegacy);
   assert.equal(invalidImport.status, 1);
   assert.match(JSON.parse(invalidImport.stderr).error, /Invalid presets/);
+});
+
+test("explicit device IDs stay pinned to shutdown targets, survive Android AVD boot, and report missing IDs", (t) => {
+  const root = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const { targets, iosRuntimes } = simctl();
+  const bootedPhone = targets.find(({ id }) => id === "fixture-se");
+  const shutdownPhone = { ...bootedPhone, id: "fixture-se-shutdown", booted: false };
+  const avdOff = parseAvd("Pixel_Fold", sample("avd-config.ini"));
+  const avdOn = { ...avdOff, kind: "android-emulator", id: "emulator-5554", booted: true };
+
+  const discoveryFile = join(root, "discovery-state.json");
+  const preload = join(root, "dynamic-discovery.cjs");
+  write(preload, `const fs = require("node:fs");
+    require(${JSON.stringify(require.resolve("../dist/devices"))}).discoverDevices =
+      async () => JSON.parse(fs.readFileSync(${JSON.stringify(discoveryFile)}, "utf8"));`);
+  const run = (...args) => {
+    const child = spawnSync(process.execPath, ["--require", preload, cli, "devices", "--json", ...args],
+      { cwd: root, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  // Two iOS simulators share identical name + OS; one is booted, one is shutdown.
+  write(discoveryFile, JSON.stringify({
+    targets: [bootedPhone, shutdownPhone, avdOff],
+    iosRuntimes,
+    androidSystemImages: [{ id: "system-images;android-34;google_apis;arm64-v8a", api: 34, abi: "arm64-v8a" }],
+    minimums: { android: 24 },
+    notes: [],
+  }));
+  const saved = run("save", "--name", "pinned", "--target", shutdownPhone.id, "--target", avdOff.id, "--default");
+  assert.deepEqual(saved.preset.targets.map(({ id }) => id), ["fixture-se-shutdown", "Pixel_Fold"]);
+
+  // Resolving keeps the exact powered-off simulator and does NOT swap it for the booted duplicate.
+  const whileOff = run("--preset", "pinned");
+  assert.deepEqual(whileOff.selection.targets.map(({ status, target }) => [status, target.id, target.booted]), [
+    ["ok", "fixture-se-shutdown", false],
+    ["ok", "Pixel_Fold", false],
+  ]);
+
+  // Once the Android AVD boots (id changes to emulator-5554, avd remains Pixel_Fold), it resolves as ok.
+  write(discoveryFile, JSON.stringify({
+    targets: [bootedPhone, shutdownPhone, avdOn],
+    iosRuntimes,
+    androidSystemImages: [{ id: "system-images;android-34;google_apis;arm64-v8a", api: 34, abi: "arm64-v8a" }],
+    minimums: { android: 24 },
+    notes: [],
+  }));
+  const whileBooted = run("--preset", "pinned");
+  assert.deepEqual(whileBooted.selection.targets.map(({ status, target }) => [status, target.id, target.booted]), [
+    ["ok", "fixture-se-shutdown", false],
+    ["ok", "emulator-5554", true],
+  ]);
+  // Saving while Android emulator is booted persists the stable AVD name (Pixel_Fold) so it resolves off/on.
+  const savedBooted = run("save", "--name", "from-booted", "--target", "emulator-5554");
+  assert.equal(savedBooted.preset.targets[0].id, "Pixel_Fold");
+
+  // Legacy preset omitting `id` keeps legacy matching (prefers booted duplicate).
+  const legacyRows = resolvePreset({
+    targets: [bootedPhone, shutdownPhone], iosRuntimes, androidSystemImages: [], minimums: {}, notes: [],
+  }, { targets: [{ platform: "ios", formFactor: "small-phone", device: bootedPhone.device, os: bootedPhone.os }] });
+  assert.equal(legacyRows[0].status, "ok");
+  assert.equal(legacyRows[0].target.id, bootedPhone.id);
+
+  // When saved ID is deleted from machine, fallback is marked substituted with a clear reason (never ok).
+  write(discoveryFile, JSON.stringify({
+    targets: [bootedPhone],
+    iosRuntimes,
+    androidSystemImages: [],
+    minimums: {},
+    notes: [],
+  }));
+  const afterDelete = run("--preset", "pinned");
+  assert.equal(afterDelete.selection.targets[0].status, "substituted");
+  assert.equal(afterDelete.selection.targets[0].target.id, bootedPhone.id);
+  assert.match(afterDelete.selection.targets[0].reason, /Saved target "fixture-se-shutdown" was not found on this machine/);
+  assert.equal(afterDelete.selection.targets[1].status, "missing");
+  assert.match(afterDelete.selection.targets[1].reason, /Saved target "Pixel_Fold" was not found on this machine/);
+
+  // When saved ID is installed but incompatible with project minimum, reports incompatibility clearly.
+  write(discoveryFile, JSON.stringify({
+    targets: [avdOff],
+    iosRuntimes: [],
+    androidSystemImages: [],
+    minimums: { android: 35 },
+    notes: [],
+  }));
+  const incompatible = run("--preset", "from-booted");
+  assert.equal(incompatible.selection.targets[0].status, "missing");
+  assert.match(incompatible.selection.targets[0].reason, /Saved target "Pixel_Fold" is unavailable or incompatible/);
+  assert.equal(existsSync(configPath), true);
+});
+
+test("effective-name collision protection blocks shadowing legacy presets without --force and preserves both configs", async (t) => {
+  const repoA = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const legacyPath = join(repoA, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: { release: { targets: [], web: { widths: [375] } } },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  // CLI save without --force rejects collision against legacy preset and touches neither file.
+  const blocked = spawnSync(process.execPath,
+    [cli, "devices", "save", "--name", "release", "--web-width", "1440", "--json"],
+    { cwd: repoA, env, encoding: "utf8" });
+  assert.equal(blocked.status, 1);
+  assert.equal(blocked.stdout, "");
+  assert.match(JSON.parse(blocked.stderr).error, /already exists.*--force/);
+  assert.equal(existsSync(configPath), false);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Interactive pick callback also sees legacy preset and aborts untouched when declined.
+  const seen = [];
+  const declined = await changeConfig(
+    { action: "save", name: "release", preset: { targets: [], web: { widths: [1440] } } },
+    async (existing) => { seen.push(existing); return false; },
+    repoA,
+  );
+  assert.equal(declined, null);
+  assert.deepEqual(seen, [{ targets: [], web: { widths: [375] } }]);
+  assert.equal(existsSync(configPath), false);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Explicit --force saves override to shared config while preserving legacy alibai.config.json untouched.
+  const forced = spawnSync(process.execPath,
+    [cli, "devices", "save", "--name", "release", "--web-width", "1440", "--force", "--json"],
+    { cwd: repoA, env, encoding: "utf8" });
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")).presets.release, { targets: [], web: { widths: [1440] } });
+});
+
+test("devices import merges missing app and web defaults independently across scopes", (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const run = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  // Shared already has an app default, but no web default.
+  write(configPath, JSON.stringify({
+    defaultPresets: { app: "shared-app" },
+    presets: {
+      "shared-app": {
+        targets: [{ platform: "ios", formFactor: "small-phone", device: "iPhone SE", os: "latest" }],
+      },
+    },
+  }));
+  // Legacy defines both app and web defaults.
+  const legacyAPath = join(repoA, "alibai.config.json");
+  const legacyAContent = JSON.stringify({
+    defaultPresets: { app: "legacy-app", web: "legacy-web" },
+    presets: {
+      "legacy-app": { targets: [{ platform: "ios", formFactor: "tablet", device: "iPad mini", os: "latest" }] },
+      "legacy-web": { targets: [], web: { widths: [375, 1440] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyAPath, legacyAContent);
+
+  const imported = run(repoA, "devices", "import");
+  assert.deepEqual(imported.imported.sort(), ["legacy-app", "legacy-web"]);
+  assert.equal(imported.defaultsImported, true);
+  assert.equal(readFileSync(legacyAPath, "utf8"), legacyAContent);
+
+  const saved = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.deepEqual(saved.defaultPresets, { app: "shared-app", web: "legacy-web" });
+  // Repo B (no legacy file) immediately uses both defaults.
+  const fromRepoB = run(repoB, "devices");
+  assert.deepEqual(fromRepoB.defaultPresets, { app: "shared-app", web: "legacy-web" });
+  assert.deepEqual(fromRepoB.selection.presets, { app: "shared-app", web: "legacy-web" });
+  assert.deepEqual(
+    fromRepoB.selection.targets.filter(({ requested }) => requested.platform === "web").map(({ target }) => target.id),
+    ["web:375", "web:1440"],
+  );
+
+  // Reverse scope: shared has web default only, legacy has shared defaultPreset -> imports missing app default only.
+  const { configPath: configPath2, env: env2 } = isolatedConfig(t, "shared-web-only");
+  const run2 = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env: env2, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+  write(configPath2, JSON.stringify({
+    defaultPresets: { web: "shared-web" },
+    presets: { "shared-web": { targets: [], web: { widths: [1280] } } },
+  }));
+  write(join(repoB, "alibai.config.json"), JSON.stringify({
+    defaultPreset: "legacy-both",
+    presets: {
+      "legacy-both": {
+        targets: [{ platform: "ios", formFactor: "small-phone", device: "iPhone SE", os: "latest" }],
+        web: { widths: [375] },
+      },
+    },
+  }));
+  const imported2 = run2(repoB, "devices", "import");
+  assert.equal(imported2.defaultsImported, true);
+  assert.deepEqual(JSON.parse(readFileSync(configPath2, "utf8")).defaultPresets, { app: "legacy-both", web: "shared-web" });
+  // Re-running import is idempotent.
+  assert.equal(run2(repoB, "devices", "import").defaultsImported, false);
+});
+
+test("viewer GET/PUT aligns with CLI effective presets before import and protects legacy configs", async (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const legacyPath = join(repoA, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "legacy-default",
+    presets: {
+      "legacy-default": { targets: [], web: { widths: [375] } },
+      "legacy-extra": { targets: [], web: { widths: [768] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  const cliState = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repoA, env, encoding: "utf8" }));
+  const viewerA = await startViewer(repoA);
+  const viewerB = await startViewer(repoB);
+  t.after(() => Promise.all([
+    new Promise((resolve) => viewerA.server.close(resolve)),
+    new Promise((resolve) => viewerB.server.close(resolve)),
+  ]));
+
+  const initialA = await (await fetch(viewerA.url + "api/devices")).json();
+  assert.deepEqual(initialA.presets, cliState.presets);
+  assert.equal(initialA.defaultPreset, cliState.defaultPreset);
+  assert.equal(initialA.revision, cliState.revision);
+
+  let revision = initialA.revision;
+  const put = async (value) => {
+    const response = await fetch(viewerA.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+      body: JSON.stringify(value),
+    });
+    if (response.ok) ({ revision } = await response.clone().json());
+    return response;
+  };
+
+  // Creating a new preset with the same name as a legacy preset is rejected with 409, leaving both configs untouched.
+  assert.equal((await put({
+    action: "save", name: "legacy-default", preset: { targets: [], web: { widths: [1440] } }, createOnly: true,
+  })).status, 409);
+  assert.equal(existsSync(configPath), false);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Creating a distinct preset writes only to shared config and preserves legacy presets in the effective response.
+  const createdRes = await put({
+    action: "save", name: "viewer-new", preset: { targets: [], web: { widths: [1024] } }, createOnly: true,
+  });
+  assert.equal(createdRes.status, 200);
+  const created = await createdRes.json();
+  assert.deepEqual(Object.keys(created.presets).sort(), ["legacy-default", "legacy-extra", "viewer-new"]);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Renaming onto an existing legacy preset name is also rejected with 409.
+  assert.equal((await put({ action: "rename", name: "viewer-new", newName: "legacy-extra" })).status, 409);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Editing or setting default on a legacy-only preset writes a standalone valid shared config without mutating legacy.
+  const editedRes = await put({
+    action: "save", screen: "web", name: "legacy-default", preset: { targets: [], web: { widths: [375, 1440] } },
+  });
+  assert.equal(editedRes.status, 200);
+  const defaultedRes = await put({ action: "set-default", screen: "web", name: "legacy-extra" });
+  assert.equal(defaultedRes.status, 200);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Repo B (no legacy file) sees all shared writes and the newly set web default cleanly.
+  const fromB = await (await fetch(viewerB.url + "api/devices")).json();
+  assert.deepEqual(fromB.presets["legacy-default"], { targets: [], web: { widths: [375, 1440] } });
+  assert.deepEqual(fromB.presets["legacy-extra"], { targets: [], web: { widths: [768] } });
+  assert.deepEqual(fromB.presets["viewer-new"], { targets: [], web: { widths: [1024] } });
+  assert.deepEqual(fromB.defaultPresets, { web: "legacy-extra" });
 });
