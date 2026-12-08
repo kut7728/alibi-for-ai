@@ -16,6 +16,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/alibai"><img alt="npm の最新バージョン" src="https://img.shields.io/npm/v/alibai?color=F2C230&amp;labelColor=14171D&amp;label=npm%20%E3%83%90%E3%83%BC%E3%82%B8%E3%83%A7%E3%83%B3"></a>
   <a href="https://github.com/kut7728/alibi-for-ai/releases"><img alt="GitHub の最新リリース" src="https://img.shields.io/github/v/release/kut7728/alibi-for-ai?color=F2C230&amp;labelColor=14171D&amp;label=GitHub%20%E3%83%AA%E3%83%AA%E3%83%BC%E3%82%B9"></a>
+  <a href="https://github.com/kut7728/alibi-for-ai/actions/workflows/ci.yml"><img alt="GitHub Actions CI ステータス" src="https://github.com/kut7728/alibi-for-ai/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <img alt="Node.js 22 以降が必要" src="https://img.shields.io/badge/node-22%20%E4%BB%A5%E9%99%8D-4A5161?labelColor=14171D&amp;label=Node.js">
   <img alt="ビューアーの対応言語は英語、韓国語、日本語" src="https://img.shields.io/badge/viewer-EN%20%C2%B7%20%ED%95%9C%20%C2%B7%20%E6%97%A5-4A5161?labelColor=14171D&amp;label=%E3%83%93%E3%83%A5%E3%83%BC%E3%82%A2%E3%83%BC">
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/LICENSE"><img alt="MIT ライセンス" src="https://img.shields.io/badge/license-MIT-4A5161?labelColor=14171D&amp;label=%E3%83%A9%E3%82%A4%E3%82%BB%E3%83%B3%E3%82%B9"></a>
