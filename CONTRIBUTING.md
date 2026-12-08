@@ -69,5 +69,6 @@ Create a focused branch off the latest `main` using one of these prefixes:
 - **PR title:** Use the same English Conventional Commits format. The PR title becomes the squash commit subject on `main`.
 - **PR description:** Follow the repository's [pull request template](.github/pull_request_template.md). Summarize why the change is needed, list what changed, report the exact verification commands you ran and their outcomes, and attach screenshots for UI changes.
 - **Localized READMEs:** Whenever you update `README.md`, update `README.ko.md` and `README.ja.md` in the same PR so all three languages stay in sync.
+- **CI checks:** Opening or updating a pull request automatically runs the GitHub Actions CI workflow (`npm ci`, typecheck, tests, and build) for verification.
 - **Reviews:** Answer each review comment directly on the pull request.
-- **Merging:** Pull requests are **squash-merged** into `main` only after local verification is documented and the repository maintainer approves the change, keeping `main` history linear with one commit per PR.
+- **Merging:** Pull requests are **squash-merged** into `main` only after verification is complete and the repository maintainer approves the change, keeping `main` history linear with one commit per PR.
