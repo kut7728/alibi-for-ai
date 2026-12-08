@@ -471,7 +471,9 @@ function mobilePanel(platform, devices, choices, commands) {
       const matches = [...choices.native.values()].flat().filter(({ target, status }) =>
         status === "substituted" && target.platform === platform &&
         target.formFactor === row.formFactor && target.device === row.device);
-      const originals = [...new Set(matches.map(({ requested }) => requested.device === row.device ? requested.os : requested.device))];
+      const originals = [...new Set(matches.map(({ requested, target }) =>
+        requested.id && target.id !== requested.id && requested.device === row.device && requested.os === target.os
+          ? requested.id : requested.device === row.device ? requested.os : requested.device))];
       const device = el("th", "target-device", el("span", "target-device-name", row.device));
       device.scope = "row";
       if (originals.length) {

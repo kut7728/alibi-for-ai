@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import { basename, extname, join } from "node:path";
 import { isPresetChange } from "./device-state";
-import { changeConfig, loadDeviceState } from "./presets";
+import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
 import { RunStore, type CommentChange } from "./store";
 import { runId } from "./report";
 
@@ -78,6 +78,7 @@ function parseRunDeletion(value: unknown) {
 }
 
 export async function startViewer(root: string) {
+  sharedConfigDir();
   const store = new RunStore(root);
   const snapshots = new WeakMap<object, { body: string; etag: string }>();
   const server = createServer(async (request, response) => {
@@ -136,7 +137,7 @@ export async function startViewer(root: string) {
           if (!isPresetChange(body.value)) return text(400, "Invalid preset change.");
           const match = /^"([a-f0-9]{64})"$/.exec(request.headers["if-match"] ?? "");
           if (!match) return text(400, "Expected the preset config revision in If-Match.");
-          const snapshot = await changeConfig(body.value, match[1]);
+          const snapshot = await changeConfig(body.value, match[1], root);
           if (snapshot !== null) {
             return json({ ...snapshot.config, revision: snapshot.revision }, snapshot.stale ? 409 : 200);
           }
@@ -234,7 +235,8 @@ export async function startViewer(root: string) {
         if (type && data) return send(200, type, data);
       }
       return text(404, "Not found.");
-    } catch {
+    } catch (error) {
+      if (error instanceof ConfigDirError) return text(500, error.message);
       return text(500, "Could not load viewer data.");
     }
   });

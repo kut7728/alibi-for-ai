@@ -9,7 +9,7 @@ function label(target: Device) {
 }
 
 export async function listDevices(root: string | undefined, name: string | undefined, json: boolean) {
-  const state = await loadDeviceState(root, { includeLegacy: true });
+  const state = await loadDeviceState(root);
   const selection = selectPreset(state, name);
   if (json) {
     console.log(JSON.stringify({ ...state, selection }));
@@ -37,7 +37,7 @@ export async function listDevices(root: string | undefined, name: string | undef
       const { requested, status } = row;
       const description = requested.platform === "web" ? `${requested.width}px` : `${requested.device} · ${requested.os}`;
       const detail = status === "missing" ? ` — ${row.reason} ${row.installCommand}` :
-        status === "substituted" ? ` → ${label(row.target)}` : "";
+        status === "substituted" ? ` → ${label(row.target)}${row.reason ? ` (${row.reason})` : ""}` : "";
       console.log(`  ${status}\t${requested.platform}\t${description}${detail}`);
     }
   }
@@ -109,7 +109,8 @@ function devicePreset(chosen: Device[], widths: number[] = []) {
     if (target.platform === "web") webWidths.add(target.width);
     else {
       const { platform, formFactor, device, os } = target;
-      targets.push({ platform, formFactor, device, os });
+      const id = target.kind === "android-emulator" && target.avd ? target.avd : target.id;
+      targets.push({ id, platform, formFactor, device, os });
     }
   }
   return { targets, ...(webWidths.size ? { web: { widths: [...webWidths] } } : {}) };
@@ -129,7 +130,7 @@ export async function saveDevices(
   if (ids.length) {
     const { targets, minimums } = await loadDeviceState(root);
     for (const id of ids) {
-      const exact = targets.filter((target) => target.id === id);
+      const exact = targets.filter((target) => target.id === id || (target.platform === "android" && target.avd === id));
       const matches = exact.length ? exact : targets.filter((target) => target.platform !== "web" && target.device === id);
       if (matches.length > 1) throw new Error(`Ambiguous target "${id}". Choose an exact ID from alibai devices --json.`);
       const [target] = matches;
@@ -141,7 +142,7 @@ export async function saveDevices(
     }
   }
   const preset = devicePreset(chosen, widths);
-  const saved = await changeConfig({ action: "save", name, preset, setDefault, createOnly: !force });
+  const saved = await changeConfig({ action: "save", name, preset, setDefault, createOnly: !force }, undefined, root);
   if (!saved) throw new Error(`Preset "${name}" already exists. Use --force to replace it.`);
   console.log(json ? JSON.stringify({ name, preset, setDefault }) : `Saved preset "${name}" to ${sharedConfigPath()}.`);
 }
@@ -194,7 +195,7 @@ export async function pickDevices(root: string | undefined, json: boolean) {
     const saved = await changeConfig({ action: "save", name, preset, setDefault }, async (existing) => {
       console.error(JSON.stringify(existing, null, 2));
       return /^y(?:es)?$/i.test((await input.question(`Replace this version of preset "${name}"? [y/N] `)).trim());
-    });
+    }, root);
     if (!saved) return;
     console.log(json ? JSON.stringify({ name, preset, setDefault }) : `Saved preset "${name}" to ${sharedConfigPath()}.`);
   } finally {

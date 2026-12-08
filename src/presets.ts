@@ -15,6 +15,8 @@ const sharedFileName = "config.json";
 const legacyFileName = "alibai.config.json";
 const revisionHash = (contents: Buffer | string) => createHash("sha256").update(contents).digest("hex");
 
+export class ConfigDirError extends Error {}
+
 export type ConfigSnapshot = { config: Config; revision: string; stale?: true };
 export type ImportPresetsResult = {
   source: string;
@@ -26,8 +28,14 @@ export type ImportPresetsResult = {
 };
 
 export function sharedConfigDir(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.ALIBAI_CONFIG_DIR?.trim();
-  if (override) return resolve(override);
+  const raw = env.ALIBAI_CONFIG_DIR;
+  if (raw !== undefined && raw !== "") {
+    const override = raw.trim();
+    if (!override || !isAbsolute(override)) {
+      throw new ConfigDirError(`ALIBAI_CONFIG_DIR must be an absolute path (got "${raw}"). Set it to an absolute directory path or unset it.`);
+    }
+    return resolve(override);
+  }
   if (process.platform === "win32") {
     const appData = env.APPDATA?.trim() || join(homedir(), "AppData", "Roaming");
     return join(appData, "alibai");
@@ -64,6 +72,15 @@ export async function readLegacyConfig(root: string): Promise<ConfigSnapshot | u
   return exists ? snapshot : undefined;
 }
 
+async function readOptionalLegacyConfig(root?: string): Promise<Config | undefined> {
+  if (!root) return undefined;
+  try {
+    return (await readLegacyConfig(root))?.config;
+  } catch {
+    return undefined;
+  }
+}
+
 function mergeConfigs(shared: Config, legacy: Config): { config: Config; shadowed: string[]; legacyOnly: string[] } {
   const presets: Record<string, Preset> = { ...legacy.presets, ...shared.presets };
   const shadowed: string[] = [];
@@ -92,7 +109,7 @@ async function ensureConfigDirectory(directory: string): Promise<void> {
 }
 
 export async function changeConfig(
-  change: PresetChange, check?: string | ((preset: Preset) => Promise<boolean>),
+  change: PresetChange, check?: string | ((preset: Preset) => Promise<boolean>), root?: string,
 ): Promise<ConfigSnapshot | null> {
   if (!isPresetChange(change)) throw new Error("Invalid preset change.");
   const directory = sharedConfigDir();
@@ -100,16 +117,45 @@ export async function changeConfig(
   let confirmed: Preset | undefined;
   for (;;) {
     const result = await withDirectoryLock(join(directory, `.${sharedFileName}.lock`), sharedFileName, "these presets", async () => {
-      const current = await readConfig();
+      const [current, legacy] = await Promise.all([readConfig(), readOptionalLegacyConfig(root)]);
+      const effective = (shared: Config) => legacy ? mergeConfigs(shared, legacy).config : shared;
       if (typeof check === "string" && current.revision !== check) {
-        return { snapshot: { ...current, stale: true } } as const;
+        return { snapshot: { config: effective(current.config), revision: current.revision, stale: true } } as const;
       }
-      if (typeof check === "function" && change.action === "save" && Object.hasOwn(current.config.presets, change.name)) {
-        const existing = current.config.presets[change.name];
+      const inShared = (name: string) => Object.hasOwn(current.config.presets, name);
+      const inLegacy = (name: string) => Boolean(legacy && Object.hasOwn(legacy.presets, name));
+      const inEffective = (name: string) => inShared(name) || inLegacy(name);
+      if (typeof check === "function" && change.action === "save" && inEffective(change.name)) {
+        const existing = inShared(change.name) ? current.config.presets[change.name] : legacy!.presets[change.name];
         if (!isDeepStrictEqual(existing, confirmed)) return { existing, confirmReplace: check } as const;
       }
-      const config = applyPresetChange(current.config, change);
-      return { snapshot: config && { config, revision: revisionHash(await saveJson(directory, sharedFileName, config)) } } as const;
+      // Enforce collision protection across effective (shared + legacy) names.
+      if (change.action === "save" && change.createOnly && inEffective(change.name)) {
+        return { snapshot: null } as const;
+      }
+      if (change.action === "rename" && inEffective(change.newName)) {
+        return { snapshot: null } as const;
+      }
+      // Seed shared config from a legacy-only preset when updating, moving, clearing a screen, or setting default
+      // so the shared config remains valid standalone and the legacy alibai.config.json is never mutated.
+      const nextBase: Config = {
+        ...current.config,
+        presets: { ...current.config.presets },
+        ...(current.config.defaultPresets ? { defaultPresets: { ...current.config.defaultPresets } } : {}),
+      };
+      if (change.name !== null && !inShared(change.name) && inLegacy(change.name)) {
+        const canSeedFromLegacy =
+          (change.action === "save" && !change.createOnly) ||
+          (change.action === "set-default") ||
+          ((change.action === "rename" || change.action === "delete") && change.screen !== undefined);
+        if (canSeedFromLegacy) {
+          nextBase.presets[change.name] = legacy!.presets[change.name];
+        }
+      }
+      const config = applyPresetChange(nextBase, change);
+      if (!config) return { snapshot: null } as const;
+      const revision = revisionHash(await saveJson(directory, sharedFileName, config));
+      return { snapshot: { config: effective(config), revision } } as const;
     });
     if (result.existing === undefined) return result.snapshot;
     if (!await result.confirmReplace(result.existing)) return null;
@@ -118,11 +164,11 @@ export async function changeConfig(
 }
 
 export async function importPresets(sourcePath: string): Promise<ImportPresetsResult> {
+  const directory = sharedConfigDir();
+  const target = sharedConfigPath();
   const resolvedSource = resolve(sourcePath);
   const { snapshot: legacy, exists } = await readConfigFile(resolvedSource);
   if (!exists) throw new Error(`No legacy config found at ${resolvedSource}.`);
-  const directory = sharedConfigDir();
-  const target = sharedConfigPath();
   if (Object.keys(legacy.config.presets).length === 0) {
     return { source: resolvedSource, target, imported: [], unchanged: [], conflicts: [], defaultsImported: false };
   }
@@ -146,16 +192,30 @@ export async function importPresets(sourcePath: string): Promise<ImportPresetsRe
     if (conflicts.length) {
       return { source: resolvedSource, target, imported: [], unchanged, conflicts, defaultsImported: false };
     }
-    const next: Config = { ...current.config, presets: nextPresets };
-    const hasSharedDefault = current.config.defaultPreset !== undefined || current.config.defaultPresets !== undefined;
+    const next: Config = {
+      ...current.config,
+      presets: nextPresets,
+      ...(current.config.defaultPresets ? { defaultPresets: { ...current.config.defaultPresets } } : {}),
+    };
+    const sharedApp = defaultForScreen(current.config, "app");
+    const sharedWeb = defaultForScreen(current.config, "web");
+    const legacyApp = defaultForScreen(legacy.config, "app");
+    const legacyWeb = defaultForScreen(legacy.config, "web");
     let defaultsImported = false;
-    if (!hasSharedDefault) {
+    if (sharedApp === undefined && sharedWeb === undefined) {
       if (legacy.config.defaultPreset !== undefined) {
         next.defaultPreset = legacy.config.defaultPreset;
         defaultsImported = true;
       }
       if (legacy.config.defaultPresets !== undefined) {
         next.defaultPresets = { ...legacy.config.defaultPresets };
+        defaultsImported = true;
+      }
+    } else {
+      const nextApp = sharedApp ?? legacyApp;
+      const nextWeb = sharedWeb ?? legacyWeb;
+      if ((sharedApp === undefined && nextApp !== undefined) || (sharedWeb === undefined && nextWeb !== undefined)) {
+        next.defaultPresets = { ...(nextApp ? { app: nextApp } : {}), ...(nextWeb ? { web: nextWeb } : {}) };
         defaultsImported = true;
       }
     }
@@ -168,8 +228,7 @@ export async function importPresets(sourcePath: string): Promise<ImportPresetsRe
   });
 }
 
-export async function loadDeviceState(root?: string, options?: { includeLegacy?: boolean }) {
-  const includeLegacy = options?.includeLegacy === true;
+export async function loadDeviceState(root?: string) {
   const [shared, discovery] = await Promise.all([readConfig(), discoverDevices(root)]);
   const notes = [...discovery.notes];
   let config = shared.config;
@@ -178,18 +237,15 @@ export async function loadDeviceState(root?: string, options?: { includeLegacy?:
       const legacy = await readLegacyConfig(root);
       if (legacy) {
         const merged = mergeConfigs(shared.config, legacy.config);
+        config = merged.config;
         for (const name of merged.shadowed) {
           notes.push(`Shared preset "${name}" takes precedence over legacy alibai.config.json in this worktree.`);
         }
-        const unimportedDefaults = shared.config.defaultPreset === undefined && shared.config.defaultPresets === undefined &&
-          (legacy.config.defaultPreset !== undefined || legacy.config.defaultPresets !== undefined);
-        if (includeLegacy) {
-          config = merged.config;
-          if (merged.legacyOnly.length || unimportedDefaults) {
-            notes.push('Legacy presets in alibai.config.json are active as a fallback. Run "alibai devices import" to copy them into your shared presets.');
-          }
-        } else if (merged.legacyOnly.length || unimportedDefaults) {
-          notes.push('Legacy presets found in alibai.config.json. Run "alibai devices import" to import them into your shared presets.');
+        const unimportedDefaults =
+          (defaultForScreen(shared.config, "app") === undefined && defaultForScreen(legacy.config, "app") !== undefined) ||
+          (defaultForScreen(shared.config, "web") === undefined && defaultForScreen(legacy.config, "web") !== undefined);
+        if (merged.legacyOnly.length || unimportedDefaults) {
+          notes.push('Legacy presets in alibai.config.json are active as a fallback. Run "alibai devices import" to copy them into your shared presets.');
         }
       }
     } catch (error) {

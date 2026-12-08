@@ -2,7 +2,7 @@ export const formFactors = ["small-phone", "large-phone", "tablet", "foldable", 
 export type FormFactor = typeof formFactors[number];
 export type EvidenceTarget = { formFactor?: FormFactor; device?: string; os?: string; viewport?: string };
 export type MobilePlatform = "ios" | "android";
-export type PresetTarget = { platform: MobilePlatform; formFactor: FormFactor; device: string; os: string };
+export type PresetTarget = { id?: string; platform: MobilePlatform; formFactor: FormFactor; device: string; os: string };
 export type MobileDevice = PresetTarget & {
   id: string;
   kind: "simulator" | "avd" | "android-emulator" | "android-device";
@@ -75,7 +75,7 @@ export type PresetChange =
 
 type TargetRequest = PresetTarget | { platform: "web"; width: number };
 export type Resolution = { requested: TargetRequest } & (
-  | { status: "ok" | "substituted"; target: Device }
+  | { status: "ok" | "substituted"; target: Device; reason?: string }
   | { status: "missing"; installCommand: string; reason: string }
 );
 const iosVersion = (os: string) => /^iOS (\d+(?:\.\d+)*)$/i.exec(os)?.[1];
@@ -96,8 +96,9 @@ export function isPresetName(value: unknown): value is string {
 
 function isTarget(value: unknown): value is PresetTarget {
   if (!object(value)) return false;
-  const { platform, formFactor, device, os } = value;
-  if (!keys(value, ["platform", "formFactor", "device", "os"]) ||
+  const { id, platform, formFactor, device, os } = value;
+  if (!keys(value, ["id", "platform", "formFactor", "device", "os"]) ||
+      (id !== undefined && (typeof id !== "string" || !id.trim() || id.length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(id))) ||
       typeof formFactor !== "string" || !formFactors.some((factor) => factor === formFactor) ||
       typeof device !== "string" || !device.trim() || device.length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(device) ||
       typeof os !== "string" || os.length > 64) return false;
@@ -251,7 +252,7 @@ export function installHint(discovery: Discovery, requested: Pick<PresetTarget, 
 }
 
 function resolveTarget(discovery: Discovery, requested: PresetTarget, host: Host): Resolution {
-  const { platform, device, formFactor, os } = requested;
+  const { id, platform, device, formFactor, os } = requested;
   const ios = platform === "ios";
   const version = ios ? iosVersion(os) : undefined;
   const api = ios ? undefined : androidApi(os);
@@ -262,6 +263,8 @@ function resolveTarget(discovery: Discovery, requested: PresetTarget, host: Host
     requested, status: "missing", reason: "The app's Android minimum SDK is unknown.",
     installCommand: "Verify the app's minimum SDK before selecting an Android target.",
   };
+  const matchesId = (entry: MobileDevice) =>
+    id !== undefined && (entry.id === id || (entry.platform === "android" && entry.avd === id));
   const devices = discovery.targets.filter((entry): entry is MobileDevice =>
     entry.platform === platform && entry.available && entry.formFactor === formFactor &&
     (ios ? Boolean(entry.version) && (!minimum || compareVersions(entry.version!, String(minimum)) >= 0) :
@@ -273,6 +276,15 @@ function resolveTarget(discovery: Discovery, requested: PresetTarget, host: Host
   const order = (a: MobileDevice, b: MobileDevice) =>
     ios ? compareVersions(a.version!, b.version!) : a.api! - b.api!;
   const exact = (entry: MobileDevice) => entry.device === device && exactOs(entry);
+  if (id !== undefined) {
+    const exactTarget = devices.find(matchesId);
+    if (exactTarget) {
+      const meetsRequestedMin = os !== "min" || minimum === undefined ||
+        (ios ? compareVersions(exactTarget.version!, String(minimum)) === 0 : exactTarget.api === minimum);
+      const matched = alias ? meetsRequestedMin : exactOs(exactTarget);
+      return { requested, target: exactTarget, status: matched ? "ok" : "substituted" };
+    }
+  }
   const target = devices.sort((a, b) => {
     const byVersion = alias ? (os === "min" ? order(a, b) : order(b, a)) :
       Number(exact(b)) - Number(exact(a)) ||
@@ -281,6 +293,18 @@ function resolveTarget(discovery: Discovery, requested: PresetTarget, host: Host
     return byVersion || Number(b.device === device) - Number(a.device === device) ||
       Number(b.booted) - Number(a.booted) || order(b, a) || a.id.localeCompare(b.id);
   })[0];
+  if (id !== undefined) {
+    const installed = discovery.targets.find((entry): entry is MobileDevice => entry.platform === platform && matchesId(entry));
+    const idReason = installed
+      ? `Saved target "${id}" is unavailable or incompatible with the project minimum.`
+      : `Saved target "${id}" was not found on this machine.`;
+    if (target) return { requested, target, status: "substituted", reason: idReason };
+    return {
+      requested, status: "missing",
+      reason: `${idReason} No available ${platform} ${formFactor} target${minimum ? ` meeting the project minimum (${minimum})` : ""}.`,
+      installCommand: installHint(discovery, requested, host),
+    };
+  }
   if (target) {
     const meetsRequestedMin = os !== "min" || minimum === undefined ||
       (ios ? compareVersions(target.version!, String(minimum)) === 0 : target.api === minimum);
