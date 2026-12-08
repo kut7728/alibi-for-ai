@@ -7,7 +7,7 @@ description: Run tests and record local evidence with Alibi for AI, including UI
 
 1. Follow the targets and OS versions explicitly requested in the prompt. Verify their availability with `alibai devices --json`.
 2. If the prompt names a preset, read its resolved run targets with `alibai devices --preset <name> --json`.
-3. Otherwise read `alibai devices --json` before testing. Device presets are shared across all repositories and Git worktrees for the current user account (stored in the user-scoped alibai config, overridable via `ALIBAI_CONFIG_DIR`). If `presets` is nonempty, use `selection.targets`. Alibai applies the app and web defaults or the shared default. Without an app default it selects currently booted iOS simulators and Android emulators.
+3. Otherwise read `alibai devices --json` before testing. Device presets are shared across all repositories and Git worktrees for the current user account (stored in the user-scoped alibai config, overridable via an absolute `ALIBAI_CONFIG_DIR` path). If `presets` is nonempty, use `selection.targets`. Alibai applies the app and web defaults or the shared default. Without an app default it selects currently booted iOS simulators and Android emulators.
 
 If the prompt gives no targets or preset and `presets` is empty, briefly show the available device and OS combinations and web widths, then ask once which to test. Recommend one eligible booted device and, when available, a different form factor on the same platform. For web, recommend 375px and 1440px and ask for the browser in the same prompt if needed. Tell the user they can also choose directly in the viewer's **Test targets** tab (which reads and saves the same shared user presets).
 
