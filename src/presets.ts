@@ -12,7 +12,6 @@ import { readOptionalFile, saveJson, withDirectoryLock } from "./files";
 import { parseJson } from "./report";
 
 const sharedFileName = "config.json";
-const legacyStateFileName = "legacy-state.json";
 const legacyFileName = "alibai.config.json";
 const revisionHash = (contents: Buffer | string) => createHash("sha256").update(contents).digest("hex");
 
@@ -30,10 +29,12 @@ export type ImportPresetsResult = {
 
 type LegacyFileState = {
   imported?: boolean;
+  importedPresets?: Record<string, string>;
   hiddenPresets?: string[];
   clearedDefaults?: TargetScreen[];
 };
 type LegacyState = Record<string, LegacyFileState>;
+type SharedSnapshot = { config: Config; legacyState: LegacyState; revision: string };
 
 export function sharedConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   const raw = env.ALIBAI_CONFIG_DIR;
@@ -70,13 +71,28 @@ async function canonicalPath(path: string): Promise<string> {
   }
 }
 
+function presetHash(preset: Preset): string {
+  const canonical = {
+    targets: preset.targets.map(({ id, platform, formFactor, device, os }) =>
+      ({ ...(id !== undefined ? { id } : {}), platform, formFactor, device, os })),
+    ...(preset.web ? { web: { widths: [...preset.web.widths] } } : {}),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
 function isLegacyState(value: unknown): value is LegacyState {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   return Object.values(value).every((entry) => {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
     const record = entry as Record<string, unknown>;
-    if (!Object.keys(record).every((key) => ["imported", "hiddenPresets", "clearedDefaults"].includes(key))) return false;
+    if (!Object.keys(record).every((key) => ["imported", "importedPresets", "hiddenPresets", "clearedDefaults"].includes(key))) {
+      return false;
+    }
     if (record.imported !== undefined && typeof record.imported !== "boolean") return false;
+    if (record.importedPresets !== undefined) {
+      if (!record.importedPresets || typeof record.importedPresets !== "object" || Array.isArray(record.importedPresets)) return false;
+      if (!Object.values(record.importedPresets as Record<string, unknown>).every((v) => typeof v === "string")) return false;
+    }
     if (record.hiddenPresets !== undefined && (!Array.isArray(record.hiddenPresets) || !record.hiddenPresets.every((v) => typeof v === "string"))) {
       return false;
     }
@@ -87,13 +103,12 @@ function isLegacyState(value: unknown): value is LegacyState {
   });
 }
 
-async function readLegacyState(directory = sharedConfigDir()): Promise<LegacyState> {
-  const path = join(directory, legacyStateFileName);
-  const contents = await readOptionalFile(path);
-  if (contents === undefined) return {};
-  const value = parseJson(contents.toString("utf8"), path);
-  if (!isLegacyState(value)) throw new Error(`Invalid legacy preset state in ${path}.`);
-  return value;
+function stripPublicConfig(config: Config): Config {
+  return {
+    presets: config.presets,
+    ...(config.defaultPreset !== undefined ? { defaultPreset: config.defaultPreset } : {}),
+    ...(config.defaultPresets !== undefined ? { defaultPresets: config.defaultPresets } : {}),
+  };
 }
 
 function filterLegacyConfig(legacy: Config, entry?: LegacyFileState): Config | undefined {
@@ -119,6 +134,33 @@ function filterLegacyConfig(legacy: Config, entry?: LegacyFileState): Config | u
   return result;
 }
 
+async function readSharedSnapshot(path = sharedConfigPath()): Promise<SharedSnapshot> {
+  const contents = await readOptionalFile(path);
+  if (contents === undefined) {
+    return { config: { presets: {} }, legacyState: {}, revision: revisionHash("") };
+  }
+  const value = parseJson(contents.toString("utf8"), path);
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid presets in ${path}.`);
+  const record = value as Record<string, unknown>;
+  let legacyState: LegacyState = {};
+  let candidate: Record<string, unknown> = record;
+  if (Object.hasOwn(record, "legacyState")) {
+    if (!isLegacyState(record.legacyState)) throw new Error(`Invalid presets in ${path}.`);
+    legacyState = record.legacyState;
+    const rest = { ...record };
+    delete rest.legacyState;
+    candidate = rest;
+  }
+  if (!isConfig(candidate)) throw new Error(`Invalid presets in ${path}.`);
+  return { config: stripPublicConfig(candidate), legacyState, revision: revisionHash(contents) };
+}
+
+async function saveSharedSnapshot(directory: string, config: Config, legacyState: LegacyState): Promise<string> {
+  const cleanConfig = stripPublicConfig(config);
+  const stored = Object.keys(legacyState).length ? { ...cleanConfig, legacyState } : cleanConfig;
+  return revisionHash(await saveJson(directory, sharedFileName, stored));
+}
+
 async function readConfigFile(path: string): Promise<{ snapshot: ConfigSnapshot; exists: boolean }> {
   const contents = await readOptionalFile(path);
   if (contents === undefined) {
@@ -130,7 +172,8 @@ async function readConfigFile(path: string): Promise<{ snapshot: ConfigSnapshot;
 }
 
 export async function readConfig(): Promise<ConfigSnapshot> {
-  return (await readConfigFile(sharedConfigPath())).snapshot;
+  const { config, revision } = await readSharedSnapshot();
+  return { config, revision };
 }
 
 export async function readLegacyConfig(root: string): Promise<ConfigSnapshot | undefined> {
@@ -189,11 +232,11 @@ export async function changeConfig(
   let confirmed: Preset | undefined;
   for (;;) {
     const result = await withDirectoryLock(join(directory, `.${sharedFileName}.lock`), sharedFileName, "these presets", async () => {
-      const [current, legacyState] = await Promise.all([readConfig(), readLegacyState(directory)]);
-      const legacyInfo = await readActiveLegacy(root, legacyState);
+      const current = await readSharedSnapshot(join(directory, sharedFileName));
+      const legacyInfo = await readActiveLegacy(root, current.legacyState);
       const legacy = legacyInfo?.active;
       const effective = (shared: Config, activeLegacy: Config | undefined) =>
-        activeLegacy ? mergeConfigs(shared, activeLegacy).config : shared;
+        activeLegacy ? mergeConfigs(shared, activeLegacy).config : stripPublicConfig(shared);
       if (typeof check === "string" && current.revision !== check) {
         return { snapshot: { config: effective(current.config, legacy), revision: current.revision, stale: true } } as const;
       }
@@ -246,14 +289,17 @@ export async function changeConfig(
       const config = applyPresetChange(nextBase, change);
       if (!config) return { snapshot: null } as const;
 
-      let nextLegacyState: LegacyState | undefined;
+      let nextLegacyState = current.legacyState;
       let nextActiveLegacy = legacy;
-      if (legacyInfo && legacy) {
-        const prevEntry: LegacyFileState = Object.hasOwn(legacyState, legacyInfo.key) ? legacyState[legacyInfo.key] : {};
+      if (legacyInfo) {
+        const prevEntry: LegacyFileState = Object.hasOwn(current.legacyState, legacyInfo.key)
+          ? current.legacyState[legacyInfo.key]
+          : {};
         const hidden = new Set(prevEntry.hiddenPresets ?? []);
         const cleared = new Set<TargetScreen>(prevEntry.clearedDefaults ?? []);
+        const importedPresets = prevEntry.importedPresets ? { ...prevEntry.importedPresets } : undefined;
         let stateChanged = false;
-        if ((change.action === "rename" || change.action === "delete") && !change.screen && Object.hasOwn(legacy.presets, change.name)) {
+        if ((change.action === "rename" || change.action === "delete") && !change.screen && Object.hasOwn(legacyInfo.raw.presets, change.name)) {
           if (!hidden.has(change.name)) {
             hidden.add(change.name);
             stateChanged = true;
@@ -262,7 +308,7 @@ export async function changeConfig(
         if (change.action === "set-default" && change.name === null) {
           const screens: TargetScreen[] = change.screen ? [change.screen] : ["app", "web"];
           for (const screen of screens) {
-            if (defaultForScreen(legacy, screen) !== undefined && !cleared.has(screen)) {
+            if (defaultForScreen(legacyInfo.raw, screen) !== undefined && !cleared.has(screen)) {
               cleared.add(screen);
               stateChanged = true;
             }
@@ -270,7 +316,7 @@ export async function changeConfig(
         } else if (change.action === "delete" && !change.screen) {
           for (const screen of ["app", "web"] as const) {
             if (defaultForScreen(current.config, screen) === change.name &&
-                defaultForScreen(legacy, screen) !== undefined && !cleared.has(screen)) {
+                defaultForScreen(legacyInfo.raw, screen) !== undefined && !cleared.has(screen)) {
               cleared.add(screen);
               stateChanged = true;
             }
@@ -279,16 +325,16 @@ export async function changeConfig(
         if (stateChanged) {
           const nextEntry: LegacyFileState = {
             ...(prevEntry.imported ? { imported: true } : {}),
+            ...(importedPresets && Object.keys(importedPresets).length ? { importedPresets } : {}),
             ...(hidden.size ? { hiddenPresets: [...hidden] } : {}),
             ...(cleared.size ? { clearedDefaults: [...cleared] } : {}),
           };
-          nextLegacyState = { ...legacyState, [legacyInfo.key]: nextEntry };
+          nextLegacyState = { ...current.legacyState, [legacyInfo.key]: nextEntry };
           nextActiveLegacy = filterLegacyConfig(legacyInfo.raw, nextEntry);
         }
       }
 
-      const revision = revisionHash(await saveJson(directory, sharedFileName, config));
-      if (nextLegacyState) await saveJson(directory, legacyStateFileName, nextLegacyState);
+      const revision = await saveSharedSnapshot(directory, config, nextLegacyState);
       return { snapshot: { config: effective(config, nextActiveLegacy), revision } } as const;
     });
     if (result.existing === undefined) return result.snapshot;
@@ -309,17 +355,40 @@ export async function importPresets(sourcePath: string): Promise<ImportPresetsRe
   }
   await ensureConfigDirectory(directory);
   return withDirectoryLock(join(directory, `.${sharedFileName}.lock`), sharedFileName, "these presets", async () => {
-    const [current, legacyState] = await Promise.all([readConfig(), readLegacyState(directory)]);
+    const current = await readSharedSnapshot(join(directory, sharedFileName));
+    const prevEntry: LegacyFileState = Object.hasOwn(current.legacyState, sourceKey)
+      ? current.legacyState[sourceKey]
+      : {};
+    const hidden = new Set(prevEntry.hiddenPresets ?? []);
+    const cleared = new Set<TargetScreen>(prevEntry.clearedDefaults ?? []);
+    const prevImported = prevEntry.importedPresets ?? {};
+    const nextImportedPresets: Record<string, string> = { ...prevImported };
+
     const imported: string[] = [];
     const unchanged: string[] = [];
     const conflicts: string[] = [];
     const nextPresets: Record<string, Preset> = { ...current.config.presets };
     for (const [name, preset] of Object.entries(legacy.config.presets)) {
+      const digest = presetHash(preset);
+      // Presets explicitly renamed/deleted before or after import stay suppressed on re-import.
+      if (hidden.has(name)) {
+        nextImportedPresets[name] = digest;
+        continue;
+      }
+      // Presets already imported from this exact legacy version stay idempotent (no resurrection, no bogus conflict).
+      if (Object.hasOwn(prevImported, name) && prevImported[name] === digest) {
+        if (Object.hasOwn(current.config.presets, name) && isDeepStrictEqual(current.config.presets[name], preset)) {
+          unchanged.push(name);
+        }
+        continue;
+      }
       if (!Object.hasOwn(current.config.presets, name)) {
         imported.push(name);
         nextPresets[name] = preset;
+        nextImportedPresets[name] = digest;
       } else if (isDeepStrictEqual(current.config.presets[name], preset)) {
         unchanged.push(name);
+        nextImportedPresets[name] = digest;
       } else {
         conflicts.push(name);
       }
@@ -334,16 +403,17 @@ export async function importPresets(sourcePath: string): Promise<ImportPresetsRe
     };
     const sharedApp = defaultForScreen(current.config, "app");
     const sharedWeb = defaultForScreen(current.config, "web");
-    const legacyApp = defaultForScreen(legacy.config, "app");
-    const legacyWeb = defaultForScreen(legacy.config, "web");
+    const rawLegacyApp = !cleared.has("app") ? defaultForScreen(legacy.config, "app") : undefined;
+    const rawLegacyWeb = !cleared.has("web") ? defaultForScreen(legacy.config, "web") : undefined;
+    const legacyApp = rawLegacyApp && !hidden.has(rawLegacyApp) && Object.hasOwn(nextPresets, rawLegacyApp) ? rawLegacyApp : undefined;
+    const legacyWeb = rawLegacyWeb && !hidden.has(rawLegacyWeb) && Object.hasOwn(nextPresets, rawLegacyWeb) ? rawLegacyWeb : undefined;
     let defaultsImported = false;
     if (sharedApp === undefined && sharedWeb === undefined) {
-      if (legacy.config.defaultPreset !== undefined) {
-        next.defaultPreset = legacy.config.defaultPreset;
+      if (legacyApp !== undefined && legacyApp === legacyWeb && legacy.config.defaultPreset === legacyApp && !legacy.config.defaultPresets) {
+        next.defaultPreset = legacyApp;
         defaultsImported = true;
-      }
-      if (legacy.config.defaultPresets !== undefined) {
-        next.defaultPresets = { ...legacy.config.defaultPresets };
+      } else if (legacyApp !== undefined || legacyWeb !== undefined) {
+        next.defaultPresets = { ...(legacyApp ? { app: legacyApp } : {}), ...(legacyWeb ? { web: legacyWeb } : {}) };
         defaultsImported = true;
       }
     } else {
@@ -354,22 +424,26 @@ export async function importPresets(sourcePath: string): Promise<ImportPresetsRe
         defaultsImported = true;
       }
     }
-    if (imported.length > 0 || defaultsImported) {
+    const nextCleared = new Set<TargetScreen>(cleared);
+    if (defaultForScreen(legacy.config, "app") !== undefined) nextCleared.add("app");
+    if (defaultForScreen(legacy.config, "web") !== undefined) nextCleared.add("web");
+    const nextEntry: LegacyFileState = {
+      imported: true,
+      ...(Object.keys(nextImportedPresets).length ? { importedPresets: nextImportedPresets } : {}),
+      ...(hidden.size ? { hiddenPresets: [...hidden] } : {}),
+      ...(nextCleared.size ? { clearedDefaults: [...nextCleared] } : {}),
+    };
+    const stateChanged = !isDeepStrictEqual(prevEntry, nextEntry);
+    if (imported.length > 0 || defaultsImported || stateChanged) {
       if (!isConfig(next)) throw new Error(`Invalid presets after importing from ${resolvedSource}.`);
-      await saveJson(directory, sharedFileName, next);
-    }
-    if (!legacyState[sourceKey]?.imported) {
-      await saveJson(directory, legacyStateFileName, { ...legacyState, [sourceKey]: { imported: true } });
+      await saveSharedSnapshot(directory, next, { ...current.legacyState, [sourceKey]: nextEntry });
     }
     return { source: resolvedSource, target, imported, unchanged, conflicts, defaultsImported };
   });
 }
 
 export async function loadDeviceState(root?: string) {
-  const directory = sharedConfigDir();
-  const [shared, legacyState, discovery] = await Promise.all([
-    readConfig(), readLegacyState(directory), discoverDevices(root),
-  ]);
+  const [shared, discovery] = await Promise.all([readSharedSnapshot(), discoverDevices(root)]);
   const notes = [...discovery.notes];
   let config = shared.config;
   if (root) {
@@ -377,7 +451,7 @@ export async function loadDeviceState(root?: string) {
       const legacy = await readLegacyConfig(root);
       if (legacy) {
         const key = await canonicalPath(legacyConfigPath(root));
-        const entry = Object.hasOwn(legacyState, key) ? legacyState[key] : undefined;
+        const entry = Object.hasOwn(shared.legacyState, key) ? shared.legacyState[key] : undefined;
         const activeLegacy = filterLegacyConfig(legacy.config, entry);
         if (activeLegacy) {
           const merged = mergeConfigs(shared.config, activeLegacy);
