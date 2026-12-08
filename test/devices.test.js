@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { execFile, execFileSync, spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const { once } = require("node:events");
-const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
+const { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
 const { createServer } = require("node:net");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
@@ -11,7 +11,7 @@ const { promisify } = require("node:util");
 const { parseSimctl, parseAvd, parseAdbDevices, parseAdbTarget, classify, parseIosMinimum, parseAndroidMinimum } =
   require("../dist/devices");
 const { resolvePreset } = require("../dist/device-state");
-const { changeConfig, readConfig } = require("../dist/presets");
+const { changeConfig, readConfig, sharedConfigDir } = require("../dist/presets");
 const { startViewer } = require("../dist/viewer");
 
 const fixtures = join(__dirname, "fixtures/devices");
@@ -24,6 +24,20 @@ function repository(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   execFileSync("git", ["init", "-q", root]);
   return root;
+}
+
+function isolatedConfig(t, nested = "shared") {
+  const base = mkdtempSync(join(tmpdir(), "alibai-config-"));
+  const configDir = join(base, nested);
+  const configPath = join(configDir, "config.json");
+  const previous = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = previous;
+    rmSync(base, { recursive: true, force: true });
+  });
+  return { configDir, configPath, env: { ...process.env, ALIBAI_CONFIG_DIR: configDir } };
 }
 
 function write(path, body) {
@@ -192,26 +206,27 @@ test("missing targets suggest compatible installed runtimes, images, and host pr
 });
 
 test("the picker write checks for concurrent creates and asks again for changed presets", async (t) => {
-  const root = repository(t);
+  isolatedConfig(t);
   const save = (width) => ({ action: "save", name: "release", preset: { targets: [], web: { widths: [width] } } });
   const widths = (preset) => preset.web.widths[0];
-  await changeConfig(root, save(412));
+  await changeConfig(save(412));
   const seen = [];
-  const cancelled = await changeConfig(root, { ...save(375), setDefault: true }, async (current) => {
+  const cancelled = await changeConfig({ ...save(375), setDefault: true }, async (current) => {
     seen.push(widths(current));
     if (seen.length > 1) return false;
-    await changeConfig(root, save(768));
+    await changeConfig(save(768));
     return true;
   });
   assert.deepEqual(seen, [412, 768]);
   assert.equal(cancelled, null);
-  assert.deepEqual((await readConfig(root)).config, { presets: { release: save(768).preset } });
-  const saved = await changeConfig(root, { ...save(375), setDefault: true }, async (current) => widths(current) === 768);
+  assert.deepEqual((await readConfig()).config, { presets: { release: save(768).preset } });
+  const saved = await changeConfig({ ...save(375), setDefault: true }, async (current) => widths(current) === 768);
   assert.deepEqual(saved.config, { defaultPreset: "release", presets: { release: save(375).preset } });
 });
 
 test("discovery kills a tool that ignores SIGTERM at the timeout", { skip: process.platform === "win32", timeout: 12000 }, async (t) => {
   const root = repository(t);
+  const { env } = isolatedConfig(t);
   const xcrun = join(root, "bin/xcrun");
   write(xcrun, `#!/usr/bin/env node
 process.on("SIGTERM", () => {});
@@ -223,7 +238,7 @@ setTimeout(() => console.log("{}"), 10000);
   write(preload, 'Object.defineProperty(process, "platform", { value: "darwin" });');
   const { stdout } = await promisify(execFile)(process.execPath, ["--require", preload, cli, "devices", "--json"], {
     cwd: root,
-    env: { ...process.env, PATH: `${dirname(xcrun)}:${process.env.PATH}`, ANDROID_HOME: join(root, "sdk") },
+    env: { ...env, PATH: `${dirname(xcrun)}:${process.env.PATH}`, ANDROID_HOME: join(root, "sdk") },
     timeout: 8000,
   });
   assert.equal(readFileSync(join(root, "started"), "utf8"), "");
@@ -234,6 +249,7 @@ setTimeout(() => console.log("{}"), 10000);
 
 test("devices JSON resolves explicit, default, and booted selections without launching a target", async (t) => {
   const root = repository(t);
+  const { env: configEnv } = isolatedConfig(t);
   const responses = {
     "host:devices-l": sample("adb-devices.txt").split("\n").slice(1).join("\n"),
     "host:transport:emulator-5554": sample("getprop.txt"),
@@ -284,7 +300,7 @@ test("devices JSON resolves explicit, default, and booted selections without lau
   const gradle = join(root, "android/app/build.gradle.kts");
   write(gradle, "android { defaultConfig { minSdk = 24 } }");
   const env = {
-    ...process.env, ANDROID_HOME: join(root, "sdk"), ANDROID_AVD_HOME: join(root, "avd"),
+    ...configEnv, ANDROID_HOME: join(root, "sdk"), ANDROID_AVD_HOME: join(root, "avd"),
     ADB_SERVER_SOCKET: `tcp:127.0.0.1:${adb.address().port}`,
   };
   const invoke = async (...args) => JSON.parse((await promisify(execFile)(
@@ -352,7 +368,7 @@ test("devices JSON resolves explicit, default, and booted selections without lau
 
 test("devices save handles mixed, native-only, and web-only presets without a TTY", async (t) => {
   const root = repository(t);
-  const configPath = join(root, "alibai.config.json");
+  const { configPath, env } = isolatedConfig(t);
   const preload = join(root, "discovery.cjs");
   const { targets, iosRuntimes } = simctl();
   const [phone, tablet] = ["fixture-se", "fixture-ipad"].map((id) => targets.find((target) => target.id === id));
@@ -361,23 +377,25 @@ test("devices save handles mixed, native-only, and web-only presets without a TT
   write(preload, `require(${JSON.stringify(require.resolve("../dist/devices"))}).discoverDevices =
     async () => (${JSON.stringify(discovery)});`);
   const invoke = (...args) => spawnSync(process.execPath, ["--require", preload, cli, "devices", "--json", ...args],
-    { cwd: root, encoding: "utf8", input: "" });
+    { cwd: root, env, encoding: "utf8", input: "" });
   const run = (...args) => {
     const child = invoke(...args);
     assert.equal(child.status, 0, child.stderr);
     return JSON.parse(child.stdout);
   };
-  const mobile = [phone, tablet].map(({ platform, formFactor, device, os }) => ({ platform, formFactor, device, os }));
+  const mobile = [phone, tablet].map(({ id, platform, formFactor, device, os }) => ({ id, platform, formFactor, device, os }));
   const mixed = run("save", "--name", "First run", "--target", phone.id, "--target", tablet.device,
     "--target", phone.id, "--web-width", "375", "--web-width", "01440", "--default");
   assert.deepEqual(mixed, { name: "First run", preset: { targets: mobile, web: { widths: [375, 1440] } }, setDefault: true });
+  assert.equal(existsSync(join(root, "alibai.config.json")), false);
+  assert.equal(existsSync(configPath), true);
   const first = run();
   assert.equal(first.selection.preset, mixed.name);
   assert.deepEqual(first.selection.targets.map(({ target }) => target.id), [phone.id, tablet.id, "web:375", "web:1440"]);
 
   const web = run("save", "--name", "web", "--web-width", "412");
   assert.deepEqual(web.preset, { targets: [], web: { widths: [412] } });
-  const { config } = await readConfig(root);
+  const { config } = await readConfig();
   config.defaultPresets = { app: mixed.name, web: web.name };
   write(configPath, JSON.stringify(config));
   const before = readFileSync(configPath, "utf8");
@@ -393,7 +411,7 @@ test("devices save handles mixed, native-only, and web-only presets without a TT
   }
   const native = run("save", "--name", mixed.name, "--force", "--target", tablet.id);
   assert.deepEqual(native.preset, { targets: [mobile[1]] });
-  assert.deepEqual((await readConfig(root)).config, { ...config, presets: { [mixed.name]: native.preset, web: web.preset } });
+  assert.deepEqual((await readConfig()).config, { ...config, presets: { [mixed.name]: native.preset, web: web.preset } });
   assert.deepEqual(run().selection.targets.map(({ target }) => target.id), [tablet.id, "web:412"]);
   run("save", "--name", "web", "--force", "--web-width", "1440", "--default");
   const shared = run();
@@ -404,7 +422,7 @@ test("devices save handles mixed, native-only, and web-only presets without a TT
 
 test("devices save rejects invalid arguments and config without modifying the file", (t) => {
   const root = repository(t);
-  const path = join(root, "alibai.config.json");
+  const { configPath: path, env } = isolatedConfig(t);
   const valid = '{"presets":{}}';
   write(path, valid);
   for (const [args, error] of [
@@ -419,7 +437,7 @@ test("devices save rejects invalid arguments and config without modifying the fi
     [["--name", "bad", "--web-width", "375", "--default=false"], /--default does not take a value/],
     [["--name", "bad", "--web-width", "375", "--screen", "web"], /Unknown option '--screen'/],
   ]) {
-    const child = spawnSync(process.execPath, [cli, "devices", "save", "--json", ...args], { cwd: root, encoding: "utf8" });
+    const child = spawnSync(process.execPath, [cli, "devices", "save", "--json", ...args], { cwd: root, env, encoding: "utf8" });
     assert.equal(child.status, 1, args.join(" "));
     assert.equal(child.stdout, "");
     assert.match(JSON.parse(child.stderr).error, error);
@@ -428,7 +446,7 @@ test("devices save rejects invalid arguments and config without modifying the fi
   const invalid = '{"presets":{},"extra":true}';
   write(path, invalid);
   const child = spawnSync(process.execPath,
-    [cli, "devices", "save", "--name", "recovery", "--web-width", "375", "--force", "--json"], { cwd: root, encoding: "utf8" });
+    [cli, "devices", "save", "--name", "recovery", "--web-width", "375", "--force", "--json"], { cwd: root, env, encoding: "utf8" });
   assert.equal(child.status, 1);
   assert.match(JSON.parse(child.stderr).error, /Invalid presets/);
   assert.equal(readFileSync(path, "utf8"), invalid);
@@ -436,10 +454,10 @@ test("devices save rejects invalid arguments and config without modifying the fi
 
 test("the loopback preset API validates, serializes writes, and protects existing data", async (t) => {
   const root = repository(t);
+  const { configPath } = isolatedConfig(t);
   const { server, url } = await startViewer(root);
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const endpoint = url + "api/devices";
-  const configPath = join(root, "alibai.config.json");
   const get = async () => (await fetch(endpoint)).json();
   let { revision } = await get();
   const put = async (value, headers = {}) => {
@@ -472,6 +490,7 @@ test("the loopback preset API validates, serializes writes, and protects existin
   assert.deepEqual(await accepted.json(), await rejected.json());
   assert.notEqual(revision, initialRevision);
   assert.equal((await put({ ...save, name: "secondary", setDefault: false })).status, 200);
+  assert.equal(existsSync(join(root, "alibai.config.json")), false);
   assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
     defaultPreset: "release", presets: { release: preset, secondary: preset },
   });
@@ -573,4 +592,1038 @@ test("step stores optional target fields and infers dimensions from PNG, WebP, a
   const invalid = spawnSync(process.execPath, [cli, "step", "--action", "invalid", "--after", png, "--form-factor", "tv"], { cwd: root });
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr.toString(), /--form-factor must be one of/);
+});
+
+test("sharedConfigDir resolves ALIBAI_CONFIG_DIR, XDG_CONFIG_HOME, and default paths, and rejects relative ALIBAI_CONFIG_DIR", async (t) => {
+  const custom = join(tmpdir(), "alibai-override");
+  assert.equal(sharedConfigDir({ ALIBAI_CONFIG_DIR: custom }), custom);
+  for (const relative of ["relative/path", ".", "./local-config", "../up", "   "]) {
+    assert.throws(() => sharedConfigDir({ ALIBAI_CONFIG_DIR: relative }), /ALIBAI_CONFIG_DIR must be an absolute path/);
+  }
+  if (process.platform !== "win32") {
+    const xdg = join(tmpdir(), "alibai-xdg");
+    assert.equal(sharedConfigDir({ XDG_CONFIG_HOME: xdg }), join(xdg, "alibai"));
+    assert.notEqual(sharedConfigDir({ XDG_CONFIG_HOME: "relative/path" }), join("relative/path", "alibai"));
+  }
+  const root = repository(t);
+  const relEnv = { ...process.env, ALIBAI_CONFIG_DIR: "./relative-alibai-config" };
+  for (const args of [
+    ["devices"],
+    ["devices", "save", "--name", "rel", "--web-width", "375"],
+    ["devices", "import", "--from", join(root, "alibai.config.json")],
+  ]) {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd: root, env: relEnv, encoding: "utf8" });
+    assert.equal(child.status, 1, args.join(" "));
+    assert.match(JSON.parse(child.stderr).error, /ALIBAI_CONFIG_DIR must be an absolute path/);
+  }
+  const previous = process.env.ALIBAI_CONFIG_DIR;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = previous;
+  });
+  process.env.ALIBAI_CONFIG_DIR = "relative-viewer-config";
+  await assert.rejects(startViewer(root), /ALIBAI_CONFIG_DIR must be an absolute path/);
+  const { configDir } = isolatedConfig(t);
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  const { server, url } = await startViewer(root);
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  process.env.ALIBAI_CONFIG_DIR = "relative-after-start";
+  const failedGet = await fetch(url + "api/devices");
+  assert.equal(failedGet.status, 500);
+  assert.match(await failedGet.text(), /ALIBAI_CONFIG_DIR must be an absolute path/);
+});
+
+test("fresh install outside any Git repo starts empty, creates shared config on first save, and has no preset count limit", (t) => {
+  const outside = mkdtempSync(join(tmpdir(), "alibai-no-repo-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const { configDir, configPath, env } = isolatedConfig(t, join("nested", "user-config"));
+  const run = (...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd: outside, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  const initial = run("devices");
+  assert.deepEqual(initial.presets, {});
+  assert.deepEqual(initial.resolvedPresets, {});
+  assert.equal(initial.selection.source, "booted");
+  assert.equal(initial.selection.preset, null);
+  assert.equal(existsSync(configDir), false);
+  assert.equal(existsSync(configPath), false);
+
+  const first = run("devices", "save", "--name", "preset-01", "--web-width", "375", "--default");
+  assert.equal(first.name, "preset-01");
+  assert.equal(existsSync(configPath), true);
+
+  for (let i = 2; i <= 25; i++) {
+    const name = `preset-${String(i).padStart(2, "0")}`;
+    run("devices", "save", "--name", name, "--web-width", String(300 + i * 10));
+  }
+  const listed = run("devices");
+  assert.equal(Object.keys(listed.presets).length, 25);
+  assert.equal(Object.keys(listed.resolvedPresets).length, 25);
+  assert.equal(listed.defaultPreset, "preset-01");
+  assert.deepEqual(listed.presets["preset-25"], { targets: [], web: { widths: [550] } });
+  const named = run("devices", "--preset", "preset-25");
+  assert.equal(named.selection.source, "named");
+  assert.equal(named.selection.preset, "preset-25");
+  assert.deepEqual(named.selection.targets.map(({ target }) => target.id), ["web:550"]);
+});
+
+test("shared presets stay identical across two Git repositories, a linked worktree, run start, and viewer", async (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const worktreeBase = mkdtempSync(join(tmpdir(), "alibai-worktree-"));
+  const linkedWorktree = join(worktreeBase, "wt");
+  t.after(() => rmSync(worktreeBase, { recursive: true, force: true }));
+  execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "init"], { cwd: repoA });
+  execFileSync("git", ["worktree", "add", "-b", "wt-branch", linkedWorktree], { cwd: repoA });
+  t.after(() => {
+    try { execFileSync("git", ["worktree", "remove", "--force", linkedWorktree], { cwd: repoA }); } catch {}
+  });
+  execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "init"], { cwd: repoB });
+
+  const { configPath, env } = isolatedConfig(t);
+  const run = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  run(repoA, "devices", "save", "--name", "shared-qa", "--web-width", "375", "--web-width", "1440", "--default");
+  run(repoA, "devices", "save", "--name", "wide-only", "--web-width", "1280");
+  assert.equal(existsSync(join(repoA, "alibai.config.json")), false);
+  assert.equal(existsSync(configPath), true);
+
+  const states = [repoA, repoB, linkedWorktree].map((dir) => run(dir, "devices"));
+  for (const state of states) {
+    assert.deepEqual(state.presets, states[0].presets);
+    assert.equal(state.defaultPreset, "shared-qa");
+    assert.equal(state.revision, states[0].revision);
+    assert.equal(state.selection.source, "default");
+    assert.equal(state.selection.preset, "shared-qa");
+    assert.deepEqual(state.selection.targets.map(({ target }) => target.id), ["web:375", "web:1440"]);
+  }
+
+  for (const dir of [repoA, repoB, linkedWorktree]) {
+    const selected = run(dir, "devices", "--preset", "wide-only");
+    assert.equal(selected.selection.source, "named");
+    assert.equal(selected.selection.preset, "wide-only");
+    assert.deepEqual(selected.selection.targets.map(({ target }) => target.id), ["web:1280"]);
+
+    const started = run(dir, "run", "start", "--title", "Cross-repo preset check", "--preset", "wide-only");
+    const recorded = JSON.parse(readFileSync(started.path, "utf8"));
+    assert.equal(recorded.preset, "wide-only");
+  }
+
+  const viewerA = await startViewer(repoA);
+  const viewerB = await startViewer(repoB);
+  t.after(() => Promise.all([
+    new Promise((resolve) => viewerA.server.close(resolve)),
+    new Promise((resolve) => viewerB.server.close(resolve)),
+  ]));
+  const [stateA, stateB] = await Promise.all([
+    (await fetch(viewerA.url + "api/devices")).json(),
+    (await fetch(viewerB.url + "api/devices")).json(),
+  ]);
+  assert.deepEqual(stateA.presets, stateB.presets);
+  assert.equal(stateA.defaultPreset, "shared-qa");
+  assert.equal(stateB.defaultPreset, "shared-qa");
+  assert.equal(stateA.revision, stateB.revision);
+
+  const put = await fetch(viewerB.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${stateB.revision}"` },
+    body: JSON.stringify({
+      action: "save", name: "viewer-added", preset: { targets: [], web: { widths: [768] } }, setDefault: true,
+    }),
+  });
+  assert.equal(put.status, 200);
+  const updatedInA = await (await fetch(viewerA.url + "api/devices")).json();
+  assert.equal(updatedInA.defaultPreset, "viewer-added");
+  assert.deepEqual(updatedInA.presets["viewer-added"], { targets: [], web: { widths: [768] } });
+  const cliInWorktree = run(linkedWorktree, "devices");
+  assert.equal(cliInWorktree.defaultPreset, "viewer-added");
+  assert.deepEqual(cliInWorktree.selection.targets.map(({ target }) => target.id), ["web:768"]);
+  assert.equal(existsSync(join(repoB, "alibai.config.json")), false);
+});
+
+test("legacy alibai.config.json fallback works while shared presets take deterministic precedence", (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const run = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  write(join(repoA, "alibai.config.json"), JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375] } },
+      "legacy-only": { targets: [], web: { widths: [412] } },
+    },
+  }));
+
+  const legacyFallback = run(repoA, "devices");
+  assert.equal(legacyFallback.selection.source, "default");
+  assert.equal(legacyFallback.selection.preset, "release");
+  assert.deepEqual(legacyFallback.selection.targets.map(({ target }) => target.id), ["web:375"]);
+  assert.deepEqual(run(repoA, "devices", "--preset", "legacy-only").selection.targets.map(({ target }) => target.id), ["web:412"]);
+
+  run(repoB, "devices", "save", "--name", "release", "--web-width", "1440", "--default");
+  const fromA = run(repoA, "devices");
+  const fromB = run(repoB, "devices");
+  assert.deepEqual(fromA.presets.release, { targets: [], web: { widths: [1440] } });
+  assert.deepEqual(fromB.presets.release, { targets: [], web: { widths: [1440] } });
+  assert.deepEqual(fromA.selection.targets.map(({ target }) => target.id), ["web:1440"]);
+  assert.deepEqual(fromB.selection.targets.map(({ target }) => target.id), ["web:1440"]);
+  assert.match(fromA.notes.join("\n"), /Shared preset "release" takes precedence over legacy alibai\.config\.json/);
+  assert.deepEqual(run(repoA, "devices", "--preset", "legacy-only").selection.targets.map(({ target }) => target.id), ["web:412"]);
+
+  // Shared defaultPreset supersedes legacy per-screen defaultPresets.
+  write(join(repoA, "alibai.config.json"), JSON.stringify({
+    defaultPresets: { web: "legacy-only" },
+    presets: { "legacy-only": { targets: [], web: { widths: [412] } } },
+  }));
+  assert.deepEqual(run(repoA, "devices").selection.targets.map(({ target }) => target.id), ["web:1440"]);
+
+  // Invalid legacy alibai.config.json does not break shared presets.
+  write(join(repoA, "alibai.config.json"), "{broken");
+  const resilient = run(repoA, "devices");
+  assert.deepEqual(resilient.presets.release, { targets: [], web: { widths: [1440] } });
+  assert.match(resilient.notes.join("\n"), /Ignored invalid legacy presets/);
+  assert.equal(existsSync(configPath), true);
+});
+
+test("devices import copies legacy presets once, preserves originals, handles identical entries, and protects against conflicts", (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const worktreeBase = mkdtempSync(join(tmpdir(), "alibai-import-wt-"));
+  const linkedWorktree = join(worktreeBase, "wt");
+  const outside = mkdtempSync(join(tmpdir(), "alibai-import-outside-"));
+  t.after(() => {
+    rmSync(worktreeBase, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "init"], { cwd: repoA });
+  execFileSync("git", ["worktree", "add", "-b", "import-wt", linkedWorktree], { cwd: repoA });
+  t.after(() => {
+    try { execFileSync("git", ["worktree", "remove", "--force", linkedWorktree], { cwd: repoA }); } catch {}
+  });
+
+  const { configPath, env } = isolatedConfig(t);
+  const invoke = (cwd, ...args) => spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+
+  const legacyAPath = join(repoA, "alibai.config.json");
+  const legacyAContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375, 1440] } },
+      mobile: { targets: [], web: { widths: [390] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyAPath, legacyAContent);
+
+  const firstImport = invoke(repoA, "devices", "import");
+  assert.equal(firstImport.status, 0, firstImport.stderr);
+  const firstResult = JSON.parse(firstImport.stdout);
+  assert.deepEqual(firstResult.imported, ["release", "mobile"]);
+  assert.deepEqual(firstResult.unchanged, []);
+  assert.deepEqual(firstResult.conflicts, []);
+  assert.equal(firstResult.defaultsImported, true);
+  // Original legacy alibai.config.json is preserved untouched.
+  assert.equal(readFileSync(legacyAPath, "utf8"), legacyAContent);
+
+  // Immediately visible and usable in Repo B, linked worktree, and outside any Git repo.
+  for (const dir of [repoB, linkedWorktree, outside]) {
+    const listed = invoke(dir, "devices");
+    assert.equal(listed.status, 0, listed.stderr);
+    const data = JSON.parse(listed.stdout);
+    assert.equal(data.defaultPreset, "release");
+    assert.deepEqual(Object.keys(data.presets).sort(), ["mobile", "release"]);
+    assert.deepEqual(data.selection.targets.map(({ target }) => target.id), ["web:375", "web:1440"]);
+  }
+
+  // Re-importing identical entries is clean and idempotent.
+  const beforeRepeat = readFileSync(configPath, "utf8");
+  const repeatImport = invoke(repoA, "devices", "import");
+  assert.equal(repeatImport.status, 0, repeatImport.stderr);
+  const repeatResult = JSON.parse(repeatImport.stdout);
+  assert.deepEqual(repeatResult.imported, []);
+  assert.deepEqual(repeatResult.unchanged, ["release", "mobile"]);
+  assert.deepEqual(repeatResult.conflicts, []);
+  assert.equal(repeatResult.defaultsImported, false);
+  assert.equal(readFileSync(configPath, "utf8"), beforeRepeat);
+
+  // Conflict: same name with different content is reported and nothing is overwritten.
+  const legacyBPath = join(repoB, "alibai.config.json");
+  const legacyBContent = JSON.stringify({
+    defaultPreset: "tablet",
+    presets: {
+      release: { targets: [], web: { widths: [768] } },
+      mobile: { targets: [], web: { widths: [390] } },
+      tablet: { targets: [], web: { widths: [1024] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyBPath, legacyBContent);
+  const conflict = invoke(repoB, "devices", "import");
+  assert.equal(conflict.status, 1);
+  const conflictResult = JSON.parse(conflict.stdout);
+  assert.deepEqual(conflictResult.conflicts, ["release"]);
+  assert.deepEqual(conflictResult.unchanged, ["mobile"]);
+  assert.deepEqual(conflictResult.imported, []);
+  assert.equal(conflictResult.defaultsImported, false);
+  assert.match(conflictResult.error, /conflict.*release/i);
+  assert.equal(readFileSync(configPath, "utf8"), beforeRepeat);
+  assert.equal(readFileSync(legacyBPath, "utf8"), legacyBContent);
+
+  // Explicit --from outside any Git repo imports non-conflicting presets without replacing existing shared defaults.
+  const extraPath = join(outside, "legacy-extra.json");
+  const extraContent = JSON.stringify({
+    defaultPreset: "tablet",
+    presets: {
+      mobile: { targets: [], web: { widths: [390] } },
+      tablet: { targets: [], web: { widths: [1024] } },
+    },
+  });
+  write(extraPath, extraContent);
+  const fromImport = invoke(outside, "devices", "import", "--from", extraPath);
+  assert.equal(fromImport.status, 0, fromImport.stderr);
+  const fromResult = JSON.parse(fromImport.stdout);
+  assert.deepEqual(fromResult.imported, ["tablet"]);
+  assert.deepEqual(fromResult.unchanged, ["mobile"]);
+  assert.deepEqual(fromResult.conflicts, []);
+  assert.equal(fromResult.defaultsImported, false);
+  assert.equal(readFileSync(extraPath, "utf8"), extraContent);
+  const afterExtra = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.equal(afterExtra.defaultPreset, "release");
+  assert.deepEqual(Object.keys(afterExtra.presets).sort(), ["mobile", "release", "tablet"]);
+
+  // Error handling for missing source, outside repo without --from, duplicate --from, and invalid JSON.
+  for (const [cwd, args, error] of [
+    [outside, ["devices", "import"], /Run alibai devices import from a Git working tree or pass --from/],
+    [outside, ["devices", "import", "--from", join(outside, "missing.json")], /No legacy config found/],
+    [outside, ["devices", "import", "--from", extraPath, "--from", extraPath], /--from can only be specified once/],
+  ]) {
+    const failed = invoke(cwd, ...args);
+    assert.equal(failed.status, 1);
+    assert.match(JSON.parse(failed.stderr).error, error);
+  }
+  const badLegacy = join(outside, "bad.json");
+  write(badLegacy, '{"presets":{},"extra":1}');
+  const invalidImport = invoke(outside, "devices", "import", "--from", badLegacy);
+  assert.equal(invalidImport.status, 1);
+  assert.match(JSON.parse(invalidImport.stderr).error, /Invalid presets/);
+});
+
+test("explicit device IDs stay pinned to shutdown targets, survive Android AVD boot, and report missing IDs", (t) => {
+  const root = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const { targets, iosRuntimes } = simctl();
+  const bootedPhone = targets.find(({ id }) => id === "fixture-se");
+  const shutdownPhone = { ...bootedPhone, id: "fixture-se-shutdown", booted: false };
+  const avdOff = parseAvd("Pixel_Fold", sample("avd-config.ini"));
+  const avdOn = { ...avdOff, kind: "android-emulator", id: "emulator-5554", booted: true };
+
+  const discoveryFile = join(root, "discovery-state.json");
+  const preload = join(root, "dynamic-discovery.cjs");
+  write(preload, `const fs = require("node:fs");
+    require(${JSON.stringify(require.resolve("../dist/devices"))}).discoverDevices =
+      async () => JSON.parse(fs.readFileSync(${JSON.stringify(discoveryFile)}, "utf8"));`);
+  const run = (...args) => {
+    const child = spawnSync(process.execPath, ["--require", preload, cli, "devices", "--json", ...args],
+      { cwd: root, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  // Two iOS simulators share identical name + OS; one is booted, one is shutdown.
+  write(discoveryFile, JSON.stringify({
+    targets: [bootedPhone, shutdownPhone, avdOff],
+    iosRuntimes,
+    androidSystemImages: [{ id: "system-images;android-34;google_apis;arm64-v8a", api: 34, abi: "arm64-v8a" }],
+    minimums: { android: 24 },
+    notes: [],
+  }));
+  const saved = run("save", "--name", "pinned", "--target", shutdownPhone.id, "--target", avdOff.id, "--default");
+  assert.deepEqual(saved.preset.targets.map(({ id }) => id), ["fixture-se-shutdown", "Pixel_Fold"]);
+
+  // Resolving keeps the exact powered-off simulator and does NOT swap it for the booted duplicate.
+  const whileOff = run("--preset", "pinned");
+  assert.deepEqual(whileOff.selection.targets.map(({ status, target }) => [status, target.id, target.booted]), [
+    ["ok", "fixture-se-shutdown", false],
+    ["ok", "Pixel_Fold", false],
+  ]);
+
+  // Once the Android AVD boots (id changes to emulator-5554, avd remains Pixel_Fold), it resolves as ok.
+  write(discoveryFile, JSON.stringify({
+    targets: [bootedPhone, shutdownPhone, avdOn],
+    iosRuntimes,
+    androidSystemImages: [{ id: "system-images;android-34;google_apis;arm64-v8a", api: 34, abi: "arm64-v8a" }],
+    minimums: { android: 24 },
+    notes: [],
+  }));
+  const whileBooted = run("--preset", "pinned");
+  assert.deepEqual(whileBooted.selection.targets.map(({ status, target }) => [status, target.id, target.booted]), [
+    ["ok", "fixture-se-shutdown", false],
+    ["ok", "emulator-5554", true],
+  ]);
+  // Saving while Android emulator is booted persists the stable AVD name (Pixel_Fold) so it resolves off/on.
+  const savedBooted = run("save", "--name", "from-booted", "--target", "emulator-5554");
+  assert.equal(savedBooted.preset.targets[0].id, "Pixel_Fold");
+
+  // Legacy preset omitting `id` keeps legacy matching (prefers booted duplicate).
+  const legacyRows = resolvePreset({
+    targets: [bootedPhone, shutdownPhone], iosRuntimes, androidSystemImages: [], minimums: {}, notes: [],
+  }, { targets: [{ platform: "ios", formFactor: "small-phone", device: bootedPhone.device, os: bootedPhone.os }] });
+  assert.equal(legacyRows[0].status, "ok");
+  assert.equal(legacyRows[0].target.id, bootedPhone.id);
+
+  // When saved ID is deleted from machine, fallback is marked substituted with a clear reason (never ok).
+  write(discoveryFile, JSON.stringify({
+    targets: [bootedPhone],
+    iosRuntimes,
+    androidSystemImages: [],
+    minimums: {},
+    notes: [],
+  }));
+  const afterDelete = run("--preset", "pinned");
+  assert.equal(afterDelete.selection.targets[0].status, "substituted");
+  assert.equal(afterDelete.selection.targets[0].target.id, bootedPhone.id);
+  assert.match(afterDelete.selection.targets[0].reason, /Saved target "fixture-se-shutdown" was not found on this machine/);
+  assert.equal(afterDelete.selection.targets[1].status, "missing");
+  assert.match(afterDelete.selection.targets[1].reason, /Saved target "Pixel_Fold" was not found on this machine/);
+
+  // When saved ID is installed but incompatible with project minimum, reports incompatibility clearly.
+  write(discoveryFile, JSON.stringify({
+    targets: [avdOff],
+    iosRuntimes: [],
+    androidSystemImages: [],
+    minimums: { android: 35 },
+    notes: [],
+  }));
+  const incompatible = run("--preset", "from-booted");
+  assert.equal(incompatible.selection.targets[0].status, "missing");
+  assert.match(incompatible.selection.targets[0].reason, /Saved target "Pixel_Fold" is unavailable or incompatible/);
+  assert.equal(existsSync(configPath), true);
+});
+
+test("effective-name collision protection blocks shadowing legacy presets without --force and preserves both configs", async (t) => {
+  const repoA = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const legacyPath = join(repoA, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: { release: { targets: [], web: { widths: [375] } } },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  // CLI save without --force rejects collision against legacy preset and touches neither file.
+  const blocked = spawnSync(process.execPath,
+    [cli, "devices", "save", "--name", "release", "--web-width", "1440", "--json"],
+    { cwd: repoA, env, encoding: "utf8" });
+  assert.equal(blocked.status, 1);
+  assert.equal(blocked.stdout, "");
+  assert.match(JSON.parse(blocked.stderr).error, /already exists.*--force/);
+  assert.equal(existsSync(configPath), false);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Interactive pick callback also sees legacy preset and aborts untouched when declined.
+  const seen = [];
+  const declined = await changeConfig(
+    { action: "save", name: "release", preset: { targets: [], web: { widths: [1440] } } },
+    async (existing) => { seen.push(existing); return false; },
+    repoA,
+  );
+  assert.equal(declined, null);
+  assert.deepEqual(seen, [{ targets: [], web: { widths: [375] } }]);
+  assert.equal(existsSync(configPath), false);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Explicit --force saves override to shared config while preserving legacy alibai.config.json untouched.
+  const forced = spawnSync(process.execPath,
+    [cli, "devices", "save", "--name", "release", "--web-width", "1440", "--force", "--json"],
+    { cwd: repoA, env, encoding: "utf8" });
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")).presets.release, { targets: [], web: { widths: [1440] } });
+});
+
+test("devices import merges missing app and web defaults independently across scopes", (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const run = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  // Shared already has an app default, but no web default.
+  write(configPath, JSON.stringify({
+    defaultPresets: { app: "shared-app" },
+    presets: {
+      "shared-app": {
+        targets: [{ platform: "ios", formFactor: "small-phone", device: "iPhone SE", os: "latest" }],
+      },
+    },
+  }));
+  // Legacy defines both app and web defaults.
+  const legacyAPath = join(repoA, "alibai.config.json");
+  const legacyAContent = JSON.stringify({
+    defaultPresets: { app: "legacy-app", web: "legacy-web" },
+    presets: {
+      "legacy-app": { targets: [{ platform: "ios", formFactor: "tablet", device: "iPad mini", os: "latest" }] },
+      "legacy-web": { targets: [], web: { widths: [375, 1440] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyAPath, legacyAContent);
+
+  const imported = run(repoA, "devices", "import");
+  assert.deepEqual(imported.imported.sort(), ["legacy-app", "legacy-web"]);
+  assert.equal(imported.defaultsImported, true);
+  assert.equal(readFileSync(legacyAPath, "utf8"), legacyAContent);
+
+  const saved = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.deepEqual(saved.defaultPresets, { app: "shared-app", web: "legacy-web" });
+  // Repo B (no legacy file) immediately uses both defaults.
+  const fromRepoB = run(repoB, "devices");
+  assert.deepEqual(fromRepoB.defaultPresets, { app: "shared-app", web: "legacy-web" });
+  assert.deepEqual(fromRepoB.selection.presets, { app: "shared-app", web: "legacy-web" });
+  assert.deepEqual(
+    fromRepoB.selection.targets.filter(({ requested }) => requested.platform === "web").map(({ target }) => target.id),
+    ["web:375", "web:1440"],
+  );
+
+  // Reverse scope: shared has web default only, legacy has shared defaultPreset -> imports missing app default only.
+  const { configPath: configPath2, env: env2 } = isolatedConfig(t, "shared-web-only");
+  const run2 = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env: env2, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+  write(configPath2, JSON.stringify({
+    defaultPresets: { web: "shared-web" },
+    presets: { "shared-web": { targets: [], web: { widths: [1280] } } },
+  }));
+  write(join(repoB, "alibai.config.json"), JSON.stringify({
+    defaultPreset: "legacy-both",
+    presets: {
+      "legacy-both": {
+        targets: [{ platform: "ios", formFactor: "small-phone", device: "iPhone SE", os: "latest" }],
+        web: { widths: [375] },
+      },
+    },
+  }));
+  const imported2 = run2(repoB, "devices", "import");
+  assert.equal(imported2.defaultsImported, true);
+  assert.deepEqual(JSON.parse(readFileSync(configPath2, "utf8")).defaultPresets, { app: "legacy-both", web: "shared-web" });
+  // Re-running import is idempotent.
+  assert.equal(run2(repoB, "devices", "import").defaultsImported, false);
+});
+
+test("viewer GET/PUT aligns with CLI effective presets before import and protects legacy configs", async (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const legacyPath = join(repoA, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "legacy-default",
+    presets: {
+      "legacy-default": { targets: [], web: { widths: [375] } },
+      "legacy-extra": { targets: [], web: { widths: [768] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  const cliState = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repoA, env, encoding: "utf8" }));
+  const viewerA = await startViewer(repoA);
+  const viewerB = await startViewer(repoB);
+  t.after(() => Promise.all([
+    new Promise((resolve) => viewerA.server.close(resolve)),
+    new Promise((resolve) => viewerB.server.close(resolve)),
+  ]));
+
+  const initialA = await (await fetch(viewerA.url + "api/devices")).json();
+  assert.deepEqual(initialA.presets, cliState.presets);
+  assert.equal(initialA.defaultPreset, cliState.defaultPreset);
+  assert.equal(initialA.revision, cliState.revision);
+
+  let revision = initialA.revision;
+  const put = async (value) => {
+    const response = await fetch(viewerA.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+      body: JSON.stringify(value),
+    });
+    if (response.ok) ({ revision } = await response.clone().json());
+    return response;
+  };
+
+  // Creating a new preset with the same name as a legacy preset is rejected with 409, leaving both configs untouched.
+  assert.equal((await put({
+    action: "save", name: "legacy-default", preset: { targets: [], web: { widths: [1440] } }, createOnly: true,
+  })).status, 409);
+  assert.equal(existsSync(configPath), false);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Creating a distinct preset writes only to shared config and preserves legacy presets in the effective response.
+  const createdRes = await put({
+    action: "save", name: "viewer-new", preset: { targets: [], web: { widths: [1024] } }, createOnly: true,
+  });
+  assert.equal(createdRes.status, 200);
+  const created = await createdRes.json();
+  assert.deepEqual(Object.keys(created.presets).sort(), ["legacy-default", "legacy-extra", "viewer-new"]);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Renaming onto an existing legacy preset name is also rejected with 409.
+  assert.equal((await put({ action: "rename", name: "viewer-new", newName: "legacy-extra" })).status, 409);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Editing or setting default on a legacy-only preset writes a standalone valid shared config without mutating legacy.
+  const editedRes = await put({
+    action: "save", screen: "web", name: "legacy-default", preset: { targets: [], web: { widths: [375, 1440] } },
+  });
+  assert.equal(editedRes.status, 200);
+  const defaultedRes = await put({ action: "set-default", screen: "web", name: "legacy-extra" });
+  assert.equal(defaultedRes.status, 200);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Repo B (no legacy file) sees all shared writes and the newly set web default cleanly.
+  const fromB = await (await fetch(viewerB.url + "api/devices")).json();
+  assert.deepEqual(fromB.presets["legacy-default"], { targets: [], web: { widths: [375, 1440] } });
+  assert.deepEqual(fromB.presets["legacy-extra"], { targets: [], web: { widths: [768] } });
+  assert.deepEqual(fromB.presets["viewer-new"], { targets: [], web: { widths: [1024] } });
+  assert.deepEqual(fromB.defaultPresets, { web: "legacy-extra" });
+});
+
+test("legacy-only rename, delete, and default clear work before import without mutating legacy or resurrecting", async (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { env } = isolatedConfig(t);
+  const legacyPath = join(repoA, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375] } },
+      mobile: { targets: [], web: { widths: [390] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  const cliDevices = (cwd) => JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd, env, encoding: "utf8" }));
+  // Pre-import legacy presets are visible only in that worktree, not in other repos.
+  assert.deepEqual(Object.keys(cliDevices(repoA).presets).sort(), ["mobile", "release"]);
+  assert.deepEqual(cliDevices(repoB).presets, {});
+
+  const viewerA = await startViewer(repoA);
+  const viewerB = await startViewer(repoB);
+  t.after(() => Promise.all([
+    new Promise((resolve) => viewerA.server.close(resolve)),
+    new Promise((resolve) => viewerB.server.close(resolve)),
+  ]));
+
+  let { revision } = await (await fetch(viewerA.url + "api/devices")).json();
+  const putA = async (value) => {
+    const response = await fetch(viewerA.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+      body: JSON.stringify(value),
+    });
+    if (response.ok) ({ revision } = await response.clone().json());
+    return response;
+  };
+
+  // Non-conflicting rename (without screen) on legacy-only preset succeeds (200), moves default, and does not resurrect "release".
+  const renamedRes = await putA({ action: "rename", name: "release", newName: "prod" });
+  assert.equal(renamedRes.status, 200);
+  const renamed = await renamedRes.json();
+  assert.deepEqual(Object.keys(renamed.presets).sort(), ["mobile", "prod"]);
+  assert.equal(renamed.defaultPreset, "prod");
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Subsequent GET and CLI reads in Repo A keep "prod" + "mobile" without resurrecting "release".
+  const afterRenameViewer = await (await fetch(viewerA.url + "api/devices")).json();
+  const afterRenameCli = cliDevices(repoA);
+  assert.deepEqual(Object.keys(afterRenameViewer.presets).sort(), ["mobile", "prod"]);
+  assert.deepEqual(Object.keys(afterRenameCli.presets).sort(), ["mobile", "prod"]);
+  assert.equal(afterRenameViewer.defaultPreset, "prod");
+  assert.equal(afterRenameCli.defaultPreset, "prod");
+  // Repo B sees promoted "prod" immediately, still without unimported "mobile".
+  assert.deepEqual(Object.keys((await (await fetch(viewerB.url + "api/devices")).json()).presets), ["prod"]);
+
+  // Conflicting rename onto another legacy preset still returns 409 and preserves everything.
+  assert.equal((await putA({ action: "rename", name: "prod", newName: "mobile" })).status, 409);
+
+  // Delete (without screen) on legacy-only "mobile" succeeds (200), does not resurrect, and preserves "prod" + legacy file.
+  const deletedRes = await putA({ action: "delete", name: "mobile" });
+  assert.equal(deletedRes.status, 200);
+  const deleted = await deletedRes.json();
+  assert.deepEqual(Object.keys(deleted.presets), ["prod"]);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+  assert.deepEqual(Object.keys((await (await fetch(viewerA.url + "api/devices")).json()).presets), ["prod"]);
+  assert.deepEqual(Object.keys(cliDevices(repoA).presets), ["prod"]);
+  // Deleting an already-deleted legacy preset returns 404.
+  assert.equal((await putA({ action: "delete", name: "mobile" })).status, 404);
+
+  // Clearing default before import does not resurrect the legacy defaultPreset.
+  const { configPath: clearConfigPath, env: clearEnv } = isolatedConfig(t, "pre-import-clear");
+  const repoC = repository(t);
+  const legacyCPath = join(repoC, "alibai.config.json");
+  const legacyCContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: { release: { targets: [], web: { widths: [375] } }, other: { targets: [], web: { widths: [768] } } },
+  });
+  write(legacyCPath, legacyCContent);
+  const viewerC = await startViewer(repoC);
+  t.after(() => new Promise((resolve) => viewerC.server.close(resolve)));
+  const initC = await (await fetch(viewerC.url + "api/devices")).json();
+  assert.equal(initC.defaultPreset, "release");
+  const clearRes = await fetch(viewerC.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${initC.revision}"` },
+    body: JSON.stringify({ action: "set-default", name: null }),
+  });
+  assert.equal(clearRes.status, 200);
+  const clearedC = await (await fetch(viewerC.url + "api/devices")).json();
+  assert.equal(clearedC.defaultPreset, undefined);
+  assert.equal(clearedC.defaultPresets, undefined);
+  assert.deepEqual(Object.keys(clearedC.presets).sort(), ["other", "release"]);
+  const clearedCli = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repoC, env: clearEnv, encoding: "utf8" }));
+  assert.equal(clearedCli.defaultPreset, undefined);
+  assert.deepEqual(Object.keys(clearedCli.presets).sort(), ["other", "release"]);
+  assert.equal(readFileSync(legacyCPath, "utf8"), legacyCContent);
+  assert.equal(existsSync(clearConfigPath), true);
+});
+
+test("post-import rename, delete, and clear-default never resurrect presets or defaults from untouched legacy config", async (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { env } = isolatedConfig(t);
+  const legacyPath = join(repoA, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375, 1440] } },
+      keeper: { targets: [], web: { widths: [768] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  const cliRun = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  // Explicit one-time import preserves legacy file byte-for-byte.
+  const imported = cliRun(repoA, "devices", "import");
+  assert.deepEqual(imported.imported.sort(), ["keeper", "release"]);
+  assert.equal(imported.defaultsImported, true);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  const viewerA = await startViewer(repoA);
+  const viewerB = await startViewer(repoB);
+  t.after(() => Promise.all([
+    new Promise((resolve) => viewerA.server.close(resolve)),
+    new Promise((resolve) => viewerB.server.close(resolve)),
+  ]));
+
+  let { revision } = await (await fetch(viewerA.url + "api/devices")).json();
+  const putA = async (value) => {
+    const response = await fetch(viewerA.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+      body: JSON.stringify(value),
+    });
+    if (response.ok) ({ revision } = await response.clone().json());
+    return response;
+  };
+
+  // 1. Post-import rename: "release" -> "prod" does NOT resurrect "release" in Viewer or CLI.
+  assert.equal((await putA({ action: "rename", name: "release", newName: "prod" })).status, 200);
+  for (const [label, state] of [
+    ["viewerA", await (await fetch(viewerA.url + "api/devices")).json()],
+    ["viewerB", await (await fetch(viewerB.url + "api/devices")).json()],
+    ["cliA", cliRun(repoA, "devices")],
+    ["cliB", cliRun(repoB, "devices")],
+  ]) {
+    assert.deepEqual(Object.keys(state.presets).sort(), ["keeper", "prod"], label);
+    assert.equal(state.defaultPreset, "prod", label);
+  }
+
+  // 2. Post-import clear default: does NOT resurrect legacy defaultPreset "release".
+  assert.equal((await putA({ action: "set-default", name: null })).status, 200);
+  for (const state of [
+    await (await fetch(viewerA.url + "api/devices")).json(),
+    cliRun(repoA, "devices"),
+    cliRun(repoB, "devices"),
+  ]) {
+    assert.equal(state.defaultPreset, undefined);
+    assert.equal(state.defaultPresets, undefined);
+    assert.deepEqual(Object.keys(state.presets).sort(), ["keeper", "prod"]);
+  }
+
+  // 3. Post-import delete: deleting "prod" leaves only "keeper"; neither "prod" nor "release" resurrects.
+  assert.equal((await putA({ action: "delete", name: "prod" })).status, 200);
+  for (const state of [
+    await (await fetch(viewerA.url + "api/devices")).json(),
+    await (await fetch(viewerB.url + "api/devices")).json(),
+    cliRun(repoA, "devices"),
+    cliRun(repoB, "devices"),
+  ]) {
+    assert.deepEqual(Object.keys(state.presets), ["keeper"]);
+    assert.equal(state.defaultPreset, undefined);
+  }
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // 4. Direct post-import delete of an imported default preset (without renaming first) never resurrects preset or default.
+  const { env: env2 } = isolatedConfig(t, "post-import-direct-delete");
+  const repoD = repository(t);
+  const legacyDPath = join(repoD, "alibai.config.json");
+  write(legacyDPath, legacyContent);
+  const imp2 = spawnSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repoD, env: env2, encoding: "utf8" });
+  assert.equal(imp2.status, 0, imp2.stderr);
+  const viewerD = await startViewer(repoD);
+  t.after(() => new Promise((resolve) => viewerD.server.close(resolve)));
+  const stateD = await (await fetch(viewerD.url + "api/devices")).json();
+  const delD = await fetch(viewerD.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${stateD.revision}"` },
+    body: JSON.stringify({ action: "delete", name: "release" }),
+  });
+  assert.equal(delD.status, 200);
+  const afterDelViewer = await (await fetch(viewerD.url + "api/devices")).json();
+  const afterDelCli = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repoD, env: env2, encoding: "utf8" }));
+  assert.deepEqual(Object.keys(afterDelViewer.presets), ["keeper"]);
+  assert.deepEqual(Object.keys(afterDelCli.presets), ["keeper"]);
+  assert.equal(afterDelViewer.defaultPreset, undefined);
+  assert.equal(afterDelCli.defaultPreset, undefined);
+  assert.equal(readFileSync(legacyDPath, "utf8"), legacyContent);
+});
+
+test("re-import preserves pre-import clears, post-import deletes/renames/edits, imports new entries, and leaks no internal state", async (t) => {
+  const legacyFixture = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375, 1440] } },
+      keeper: { targets: [], web: { widths: [768] } },
+    },
+  }, null, 2) + "\n";
+
+  // 1. Pre-import clear default -> import keeps default cleared and imports presets cleanly.
+  {
+    const repo = repository(t);
+    const { configDir, configPath, env } = isolatedConfig(t, "reimport-clear");
+    const legacyPath = join(repo, "alibai.config.json");
+    write(legacyPath, legacyFixture);
+    const viewer = await startViewer(repo);
+    t.after(() => new Promise((resolve) => viewer.server.close(resolve)));
+    const init = await (await fetch(viewer.url + "api/devices")).json();
+    assert.equal(Object.hasOwn(init, "legacyState"), false);
+    const cleared = await fetch(viewer.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${init.revision}"` },
+      body: JSON.stringify({ action: "set-default", name: null }),
+    });
+    assert.equal(cleared.status, 200);
+    const clearedBody = await cleared.json();
+    assert.equal(Object.hasOwn(clearedBody, "legacyState"), false);
+    assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+
+    const imp = spawnSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repo, env, encoding: "utf8" });
+    assert.equal(imp.status, 0, imp.stderr);
+    const impData = JSON.parse(imp.stdout);
+    assert.deepEqual(impData.imported.sort(), ["keeper", "release"]);
+    assert.equal(impData.defaultsImported, false);
+    const afterCli = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repo, env, encoding: "utf8" }));
+    const afterViewer = await (await fetch(viewer.url + "api/devices")).json();
+    assert.equal(afterCli.defaultPreset, undefined);
+    assert.equal(afterViewer.defaultPreset, undefined);
+    assert.equal(Object.hasOwn(afterCli, "legacyState"), false);
+    assert.equal(Object.hasOwn(afterViewer, "legacyState"), false);
+    assert.equal(readFileSync(legacyPath, "utf8"), legacyFixture);
+    assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+    assert.equal(existsSync(configPath), true);
+  }
+
+  // 2. Import -> delete preset -> re-import same file stays idempotent with zero resurrection, then new legacy entry imports cleanly.
+  {
+    const repo = repository(t);
+    const { configDir, configPath, env } = isolatedConfig(t, "reimport-delete");
+    const legacyPath = join(repo, "alibai.config.json");
+    write(legacyPath, legacyFixture);
+    const cliRun = (...args) => {
+      const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd: repo, env, encoding: "utf8" });
+      assert.equal(child.status, 0, child.stderr);
+      return JSON.parse(child.stdout);
+    };
+    cliRun("devices", "import");
+    const viewer = await startViewer(repo);
+    t.after(() => new Promise((resolve) => viewer.server.close(resolve)));
+    const st = await (await fetch(viewer.url + "api/devices")).json();
+    assert.equal((await fetch(viewer.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${st.revision}"` },
+      body: JSON.stringify({ action: "delete", name: "release" }),
+    })).status, 200);
+
+    const beforeReimport = readFileSync(configPath, "utf8");
+    const reimport = cliRun("devices", "import");
+    assert.deepEqual(reimport.imported, []);
+    assert.deepEqual(reimport.unchanged, ["keeper"]);
+    assert.deepEqual(reimport.conflicts, []);
+    assert.equal(reimport.defaultsImported, false);
+    assert.equal(readFileSync(configPath, "utf8"), beforeReimport);
+    assert.equal(readFileSync(legacyPath, "utf8"), legacyFixture);
+    assert.deepEqual(Object.keys(cliRun("devices").presets), ["keeper"]);
+    assert.equal(cliRun("devices").defaultPreset, undefined);
+
+    // Edit "keeper" in shared config, then re-import unchanged legacy file -> clean no-op without bogus conflict.
+    cliRun("devices", "save", "--name", "keeper", "--web-width", "1024", "--force");
+    const reimportAfterEdit = cliRun("devices", "import");
+    assert.deepEqual(reimportAfterEdit.conflicts, []);
+    assert.deepEqual(cliRun("devices").presets.keeper, { targets: [], web: { widths: [1024] } });
+
+    // Adding a brand-new preset to the legacy file imports only the new preset while keeping deleted/edited entries intact.
+    write(legacyPath, JSON.stringify({
+      defaultPreset: "release",
+      presets: {
+        release: { targets: [], web: { widths: [375, 1440] } },
+        keeper: { targets: [], web: { widths: [768] } },
+        tablet: { targets: [], web: { widths: [834] } },
+      },
+    }));
+    const withNew = cliRun("devices", "import");
+    assert.deepEqual(withNew.imported, ["tablet"]);
+    assert.deepEqual(withNew.conflicts, []);
+    assert.deepEqual(Object.keys(cliRun("devices").presets).sort(), ["keeper", "tablet"]);
+    assert.deepEqual(cliRun("devices").presets.keeper, { targets: [], web: { widths: [1024] } });
+    assert.equal(cliRun("devices").defaultPreset, undefined);
+    assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+  }
+
+  // 3. Pre-import rename -> import -> re-import AND post-import rename -> re-import never resurrect old name.
+  {
+    const repoPre = repository(t);
+    const { env: envPre } = isolatedConfig(t, "reimport-pre-rename");
+    const legacyPrePath = join(repoPre, "alibai.config.json");
+    write(legacyPrePath, legacyFixture);
+    const viewerPre = await startViewer(repoPre);
+    t.after(() => new Promise((resolve) => viewerPre.server.close(resolve)));
+    const initPre = await (await fetch(viewerPre.url + "api/devices")).json();
+    assert.equal((await fetch(viewerPre.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${initPre.revision}"` },
+      body: JSON.stringify({ action: "rename", name: "release", newName: "prod" }),
+    })).status, 200);
+    const impPre = JSON.parse(execFileSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repoPre, env: envPre, encoding: "utf8" }));
+    assert.deepEqual(impPre.imported, ["keeper"]);
+    assert.deepEqual(impPre.conflicts, []);
+    assert.equal(impPre.defaultsImported, false);
+    const statePre = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repoPre, env: envPre, encoding: "utf8" }));
+    assert.deepEqual(Object.keys(statePre.presets).sort(), ["keeper", "prod"]);
+    assert.equal(statePre.defaultPreset, "prod");
+    assert.equal(readFileSync(legacyPrePath, "utf8"), legacyFixture);
+
+    const repoPost = repository(t);
+    const { configPath: postConfigPath, env: envPost } = isolatedConfig(t, "reimport-post-rename");
+    const legacyPostPath = join(repoPost, "alibai.config.json");
+    write(legacyPostPath, legacyFixture);
+    execFileSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repoPost, env: envPost, encoding: "utf8" });
+    const viewerPost = await startViewer(repoPost);
+    t.after(() => new Promise((resolve) => viewerPost.server.close(resolve)));
+    const initPost = await (await fetch(viewerPost.url + "api/devices")).json();
+    assert.equal((await fetch(viewerPost.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${initPost.revision}"` },
+      body: JSON.stringify({ action: "rename", name: "release", newName: "prod" }),
+    })).status, 200);
+    const beforePostReimport = readFileSync(postConfigPath, "utf8");
+    const reimpPost = JSON.parse(execFileSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repoPost, env: envPost, encoding: "utf8" }));
+    assert.deepEqual(reimpPost.imported, []);
+    assert.deepEqual(reimpPost.unchanged, ["keeper"]);
+    assert.deepEqual(reimpPost.conflicts, []);
+    assert.equal(readFileSync(postConfigPath, "utf8"), beforePostReimport);
+    assert.deepEqual(Object.keys((await (await fetch(viewerPost.url + "api/devices")).json()).presets).sort(), ["keeper", "prod"]);
+    assert.equal(readFileSync(legacyPostPath, "utf8"), legacyFixture);
+  }
+});
+
+test("single atomic snapshot prevents torn reads under concurrency and preserves prior snapshot on EIO failure", async (t) => {
+  const repo = repository(t);
+  const { configDir, configPath, env } = isolatedConfig(t, "atomic-snapshot");
+  const legacyPath = join(repo, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375] } },
+      mobile: { targets: [], web: { widths: [390] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  // 1. Existing shared config.json without legacyState loads cleanly; invalid legacyState is rejected strictly.
+  const plainShared = JSON.stringify({ presets: { existing: { targets: [], web: { widths: [1280] } } } }, null, 2) + "\n";
+  write(configPath, plainShared);
+  assert.deepEqual((await readConfig()).config, { presets: { existing: { targets: [], web: { widths: [1280] } } } });
+
+  // 2. Injected EIO during rename preserves prior config.json 100% intact with zero partial state or sidecars.
+  const faultPreload = join(repo, "eio-rename.cjs");
+  write(faultPreload, `
+    const fsp = require("node:fs/promises");
+    const origRename = fsp.rename.bind(fsp);
+    fsp.rename = async (oldPath, newPath) => {
+      if (String(newPath).endsWith("config.json")) {
+        const err = new Error("EIO: injected disk error");
+        err.code = "EIO";
+        throw err;
+      }
+      return origRename(oldPath, newPath);
+    };
+  `);
+  const failedImport = spawnSync(process.execPath, ["--require", faultPreload, cli, "devices", "import", "--json"],
+    { cwd: repo, env, encoding: "utf8" });
+  assert.equal(failedImport.status, 1);
+  assert.match(JSON.parse(failedImport.stderr).error, /EIO: injected disk error/);
+  assert.equal(readFileSync(configPath, "utf8"), plainShared);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+  assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+
+  // 3. Concurrent reader polls during legacy rename never observe torn state (never both "release" and "prod").
+  const viewer = await startViewer(repo);
+  t.after(() => new Promise((resolve) => viewer.server.close(resolve)));
+  const before = await (await fetch(viewer.url + "api/devices")).json();
+  const observed = [];
+  let writing = true;
+  const readerLoop = (async () => {
+    while (writing) {
+      const snap = await (await fetch(viewer.url + "api/devices")).json();
+      observed.push(Object.keys(snap.presets).sort());
+      assert.equal(Object.hasOwn(snap, "legacyState"), false);
+    }
+  })();
+  const renameRes = await fetch(viewer.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${before.revision}"` },
+    body: JSON.stringify({ action: "rename", name: "release", newName: "prod" }),
+  });
+  assert.equal(renameRes.status, 200);
+  writing = false;
+  await readerLoop;
+  assert.ok(observed.length >= 1);
+  for (const names of observed) {
+    assert.equal(names.includes("release") && names.includes("prod"), false, `torn state observed: ${JSON.stringify(names)}`);
+  }
+  assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // 4. Corrupt legacyState inside config.json is rejected strictly.
+  write(configPath, '{"presets":{},"legacyState":"invalid"}');
+  await assert.rejects(readConfig(), /Invalid presets/);
 });

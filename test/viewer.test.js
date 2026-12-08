@@ -77,7 +77,19 @@ test("viewer resolves locale from URL, storage and supported browser language in
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "alibai-viewer-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const configRoot = await mkdtemp(join(tmpdir(), "alibai-viewer-config-"));
+  const configDir = join(configRoot, "shared");
+  const configPath = join(configDir, "config.json");
+  const previousConfigDir = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (previousConfigDir === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = previousConfigDir;
+    return Promise.all([
+      rm(root, { recursive: true, force: true }),
+      rm(configRoot, { recursive: true, force: true }),
+    ]);
+  });
   const runs = join(root, ".alibai", "runs");
   const directory = join(runs, sample.id);
   const example = join(__dirname, "../examples/cart-rounding");
@@ -91,7 +103,7 @@ async function fixture(t) {
     server.close(resolve);
     server.closeAllConnections();
   }));
-  return { url, root, runs, directory, server, run };
+  return { url, root, runs, directory, server, run, configDir, configPath };
 }
 
 test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
@@ -1274,12 +1286,12 @@ test("live comment refresh ignores stale reads during a save and after navigatio
 test("viewer settings and target controls support keyboard use and preserve preferences", {
   skip: !chromium, timeout: 15000,
 }, async (t) => {
-  const { root, url } = await fixture(t);
+  const { root, url, configDir, configPath: config } = await fixture(t);
   for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   const site = await serveSite(t, await buildPages(root));
-  const config = join(root, "alibai.config.json");
+  await mkdir(configDir, { recursive: true });
   await writeFile(config, JSON.stringify({ presets: { browsers: { targets: [], web: { widths: [375] } } }, defaultPreset: "browsers" }));
   let devicesResponse;
   const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
@@ -3075,4 +3087,45 @@ test("grouped desktop thumbnails avoid cropping, web target icons match width, 3
   assert.match(groupedExport, /data-icon="phone"[^>]*>.*?<\/svg>540px/);
   assert.match(groupedExport, /data-icon="tablet"[^>]*>.*?<\/svg>768px/);
   assert.match(groupedExport, /data-icon="desktop"[^>]*>.*?<\/svg>1440px/);
+});
+
+test("viewer handles legacy presets before and after import without mutating legacy config or resurrecting removed names", {
+  skip: !chromium, timeout: 15000,
+}, async (t) => {
+  const { root, url, configDir } = await fixture(t);
+  const legacyPath = join(root, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "legacy-web",
+    presets: {
+      "legacy-web": { targets: [], web: { widths: [375, 1440] } },
+      "legacy-keep": { targets: [], web: { widths: [768] } },
+    },
+  }, null, 2) + "\n";
+  await writeFile(legacyPath, legacyContent);
+
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Page.navigate", { url: url + "?lang=en#targets/web" });
+  await waitFor('document.querySelector(".target-preset b")?.textContent === "legacy-web"');
+  assert.equal(await evaluate('document.querySelector(\'[data-target-focus="width:375"]\').getAttribute("aria-pressed")'), "true");
+  assert.equal(await evaluate('document.querySelector(\'[data-target-focus="width:1440"]\').getAttribute("aria-pressed")'), "true");
+
+  // Import via CLI into the same isolated shared config, then delete "legacy-web" via Viewer API and verify UI refresh does not resurrect it.
+  const cliPath = join(__dirname, "../dist/cli.js");
+  await promisify(execFile)(process.execPath, [cliPath, "devices", "import", "--from", legacyPath, "--json"], {
+    cwd: root, env: { ...process.env, ALIBAI_CONFIG_DIR: configDir },
+  });
+  const beforeDelete = await (await fetch(url + "api/devices")).json();
+  const del = await fetch(url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${beforeDelete.revision}"` },
+    body: JSON.stringify({ action: "delete", name: "legacy-web" }),
+  });
+  assert.equal(del.status, 200);
+
+  await evaluate('document.querySelector(\'[data-target-focus="rescan"]\').click()');
+  await waitFor('document.querySelector(".target-preset b")?.textContent === "legacy-keep" && !document.querySelector(\'[data-target-focus="rescan"]\').disabled');
+  const afterRescan = await (await fetch(url + "api/devices")).json();
+  assert.deepEqual(Object.keys(afterRescan.presets), ["legacy-keep"]);
+  assert.equal(afterRescan.defaultPreset, undefined);
+  assert.equal(await readFile(legacyPath, "utf8"), legacyContent);
 });

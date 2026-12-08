@@ -27,6 +27,10 @@ function gitText(result: ReturnType<typeof gitCommand>): string | null {
   return gitBytes(result)?.toString("utf8").replace(/\r?\n$/, "") ?? null;
 }
 
+export function optionalGitRoot(cwd = process.cwd()): string | undefined {
+  return gitText(gitCommand(cwd, "rev-parse", "--show-toplevel")) ?? undefined;
+}
+
 export function gitRoot(cwd = process.cwd()): string {
   const result = gitCommand(cwd, "rev-parse", "--show-toplevel");
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {

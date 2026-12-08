@@ -1,14 +1,14 @@
 import { emitKeypressEvents, type Key } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { compatibleAndroidTarget, isPresetName, isWebWidth, type Device, type PresetTarget } from "./device-state";
-import { changeConfig, loadDeviceState, selectPreset } from "./presets";
+import { changeConfig, importPresets, loadDeviceState, selectPreset, sharedConfigPath } from "./presets";
 
 function label(target: Device) {
   return target.platform === "web" ? `${target.width}px` :
     `${target.device} · ${target.os}`.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
 }
 
-export async function listDevices(root: string, name: string | undefined, json: boolean) {
+export async function listDevices(root: string | undefined, name: string | undefined, json: boolean) {
   const state = await loadDeviceState(root);
   const selection = selectPreset(state, name);
   if (json) {
@@ -37,7 +37,7 @@ export async function listDevices(root: string, name: string | undefined, json: 
       const { requested, status } = row;
       const description = requested.platform === "web" ? `${requested.width}px` : `${requested.device} · ${requested.os}`;
       const detail = status === "missing" ? ` — ${row.reason} ${row.installCommand}` :
-        status === "substituted" ? ` → ${label(row.target)}` : "";
+        status === "substituted" ? ` → ${label(row.target)}${row.reason ? ` (${row.reason})` : ""}` : "";
       console.log(`  ${status}\t${requested.platform}\t${description}${detail}`);
     }
   }
@@ -109,13 +109,16 @@ function devicePreset(chosen: Device[], widths: number[] = []) {
     if (target.platform === "web") webWidths.add(target.width);
     else {
       const { platform, formFactor, device, os } = target;
-      targets.push({ platform, formFactor, device, os });
+      const id = target.kind === "android-emulator" && target.avd ? target.avd : target.id;
+      targets.push({ id, platform, formFactor, device, os });
     }
   }
   return { targets, ...(webWidths.size ? { web: { widths: [...webWidths] } } : {}) };
 }
 
-export async function saveDevices(root: string, name: string, ids: string[], rawWidths: string[], setDefault: boolean, force: boolean, json: boolean) {
+export async function saveDevices(
+  root: string | undefined, name: string, ids: string[], rawWidths: string[], setDefault: boolean, force: boolean, json: boolean,
+) {
   checkPresetName(name);
   if (!ids.length && !rawWidths.length) throw new Error("Supply at least one --target or --web-width.");
   const widths = rawWidths.map((value) => {
@@ -127,7 +130,7 @@ export async function saveDevices(root: string, name: string, ids: string[], raw
   if (ids.length) {
     const { targets, minimums } = await loadDeviceState(root);
     for (const id of ids) {
-      const exact = targets.filter((target) => target.id === id);
+      const exact = targets.filter((target) => target.id === id || (target.platform === "android" && target.avd === id));
       const matches = exact.length ? exact : targets.filter((target) => target.platform !== "web" && target.device === id);
       if (matches.length > 1) throw new Error(`Ambiguous target "${id}". Choose an exact ID from alibai devices --json.`);
       const [target] = matches;
@@ -139,12 +142,41 @@ export async function saveDevices(root: string, name: string, ids: string[], raw
     }
   }
   const preset = devicePreset(chosen, widths);
-  const saved = await changeConfig(root, { action: "save", name, preset, setDefault, createOnly: !force });
+  const saved = await changeConfig({ action: "save", name, preset, setDefault, createOnly: !force }, undefined, root);
   if (!saved) throw new Error(`Preset "${name}" already exists. Use --force to replace it.`);
-  console.log(json ? JSON.stringify({ name, preset, setDefault }) : `Saved preset "${name}" to alibai.config.json.`);
+  console.log(json ? JSON.stringify({ name, preset, setDefault }) : `Saved preset "${name}" to ${sharedConfigPath()}.`);
 }
 
-export async function pickDevices(root: string, json: boolean) {
+export async function importDevices(sourcePath: string, json: boolean) {
+  const result = await importPresets(sourcePath);
+  if (result.conflicts.length) {
+    const error = `Preset conflict while importing from ${result.source}: ${result.conflicts.join(", ")} already exist in ${result.target} with different content. No presets were overwritten.`;
+    if (json) console.log(JSON.stringify({ ...result, error }));
+    else console.error(`alibai: ${error}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (json) {
+    console.log(JSON.stringify(result));
+    return;
+  }
+  if (result.imported.length || result.defaultsImported) {
+    const parts = [
+      `Imported ${result.imported.length} preset(s) from ${result.source} into ${result.target}`,
+      result.unchanged.length ? `(${result.unchanged.length} already identical)` : "",
+      result.defaultsImported ? "(defaults imported)" : "",
+    ].filter(Boolean);
+    console.log(`${parts.join(" ")}. Original file preserved.`);
+    return;
+  }
+  if (result.unchanged.length) {
+    console.log(`All ${result.unchanged.length} preset(s) from ${result.source} already match ${result.target}. No changes written.`);
+    return;
+  }
+  console.log(`No presets found in ${result.source}.`);
+}
+
+export async function pickDevices(root: string | undefined, json: boolean) {
   if (!process.stdin.isTTY || !process.stderr.isTTY) {
     throw new Error("alibai devices pick requires an interactive terminal (TTY).");
   }
@@ -160,12 +192,12 @@ export async function pickDevices(root: string, json: boolean) {
     checkPresetName(name);
     const setDefault = /^y(?:es)?$/i.test((await input.question("Use as the default preset? [y/N] ")).trim());
     const preset = devicePreset(chosen);
-    const saved = await changeConfig(root, { action: "save", name, preset, setDefault }, async (existing) => {
+    const saved = await changeConfig({ action: "save", name, preset, setDefault }, async (existing) => {
       console.error(JSON.stringify(existing, null, 2));
       return /^y(?:es)?$/i.test((await input.question(`Replace this version of preset "${name}"? [y/N] `)).trim());
-    });
+    }, root);
     if (!saved) return;
-    console.log(json ? JSON.stringify({ name, preset, setDefault }) : `Saved preset "${name}" to alibai.config.json.`);
+    console.log(json ? JSON.stringify({ name, preset, setDefault }) : `Saved preset "${name}" to ${sharedConfigPath()}.`);
   } finally {
     input.close();
   }

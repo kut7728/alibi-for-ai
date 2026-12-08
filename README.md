@@ -108,9 +108,9 @@ For manual setup, use `alibai skill path` to locate `SKILL.md` and copy its encl
 
 ## Pick test targets
 
-Open **Test targets** in `alibai open`. Use **App devices** for iOS and Android device and OS combinations, or **Web widths** for browser viewport widths. Save your picks as a preset and choose a default for each tab. In the terminal, use `alibai devices` to list targets, `alibai devices pick` to select them interactively, or `alibai devices save` to save from a script. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+Open **Test targets** in `alibai open`. Use **App devices** for iOS and Android device and OS combinations, or **Web widths** for browser viewport widths. Save your picks as a preset and choose a default for each tab. Presets are saved in a user-scoped shared config so every repository and Git worktree shares the same list. In the terminal, use `alibai devices` to list targets, `alibai devices pick` to select them interactively, `alibai devices save` to save from a script, or `alibai devices import` to import an existing `alibai.config.json`. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
 
-If you ask the agent to test a project without presets or specified targets, it shows the available options and saves your selection as the default. After recording the result, it opens or reuses the project's local viewer and shares the URL. You can opt out of opening the viewer.
+If you ask the agent to test without saved presets or specified targets, it shows the available options and saves your selection as the default. After recording the result, it opens or reuses the project's local viewer and shares the URL. You can opt out of opening the viewer.
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="App devices tab with iOS and Android device and OS grids" width="860">
 

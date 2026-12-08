@@ -172,14 +172,27 @@ The demo uses an original synthetic app and a locally rendered design image. A p
 alibai devices
 alibai devices pick
 alibai devices save --name release --target 'iPhone SE' --web-width 375 --web-width 1440 --default --json
+alibai devices import [--from <path>] [--json]
 alibai devices --preset release --json
 ```
 
 `alibai devices` lists available iOS simulators on macOS, installed iOS runtimes and Android system images, Android AVDs, and devices visible to a running ADB server. It includes web widths of 375, 768, and 1440 CSS pixels. Discovery leaves simulators and emulators in their current state. Missing tools are reported in `notes`. Installed runtimes and system images indicate available OS packages. Create a simulator or AVD with the platform tools to make one available for a preset.
 
-In a terminal, `alibai devices pick` uses Up/Down to move, Space to toggle, and Enter to save. Choose a name and optionally make it the default. Share the preset by committing `alibai.config.json` at the Git root.
+Presets are stored in a user-scoped shared config file so every repository and linked Git worktree under the same user account sees the exact same presets, with no upper limit on preset count:
 
-`alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]` saves a preset without an interactive terminal. Supply at least one target or width. Use exact IDs or unique device names from `alibai devices --json`, and positive whole CSS pixel values for custom widths. Repeat either flag to select multiple targets. An existing name requires `--force`, which replaces that preset's entire selection. With no `--default`, the existing default assignments stay in effect.
+- macOS and Linux: `$XDG_CONFIG_HOME/alibai/config.json` (default `~/.config/alibai/config.json`)
+- Windows: `%APPDATA%\alibai\config.json`
+- Override for isolated environments or tests: set `ALIBAI_CONFIG_DIR` to an **absolute** directory path to store `config.json` there (relative paths are rejected so reads and writes never diverge across working directories).
+
+`alibai devices`, `alibai devices pick`, and `alibai devices save` also work outside a Git working tree, starting with an empty preset list on a fresh install and creating the user config directory and file automatically on the first save.
+
+In a terminal, `alibai devices pick` uses Up/Down to move, Space to toggle, and Enter to save into the shared user config. Choose a name and optionally make it the default.
+
+`alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]` saves a preset directly into the shared user config without an interactive terminal or extra flags. Supply at least one target or width. Use exact IDs or unique device names from `alibai devices --json`, and positive whole CSS pixel values for custom widths. Repeat either flag to select multiple targets. Saved native targets preserve the selected device ID (simulator UDID, Android AVD name, or ADB serial) so a powered-off target is not silently swapped for another booted device with the same name and OS. An existing name in either the shared config or the worktree's legacy `alibai.config.json` requires `--force`, which writes the replacement to the shared config without modifying `alibai.config.json`. With no `--default`, the existing default assignments stay in effect.
+
+`alibai devices import [--from <path>] [--json]` performs a one-time import of presets from a legacy worktree `alibai.config.json` (or an explicit `--from <path>`) into the shared user config without re-selecting devices. It leaves the original `alibai.config.json` intact. Entries that already match identically in the shared config are skipped cleanly; if any imported preset name collides with an existing shared preset that has different content, the command exits with code 1, reports the conflicting names, and writes no changes. Missing app and web defaults are imported independently: existing shared defaults are kept while any unset app or web default from the legacy config is imported into the shared config.
+
+For compatibility, before import, both `alibai devices` and the local viewer (`GET /api/devices`) fall back to presets and defaults in that worktree's legacy `alibai.config.json` when they are absent from the shared config (visible only inside that worktree until imported). Whenever a preset name or default exists in the shared user config, the shared value takes precedence everywhere so the same preset name resolves consistently across repositories and worktrees. Once a legacy file is imported (or a legacy preset is renamed, deleted, or has its default cleared via the viewer), the original `alibai.config.json` stays untouched on disk, and neither subsequent reads nor repeated `alibai devices import` runs on that file resurrect the removed name or cleared default.
 
 ```json
 {
@@ -200,9 +213,9 @@ In a terminal, `alibai devices pick` uses Up/Down to move, Space to toggle, and 
 }
 ```
 
-The config accepts `presets`, an optional shared `defaultPreset`, and optional `defaultPresets` with `app` and `web` preset names. An individual default takes precedence on its screen. Setting a shared default through `alibai devices pick` or `alibai devices save --default` applies it to both screens and clears the per-screen overrides. Each preset accepts `targets` and optional `web.widths`. Both viewer tabs list every preset. Saving, clearing, or moving targets affects only the active tab’s selection. An empty selection keeps the preset and both defaults. Use Set as default to change the current tab’s default. Extra keys make the config invalid. Fix the file at the Git root to resume discovery and editing.
+The config accepts `presets`, an optional shared `defaultPreset`, and optional `defaultPresets` with `app` and `web` preset names. An individual default takes precedence on its screen. Setting a shared default through `alibai devices pick` or `alibai devices save --default` applies it to both screens and clears the per-screen overrides. Each preset accepts `targets` and optional `web.widths`. Both viewer tabs list every preset. Saving, clearing, or moving targets affects only the active tab’s selection. An empty selection keeps the preset and both defaults. Use Set as default to change the current tab’s default. Extra keys make the config invalid. Fix the shared user config file to resume discovery and editing.
 
-Alibai prefers an exact device and OS match. Substitutions keep the platform and form factor. iOS prefers the same OS major and the nearest version. Android matches and ranks by API level, using the release name as a display label. `min` selects the lowest available compatible version and reports a substitution if it exceeds the project minimum. `latest` selects the highest available version for the form factor.
+Alibai matches a saved native target's optional `id` (simulator UDID, Android AVD name, or ADB serial) first so an installed powered-off target is never silently swapped for a different booted device with the same name and OS. When a saved `id` is no longer present or is incompatible on the current host, Alibai reports the reason and marks any fallback as `substituted` (or `missing` if no compatible target exists). Without `id` (such as legacy configs), Alibai prefers an exact device and OS match. Substitutions keep the platform and form factor. iOS prefers the same OS major and the nearest version. Android matches and ranks by API level, using the release name as a display label. `min` selects the lowest available compatible version and reports a substitution if it exceeds the project minimum. `latest` selects the highest available version for the form factor.
 
 Discovery reads literal iOS app-target deployment settings and inherited project defaults when they can be determined, or a top-level Podfile platform when no Xcode project exists. For Android, it reads a simple integer `minSdk` or `minSdkVersion` in the app's `android.defaultConfig`. When the Android app has a computed or ambiguous minimum, including `flutter.minSdkVersion`, Alibai reports it as unknown (`minimums.android: null`) and skips Android target selection until it can verify the minimum.
 
@@ -212,9 +225,9 @@ Pass `--preset <name>` to select a named preset. With no name, the CLI combines 
 
 ### Viewer API
 
-The loopback viewer serves `GET /api/devices` with `targets`, `iosRuntimes`, `androidSystemImages`, `minimums`, `notes`, `presets`, optional `defaultPreset` and `defaultPresets`, host platform and ABI in `host`, and `resolvedPresets` keyed by preset name. Its `revision` is the SHA-256 digest of `alibai.config.json`, or of an empty string if the file is absent.
+The loopback viewer serves `GET /api/devices` with `targets`, `iosRuntimes`, `androidSystemImages`, `minimums`, `notes`, `presets`, optional `defaultPreset` and `defaultPresets`, host platform and ABI in `host`, and `resolvedPresets` keyed by preset name, matching the effective shared + legacy-fallback preset list shown by `alibai devices`. Its `revision` is the SHA-256 digest of the shared user config file, or of an empty string if the file is absent.
 
-Send same-origin JSON to `PUT /api/devices` with the quoted revision in the `If-Match` header. Include `screen: "app"` or `screen: "web"` to limit the change to that screen’s targets or default. It returns the updated config and revision. A stale revision returns 409 with the current config and revision. A rename or create-only conflict returns 409 with a text message. A missing preset returns 404, and invalid data or an invalid or missing `If-Match` returns 400.
+Send same-origin JSON to `PUT /api/devices` with the quoted revision in the `If-Match` header. Writes go only to the shared user config and leave any legacy `alibai.config.json` untouched. Include `screen: "app"` or `screen: "web"` to limit the change to that screen’s targets or default. It returns the effective updated config and shared revision. A stale revision returns 409 with the current effective config and revision. A rename or create-only conflict against any effective (shared or legacy) preset name returns 409 with a text message. A missing preset returns 404, and invalid data or an invalid or missing `If-Match` returns 400.
 
 | Operation | Request body |
 | --- | --- |
@@ -271,7 +284,8 @@ Add `--json` to any command for machine-readable output. `alibai --help` lists a
 | `prune` | `{"dryRun":false,"cancelled":false,"planned":[…],"deleted":[…],"bytes":0,"failed":[…],"invalidRuns":[…]}`. Planned entries include `id`, `path` to `run.json`, `title`, `timestamp`, and `bytes`. Deleted entries include `id` and `bytes`. The total counts planned bytes in a dry run and bytes from successful deletions otherwise. Per-record errors in `failed` include `id` and `error` and set exit code 1 after processing the batch. |
 | `devices` | The same fields as `GET /api/devices` plus `selection: { source, preset, targets }`. Source is `named`, `default`, or `booted`. |
 | `devices pick` | `{"name":"…","preset":{…},"setDefault":true}` after saving in a TTY |
-| `devices save` | `{"name":"…","preset":{…},"setDefault":true}` after saving. `setDefault` reflects whether `--default` was supplied. |
+| `devices save` | `{"name":"…","preset":{…},"setDefault":true}` after saving to the shared user config. `setDefault` reflects whether `--default` was supplied. |
+| `devices import` | `{"source":"…","target":"…","imported":[…],"unchanged":[…],"conflicts":[…],"defaultsImported":false}` (includes `"error":"…"` and exits with code 1 when `conflicts` is non-empty, leaving the shared config untouched). |
 | `open` | `{"url":"…"}` |
 | `skill install` | `{"installed":[{"agent":"…","path":"…","status":"…"}]}` with status `installed`, `up to date`, or `replaced`. Reports install warnings in a `warnings` array when present. If a destination fails, adds `"failed":[{"agent":"…","path":"…","error":"…"}]` and exits with code 1 after trying all destinations. |
 | `skill path` | `{"path":"…"}` with the absolute path to the bundled `SKILL.md` |

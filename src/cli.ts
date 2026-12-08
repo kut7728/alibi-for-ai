@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
-import { extname } from "node:path";
+import { extname, resolve } from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { recordCapture } from "./capture";
 import { recordMobileCapture, startMobileCapture } from "./mobile-capture";
 import { formFactors } from "./device-state";
-import { listDevices, pickDevices, saveDevices } from "./devices-cli";
-import { gitChanges, gitMetadata, gitRoot } from "./git";
+import { importDevices, listDevices, pickDevices, saveDevices } from "./devices-cli";
+import { gitChanges, gitMetadata, gitRoot, optionalGitRoot } from "./git";
+import { legacyConfigPath } from "./presets";
 import { prune, pruneFilters } from "./prune";
 import { parseJson, type Platform, type Result, type Step } from "./report";
 import { dimensionsMatch, logicalViewport, matchesViewportDimensions, type ImageDimensions } from "./screenshot";
@@ -30,6 +31,7 @@ const flagNames = {
   devices: ["preset"],
   "devices pick": [],
   "devices save": ["name", "target", "web-width", "default", "force"],
+  "devices import": ["from"],
   open: ["lang"],
   "skill install": ["agent", "project", "force"],
   "skill path": [],
@@ -54,6 +56,7 @@ const usage = `Usage
   alibai devices [--preset <name>] [--json]
   alibai devices pick
   alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]
+  alibai devices import [--from <path>] [--json]
   alibai open [--lang <en|ko|ja>]
   alibai skill install [--agent <claude|codex|cursor>] [--project] [--force]
   alibai skill path
@@ -128,7 +131,7 @@ async function main(): Promise<void> {
 
   const [first, second] = positionals;
   const grouped = first === "run" || first === "skill" || (first === "capture" && second === "start") ||
-    (first === "devices" && (second === "pick" || second === "save"));
+    (first === "devices" && (second === "pick" || second === "save" || second === "import"));
   const command = grouped ? `${first} ${second ?? ""}` : first;
   if (!command || !Object.hasOwn(flagNames, command)) {
     throw new Error(`Unknown command "${command?.trim()}". See alibai --help.`);
@@ -198,13 +201,12 @@ async function main(): Promise<void> {
       { dryRun: values["dry-run"] === true, yes: values.yes === true, json });
     return;
   }
-  const root = gitRoot();
   if (command === "devices") {
-    await listDevices(root, flags.preset === undefined ? undefined : textFlag(flags.preset, "preset"), json);
+    await listDevices(optionalGitRoot(), flags.preset === undefined ? undefined : textFlag(flags.preset, "preset"), json);
     return;
   }
   if (command === "devices pick") {
-    await pickDevices(root, json);
+    await pickDevices(optionalGitRoot(), json);
     return;
   }
   if (command === "devices save") {
@@ -221,9 +223,28 @@ async function main(): Promise<void> {
         singular.add(token.name);
       }
     }
-    await saveDevices(root, textFlag(flags.name, "name"), targets, widths, values.default === true, values.force === true, json);
+    await saveDevices(optionalGitRoot(), textFlag(flags.name, "name"), targets, widths, values.default === true, values.force === true, json);
     return;
   }
+  if (command === "devices import") {
+    let fromCount = 0;
+    for (const token of tokens) {
+      if (token.kind === "option" && token.name === "from") {
+        if (++fromCount > 1) throw new Error("--from can only be specified once.");
+      }
+    }
+    let sourcePath: string;
+    if (flags.from !== undefined) {
+      sourcePath = resolve(textFlag(flags.from, "from"));
+    } else {
+      const repoRoot = optionalGitRoot();
+      if (!repoRoot) throw new Error("Run alibai devices import from a Git working tree or pass --from <path>.");
+      sourcePath = legacyConfigPath(repoRoot);
+    }
+    await importDevices(sourcePath, json);
+    return;
+  }
+  const root = gitRoot();
   const store = new RunStore(root);
   const printMutation = ({ path, run }: { path: string; run: { id: string } }) => {
     console.log(json ? JSON.stringify({ id: run.id, path }) : `${run.id}\t${path}`);
