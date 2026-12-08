@@ -77,7 +77,19 @@ test("viewer resolves locale from URL, storage and supported browser language in
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "alibai-viewer-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const configRoot = await mkdtemp(join(tmpdir(), "alibai-viewer-config-"));
+  const configDir = join(configRoot, "shared");
+  const configPath = join(configDir, "config.json");
+  const previousConfigDir = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (previousConfigDir === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = previousConfigDir;
+    return Promise.all([
+      rm(root, { recursive: true, force: true }),
+      rm(configRoot, { recursive: true, force: true }),
+    ]);
+  });
   const runs = join(root, ".alibai", "runs");
   const directory = join(runs, sample.id);
   const example = join(__dirname, "../examples/cart-rounding");
@@ -91,7 +103,7 @@ async function fixture(t) {
     server.close(resolve);
     server.closeAllConnections();
   }));
-  return { url, root, runs, directory, server, run };
+  return { url, root, runs, directory, server, run, configDir, configPath };
 }
 
 test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
@@ -1274,12 +1286,12 @@ test("live comment refresh ignores stale reads during a save and after navigatio
 test("viewer settings and target controls support keyboard use and preserve preferences", {
   skip: !chromium, timeout: 15000,
 }, async (t) => {
-  const { root, url } = await fixture(t);
+  const { root, url, configDir, configPath: config } = await fixture(t);
   for (const name of ["viewer", "examples"]) {
     await cp(join(__dirname, "..", name), join(root, name), { recursive: true });
   }
   const site = await serveSite(t, await buildPages(root));
-  const config = join(root, "alibai.config.json");
+  await mkdir(configDir, { recursive: true });
   await writeFile(config, JSON.stringify({ presets: { browsers: { targets: [], web: { widths: [375] } } }, defaultPreset: "browsers" }));
   let devicesResponse;
   const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {

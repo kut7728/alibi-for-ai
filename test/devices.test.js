@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { execFile, execFileSync, spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const { once } = require("node:events");
-const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
+const { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
 const { createServer } = require("node:net");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
@@ -11,7 +11,7 @@ const { promisify } = require("node:util");
 const { parseSimctl, parseAvd, parseAdbDevices, parseAdbTarget, classify, parseIosMinimum, parseAndroidMinimum } =
   require("../dist/devices");
 const { resolvePreset } = require("../dist/device-state");
-const { changeConfig, readConfig } = require("../dist/presets");
+const { changeConfig, readConfig, sharedConfigDir } = require("../dist/presets");
 const { startViewer } = require("../dist/viewer");
 
 const fixtures = join(__dirname, "fixtures/devices");
@@ -24,6 +24,20 @@ function repository(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   execFileSync("git", ["init", "-q", root]);
   return root;
+}
+
+function isolatedConfig(t, nested = "shared") {
+  const base = mkdtempSync(join(tmpdir(), "alibai-config-"));
+  const configDir = join(base, nested);
+  const configPath = join(configDir, "config.json");
+  const previous = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = previous;
+    rmSync(base, { recursive: true, force: true });
+  });
+  return { configDir, configPath, env: { ...process.env, ALIBAI_CONFIG_DIR: configDir } };
 }
 
 function write(path, body) {
@@ -192,26 +206,27 @@ test("missing targets suggest compatible installed runtimes, images, and host pr
 });
 
 test("the picker write checks for concurrent creates and asks again for changed presets", async (t) => {
-  const root = repository(t);
+  isolatedConfig(t);
   const save = (width) => ({ action: "save", name: "release", preset: { targets: [], web: { widths: [width] } } });
   const widths = (preset) => preset.web.widths[0];
-  await changeConfig(root, save(412));
+  await changeConfig(save(412));
   const seen = [];
-  const cancelled = await changeConfig(root, { ...save(375), setDefault: true }, async (current) => {
+  const cancelled = await changeConfig({ ...save(375), setDefault: true }, async (current) => {
     seen.push(widths(current));
     if (seen.length > 1) return false;
-    await changeConfig(root, save(768));
+    await changeConfig(save(768));
     return true;
   });
   assert.deepEqual(seen, [412, 768]);
   assert.equal(cancelled, null);
-  assert.deepEqual((await readConfig(root)).config, { presets: { release: save(768).preset } });
-  const saved = await changeConfig(root, { ...save(375), setDefault: true }, async (current) => widths(current) === 768);
+  assert.deepEqual((await readConfig()).config, { presets: { release: save(768).preset } });
+  const saved = await changeConfig({ ...save(375), setDefault: true }, async (current) => widths(current) === 768);
   assert.deepEqual(saved.config, { defaultPreset: "release", presets: { release: save(375).preset } });
 });
 
 test("discovery kills a tool that ignores SIGTERM at the timeout", { skip: process.platform === "win32", timeout: 12000 }, async (t) => {
   const root = repository(t);
+  const { env } = isolatedConfig(t);
   const xcrun = join(root, "bin/xcrun");
   write(xcrun, `#!/usr/bin/env node
 process.on("SIGTERM", () => {});
@@ -223,7 +238,7 @@ setTimeout(() => console.log("{}"), 10000);
   write(preload, 'Object.defineProperty(process, "platform", { value: "darwin" });');
   const { stdout } = await promisify(execFile)(process.execPath, ["--require", preload, cli, "devices", "--json"], {
     cwd: root,
-    env: { ...process.env, PATH: `${dirname(xcrun)}:${process.env.PATH}`, ANDROID_HOME: join(root, "sdk") },
+    env: { ...env, PATH: `${dirname(xcrun)}:${process.env.PATH}`, ANDROID_HOME: join(root, "sdk") },
     timeout: 8000,
   });
   assert.equal(readFileSync(join(root, "started"), "utf8"), "");
@@ -234,6 +249,7 @@ setTimeout(() => console.log("{}"), 10000);
 
 test("devices JSON resolves explicit, default, and booted selections without launching a target", async (t) => {
   const root = repository(t);
+  const { env: configEnv } = isolatedConfig(t);
   const responses = {
     "host:devices-l": sample("adb-devices.txt").split("\n").slice(1).join("\n"),
     "host:transport:emulator-5554": sample("getprop.txt"),
@@ -284,7 +300,7 @@ test("devices JSON resolves explicit, default, and booted selections without lau
   const gradle = join(root, "android/app/build.gradle.kts");
   write(gradle, "android { defaultConfig { minSdk = 24 } }");
   const env = {
-    ...process.env, ANDROID_HOME: join(root, "sdk"), ANDROID_AVD_HOME: join(root, "avd"),
+    ...configEnv, ANDROID_HOME: join(root, "sdk"), ANDROID_AVD_HOME: join(root, "avd"),
     ADB_SERVER_SOCKET: `tcp:127.0.0.1:${adb.address().port}`,
   };
   const invoke = async (...args) => JSON.parse((await promisify(execFile)(
@@ -352,7 +368,7 @@ test("devices JSON resolves explicit, default, and booted selections without lau
 
 test("devices save handles mixed, native-only, and web-only presets without a TTY", async (t) => {
   const root = repository(t);
-  const configPath = join(root, "alibai.config.json");
+  const { configPath, env } = isolatedConfig(t);
   const preload = join(root, "discovery.cjs");
   const { targets, iosRuntimes } = simctl();
   const [phone, tablet] = ["fixture-se", "fixture-ipad"].map((id) => targets.find((target) => target.id === id));
@@ -361,7 +377,7 @@ test("devices save handles mixed, native-only, and web-only presets without a TT
   write(preload, `require(${JSON.stringify(require.resolve("../dist/devices"))}).discoverDevices =
     async () => (${JSON.stringify(discovery)});`);
   const invoke = (...args) => spawnSync(process.execPath, ["--require", preload, cli, "devices", "--json", ...args],
-    { cwd: root, encoding: "utf8", input: "" });
+    { cwd: root, env, encoding: "utf8", input: "" });
   const run = (...args) => {
     const child = invoke(...args);
     assert.equal(child.status, 0, child.stderr);
@@ -371,13 +387,15 @@ test("devices save handles mixed, native-only, and web-only presets without a TT
   const mixed = run("save", "--name", "First run", "--target", phone.id, "--target", tablet.device,
     "--target", phone.id, "--web-width", "375", "--web-width", "01440", "--default");
   assert.deepEqual(mixed, { name: "First run", preset: { targets: mobile, web: { widths: [375, 1440] } }, setDefault: true });
+  assert.equal(existsSync(join(root, "alibai.config.json")), false);
+  assert.equal(existsSync(configPath), true);
   const first = run();
   assert.equal(first.selection.preset, mixed.name);
   assert.deepEqual(first.selection.targets.map(({ target }) => target.id), [phone.id, tablet.id, "web:375", "web:1440"]);
 
   const web = run("save", "--name", "web", "--web-width", "412");
   assert.deepEqual(web.preset, { targets: [], web: { widths: [412] } });
-  const { config } = await readConfig(root);
+  const { config } = await readConfig();
   config.defaultPresets = { app: mixed.name, web: web.name };
   write(configPath, JSON.stringify(config));
   const before = readFileSync(configPath, "utf8");
@@ -393,7 +411,7 @@ test("devices save handles mixed, native-only, and web-only presets without a TT
   }
   const native = run("save", "--name", mixed.name, "--force", "--target", tablet.id);
   assert.deepEqual(native.preset, { targets: [mobile[1]] });
-  assert.deepEqual((await readConfig(root)).config, { ...config, presets: { [mixed.name]: native.preset, web: web.preset } });
+  assert.deepEqual((await readConfig()).config, { ...config, presets: { [mixed.name]: native.preset, web: web.preset } });
   assert.deepEqual(run().selection.targets.map(({ target }) => target.id), [tablet.id, "web:412"]);
   run("save", "--name", "web", "--force", "--web-width", "1440", "--default");
   const shared = run();
@@ -404,7 +422,7 @@ test("devices save handles mixed, native-only, and web-only presets without a TT
 
 test("devices save rejects invalid arguments and config without modifying the file", (t) => {
   const root = repository(t);
-  const path = join(root, "alibai.config.json");
+  const { configPath: path, env } = isolatedConfig(t);
   const valid = '{"presets":{}}';
   write(path, valid);
   for (const [args, error] of [
@@ -419,7 +437,7 @@ test("devices save rejects invalid arguments and config without modifying the fi
     [["--name", "bad", "--web-width", "375", "--default=false"], /--default does not take a value/],
     [["--name", "bad", "--web-width", "375", "--screen", "web"], /Unknown option '--screen'/],
   ]) {
-    const child = spawnSync(process.execPath, [cli, "devices", "save", "--json", ...args], { cwd: root, encoding: "utf8" });
+    const child = spawnSync(process.execPath, [cli, "devices", "save", "--json", ...args], { cwd: root, env, encoding: "utf8" });
     assert.equal(child.status, 1, args.join(" "));
     assert.equal(child.stdout, "");
     assert.match(JSON.parse(child.stderr).error, error);
@@ -428,7 +446,7 @@ test("devices save rejects invalid arguments and config without modifying the fi
   const invalid = '{"presets":{},"extra":true}';
   write(path, invalid);
   const child = spawnSync(process.execPath,
-    [cli, "devices", "save", "--name", "recovery", "--web-width", "375", "--force", "--json"], { cwd: root, encoding: "utf8" });
+    [cli, "devices", "save", "--name", "recovery", "--web-width", "375", "--force", "--json"], { cwd: root, env, encoding: "utf8" });
   assert.equal(child.status, 1);
   assert.match(JSON.parse(child.stderr).error, /Invalid presets/);
   assert.equal(readFileSync(path, "utf8"), invalid);
@@ -436,10 +454,10 @@ test("devices save rejects invalid arguments and config without modifying the fi
 
 test("the loopback preset API validates, serializes writes, and protects existing data", async (t) => {
   const root = repository(t);
+  const { configPath } = isolatedConfig(t);
   const { server, url } = await startViewer(root);
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const endpoint = url + "api/devices";
-  const configPath = join(root, "alibai.config.json");
   const get = async () => (await fetch(endpoint)).json();
   let { revision } = await get();
   const put = async (value, headers = {}) => {
@@ -472,6 +490,7 @@ test("the loopback preset API validates, serializes writes, and protects existin
   assert.deepEqual(await accepted.json(), await rejected.json());
   assert.notEqual(revision, initialRevision);
   assert.equal((await put({ ...save, name: "secondary", setDefault: false })).status, 200);
+  assert.equal(existsSync(join(root, "alibai.config.json")), false);
   assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
     defaultPreset: "release", presets: { release: preset, secondary: preset },
   });
@@ -573,4 +592,302 @@ test("step stores optional target fields and infers dimensions from PNG, WebP, a
   const invalid = spawnSync(process.execPath, [cli, "step", "--action", "invalid", "--after", png, "--form-factor", "tv"], { cwd: root });
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr.toString(), /--form-factor must be one of/);
+});
+
+test("sharedConfigDir resolves ALIBAI_CONFIG_DIR, XDG_CONFIG_HOME, and default paths", () => {
+  const custom = join(tmpdir(), "alibai-override");
+  assert.equal(sharedConfigDir({ ALIBAI_CONFIG_DIR: custom }), custom);
+  if (process.platform !== "win32") {
+    const xdg = join(tmpdir(), "alibai-xdg");
+    assert.equal(sharedConfigDir({ XDG_CONFIG_HOME: xdg }), join(xdg, "alibai"));
+    assert.notEqual(sharedConfigDir({ XDG_CONFIG_HOME: "relative/path" }), join("relative/path", "alibai"));
+  }
+});
+
+test("fresh install outside any Git repo starts empty, creates shared config on first save, and has no preset count limit", (t) => {
+  const outside = mkdtempSync(join(tmpdir(), "alibai-no-repo-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const { configDir, configPath, env } = isolatedConfig(t, join("nested", "user-config"));
+  const run = (...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd: outside, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  const initial = run("devices");
+  assert.deepEqual(initial.presets, {});
+  assert.deepEqual(initial.resolvedPresets, {});
+  assert.equal(initial.selection.source, "booted");
+  assert.equal(initial.selection.preset, null);
+  assert.equal(existsSync(configDir), false);
+  assert.equal(existsSync(configPath), false);
+
+  const first = run("devices", "save", "--name", "preset-01", "--web-width", "375", "--default");
+  assert.equal(first.name, "preset-01");
+  assert.equal(existsSync(configPath), true);
+
+  for (let i = 2; i <= 25; i++) {
+    const name = `preset-${String(i).padStart(2, "0")}`;
+    run("devices", "save", "--name", name, "--web-width", String(300 + i * 10));
+  }
+  const listed = run("devices");
+  assert.equal(Object.keys(listed.presets).length, 25);
+  assert.equal(Object.keys(listed.resolvedPresets).length, 25);
+  assert.equal(listed.defaultPreset, "preset-01");
+  assert.deepEqual(listed.presets["preset-25"], { targets: [], web: { widths: [550] } });
+  const named = run("devices", "--preset", "preset-25");
+  assert.equal(named.selection.source, "named");
+  assert.equal(named.selection.preset, "preset-25");
+  assert.deepEqual(named.selection.targets.map(({ target }) => target.id), ["web:550"]);
+});
+
+test("shared presets stay identical across two Git repositories, a linked worktree, run start, and viewer", async (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const worktreeBase = mkdtempSync(join(tmpdir(), "alibai-worktree-"));
+  const linkedWorktree = join(worktreeBase, "wt");
+  t.after(() => rmSync(worktreeBase, { recursive: true, force: true }));
+  execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "init"], { cwd: repoA });
+  execFileSync("git", ["worktree", "add", "-b", "wt-branch", linkedWorktree], { cwd: repoA });
+  t.after(() => {
+    try { execFileSync("git", ["worktree", "remove", "--force", linkedWorktree], { cwd: repoA }); } catch {}
+  });
+  execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "init"], { cwd: repoB });
+
+  const { configPath, env } = isolatedConfig(t);
+  const run = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  run(repoA, "devices", "save", "--name", "shared-qa", "--web-width", "375", "--web-width", "1440", "--default");
+  run(repoA, "devices", "save", "--name", "wide-only", "--web-width", "1280");
+  assert.equal(existsSync(join(repoA, "alibai.config.json")), false);
+  assert.equal(existsSync(configPath), true);
+
+  const states = [repoA, repoB, linkedWorktree].map((dir) => run(dir, "devices"));
+  for (const state of states) {
+    assert.deepEqual(state.presets, states[0].presets);
+    assert.equal(state.defaultPreset, "shared-qa");
+    assert.equal(state.revision, states[0].revision);
+    assert.equal(state.selection.source, "default");
+    assert.equal(state.selection.preset, "shared-qa");
+    assert.deepEqual(state.selection.targets.map(({ target }) => target.id), ["web:375", "web:1440"]);
+  }
+
+  for (const dir of [repoA, repoB, linkedWorktree]) {
+    const selected = run(dir, "devices", "--preset", "wide-only");
+    assert.equal(selected.selection.source, "named");
+    assert.equal(selected.selection.preset, "wide-only");
+    assert.deepEqual(selected.selection.targets.map(({ target }) => target.id), ["web:1280"]);
+
+    const started = run(dir, "run", "start", "--title", "Cross-repo preset check", "--preset", "wide-only");
+    const recorded = JSON.parse(readFileSync(started.path, "utf8"));
+    assert.equal(recorded.preset, "wide-only");
+  }
+
+  const viewerA = await startViewer(repoA);
+  const viewerB = await startViewer(repoB);
+  t.after(() => Promise.all([
+    new Promise((resolve) => viewerA.server.close(resolve)),
+    new Promise((resolve) => viewerB.server.close(resolve)),
+  ]));
+  const [stateA, stateB] = await Promise.all([
+    (await fetch(viewerA.url + "api/devices")).json(),
+    (await fetch(viewerB.url + "api/devices")).json(),
+  ]);
+  assert.deepEqual(stateA.presets, stateB.presets);
+  assert.equal(stateA.defaultPreset, "shared-qa");
+  assert.equal(stateB.defaultPreset, "shared-qa");
+  assert.equal(stateA.revision, stateB.revision);
+
+  const put = await fetch(viewerB.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${stateB.revision}"` },
+    body: JSON.stringify({
+      action: "save", name: "viewer-added", preset: { targets: [], web: { widths: [768] } }, setDefault: true,
+    }),
+  });
+  assert.equal(put.status, 200);
+  const updatedInA = await (await fetch(viewerA.url + "api/devices")).json();
+  assert.equal(updatedInA.defaultPreset, "viewer-added");
+  assert.deepEqual(updatedInA.presets["viewer-added"], { targets: [], web: { widths: [768] } });
+  const cliInWorktree = run(linkedWorktree, "devices");
+  assert.equal(cliInWorktree.defaultPreset, "viewer-added");
+  assert.deepEqual(cliInWorktree.selection.targets.map(({ target }) => target.id), ["web:768"]);
+  assert.equal(existsSync(join(repoB, "alibai.config.json")), false);
+});
+
+test("legacy alibai.config.json fallback works while shared presets take deterministic precedence", (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { configPath, env } = isolatedConfig(t);
+  const run = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  write(join(repoA, "alibai.config.json"), JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375] } },
+      "legacy-only": { targets: [], web: { widths: [412] } },
+    },
+  }));
+
+  const legacyFallback = run(repoA, "devices");
+  assert.equal(legacyFallback.selection.source, "default");
+  assert.equal(legacyFallback.selection.preset, "release");
+  assert.deepEqual(legacyFallback.selection.targets.map(({ target }) => target.id), ["web:375"]);
+  assert.deepEqual(run(repoA, "devices", "--preset", "legacy-only").selection.targets.map(({ target }) => target.id), ["web:412"]);
+
+  run(repoB, "devices", "save", "--name", "release", "--web-width", "1440", "--default");
+  const fromA = run(repoA, "devices");
+  const fromB = run(repoB, "devices");
+  assert.deepEqual(fromA.presets.release, { targets: [], web: { widths: [1440] } });
+  assert.deepEqual(fromB.presets.release, { targets: [], web: { widths: [1440] } });
+  assert.deepEqual(fromA.selection.targets.map(({ target }) => target.id), ["web:1440"]);
+  assert.deepEqual(fromB.selection.targets.map(({ target }) => target.id), ["web:1440"]);
+  assert.match(fromA.notes.join("\n"), /Shared preset "release" takes precedence over legacy alibai\.config\.json/);
+  assert.deepEqual(run(repoA, "devices", "--preset", "legacy-only").selection.targets.map(({ target }) => target.id), ["web:412"]);
+
+  // Shared defaultPreset supersedes legacy per-screen defaultPresets.
+  write(join(repoA, "alibai.config.json"), JSON.stringify({
+    defaultPresets: { web: "legacy-only" },
+    presets: { "legacy-only": { targets: [], web: { widths: [412] } } },
+  }));
+  assert.deepEqual(run(repoA, "devices").selection.targets.map(({ target }) => target.id), ["web:1440"]);
+
+  // Invalid legacy alibai.config.json does not break shared presets.
+  write(join(repoA, "alibai.config.json"), "{broken");
+  const resilient = run(repoA, "devices");
+  assert.deepEqual(resilient.presets.release, { targets: [], web: { widths: [1440] } });
+  assert.match(resilient.notes.join("\n"), /Ignored invalid legacy presets/);
+  assert.equal(existsSync(configPath), true);
+});
+
+test("devices import copies legacy presets once, preserves originals, handles identical entries, and protects against conflicts", (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const worktreeBase = mkdtempSync(join(tmpdir(), "alibai-import-wt-"));
+  const linkedWorktree = join(worktreeBase, "wt");
+  const outside = mkdtempSync(join(tmpdir(), "alibai-import-outside-"));
+  t.after(() => {
+    rmSync(worktreeBase, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "init"], { cwd: repoA });
+  execFileSync("git", ["worktree", "add", "-b", "import-wt", linkedWorktree], { cwd: repoA });
+  t.after(() => {
+    try { execFileSync("git", ["worktree", "remove", "--force", linkedWorktree], { cwd: repoA }); } catch {}
+  });
+
+  const { configPath, env } = isolatedConfig(t);
+  const invoke = (cwd, ...args) => spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+
+  const legacyAPath = join(repoA, "alibai.config.json");
+  const legacyAContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375, 1440] } },
+      mobile: { targets: [], web: { widths: [390] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyAPath, legacyAContent);
+
+  const firstImport = invoke(repoA, "devices", "import");
+  assert.equal(firstImport.status, 0, firstImport.stderr);
+  const firstResult = JSON.parse(firstImport.stdout);
+  assert.deepEqual(firstResult.imported, ["release", "mobile"]);
+  assert.deepEqual(firstResult.unchanged, []);
+  assert.deepEqual(firstResult.conflicts, []);
+  assert.equal(firstResult.defaultsImported, true);
+  // Original legacy alibai.config.json is preserved untouched.
+  assert.equal(readFileSync(legacyAPath, "utf8"), legacyAContent);
+
+  // Immediately visible and usable in Repo B, linked worktree, and outside any Git repo.
+  for (const dir of [repoB, linkedWorktree, outside]) {
+    const listed = invoke(dir, "devices");
+    assert.equal(listed.status, 0, listed.stderr);
+    const data = JSON.parse(listed.stdout);
+    assert.equal(data.defaultPreset, "release");
+    assert.deepEqual(Object.keys(data.presets).sort(), ["mobile", "release"]);
+    assert.deepEqual(data.selection.targets.map(({ target }) => target.id), ["web:375", "web:1440"]);
+  }
+
+  // Re-importing identical entries is clean and idempotent.
+  const beforeRepeat = readFileSync(configPath, "utf8");
+  const repeatImport = invoke(repoA, "devices", "import");
+  assert.equal(repeatImport.status, 0, repeatImport.stderr);
+  const repeatResult = JSON.parse(repeatImport.stdout);
+  assert.deepEqual(repeatResult.imported, []);
+  assert.deepEqual(repeatResult.unchanged, ["release", "mobile"]);
+  assert.deepEqual(repeatResult.conflicts, []);
+  assert.equal(repeatResult.defaultsImported, false);
+  assert.equal(readFileSync(configPath, "utf8"), beforeRepeat);
+
+  // Conflict: same name with different content is reported and nothing is overwritten.
+  const legacyBPath = join(repoB, "alibai.config.json");
+  const legacyBContent = JSON.stringify({
+    defaultPreset: "tablet",
+    presets: {
+      release: { targets: [], web: { widths: [768] } },
+      mobile: { targets: [], web: { widths: [390] } },
+      tablet: { targets: [], web: { widths: [1024] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyBPath, legacyBContent);
+  const conflict = invoke(repoB, "devices", "import");
+  assert.equal(conflict.status, 1);
+  const conflictResult = JSON.parse(conflict.stdout);
+  assert.deepEqual(conflictResult.conflicts, ["release"]);
+  assert.deepEqual(conflictResult.unchanged, ["mobile"]);
+  assert.deepEqual(conflictResult.imported, []);
+  assert.equal(conflictResult.defaultsImported, false);
+  assert.match(conflictResult.error, /conflict.*release/i);
+  assert.equal(readFileSync(configPath, "utf8"), beforeRepeat);
+  assert.equal(readFileSync(legacyBPath, "utf8"), legacyBContent);
+
+  // Explicit --from outside any Git repo imports non-conflicting presets without replacing existing shared defaults.
+  const extraPath = join(outside, "legacy-extra.json");
+  const extraContent = JSON.stringify({
+    defaultPreset: "tablet",
+    presets: {
+      mobile: { targets: [], web: { widths: [390] } },
+      tablet: { targets: [], web: { widths: [1024] } },
+    },
+  });
+  write(extraPath, extraContent);
+  const fromImport = invoke(outside, "devices", "import", "--from", extraPath);
+  assert.equal(fromImport.status, 0, fromImport.stderr);
+  const fromResult = JSON.parse(fromImport.stdout);
+  assert.deepEqual(fromResult.imported, ["tablet"]);
+  assert.deepEqual(fromResult.unchanged, ["mobile"]);
+  assert.deepEqual(fromResult.conflicts, []);
+  assert.equal(fromResult.defaultsImported, false);
+  assert.equal(readFileSync(extraPath, "utf8"), extraContent);
+  const afterExtra = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.equal(afterExtra.defaultPreset, "release");
+  assert.deepEqual(Object.keys(afterExtra.presets).sort(), ["mobile", "release", "tablet"]);
+
+  // Error handling for missing source, outside repo without --from, duplicate --from, and invalid JSON.
+  for (const [cwd, args, error] of [
+    [outside, ["devices", "import"], /Run alibai devices import from a Git working tree or pass --from/],
+    [outside, ["devices", "import", "--from", join(outside, "missing.json")], /No legacy config found/],
+    [outside, ["devices", "import", "--from", extraPath, "--from", extraPath], /--from can only be specified once/],
+  ]) {
+    const failed = invoke(cwd, ...args);
+    assert.equal(failed.status, 1);
+    assert.match(JSON.parse(failed.stderr).error, error);
+  }
+  const badLegacy = join(outside, "bad.json");
+  write(badLegacy, '{"presets":{},"extra":1}');
+  const invalidImport = invoke(outside, "devices", "import", "--from", badLegacy);
+  assert.equal(invalidImport.status, 1);
+  assert.match(JSON.parse(invalidImport.stderr).error, /Invalid presets/);
 });
