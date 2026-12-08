@@ -1406,3 +1406,224 @@ test("post-import rename, delete, and clear-default never resurrect presets or d
   assert.equal(afterDelCli.defaultPreset, undefined);
   assert.equal(readFileSync(legacyDPath, "utf8"), legacyContent);
 });
+
+test("re-import preserves pre-import clears, post-import deletes/renames/edits, imports new entries, and leaks no internal state", async (t) => {
+  const legacyFixture = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375, 1440] } },
+      keeper: { targets: [], web: { widths: [768] } },
+    },
+  }, null, 2) + "\n";
+
+  // 1. Pre-import clear default -> import keeps default cleared and imports presets cleanly.
+  {
+    const repo = repository(t);
+    const { configDir, configPath, env } = isolatedConfig(t, "reimport-clear");
+    const legacyPath = join(repo, "alibai.config.json");
+    write(legacyPath, legacyFixture);
+    const viewer = await startViewer(repo);
+    t.after(() => new Promise((resolve) => viewer.server.close(resolve)));
+    const init = await (await fetch(viewer.url + "api/devices")).json();
+    assert.equal(Object.hasOwn(init, "legacyState"), false);
+    const cleared = await fetch(viewer.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${init.revision}"` },
+      body: JSON.stringify({ action: "set-default", name: null }),
+    });
+    assert.equal(cleared.status, 200);
+    const clearedBody = await cleared.json();
+    assert.equal(Object.hasOwn(clearedBody, "legacyState"), false);
+    assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+
+    const imp = spawnSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repo, env, encoding: "utf8" });
+    assert.equal(imp.status, 0, imp.stderr);
+    const impData = JSON.parse(imp.stdout);
+    assert.deepEqual(impData.imported.sort(), ["keeper", "release"]);
+    assert.equal(impData.defaultsImported, false);
+    const afterCli = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repo, env, encoding: "utf8" }));
+    const afterViewer = await (await fetch(viewer.url + "api/devices")).json();
+    assert.equal(afterCli.defaultPreset, undefined);
+    assert.equal(afterViewer.defaultPreset, undefined);
+    assert.equal(Object.hasOwn(afterCli, "legacyState"), false);
+    assert.equal(Object.hasOwn(afterViewer, "legacyState"), false);
+    assert.equal(readFileSync(legacyPath, "utf8"), legacyFixture);
+    assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+    assert.equal(existsSync(configPath), true);
+  }
+
+  // 2. Import -> delete preset -> re-import same file stays idempotent with zero resurrection, then new legacy entry imports cleanly.
+  {
+    const repo = repository(t);
+    const { configDir, configPath, env } = isolatedConfig(t, "reimport-delete");
+    const legacyPath = join(repo, "alibai.config.json");
+    write(legacyPath, legacyFixture);
+    const cliRun = (...args) => {
+      const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd: repo, env, encoding: "utf8" });
+      assert.equal(child.status, 0, child.stderr);
+      return JSON.parse(child.stdout);
+    };
+    cliRun("devices", "import");
+    const viewer = await startViewer(repo);
+    t.after(() => new Promise((resolve) => viewer.server.close(resolve)));
+    const st = await (await fetch(viewer.url + "api/devices")).json();
+    assert.equal((await fetch(viewer.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${st.revision}"` },
+      body: JSON.stringify({ action: "delete", name: "release" }),
+    })).status, 200);
+
+    const beforeReimport = readFileSync(configPath, "utf8");
+    const reimport = cliRun("devices", "import");
+    assert.deepEqual(reimport.imported, []);
+    assert.deepEqual(reimport.unchanged, ["keeper"]);
+    assert.deepEqual(reimport.conflicts, []);
+    assert.equal(reimport.defaultsImported, false);
+    assert.equal(readFileSync(configPath, "utf8"), beforeReimport);
+    assert.equal(readFileSync(legacyPath, "utf8"), legacyFixture);
+    assert.deepEqual(Object.keys(cliRun("devices").presets), ["keeper"]);
+    assert.equal(cliRun("devices").defaultPreset, undefined);
+
+    // Edit "keeper" in shared config, then re-import unchanged legacy file -> clean no-op without bogus conflict.
+    cliRun("devices", "save", "--name", "keeper", "--web-width", "1024", "--force");
+    const reimportAfterEdit = cliRun("devices", "import");
+    assert.deepEqual(reimportAfterEdit.conflicts, []);
+    assert.deepEqual(cliRun("devices").presets.keeper, { targets: [], web: { widths: [1024] } });
+
+    // Adding a brand-new preset to the legacy file imports only the new preset while keeping deleted/edited entries intact.
+    write(legacyPath, JSON.stringify({
+      defaultPreset: "release",
+      presets: {
+        release: { targets: [], web: { widths: [375, 1440] } },
+        keeper: { targets: [], web: { widths: [768] } },
+        tablet: { targets: [], web: { widths: [834] } },
+      },
+    }));
+    const withNew = cliRun("devices", "import");
+    assert.deepEqual(withNew.imported, ["tablet"]);
+    assert.deepEqual(withNew.conflicts, []);
+    assert.deepEqual(Object.keys(cliRun("devices").presets).sort(), ["keeper", "tablet"]);
+    assert.deepEqual(cliRun("devices").presets.keeper, { targets: [], web: { widths: [1024] } });
+    assert.equal(cliRun("devices").defaultPreset, undefined);
+    assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+  }
+
+  // 3. Pre-import rename -> import -> re-import AND post-import rename -> re-import never resurrect old name.
+  {
+    const repoPre = repository(t);
+    const { env: envPre } = isolatedConfig(t, "reimport-pre-rename");
+    const legacyPrePath = join(repoPre, "alibai.config.json");
+    write(legacyPrePath, legacyFixture);
+    const viewerPre = await startViewer(repoPre);
+    t.after(() => new Promise((resolve) => viewerPre.server.close(resolve)));
+    const initPre = await (await fetch(viewerPre.url + "api/devices")).json();
+    assert.equal((await fetch(viewerPre.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${initPre.revision}"` },
+      body: JSON.stringify({ action: "rename", name: "release", newName: "prod" }),
+    })).status, 200);
+    const impPre = JSON.parse(execFileSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repoPre, env: envPre, encoding: "utf8" }));
+    assert.deepEqual(impPre.imported, ["keeper"]);
+    assert.deepEqual(impPre.conflicts, []);
+    assert.equal(impPre.defaultsImported, false);
+    const statePre = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repoPre, env: envPre, encoding: "utf8" }));
+    assert.deepEqual(Object.keys(statePre.presets).sort(), ["keeper", "prod"]);
+    assert.equal(statePre.defaultPreset, "prod");
+    assert.equal(readFileSync(legacyPrePath, "utf8"), legacyFixture);
+
+    const repoPost = repository(t);
+    const { configPath: postConfigPath, env: envPost } = isolatedConfig(t, "reimport-post-rename");
+    const legacyPostPath = join(repoPost, "alibai.config.json");
+    write(legacyPostPath, legacyFixture);
+    execFileSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repoPost, env: envPost, encoding: "utf8" });
+    const viewerPost = await startViewer(repoPost);
+    t.after(() => new Promise((resolve) => viewerPost.server.close(resolve)));
+    const initPost = await (await fetch(viewerPost.url + "api/devices")).json();
+    assert.equal((await fetch(viewerPost.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${initPost.revision}"` },
+      body: JSON.stringify({ action: "rename", name: "release", newName: "prod" }),
+    })).status, 200);
+    const beforePostReimport = readFileSync(postConfigPath, "utf8");
+    const reimpPost = JSON.parse(execFileSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repoPost, env: envPost, encoding: "utf8" }));
+    assert.deepEqual(reimpPost.imported, []);
+    assert.deepEqual(reimpPost.unchanged, ["keeper"]);
+    assert.deepEqual(reimpPost.conflicts, []);
+    assert.equal(readFileSync(postConfigPath, "utf8"), beforePostReimport);
+    assert.deepEqual(Object.keys((await (await fetch(viewerPost.url + "api/devices")).json()).presets).sort(), ["keeper", "prod"]);
+    assert.equal(readFileSync(legacyPostPath, "utf8"), legacyFixture);
+  }
+});
+
+test("single atomic snapshot prevents torn reads under concurrency and preserves prior snapshot on EIO failure", async (t) => {
+  const repo = repository(t);
+  const { configDir, configPath, env } = isolatedConfig(t, "atomic-snapshot");
+  const legacyPath = join(repo, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375] } },
+      mobile: { targets: [], web: { widths: [390] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  // 1. Existing shared config.json without legacyState loads cleanly; invalid legacyState is rejected strictly.
+  const plainShared = JSON.stringify({ presets: { existing: { targets: [], web: { widths: [1280] } } } }, null, 2) + "\n";
+  write(configPath, plainShared);
+  assert.deepEqual((await readConfig()).config, { presets: { existing: { targets: [], web: { widths: [1280] } } } });
+
+  // 2. Injected EIO during rename preserves prior config.json 100% intact with zero partial state or sidecars.
+  const faultPreload = join(repo, "eio-rename.cjs");
+  write(faultPreload, `
+    const fsp = require("node:fs/promises");
+    const origRename = fsp.rename.bind(fsp);
+    fsp.rename = async (oldPath, newPath) => {
+      if (String(newPath).endsWith("config.json")) {
+        const err = new Error("EIO: injected disk error");
+        err.code = "EIO";
+        throw err;
+      }
+      return origRename(oldPath, newPath);
+    };
+  `);
+  const failedImport = spawnSync(process.execPath, ["--require", faultPreload, cli, "devices", "import", "--json"],
+    { cwd: repo, env, encoding: "utf8" });
+  assert.equal(failedImport.status, 1);
+  assert.match(JSON.parse(failedImport.stderr).error, /EIO: injected disk error/);
+  assert.equal(readFileSync(configPath, "utf8"), plainShared);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+  assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+
+  // 3. Concurrent reader polls during legacy rename never observe torn state (never both "release" and "prod").
+  const viewer = await startViewer(repo);
+  t.after(() => new Promise((resolve) => viewer.server.close(resolve)));
+  const before = await (await fetch(viewer.url + "api/devices")).json();
+  const observed = [];
+  let writing = true;
+  const readerLoop = (async () => {
+    while (writing) {
+      const snap = await (await fetch(viewer.url + "api/devices")).json();
+      observed.push(Object.keys(snap.presets).sort());
+      assert.equal(Object.hasOwn(snap, "legacyState"), false);
+    }
+  })();
+  const renameRes = await fetch(viewer.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${before.revision}"` },
+    body: JSON.stringify({ action: "rename", name: "release", newName: "prod" }),
+  });
+  assert.equal(renameRes.status, 200);
+  writing = false;
+  await readerLoop;
+  assert.ok(observed.length >= 1);
+  for (const names of observed) {
+    assert.equal(names.includes("release") && names.includes("prod"), false, `torn state observed: ${JSON.stringify(names)}`);
+  }
+  assert.equal(existsSync(join(configDir, "legacy-state.json")), false);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // 4. Corrupt legacyState inside config.json is rejected strictly.
+  write(configPath, '{"presets":{},"legacyState":"invalid"}');
+  await assert.rejects(readConfig(), /Invalid presets/);
+});
