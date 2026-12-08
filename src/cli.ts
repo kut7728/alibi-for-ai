@@ -13,7 +13,7 @@ import { dimensionsMatch, logicalViewport, matchesViewportDimensions, type Image
 import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
 import { openViewer } from "./viewer";
-import { recordDesign, recordReference } from "./visual-evidence";
+import { checkStepDuplicateGuard, recordDesign, recordReference } from "./visual-evidence";
 
 const targetFlags = ["form-factor", "device", "os", "viewport"] as const;
 const flagNames = {
@@ -276,13 +276,15 @@ async function main(): Promise<void> {
         }
       }
       let inferredWebWarning: string | undefined;
-      const saved = await store.mutate(await selectRun(), async (run, screenshot) => {
+      let duplicateWarning: string | undefined;
+      const saved = await store.mutate(await selectRun(), async (run, screenshot, screenshotDigest) => {
         const step: Step = {
           id: randomUUID(), order: run.steps.length + 1, action, createdAt: new Date().toISOString(),
           note: flags.note ?? "", result, ...target,
         };
         let beforeDimensions: ImageDimensions | undefined;
         let afterDimensions: ImageDimensions | undefined;
+        let afterDigest: string | undefined;
         if (flags.before !== undefined) {
           const before = await screenshot(flags.before, `${step.id}-before`, true);
           step.before = before.path;
@@ -292,6 +294,7 @@ async function main(): Promise<void> {
           const after = await screenshot(flags.after, `${step.id}-after`, true);
           step.after = after.path;
           afterDimensions = after.dimensions;
+          afterDigest = after.sha256;
         }
         if (beforeDimensions && afterDimensions && !dimensionsMatch(beforeDimensions, afterDimensions, viewport, dpr)) {
           throw new Error(
@@ -326,9 +329,18 @@ async function main(): Promise<void> {
             }
           }
         }
+        const guard = await checkStepDuplicateGuard(run, {
+          action: step.action,
+          target: { formFactor: step.formFactor, device: step.device, os: step.os, viewport: step.viewport },
+          afterDigest,
+          hasBefore: flags.before !== undefined,
+        }, screenshotDigest);
+        if (guard.action === "reject") throw new Error(guard.message);
+        if (guard.action === "warn") duplicateWarning = guard.message;
         run.steps.push(step);
       });
       if (inferredWebWarning) console.error(inferredWebWarning);
+      if (duplicateWarning) console.error(duplicateWarning);
       printMutation(saved);
       break;
     }
@@ -364,14 +376,18 @@ async function main(): Promise<void> {
       break;
     }
     case "design": {
-      printMutation(await recordDesign(store, await selectRun(), textFlag(flags.checkpoint, "checkpoint"), evidenceTarget(), {
+      const saved = await recordDesign(store, await selectRun(), textFlag(flags.checkpoint, "checkpoint"), evidenceTarget(), {
         frame: textFlag(flags.frame, "frame"), figma: flags.figma, app: flags.app,
-      }));
+      });
+      if (saved.warning) console.error(saved.warning);
+      printMutation(saved);
       break;
     }
     case "reference": {
-      printMutation(await recordReference(store, await selectRun(), textFlag(flags.checkpoint, "checkpoint"),
-        evidenceTarget(), textFlag(flags.image, "image")));
+      const saved = await recordReference(store, await selectRun(), textFlag(flags.checkpoint, "checkpoint"),
+        evidenceTarget(), textFlag(flags.image, "image"));
+      if (saved.warning) console.error(saved.warning);
+      printMutation(saved);
       break;
     }
     case "check": {

@@ -90,7 +90,7 @@ alibai run end --verdict info --summary "Booking evidence is ready for review."
 git worktree remove "$scratch/base"
 ```
 
-For a design-only run, use `alibai design --checkpoint open-booking --frame frame.png --app current.png --figma "$frame_url"`. Omit `--figma` for a locally supplied design image without a Figma link. Supply PNG, JPEG, or WebP files up to 32 MiB. A reference is a separate exhibit and cannot complete a code pair. `alibai step` continues to register manually supplied screenshots, including one-sided screenshots, for any platform.
+For a design-only run, use `alibai design --checkpoint open-booking --frame frame.png --app current.png --figma "$frame_url"`. Omit `--figma` for a locally supplied design image without a Figma link. Supply PNG, JPEG, or WebP files up to 32 MiB. Upload Figma exports and design mockups with `alibai design`, not `alibai reference`: `alibai reference` records an ungrouped reference exhibit and rejects clearly Figma- or mockup-identified inputs (or warns when attaching a reference to an undesigned checkpoint in a design run). Do not register the same checkpoint or final capture again with `alibai step`; each checkpointed `alibai capture` or `alibai design` already groups its screen into a single viewer card, and duplicate `alibai step` or reverse-order `alibai design --app` registrations on the same target are rejected. A reference is a separate exhibit and cannot complete a code pair. `alibai step` continues to register manually supplied screenshots, including one-sided screenshots, for any platform.
 
 For hosted web apps, multi-file web builds, and other unsupported targets, replay with your existing UI tests or browser/device tools. Register their saved screenshots using `alibai step`.
 

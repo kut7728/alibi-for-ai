@@ -1,4 +1,5 @@
 import { constants, type BigIntStats, type Dirent } from "node:fs";
+import { createHash } from "node:crypto";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
 import { hasCode, readOptionalFile, readOptionalJson, saveJson, withDirectoryLock } from "./files";
@@ -30,7 +31,7 @@ type Cached<T> = { stamp: string; value: T };
 type ExhibitComment = { id: string; text: string; createdAt: string; updatedAt?: string };
 type Comments = Record<string, ExhibitComment[]>;
 export type CommentChange = { id: string } & ({ action: "add" | "edit"; text: string } | { action: "delete" });
-export type StoredScreenshot = { path: string; viewport?: string; dimensions?: ImageDimensions };
+export type StoredScreenshot = { path: string; viewport?: string; dimensions?: ImageDimensions; sha256?: string };
 
 function fileStamp(file: BigIntStats): string {
   return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
@@ -323,15 +324,26 @@ export class RunStore {
 
   async mutate(
     id: string,
-    edit: (run: Run, screenshot: (
-      source: string | ImageFile, name: string, inferViewport: boolean,
-    ) => Promise<StoredScreenshot>) => Promise<void>,
+    edit: (
+      run: Run,
+      screenshot: (source: string | ImageFile, name: string, inferViewport: boolean) => Promise<StoredScreenshot>,
+      screenshotDigest: (relativePath: string) => Promise<string | undefined>,
+    ) => Promise<void>,
   ): Promise<StoredRun> {
     if (!runId.test(id)) throw new Error("--run must be a run UUID.");
     const directory = await this.existingDirectory(id);
     if (!directory) throw new Error(`Run ${id} was not found.`);
     return this.withRunLock(directory, id, async () => {
       const copied: string[] = [];
+      const digestCache = new Map<string, string | undefined>();
+      const screenshotDigest = async (relativePath: string): Promise<string | undefined> => {
+        if (!relativePath.startsWith("screenshots/") || relativePath.includes("..")) return undefined;
+        if (digestCache.has(relativePath)) return digestCache.get(relativePath);
+        const bytes = await readOptionalFile(join(directory, relativePath)).catch(() => undefined);
+        const value = bytes ? createHash("sha256").update(bytes).digest("hex") : undefined;
+        digestCache.set(relativePath, value);
+        return value;
+      };
       try {
         const { path, run } = await this.read(directory, id);
         const stored = { path, run: structuredClone(run) };
@@ -344,8 +356,10 @@ export class RunStore {
             const file = await open(destination, "wx", 0o600);
             copied.push(destination);
             try { await file.writeFile(source.bytes); } finally { await file.close(); }
+            const sha256 = createHash("sha256").update(source.bytes).digest("hex");
+            digestCache.set(relative, sha256);
             const dimensions = inferViewport ? imageDimensions(source.bytes) : undefined;
-            return { path: relative, viewport: dimensions ? `${dimensions.width}x${dimensions.height}` : undefined, dimensions };
+            return { path: relative, viewport: dimensions ? `${dimensions.width}x${dimensions.height}` : undefined, dimensions, sha256 };
           }
           const sourceStat = await stat(source).catch((error: unknown) => {
             if (!hasCode(error, "ENOENT")) throw error;
@@ -357,8 +371,9 @@ export class RunStore {
           await copyFile(source, destination, constants.COPYFILE_EXCL);
           copied.push(destination);
           const dimensions = inferViewport ? await screenshotDimensions(destination) : undefined;
-          return { path: relative, viewport: dimensions ? `${dimensions.width}x${dimensions.height}` : undefined, dimensions };
-        });
+          const sha256 = await screenshotDigest(relative);
+          return { path: relative, viewport: dimensions ? `${dimensions.width}x${dimensions.height}` : undefined, dimensions, sha256 };
+        }, screenshotDigest);
         await save(directory, stored.run);
         return stored;
       } catch (error) {
