@@ -284,13 +284,11 @@ async function main(): Promise<void> {
         };
         let beforeDimensions: ImageDimensions | undefined;
         let afterDimensions: ImageDimensions | undefined;
-        let beforeDigest: string | undefined;
         let afterDigest: string | undefined;
         if (flags.before !== undefined) {
           const before = await screenshot(flags.before, `${step.id}-before`, true);
           step.before = before.path;
           beforeDimensions = before.dimensions;
-          beforeDigest = before.sha256;
         }
         if (flags.after !== undefined) {
           const after = await screenshot(flags.after, `${step.id}-after`, true);
@@ -334,7 +332,6 @@ async function main(): Promise<void> {
         const guard = await checkStepDuplicateGuard(run, {
           action: step.action,
           target: { formFactor: step.formFactor, device: step.device, os: step.os, viewport: step.viewport },
-          beforeDigest,
           afterDigest,
           hasBefore: flags.before !== undefined,
         }, screenshotDigest);

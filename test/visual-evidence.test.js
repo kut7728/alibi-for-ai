@@ -133,8 +133,10 @@ test("step rejects duplicate registration against an existing alibai design chec
   fail(cwd, ["step", "--run", id, "--action", "Verify home layout", "--after", appHome],
     /This final capture is already grouped with a design frame under checkpoint "home-screen"/);
 
-  // 4. Duplicate standalone `alibai design` on the same checkpoint & target.
+  // 4. Duplicate standalone `alibai design` on the same checkpoint (exact and normalized key) & target.
   fail(cwd, ["design", "--run", id, "--checkpoint", "home-screen", "--frame", figmaHome, "--app", appHome, "--device", "iPhone 16"],
+    /Checkpoint "home-screen" already has a design frame for this target/);
+  fail(cwd, ["design", "--run", id, "--checkpoint", "home_screen", "--frame", figmaHome, "--app", appHomeRetake, "--device", "iPhone 16"],
     /Checkpoint "home-screen" already has a design frame for this target/);
 
   // Rejected attempts leave run.json and screenshots untouched.
@@ -145,13 +147,16 @@ test("step rejects duplicate registration against an existing alibai design chec
   // (a) Different screen name and different image on the same device.
   const distinct = run(cwd, "step", "--run", id, "--action", "settings-screen", "--after", appSettings, "--device", "iPhone 16");
   assert.equal(distinct.stderr, "");
-  // (b) Same screen name on a DIFFERENT device.
+  // (b) Different screen whose --before matches the previous design's --app (multi-screen transition).
+  const transition = run(cwd, "step", "--run", id, "--action", "settings", "--before", appHome, "--after", appHomeRetake, "--device", "iPhone 16");
+  assert.equal(transition.stderr, "");
+  // (c) Same screen name on a DIFFERENT device.
   const otherDevice = run(cwd, "step", "--run", id, "--action", "home-screen", "--after", appHome, "--device", "Pixel 8", "--os", "Android 15");
   assert.equal(otherDevice.stderr, "");
-  // (c) Manual --before + --after pair alongside standalone design: allowed with warning (schema forbids before+design without capture).
+  // (d) Manual --before + --after pair alongside standalone design: allowed with warning (schema forbids before+design without capture).
   const beforeAfter = run(cwd, "step", "--run", id, "--action", "home-screen", "--before", appBase, "--after", appHome, "--device", "iPhone 16");
   assert.match(beforeAfter.stderr, /Checkpoint "home-screen" already has a design comparison card/);
-  assert.equal(read(path).steps.length, 4);
+  assert.equal(read(path).steps.length, 5);
 });
 
 test("step rejects duplicate registration against a verified capture checkpoint and web DPR variants", async (t) => {
@@ -165,16 +170,26 @@ test("step rejects duplicate registration against a verified capture checkpoint 
   const { data: { id, path } } = run(cwd, "run", "start", "--platform", "web", "--base", baseSha, "--title", "Verified capture dedup");
   const store = new RunStore(cwd);
   const target = { device: "HeadlessChrome/130", os: "Darwin", viewport: "375x600", formFactor: "small-phone" };
+  const basePng = pngBuffer(375, 600, { idatByte: 9 });
   const capturedPng = pngBuffer(375, 600, { idatByte: 10 });
   const otherPng = pngBuffer(375, 600, { idatByte: 11 });
   const desktopPng = pngBuffer(1440, 900, { idatByte: 12 });
+  const baseFile = join(cwd, "base.png");
   const capturedFile = join(cwd, "captured.png");
   const otherFile = join(cwd, "other.png");
   const desktopFile = join(cwd, "desktop.png");
+  writeFileSync(baseFile, basePng);
   writeFileSync(capturedFile, capturedPng);
   writeFileSync(otherFile, otherPng);
   writeFileSync(desktopFile, desktopPng);
 
+  await saveCapture(store, id, "open-cart", "base",
+    { adapter: "chromium-html", entry: "app.html", replaySha256: "a".repeat(64) },
+    target,
+    { id: randomUUID(), capturedAt: new Date().toISOString(), sha: baseSha, dirty: false, artifactSha256: "1".repeat(64) },
+    basePng,
+    async () => {},
+  );
   await saveCapture(store, id, "open-cart", "final",
     { adapter: "chromium-html", entry: "app.html", replaySha256: "a".repeat(64) },
     target,
@@ -190,10 +205,18 @@ test("step rejects duplicate registration against a verified capture checkpoint 
   fail(cwd, ["step", "--run", id, "--action", "Unrelated label", "--after", capturedFile, "--viewport", "375x600"],
     /This screenshot is already recorded under verified capture checkpoint "open-cart"/);
 
+  // Legitimate multi-screen transitions must NOT false-positive when comparing image hashes:
+  // (a) Different screen whose --before matches the verified capture's final PNG and whose --after is distinct.
+  const nextScreen = run(cwd, "step", "--run", id, "--action", "settings", "--before", capturedFile, "--after", otherFile, "--viewport", "375x600");
+  assert.equal(nextScreen.stderr, "");
+  // (b) Different screen whose --after matches the verified capture's base (before) PNG.
+  const splashScreen = run(cwd, "step", "--run", id, "--action", "splash", "--after", baseFile, "--viewport", "375x600");
+  assert.equal(splashScreen.stderr, "");
+
   // Different web viewport width (1440x900) for the same screen name is allowed.
   const desktopStep = run(cwd, "step", "--run", id, "--action", "open-cart", "--after", desktopFile, "--viewport", "1440x900");
   assert.equal(desktopStep.stderr, "");
-  assert.equal(read(path).steps.length, 2);
+  assert.equal(read(path).steps.length, 4);
 
   // Case 2: Web 2x DPR screenshot registered via `design --viewport 375x812`, then re-submitted via `step` without `--viewport`.
   const { data: webRun } = run(cwd, "run", "start", "--platform", "web", "--base", baseSha, "--title", "Web DPR dedup");
@@ -313,6 +336,9 @@ test("reference rejects Figma/mockup uploads, warns on ambiguous design context,
   // Supplementary non-Figma reference on an ALREADY-designed checkpoint passes silently (docs/cli.md pattern).
   const legitAlongsideDesign = run(cwd, "reference", "--run", id, "--checkpoint", "screen-1", "--image", initialStateFile, "--device", "iPhone 16");
   assert.equal(legitAlongsideDesign.stderr, "");
+  // Unrelated checkpoint with no app capture using `frame.png` even when runHasDesign is true warns (exit 0) instead of rejecting.
+  const warnUnrelatedFrame = run(cwd, "reference", "--run", id, "--checkpoint", "notes", "--image", frameFile, "--device", "iPhone 16");
+  assert.match(warnUnrelatedFrame.stderr, /"frame\.png" looks like a design image.*alibai design --checkpoint notes/);
 
   // Screen 4 has an app capture without a design yet:
   run(cwd, "step", "--run", id, "--action", "screen-4", "--after", appScreen4File, "--device", "iPhone 16");

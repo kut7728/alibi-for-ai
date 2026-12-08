@@ -14,7 +14,6 @@ export type GuardResult =
 const figmaToken = /(?:^|[^a-z0-9])figma(?:[^a-z0-9]|$)/i;
 const mockupToken = /(?:^|[^a-z0-9])(?:mockup|wireframe)(?:[^a-z0-9]|$)/i;
 const designFrameToken = /(?:^|[^a-z0-9])(?:design|frame)(?:[^a-z0-9]|$)/i;
-const designOnlyToken = /(?:^|[^a-z0-9])design(?:[^a-z0-9]|$)/i;
 const figmaDirName = /^figma(?:[-_](?:exports?|frames?|screens?|designs?|mockups?|assets?|captures?))?$/i;
 
 export function normalizeScreenKey(name: string): string {
@@ -64,7 +63,7 @@ export function hasPngFigmaMetadata(bytes: Buffer): boolean {
 
 export async function checkStepDuplicateGuard(
   run: Run,
-  incoming: { action: string; target: EvidenceTarget; beforeDigest?: string; afterDigest?: string; hasBefore: boolean },
+  incoming: { action: string; target: EvidenceTarget; afterDigest?: string; hasBefore: boolean },
   screenshotDigest: (relativePath: string) => Promise<string | undefined>,
 ): Promise<GuardResult> {
   const actionKey = normalizeScreenKey(incoming.action);
@@ -76,21 +75,14 @@ export async function checkStepDuplicateGuard(
     const imageCompatible = run.platform === "web" ? deviceOsCompatible(existing, incoming.target) : targetMatch;
     if (!targetMatch && !imageCompatible) continue;
 
-    const nameMatch = targetMatch && actionKey !== "" && actionKey === normalizeScreenKey(existing.checkpoint);
+    const existingKey = normalizeScreenKey(existing.checkpoint);
+    const nameMatch = targetMatch && actionKey !== "" && actionKey === existingKey;
 
     if (existing.capture || existing.design) {
       let imageMatch = false;
-      if (imageCompatible && (incoming.afterDigest || incoming.beforeDigest)) {
-        const existingDigests = new Set<string>();
-        for (const path of [existing.after, existing.before]) {
-          if (!path) continue;
-          const hash = await screenshotDigest(path);
-          if (hash) existingDigests.add(hash);
-        }
-        imageMatch = Boolean(
-          (incoming.afterDigest && existingDigests.has(incoming.afterDigest)) ||
-          (incoming.beforeDigest && existingDigests.has(incoming.beforeDigest)),
-        );
+      if (imageCompatible && incoming.afterDigest && existing.after) {
+        const existingAfterDigest = await screenshotDigest(existing.after);
+        imageMatch = Boolean(existingAfterDigest && existingAfterDigest === incoming.afterDigest);
       }
       if (!nameMatch && !imageMatch) continue;
 
@@ -128,7 +120,8 @@ export async function checkStepDuplicateGuard(
         `use \`alibai capture --checkpoint ${cp}\` + \`alibai design --checkpoint ${cp} --frame <file>\` to combine base, final, and design in one card.`;
     } else if (existing.reference && nameMatch) {
       const hasDesignForCheckpoint = run.steps.some((step) =>
-        step.checkpoint === existing.checkpoint && Boolean(step.design) && targetsCompatible(run.platform, step, incoming.target));
+        step.checkpoint !== undefined && existingKey !== "" && normalizeScreenKey(step.checkpoint) === existingKey &&
+        Boolean(step.design) && targetsCompatible(run.platform, step, incoming.target));
       if (!hasDesignForCheckpoint) {
         warning ??= `alibai: Checkpoint "${existing.checkpoint}" already has a separate reference image. ` +
           `If that reference is a Figma or design frame for this screen, use \`alibai design --checkpoint ${existing.checkpoint} --frame <file> --app <file>\` ` +
@@ -153,7 +146,8 @@ export function checkReferenceGuard(
   const key = normalizeScreenKey(checkpoint);
   const matchingScreenSteps = run.steps.filter((step) =>
     targetsCompatible(run.platform, step, target) &&
-    (step.checkpoint === checkpoint || (key !== "" && normalizeScreenKey(step.action) === key)));
+    (step.checkpoint === checkpoint ||
+      (key !== "" && ((step.checkpoint !== undefined && normalizeScreenKey(step.checkpoint) === key) || normalizeScreenKey(step.action) === key))));
   const hasMatchingDesign = matchingScreenSteps.some((step) => Boolean(step.design));
   const matchingCaptureWithoutDesign = matchingScreenSteps.find((step) => Boolean(step.capture && !step.design));
   const matchingStepWithoutDesign = matchingScreenSteps.find((step) => Boolean(!step.reference && !step.design && (step.after || step.before)));
@@ -170,7 +164,7 @@ export function checkReferenceGuard(
   else if (parentName && figmaDirName.test(parentName)) rejectReason = `image directory "${parentName}" references Figma`;
   else if (hasPngFigmaMetadata(imageBytes)) rejectReason = "PNG metadata identifies Figma";
   else if (mockupToken.test(file)) rejectReason = `filename "${file}" looks like a design mockup`;
-  else if (designFrameToken.test(file) && !hasMatchingDesign && (Boolean(matchingStepWithoutDesign) || runHasDesign)) {
+  else if (designFrameToken.test(file) && !hasMatchingDesign && Boolean(matchingStepWithoutDesign)) {
     rejectReason = `filename "${file}" looks like a design frame`;
   }
   if (rejectReason) {
@@ -186,7 +180,7 @@ export function checkReferenceGuard(
         `If "${file}" is a Figma or design image, ${designHint.charAt(0).toLowerCase()}${designHint.slice(1)}`,
     };
   }
-  if (designOnlyToken.test(file) && !hasMatchingDesign) {
+  if (designFrameToken.test(file) && !hasMatchingDesign) {
     return {
       action: "warn",
       message: `alibai: "${file}" looks like a design image. For Figma or design comparisons, ` +
@@ -231,12 +225,13 @@ export async function recordDesign(store: RunStore, id: string, checkpoint: stri
     if (!capture && !app) throw new Error("No verified checkpoint matches. Capture the target first or supply --app for a manual comparison.");
     if (!capture && app) {
       const resolvedTarget = { ...target, viewport };
-      const existingDesign = run.steps.find((step) =>
-        !step.capture && step.design && step.checkpoint === checkpoint &&
-        targetsCompatible(run.platform, step, resolvedTarget));
-      if (existingDesign) throw new Error(`Checkpoint "${checkpoint}" already has a design frame for this target.`);
-      const appDigest = createHash("sha256").update(app.bytes).digest("hex");
       const cpKey = normalizeScreenKey(checkpoint);
+      const existingDesign = run.steps.find((step) =>
+        !step.capture && step.design && step.checkpoint !== undefined &&
+        cpKey !== "" && normalizeScreenKey(step.checkpoint) === cpKey &&
+        targetsCompatible(run.platform, step, resolvedTarget));
+      if (existingDesign) throw new Error(`Checkpoint "${existingDesign.checkpoint}" already has a design frame for this target.`);
+      const appDigest = createHash("sha256").update(app.bytes).digest("hex");
       for (const existing of run.steps) {
         if (existing.checkpoint || existing.capture || existing.design || existing.reference) continue;
         const targetMatch = targetsCompatible(run.platform, existing, resolvedTarget);
