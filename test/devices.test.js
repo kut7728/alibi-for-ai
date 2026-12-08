@@ -1201,3 +1201,208 @@ test("viewer GET/PUT aligns with CLI effective presets before import and protect
   assert.deepEqual(fromB.presets["viewer-new"], { targets: [], web: { widths: [1024] } });
   assert.deepEqual(fromB.defaultPresets, { web: "legacy-extra" });
 });
+
+test("legacy-only rename, delete, and default clear work before import without mutating legacy or resurrecting", async (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { env } = isolatedConfig(t);
+  const legacyPath = join(repoA, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375] } },
+      mobile: { targets: [], web: { widths: [390] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  const cliDevices = (cwd) => JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd, env, encoding: "utf8" }));
+  // Pre-import legacy presets are visible only in that worktree, not in other repos.
+  assert.deepEqual(Object.keys(cliDevices(repoA).presets).sort(), ["mobile", "release"]);
+  assert.deepEqual(cliDevices(repoB).presets, {});
+
+  const viewerA = await startViewer(repoA);
+  const viewerB = await startViewer(repoB);
+  t.after(() => Promise.all([
+    new Promise((resolve) => viewerA.server.close(resolve)),
+    new Promise((resolve) => viewerB.server.close(resolve)),
+  ]));
+
+  let { revision } = await (await fetch(viewerA.url + "api/devices")).json();
+  const putA = async (value) => {
+    const response = await fetch(viewerA.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+      body: JSON.stringify(value),
+    });
+    if (response.ok) ({ revision } = await response.clone().json());
+    return response;
+  };
+
+  // Non-conflicting rename (without screen) on legacy-only preset succeeds (200), moves default, and does not resurrect "release".
+  const renamedRes = await putA({ action: "rename", name: "release", newName: "prod" });
+  assert.equal(renamedRes.status, 200);
+  const renamed = await renamedRes.json();
+  assert.deepEqual(Object.keys(renamed.presets).sort(), ["mobile", "prod"]);
+  assert.equal(renamed.defaultPreset, "prod");
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // Subsequent GET and CLI reads in Repo A keep "prod" + "mobile" without resurrecting "release".
+  const afterRenameViewer = await (await fetch(viewerA.url + "api/devices")).json();
+  const afterRenameCli = cliDevices(repoA);
+  assert.deepEqual(Object.keys(afterRenameViewer.presets).sort(), ["mobile", "prod"]);
+  assert.deepEqual(Object.keys(afterRenameCli.presets).sort(), ["mobile", "prod"]);
+  assert.equal(afterRenameViewer.defaultPreset, "prod");
+  assert.equal(afterRenameCli.defaultPreset, "prod");
+  // Repo B sees promoted "prod" immediately, still without unimported "mobile".
+  assert.deepEqual(Object.keys((await (await fetch(viewerB.url + "api/devices")).json()).presets), ["prod"]);
+
+  // Conflicting rename onto another legacy preset still returns 409 and preserves everything.
+  assert.equal((await putA({ action: "rename", name: "prod", newName: "mobile" })).status, 409);
+
+  // Delete (without screen) on legacy-only "mobile" succeeds (200), does not resurrect, and preserves "prod" + legacy file.
+  const deletedRes = await putA({ action: "delete", name: "mobile" });
+  assert.equal(deletedRes.status, 200);
+  const deleted = await deletedRes.json();
+  assert.deepEqual(Object.keys(deleted.presets), ["prod"]);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+  assert.deepEqual(Object.keys((await (await fetch(viewerA.url + "api/devices")).json()).presets), ["prod"]);
+  assert.deepEqual(Object.keys(cliDevices(repoA).presets), ["prod"]);
+  // Deleting an already-deleted legacy preset returns 404.
+  assert.equal((await putA({ action: "delete", name: "mobile" })).status, 404);
+
+  // Clearing default before import does not resurrect the legacy defaultPreset.
+  const { configPath: clearConfigPath, env: clearEnv } = isolatedConfig(t, "pre-import-clear");
+  const repoC = repository(t);
+  const legacyCPath = join(repoC, "alibai.config.json");
+  const legacyCContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: { release: { targets: [], web: { widths: [375] } }, other: { targets: [], web: { widths: [768] } } },
+  });
+  write(legacyCPath, legacyCContent);
+  const viewerC = await startViewer(repoC);
+  t.after(() => new Promise((resolve) => viewerC.server.close(resolve)));
+  const initC = await (await fetch(viewerC.url + "api/devices")).json();
+  assert.equal(initC.defaultPreset, "release");
+  const clearRes = await fetch(viewerC.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${initC.revision}"` },
+    body: JSON.stringify({ action: "set-default", name: null }),
+  });
+  assert.equal(clearRes.status, 200);
+  const clearedC = await (await fetch(viewerC.url + "api/devices")).json();
+  assert.equal(clearedC.defaultPreset, undefined);
+  assert.equal(clearedC.defaultPresets, undefined);
+  assert.deepEqual(Object.keys(clearedC.presets).sort(), ["other", "release"]);
+  const clearedCli = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repoC, env: clearEnv, encoding: "utf8" }));
+  assert.equal(clearedCli.defaultPreset, undefined);
+  assert.deepEqual(Object.keys(clearedCli.presets).sort(), ["other", "release"]);
+  assert.equal(readFileSync(legacyCPath, "utf8"), legacyCContent);
+  assert.equal(existsSync(clearConfigPath), true);
+});
+
+test("post-import rename, delete, and clear-default never resurrect presets or defaults from untouched legacy config", async (t) => {
+  const repoA = repository(t);
+  const repoB = repository(t);
+  const { env } = isolatedConfig(t);
+  const legacyPath = join(repoA, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    defaultPreset: "release",
+    presets: {
+      release: { targets: [], web: { widths: [375, 1440] } },
+      keeper: { targets: [], web: { widths: [768] } },
+    },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  const cliRun = (cwd, ...args) => {
+    const child = spawnSync(process.execPath, [cli, ...args, "--json"], { cwd, env, encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  // Explicit one-time import preserves legacy file byte-for-byte.
+  const imported = cliRun(repoA, "devices", "import");
+  assert.deepEqual(imported.imported.sort(), ["keeper", "release"]);
+  assert.equal(imported.defaultsImported, true);
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  const viewerA = await startViewer(repoA);
+  const viewerB = await startViewer(repoB);
+  t.after(() => Promise.all([
+    new Promise((resolve) => viewerA.server.close(resolve)),
+    new Promise((resolve) => viewerB.server.close(resolve)),
+  ]));
+
+  let { revision } = await (await fetch(viewerA.url + "api/devices")).json();
+  const putA = async (value) => {
+    const response = await fetch(viewerA.url + "api/devices", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+      body: JSON.stringify(value),
+    });
+    if (response.ok) ({ revision } = await response.clone().json());
+    return response;
+  };
+
+  // 1. Post-import rename: "release" -> "prod" does NOT resurrect "release" in Viewer or CLI.
+  assert.equal((await putA({ action: "rename", name: "release", newName: "prod" })).status, 200);
+  for (const [label, state] of [
+    ["viewerA", await (await fetch(viewerA.url + "api/devices")).json()],
+    ["viewerB", await (await fetch(viewerB.url + "api/devices")).json()],
+    ["cliA", cliRun(repoA, "devices")],
+    ["cliB", cliRun(repoB, "devices")],
+  ]) {
+    assert.deepEqual(Object.keys(state.presets).sort(), ["keeper", "prod"], label);
+    assert.equal(state.defaultPreset, "prod", label);
+  }
+
+  // 2. Post-import clear default: does NOT resurrect legacy defaultPreset "release".
+  assert.equal((await putA({ action: "set-default", name: null })).status, 200);
+  for (const state of [
+    await (await fetch(viewerA.url + "api/devices")).json(),
+    cliRun(repoA, "devices"),
+    cliRun(repoB, "devices"),
+  ]) {
+    assert.equal(state.defaultPreset, undefined);
+    assert.equal(state.defaultPresets, undefined);
+    assert.deepEqual(Object.keys(state.presets).sort(), ["keeper", "prod"]);
+  }
+
+  // 3. Post-import delete: deleting "prod" leaves only "keeper"; neither "prod" nor "release" resurrects.
+  assert.equal((await putA({ action: "delete", name: "prod" })).status, 200);
+  for (const state of [
+    await (await fetch(viewerA.url + "api/devices")).json(),
+    await (await fetch(viewerB.url + "api/devices")).json(),
+    cliRun(repoA, "devices"),
+    cliRun(repoB, "devices"),
+  ]) {
+    assert.deepEqual(Object.keys(state.presets), ["keeper"]);
+    assert.equal(state.defaultPreset, undefined);
+  }
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+
+  // 4. Direct post-import delete of an imported default preset (without renaming first) never resurrects preset or default.
+  const { env: env2 } = isolatedConfig(t, "post-import-direct-delete");
+  const repoD = repository(t);
+  const legacyDPath = join(repoD, "alibai.config.json");
+  write(legacyDPath, legacyContent);
+  const imp2 = spawnSync(process.execPath, [cli, "devices", "import", "--json"], { cwd: repoD, env: env2, encoding: "utf8" });
+  assert.equal(imp2.status, 0, imp2.stderr);
+  const viewerD = await startViewer(repoD);
+  t.after(() => new Promise((resolve) => viewerD.server.close(resolve)));
+  const stateD = await (await fetch(viewerD.url + "api/devices")).json();
+  const delD = await fetch(viewerD.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${stateD.revision}"` },
+    body: JSON.stringify({ action: "delete", name: "release" }),
+  });
+  assert.equal(delD.status, 200);
+  const afterDelViewer = await (await fetch(viewerD.url + "api/devices")).json();
+  const afterDelCli = JSON.parse(execFileSync(process.execPath, [cli, "devices", "--json"], { cwd: repoD, env: env2, encoding: "utf8" }));
+  assert.deepEqual(Object.keys(afterDelViewer.presets), ["keeper"]);
+  assert.deepEqual(Object.keys(afterDelCli.presets), ["keeper"]);
+  assert.equal(afterDelViewer.defaultPreset, undefined);
+  assert.equal(afterDelCli.defaultPreset, undefined);
+  assert.equal(readFileSync(legacyDPath, "utf8"), legacyContent);
+});
