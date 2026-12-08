@@ -292,13 +292,13 @@ async function adbQuery(address: NetConnectOpts, services: string[]) {
   }
 }
 
-async function discoverAndroid(root: string, local: Record<string, string>, notes: string[]) {
+async function discoverAndroid(root: string | undefined, local: Record<string, string>, notes: string[]) {
   const home = homedir();
   const systemSdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT ||
     (process.platform === "darwin" ? join(home, "Library", "Android", "sdk") :
       process.platform === "win32" ? join(process.env.LOCALAPPDATA ?? join(home, "AppData", "Local"), "Android", "Sdk") :
         join(home, "Android", "Sdk"));
-  const sdk = local["sdk.dir"] ? resolve(root, "android", local["sdk.dir"].replace(/\\([:\\ ])/g, "$1")) : systemSdk;
+  const sdk = root && local["sdk.dir"] ? resolve(root, "android", local["sdk.dir"].replace(/\\([:\\ ])/g, "$1")) : systemSdk;
   const executableName = process.platform === "win32" ? "emulator.exe" : "emulator";
   const executable = join(systemSdk, "emulator", executableName);
   const avdHome = process.env.ANDROID_AVD_HOME ||
@@ -347,12 +347,13 @@ async function discoverAndroid(root: string, local: Record<string, string>, note
   return { targets, androidSystemImages };
 }
 
-export async function discoverDevices(root: string): Promise<Discovery> {
-  const local = properties(await optionalText(join(root, "android", "local.properties")));
+export async function discoverDevices(root?: string): Promise<Discovery> {
+  const local = root ? properties(await optionalText(join(root, "android", "local.properties"))) : {};
   const iosNotes: string[] = [];
   const androidNotes: string[] = [];
   const [ios, android, minimums] = await Promise.all([
-    discoverIos(iosNotes), discoverAndroid(root, local, androidNotes), projectMinimums(root),
+    discoverIos(iosNotes), discoverAndroid(root, local, androidNotes),
+    root ? projectMinimums(root) : Promise.resolve<Minimums>({}),
   ]);
   if (minimums.android === null) androidNotes.push("Project Android minimum SDK unknown. Android targets are excluded from selection.");
   const targets = [...ios.targets, ...android.targets].sort((a, b) =>

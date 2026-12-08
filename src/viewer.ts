@@ -136,7 +136,7 @@ export async function startViewer(root: string) {
           if (!isPresetChange(body.value)) return text(400, "Invalid preset change.");
           const match = /^"([a-f0-9]{64})"$/.exec(request.headers["if-match"] ?? "");
           if (!match) return text(400, "Expected the preset config revision in If-Match.");
-          const snapshot = await changeConfig(root, body.value, match[1]);
+          const snapshot = await changeConfig(body.value, match[1]);
           if (snapshot !== null) {
             return json({ ...snapshot.config, revision: snapshot.revision }, snapshot.stale ? 409 : 200);
           }
