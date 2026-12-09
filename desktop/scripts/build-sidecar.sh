@@ -37,8 +37,9 @@ and stages static viewer/browser/skill assets into desktop/src-tauri/resources/.
 Options:
   --mode bun|sea      Bundler mode (default: bun).
   --target <triple>   Build for a single Rust target triple (default: host).
-  --universal         Build both aarch64-apple-darwin and x86_64-apple-darwin
-                      sidecar binaries (requires --mode bun).
+  --universal         Build aarch64-apple-darwin, x86_64-apple-darwin, and
+                      lipo-combined universal-apple-darwin sidecar binaries
+                      (macOS only, requires --mode bun).
 
 Signing (macOS targets on Darwin):
   When APPLE_SIGNING_IDENTITY is set, signs with Developer ID + Hardened Runtime
@@ -63,6 +64,10 @@ if [[ "$UNIVERSAL" == "true" ]]; then
   fi
   if [[ "$MODE" != "bun" ]]; then
     echo "--universal is only supported with --mode bun." >&2
+    exit 1
+  fi
+  if [[ "$(uname -s)" != "Darwin" ]] || ! command -v lipo >/dev/null 2>&1; then
+    echo "--universal requires macOS with lipo installed." >&2
     exit 1
   fi
   TARGETS=("aarch64-apple-darwin" "x86_64-apple-darwin")
@@ -212,3 +217,19 @@ EOF
   SIZE_BYTES="$(wc -c < "$OUT_BIN" | tr -d ' ')"
   echo "==> Sidecar ready: $OUT_BIN ($SIZE_BYTES bytes)"
 done
+
+if [[ "$UNIVERSAL" == "true" ]]; then
+  ARM64_BIN="$BINARIES_DIR/alibai-sidecar-aarch64-apple-darwin"
+  X64_BIN="$BINARIES_DIR/alibai-sidecar-x86_64-apple-darwin"
+  UNIVERSAL_BIN="$BINARIES_DIR/alibai-sidecar-universal-apple-darwin"
+
+  echo "==> Combining universal macOS sidecar with lipo"
+  rm -f "$UNIVERSAL_BIN"
+  lipo -create "$ARM64_BIN" "$X64_BIN" -output "$UNIVERSAL_BIN"
+  chmod +x "$UNIVERSAL_BIN"
+  sign_macos_binary "$UNIVERSAL_BIN" "universal-apple-darwin"
+  lipo -info "$UNIVERSAL_BIN"
+
+  SIZE_BYTES="$(wc -c < "$UNIVERSAL_BIN" | tr -d ' ')"
+  echo "==> Sidecar ready: $UNIVERSAL_BIN ($SIZE_BYTES bytes)"
+fi
