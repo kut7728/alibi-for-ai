@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readdirSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -62,12 +62,175 @@ function resolveSidecarBin(explicitBin) {
 
 function resolveAssetsDir(explicitAssets) {
   const dir = resolve(explicitAssets || join(tauriDir, "resources"));
-  if (!existsSync(join(dir, "viewer", "index.html")) || !existsSync(join(dir, "browser", "grouped-evidence.js"))) {
+  if (
+    !existsSync(join(dir, "viewer", "index.html")) ||
+    !existsSync(join(dir, "browser", "grouped-evidence.js")) ||
+    !existsSync(join(dir, "skills", "alibai", "SKILL.md"))
+  ) {
     throw new Error(
-      `Staged viewer/browser assets not found under ${dir}. Run ./desktop/scripts/build-sidecar.sh first.`,
+      `Staged viewer/browser/skill assets not found under ${dir}. Run ./desktop/scripts/build-sidecar.sh first.`,
     );
   }
   return dir;
+}
+
+function runCli(command, args, { cwd, env }) {
+  return execFileSync(command, args, {
+    cwd,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+async function verifySymlinkedCli(sidecarBin, { tempRoot, samplePath, sample, pkgVersion, explicitAssets }) {
+  const binDir = join(tempRoot, "bin");
+  const cliRepo = join(tempRoot, "cli-repo");
+  const cliDataDir = join(tempRoot, "cli-data");
+  const cliConfigDir = join(tempRoot, "cli-config");
+  const legacyDir = join(tempRoot, "legacy-runs");
+  await Promise.all([
+    mkdir(binDir, { recursive: true }),
+    mkdir(cliRepo, { recursive: true }),
+    mkdir(cliDataDir, { recursive: true }),
+    mkdir(cliConfigDir, { recursive: true }),
+    mkdir(legacyDir, { recursive: true }),
+  ]);
+
+  const symlinkPath = join(binDir, process.platform === "win32" ? "alibai.exe" : "alibai");
+  await symlink(sidecarBin, symlinkPath);
+
+  // Build an environment explicitly WITHOUT ALIBAI_ASSETS_DIR unless the caller passed --assets.
+  const cliEnv = { ...process.env, ALIBAI_DATA_DIR: cliDataDir, ALIBAI_CONFIG_DIR: cliConfigDir };
+  if (explicitAssets) {
+    cliEnv.ALIBAI_ASSETS_DIR = resolve(explicitAssets);
+  } else {
+    delete cliEnv.ALIBAI_ASSETS_DIR;
+  }
+
+  // Initialize a minimal git repo for run start / check / run end / skill install --project.
+  runCli("git", ["init", "-q"], { cwd: cliRepo, env: cliEnv });
+  runCli("git", ["config", "user.name", "Alibai Test"], { cwd: cliRepo, env: cliEnv });
+  runCli("git", ["config", "user.email", "alibai@example.com"], { cwd: cliRepo, env: cliEnv });
+  await writeFile(join(cliRepo, "README.md"), "sidecar cli test\n", "utf8");
+  runCli("git", ["add", "README.md"], { cwd: cliRepo, env: cliEnv });
+  runCli("git", ["commit", "-q", "-m", "initial"], { cwd: cliRepo, env: cliEnv });
+
+  // 1. --version & --help
+  assert.equal(runCli(symlinkPath, ["--version"], { cwd: cliRepo, env: cliEnv }).trim(), pkgVersion);
+  const versionJson = JSON.parse(runCli(symlinkPath, ["--version", "--json"], { cwd: cliRepo, env: cliEnv }));
+  assert.equal(versionJson.version, pkgVersion);
+  assert.match(runCli(symlinkPath, ["--help"], { cwd: cliRepo, env: cliEnv }), /^Usage/);
+
+  // 2. skill path & skill install --agent antigravity --project
+  const skillFile = runCli(symlinkPath, ["skill", "path"], { cwd: cliRepo, env: cliEnv }).trim();
+  assert.ok(
+    skillFile.endsWith(join("skills", "alibai", "SKILL.md")) && existsSync(skillFile),
+    `Expected existing bundled SKILL.md, got: ${skillFile}`,
+  );
+  assert.ok(
+    /[\\/](?:Resources|resources)[\\/]skills[\\/]alibai[\\/]SKILL\.md$/.test(skillFile),
+    `Expected bundled resources SKILL.md (not repo checkout), got: ${skillFile}`,
+  );
+  const skillInstall = JSON.parse(
+    runCli(symlinkPath, ["skill", "install", "--agent", "antigravity", "--project", "--json"], {
+      cwd: cliRepo,
+      env: cliEnv,
+    }),
+  );
+  assert.equal(skillInstall.installed.length, 1);
+  assert.equal(skillInstall.installed[0].status, "installed");
+  assert.ok(existsSync(join(cliRepo, ".agents", "skills", "alibai", "SKILL.md")));
+
+  // 3. devices --json
+  const devices = JSON.parse(runCli(symlinkPath, ["devices", "--json"], { cwd: cliRepo, env: cliEnv }));
+  assert.ok(Array.isArray(devices.targets));
+
+  // 4. run start -> check -> run end -> list --json
+  const started = JSON.parse(
+    runCli(symlinkPath, ["run", "start", "--title", "Sidecar CLI check", "--platform", "web", "--json"], {
+      cwd: cliRepo,
+      env: cliEnv,
+    }),
+  );
+  assert.ok(started.id && existsSync(started.path));
+
+  runCli(
+    symlinkPath,
+    [
+      "check",
+      "--run",
+      started.id,
+      "--target",
+      "sum(1, 2)",
+      "--input",
+      "[1,2]",
+      "--before",
+      "2",
+      "--after",
+      "3",
+      "--expected",
+      "3",
+      "--result",
+      "pass",
+      "--json",
+    ],
+    { cwd: cliRepo, env: cliEnv },
+  );
+
+  runCli(
+    symlinkPath,
+    ["run", "end", "--run", started.id, "--verdict", "pass", "--summary", "All CLI checks passed", "--json"],
+    { cwd: cliRepo, env: cliEnv },
+  );
+
+  const listed = JSON.parse(runCli(symlinkPath, ["list", "--json"], { cwd: cliRepo, env: cliEnv }));
+  assert.equal(listed.runs.length, 1);
+  assert.equal(listed.runs[0].id, started.id);
+  assert.equal(listed.runs[0].verdict, "pass");
+
+  // 5. runs import --from <dir> --json
+  await cp(samplePath, join(legacyDir, sample.id), { recursive: true });
+  const imported = JSON.parse(
+    runCli(symlinkPath, ["runs", "import", "--from", legacyDir, "--json"], { cwd: cliRepo, env: cliEnv }),
+  );
+  assert.equal(imported.imported.length, 1);
+  assert.equal(imported.imported[0].id, sample.id);
+
+  // 6. serve --port 0 --no-browser --json via symlink WITHOUT ALIBAI_ASSETS_DIR
+  let serveChild;
+  let serveStderr = "";
+  try {
+    serveChild = spawn(symlinkPath, ["serve", "--port", "0", "--no-browser", "--json"], {
+      cwd: cliRepo,
+      env: cliEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    serveChild.stderr.setEncoding("utf8").on("data", (chunk) => {
+      serveStderr += chunk;
+    });
+    const ready = JSON.parse(await readLine(serveChild.stdout));
+    const [rootRes, browserRes, runsRes] = await Promise.all([
+      fetch(`${ready.url}/`),
+      fetch(`${ready.url}/grouped-evidence.js`),
+      fetch(`${ready.url}/api/runs`),
+    ]);
+    assert.equal(rootRes.status, 200);
+    assert.equal(browserRes.status, 200);
+    assert.equal(runsRes.status, 200);
+    const runsBody = await runsRes.json();
+    assert.equal(runsBody.totalCount, 2);
+
+    serveChild.stdin.end();
+    const [code, signal] = await waitForExit(serveChild, 5000);
+    assert.equal(code, 0, `Expected symlink serve exit 0, got ${code}; stderr:\n${serveStderr}`);
+    assert.equal(signal, null);
+  } finally {
+    if (serveChild && serveChild.exitCode === null) {
+      serveChild.kill("SIGKILL");
+      await once(serveChild, "exit").catch(() => {});
+    }
+  }
 }
 
 function readLine(stream, timeoutMs = 15000) {
@@ -119,6 +282,7 @@ async function main() {
   const sidecarBin = resolveSidecarBin(bin);
   const assetsDir = resolveAssetsDir(explicitAssets);
 
+  const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
   const samplePath = join(repoRoot, "examples", "cart-rounding");
   const sample = JSON.parse(await readFile(join(samplePath, "run.json"), "utf8"));
   const exhibitId = sample.steps[0].id;
@@ -291,7 +455,18 @@ async function main() {
     assert.equal(code, 0, `Expected exit code 0 on stdin EOF, got ${code}; stderr:\n${stderr}`);
     assert.equal(signal, null, `Expected null signal on stdin EOF, got ${signal}`);
 
-    console.log(`Sidecar verification passed (${sidecarBin}): all viewer/API endpoints & stdin EOF shutdown OK.`);
+    // 11. Full CLI commands via symlink WITHOUT ALIBAI_ASSETS_DIR
+    await verifySymlinkedCli(sidecarBin, {
+      tempRoot,
+      samplePath,
+      sample,
+      pkgVersion: pkg.version,
+      explicitAssets,
+    });
+
+    console.log(
+      `Sidecar verification passed (${sidecarBin}): all viewer/API endpoints, symlinked CLI commands, & stdin EOF shutdown OK.`,
+    );
   } finally {
     if (child && child.exitCode === null) {
       child.kill("SIGKILL");

@@ -5,6 +5,7 @@ import { fstatSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
+import { resolveAssetsDir } from "./assets";
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
@@ -144,8 +145,7 @@ function readSeaAsset(key: string): Buffer | undefined {
 }
 
 function resolveAssetReader(assetsDir?: string) {
-  const customRoot = assetsDir?.trim() || process.env.ALIBAI_ASSETS_DIR?.trim() || "";
-  const resolvedRoot = customRoot ? resolve(customRoot) : undefined;
+  const resolvedRoot = resolveAssetsDir(assetsDir);
   return async (kind: "browser" | "viewer", relativePath: string): Promise<Buffer> => {
     if (resolvedRoot) {
       return readFile(join(resolvedRoot, kind, relativePath));

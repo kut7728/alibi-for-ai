@@ -671,6 +671,9 @@ async function buildReport(run, exhibits, selected, groupBy) {
   return "<!doctype html>\n" + report.documentElement.outerHTML;
 }
 
+const AFTERPRINT_TIMEOUT_MS = 10_000;
+let activePrintFrame = null;
+
 async function exportReport(run, exhibits, selected, print, groupBy) {
   const report = await buildReport(run, exhibits, selected, groupBy);
   if (!print) {
@@ -682,10 +685,26 @@ async function exportReport(run, exhibits, selected, print, groupBy) {
     return;
   }
 
+  if (typeof desktopInvoke === "function") {
+    await desktopInvoke("print_report_html", { html: report });
+    return;
+  }
+
+  if (activePrintFrame) {
+    activePrintFrame.remove();
+    activePrintFrame = null;
+  }
+
   const frame = el("iframe", "report-print-frame");
   frame.setAttribute("aria-hidden", "true");
   frame.tabIndex = -1;
   document.body.append(frame);
+  activePrintFrame = frame;
+  const removeFrame = () => {
+    if (activePrintFrame === frame) activePrintFrame = null;
+    frame.remove();
+  };
+  let keepFrameForLateAfterprint = false;
   try {
     const page = frame.contentDocument;
     page.open();
@@ -693,11 +712,40 @@ async function exportReport(run, exhibits, selected, print, groupBy) {
     page.close();
     await Promise.all([...page.images].map((image) => image.decode().catch(() => {})));
     await page.fonts.ready;
-    await new Promise((resolve) => {
-      frame.contentWindow.addEventListener("afterprint", resolve, { once: true });
-      frame.contentWindow.print();
+    await new Promise((resolve, reject) => {
+      const printWindow = frame.contentWindow;
+      let settled = false;
+      const timeoutMs = Number.isFinite(exportReport.afterprintTimeoutMs) && exportReport.afterprintTimeoutMs > 0
+        ? exportReport.afterprintTimeoutMs
+        : AFTERPRINT_TIMEOUT_MS;
+      const onAfterprint = () => {
+        clearTimeout(timer);
+        removeFrame();
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        keepFrameForLateAfterprint = true;
+        resolve();
+      }, timeoutMs);
+      printWindow.addEventListener("afterprint", onAfterprint, { once: true });
+      try {
+        printWindow.print();
+      } catch (error) {
+        clearTimeout(timer);
+        printWindow?.removeEventListener("afterprint", onAfterprint);
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
+      }
     });
   } finally {
-    frame.remove();
+    if (!keepFrameForLateAfterprint) removeFrame();
   }
 }
+exportReport.afterprintTimeoutMs = AFTERPRINT_TIMEOUT_MS;

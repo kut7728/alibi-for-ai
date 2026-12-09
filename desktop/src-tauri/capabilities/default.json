@@ -10,6 +10,8 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-get-autostart-enabled",
-    "allow-set-autostart-enabled"
+    "allow-set-autostart-enabled",
+    "allow-print-report-html",
+    "allow-reveal-in-finder"
   ]
 }

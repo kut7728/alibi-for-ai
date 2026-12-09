@@ -1168,6 +1168,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .grouped-report :is(.exhibit-body, .comments) { padding: 0; }
 
 @media print {
+  .download-toast { display: none; }
   :root, body {
     background: var(--al-paper);
     color: var(--al-ink);
@@ -1808,4 +1809,99 @@ table.target-matrix {
   .grouped-dialog .compare-head { gap: 6px; }
   .grouped-dialog .grouped-navigation { gap: 4px; }
   .grouped-dialog .grouped-navigation .icon-control { width: 34px; }
+}
+
+.download-toast {
+  position: fixed;
+  right: 20px;
+  bottom: max(20px, env(safe-area-inset-bottom));
+  z-index: 4;
+  width: min(400px, calc(100vw - 32px));
+  min-width: 280px;
+  box-sizing: border-box;
+  background: var(--al-surface);
+  color: var(--al-ink);
+  border: 1px solid var(--al-line);
+  border-inline-start: 3px solid var(--al-pass);
+  border-radius: var(--al-radius-md);
+  padding: 12px 14px;
+  box-shadow: 0 1px 2px rgba(20, 23, 29, .06), 0 8px 24px rgba(20, 23, 29, .12);
+  animation: download-toast-in 160ms ease-out;
+}
+.download-toast.is-error { border-inline-start-color: var(--al-fail); }
+:root:has(.export-remote:not([hidden])) .download-toast {
+  bottom: calc(max(20px, env(safe-area-inset-bottom)) + 64px);
+}
+@media screen and (max-width: 760px) {
+  .download-toast { left: 16px; right: 16px; width: auto; min-width: 0; }
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .download-toast {
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+  }
+}
+:root[data-theme="dark"] .download-toast {
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+}
+.download-toast-head {
+  display: flex;
+  align-items: start;
+  gap: 8px;
+}
+.download-toast-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.download-toast-title {
+  margin: 0;
+  font-size: var(--al-text-sm);
+  font-weight: 600;
+  color: var(--al-ink);
+}
+.download-toast-path {
+  margin: 2px 0 0;
+  font: 400 var(--al-text-xs)/1.35 var(--al-font-mono);
+  color: var(--al-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.download-toast-close {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--al-radius-sm);
+  background: transparent;
+  color: var(--al-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.download-toast-close:hover {
+  background: var(--al-surface-2);
+  color: var(--al-ink);
+}
+.download-toast-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.download-toast-error {
+  margin: 0;
+  font-size: var(--al-text-xs);
+  color: var(--al-fail);
+}
+@keyframes download-toast-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .download-toast { animation: none; }
 }

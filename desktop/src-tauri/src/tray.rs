@@ -17,6 +17,7 @@ pub const MENU_RECENT_EMPTY: &str = "recent-empty";
 pub const MENU_RECENT_PREFIX: &str = "recent-case:";
 pub const MENU_OPEN_ALIBAI: &str = "open-alibai";
 pub const MENU_LAUNCH_AT_LOGIN: &str = "launch-at-login";
+pub const MENU_INSTALL_CLI: &str = "install-cli";
 pub const MENU_QUIT_ALIBAI: &str = "quit-alibai";
 
 const MAX_TITLE_CHARS_WITH_PROJECT: usize = 40;
@@ -311,12 +312,15 @@ fn build_menu<R: Runtime>(
     let autostart_item = CheckMenuItemBuilder::with_id(MENU_LAUNCH_AT_LOGIN, "Launch at Login")
         .checked(snapshot.launch_at_login)
         .build(app)?;
+    let install_cli_item =
+        MenuItemBuilder::with_id(MENU_INSTALL_CLI, "Install 'alibai' Command...").build(app)?;
     let quit_item = MenuItemBuilder::with_id(MENU_QUIT_ALIBAI, "Quit Alibai").build(app)?;
 
     builder
         .separator()
         .item(&open_item)
         .item(&autostart_item)
+        .item(&install_cli_item)
         .separator()
         .item(&quit_item)
         .build()
@@ -416,6 +420,11 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
                 let _ = refresh_recent_cases(app);
             }
         }
+        return;
+    }
+
+    if menu_id == MENU_INSTALL_CLI {
+        crate::cli_install::install_cli_command_with_dialog(app);
         return;
     }
 

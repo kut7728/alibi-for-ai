@@ -60,11 +60,12 @@ fi
 echo "==> Building TypeScript CLI and browser modules"
 (cd "$REPO_ROOT" && npm run build)
 
-echo "==> Staging viewer and browser resources into $RESOURCES_DIR"
+echo "==> Staging viewer, browser, and skill resources into $RESOURCES_DIR"
 rm -rf "$RESOURCES_DIR"
-mkdir -p "$RESOURCES_DIR/viewer" "$RESOURCES_DIR/browser" "$BINARIES_DIR"
+mkdir -p "$RESOURCES_DIR/viewer" "$RESOURCES_DIR/browser" "$RESOURCES_DIR/skills" "$BINARIES_DIR"
 cp -R "$REPO_ROOT/viewer/." "$RESOURCES_DIR/viewer/"
 cp -R "$REPO_ROOT/dist/browser/." "$RESOURCES_DIR/browser/"
+cp -R "$REPO_ROOT/skills/." "$RESOURCES_DIR/skills/"
 
 EXT=""
 if [[ "$TARGET_TRIPLE" == *windows* ]]; then

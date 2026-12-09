@@ -25,7 +25,8 @@
     ],
     "resources": {
       "resources/viewer": "viewer",
-      "resources/browser": "browser"
+      "resources/browser": "browser",
+      "resources/skills": "skills"
     },
     "macOS": {
       "entitlements": "Entitlements.plist",

@@ -1,8 +1,12 @@
+mod cli_install;
+mod export;
 mod lifecycle;
 mod notifications;
 mod sidecar;
 mod tray;
 mod watcher;
+
+use export::ExportState;
 
 use lifecycle::{
     AppLifecycle, CloseAction, ReopenAction, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
@@ -94,12 +98,14 @@ pub fn run() {
             .plugin(
                 tauri_plugin_window_state::Builder::default()
                     .with_state_flags(lifecycle::window_state_flags())
+                    .with_filter(|label| label == MAIN_WINDOW_LABEL)
                     .build(),
             )
             .plugin(tauri_plugin_autostart::init(
                 MacosLauncher::LaunchAgent,
                 None,
             ))
+            .plugin(tauri_plugin_dialog::init())
             .plugin(tauri_plugin_notification::init());
     }
 
@@ -109,10 +115,13 @@ pub fn run() {
         .manage(AppLifecycle::new())
         .manage(TrayMenuState::default())
         .manage(NotificationState::default())
+        .manage(ExportState::default())
         .manage(RunsWatcherState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             get_autostart_enabled,
-            set_autostart_enabled
+            set_autostart_enabled,
+            export::print_report_html,
+            export::reveal_in_finder
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -157,6 +166,7 @@ pub fn run() {
             .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
             .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
             .visible(false)
+            .on_download(|webview, event| export::handle_download_event(&webview, event))
             .build()?;
 
             let _ = window.restore_state(lifecycle::window_state_flags());
