@@ -78,19 +78,26 @@ test("viewer resolves locale from URL, storage and supported browser language in
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "alibai-viewer-"));
   const configRoot = await mkdtemp(join(tmpdir(), "alibai-viewer-config-"));
+  const dataRoot = await mkdtemp(join(tmpdir(), "alibai-viewer-data-"));
   const configDir = join(configRoot, "shared");
   const configPath = join(configDir, "config.json");
+  const dataDir = join(dataRoot, "data");
   const previousConfigDir = process.env.ALIBAI_CONFIG_DIR;
+  const previousDataDir = process.env.ALIBAI_DATA_DIR;
   process.env.ALIBAI_CONFIG_DIR = configDir;
+  process.env.ALIBAI_DATA_DIR = dataDir;
   t.after(() => {
     if (previousConfigDir === undefined) delete process.env.ALIBAI_CONFIG_DIR;
     else process.env.ALIBAI_CONFIG_DIR = previousConfigDir;
+    if (previousDataDir === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = previousDataDir;
     return Promise.all([
       rm(root, { recursive: true, force: true }),
       rm(configRoot, { recursive: true, force: true }),
+      rm(dataRoot, { recursive: true, force: true }),
     ]);
   });
-  const runs = join(root, ".alibai", "runs");
+  const runs = join(dataDir, "runs");
   const directory = join(runs, sample.id);
   const example = join(__dirname, "../examples/cart-rounding");
   await cp(example, directory, { recursive: true, filter: (path) => path !== join(example, "comments.json") });
@@ -103,7 +110,7 @@ async function fixture(t) {
     server.close(resolve);
     server.closeAllConnections();
   }));
-  return { url, root, runs, directory, server, run, configDir, configPath };
+  return { url, root, runs, directory, server, run, configDir, configPath, dataDir };
 }
 
 test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
@@ -2736,10 +2743,22 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
   skip: !chromium, timeout: 25000,
 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-export-parity-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const configDir = join(root, "config");
+  const prevData = process.env.ALIBAI_DATA_DIR;
+  const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = prevData;
+    if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+    return rm(root, { recursive: true, force: true });
+  });
   const captureExample = join(__dirname, "../examples/studio-times-capture");
   const captureRun = require("../examples/studio-times-capture/run.json");
-  await cp(captureExample, join(root, ".alibai", "runs", captureRun.id), { recursive: true });
+  await cp(captureExample, join(dataDir, "runs", captureRun.id), { recursive: true });
   const { server, url } = await startViewer(root);
   t.after(() => new Promise((resolve) => {
     server.close(resolve);
@@ -2890,10 +2909,22 @@ test("live viewer timeline keeps trio, pair, single, and one-sided captures on o
   skip: !chromium, timeout: 25000,
 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-live-single-row-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  const configDir = join(root, "config");
+  const prevData = process.env.ALIBAI_DATA_DIR;
+  const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = prevData;
+    if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+    return rm(root, { recursive: true, force: true });
+  });
   const captureRun = require("../examples/studio-times-capture/run.json");
-  await cp(join(__dirname, "../examples/studio-times-capture"), join(root, ".alibai", "runs", captureRun.id), { recursive: true });
-  await cp(join(__dirname, "../examples/cart-rounding"), join(root, ".alibai", "runs", sample.id), { recursive: true });
+  await cp(join(__dirname, "../examples/studio-times-capture"), join(dataDir, "runs", captureRun.id), { recursive: true });
+  await cp(join(__dirname, "../examples/cart-rounding"), join(dataDir, "runs", sample.id), { recursive: true });
   const { server, url } = await startViewer(root);
   t.after(() => new Promise((resolve) => {
     server.close(resolve);
@@ -3128,4 +3159,348 @@ test("viewer handles legacy presets before and after import without mutating leg
   assert.deepEqual(Object.keys(afterRescan.presets), ["legacy-keep"]);
   assert.equal(afterRescan.defaultPreset, undefined);
   assert.equal(await readFile(legacyPath, "utf8"), legacyContent);
+});
+
+test("viewer supports centralized storage outside Git, /api/runs?project filtering, and ALIBAI_DATA_DIR validation", async (t) => {
+  const { execFileSync } = require("node:child_process");
+  const baseDir = await mkdtemp(join(tmpdir(), "alibai-viewer-central-"));
+  const dataDir = join(baseDir, "data");
+  const configDir = join(baseDir, "config");
+  const repoA = join(baseDir, "project-a");
+  const repoB = join(baseDir, "project-b");
+  const prevData = process.env.ALIBAI_DATA_DIR;
+  const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = prevData;
+    if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+    return rm(baseDir, { recursive: true, force: true });
+  });
+
+  // Reject blank or relative ALIBAI_DATA_DIR upfront in startViewer.
+  for (const invalid of ["", "   ", "./relative-data"]) {
+    process.env.ALIBAI_DATA_DIR = invalid;
+    await assert.rejects(startViewer(undefined), /ALIBAI_DATA_DIR must be an absolute path/);
+  }
+  process.env.ALIBAI_DATA_DIR = dataDir;
+
+  await mkdir(repoA, { recursive: true });
+  await mkdir(repoB, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoA });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoB });
+
+  const cliPath = join(__dirname, "../dist/cli.js");
+  const runCli = (cwd, ...args) => JSON.parse(execFileSync(process.execPath, [cliPath, ...args, "--json"], {
+    cwd, encoding: "utf8", env: { ...process.env, ALIBAI_DATA_DIR: dataDir, ALIBAI_CONFIG_DIR: configDir },
+  }));
+  const runA = runCli(repoA, "run", "start", "--title", "Alpha check");
+  runCli(repoA, "run", "end", "--run", runA.id, "--verdict", "pass");
+  const runB = runCli(repoB, "run", "start", "--title", "Beta check");
+  runCli(repoB, "run", "end", "--run", runB.id, "--verdict", "fail");
+
+  // Add an unassigned legacy v1 run into the same central data dir.
+  const v1Dir = join(dataDir, "runs", sample.id);
+  await cp(join(__dirname, "../examples/cart-rounding"), v1Dir, { recursive: true });
+
+  // Viewer launched outside any Git repo (root = undefined): defaultProject is null, serves all runs.
+  const outsideViewer = await startViewer(undefined);
+  t.after(() => new Promise((resolve) => {
+    outsideViewer.server.close(resolve);
+    outsideViewer.server.closeAllConnections();
+  }));
+  const outsidePayload = await (await fetch(outsideViewer.url + "api/runs")).json();
+  assert.equal(outsidePayload.defaultProject, null);
+  assert.equal(outsidePayload.totalCount, 3);
+  assert.equal(outsidePayload.unassignedCount, 1);
+  assert.deepEqual(outsidePayload.projects.map(({ name, count }) => ({ name, count })), [
+    { name: "project-a", count: 1 },
+    { name: "project-b", count: 1 },
+  ]);
+  assert.deepEqual(outsidePayload.runs.map(({ id }) => id).sort(), [runA.id, runB.id, sample.id].sort());
+
+  // Query parameter ?project=<commonDir> and ?project=__unassigned__ filter accurately with separate ETags.
+  const keyA = outsidePayload.projects[0].key;
+  const keyB = outsidePayload.projects[1].key;
+  const respA = await fetch(`${outsideViewer.url}api/runs?project=${encodeURIComponent(keyA)}`);
+  const respB = await fetch(`${outsideViewer.url}api/runs?project=${encodeURIComponent(keyB)}`);
+  const respU = await fetch(`${outsideViewer.url}api/runs?project=__unassigned__`);
+  assert.notEqual(respA.headers.get("etag"), respB.headers.get("etag"));
+  assert.deepEqual((await respA.json()).runs.map(({ id }) => id), [runA.id]);
+  assert.deepEqual((await respB.json()).runs.map(({ id }) => id), [runB.id]);
+  assert.deepEqual((await respU.json()).runs.map(({ id }) => id), [sample.id]);
+
+  // Viewer launched inside repoA defaults to repoA's commonDir.
+  const repoViewer = await startViewer(repoA);
+  t.after(() => new Promise((resolve) => {
+    repoViewer.server.close(resolve);
+    repoViewer.server.closeAllConnections();
+  }));
+  const repoPayload = await (await fetch(repoViewer.url + "api/runs")).json();
+  assert.equal(repoPayload.defaultProject, keyA);
+  assert.equal(repoPayload.projects[0].key, keyA);
+
+  // Runtime invalidation of ALIBAI_DATA_DIR returns 500 with clear error.
+  process.env.ALIBAI_DATA_DIR = "relative-runtime";
+  const failed = await fetch(repoViewer.url + "api/runs");
+  assert.equal(failed.status, 500);
+  assert.match(await failed.text(), /ALIBAI_DATA_DIR must be an absolute path/);
+});
+
+test("formatVersion 2 unknown extra fields survive RunStore, CLI mutations, runs import, and viewer API", async (t) => {
+  const { execFileSync } = require("node:child_process");
+  const { randomUUID } = require("node:crypto");
+  const { RunStore } = require("../dist/store");
+  const baseDir = await mkdtemp(join(tmpdir(), "alibai-forward-compat-"));
+  const dataDir = join(baseDir, "data");
+  const configDir = join(baseDir, "config");
+  const repoDir = join(baseDir, "repo-forward");
+  const prevData = process.env.ALIBAI_DATA_DIR;
+  const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = prevData;
+    if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+    return rm(baseDir, { recursive: true, force: true });
+  });
+
+  await mkdir(repoDir, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir });
+  const cliPath = join(__dirname, "../dist/cli.js");
+  const env = { ...process.env, ALIBAI_DATA_DIR: dataDir, ALIBAI_CONFIG_DIR: configDir };
+  const runCli = (cwd, ...args) => JSON.parse(execFileSync(process.execPath, [cliPath, ...args, "--json"], { cwd, env, encoding: "utf8" }));
+
+  const started = runCli(repoDir, "run", "start", "--title", "Future fields");
+  const raw = JSON.parse(await readFile(started.path, "utf8"));
+  const enriched = {
+    ...raw,
+    links: [{ kind: "pr", url: "https://github.com/kut7728/alibi-for-ai/pull/999" }],
+    related: [randomUUID()],
+    git: { ...raw.git, futureGitTag: "v2-extra" },
+    project: { ...raw.project, futureOwner: "qa-team" },
+  };
+  await writeFile(started.path, JSON.stringify(enriched, null, 2) + "\n");
+
+  // RunStore reads cleanly; CLI check + run end mutate and preserve unknown fields.
+  const store = new RunStore(dataDir);
+  const listed = await store.list();
+  assert.equal(listed.invalidRuns.length, 0);
+  assert.equal(listed.runs.length, 1);
+  assert.deepEqual(listed.runs[0].run.links, enriched.links);
+
+  runCli(repoDir, "check", "--target", "calc", "--input", "1", "--before", "1", "--after", "2", "--result", "pass");
+  runCli(repoDir, "run", "end", "--verdict", "pass", "--summary", "Preserves unknown fields.");
+  const afterMutation = JSON.parse(await readFile(started.path, "utf8"));
+  assert.deepEqual(afterMutation.links, enriched.links);
+  assert.deepEqual(afterMutation.related, enriched.related);
+  assert.equal(afterMutation.git.futureGitTag, "v2-extra");
+  assert.equal(afterMutation.project.futureOwner, "qa-team");
+
+  // CLI list and viewer /api/runs read and expose the run cleanly.
+  const cliList = runCli(repoDir, "list");
+  assert.deepEqual(cliList.runs.map(({ id }) => id), [started.id]);
+  assert.deepEqual(cliList.invalidRuns, []);
+
+  const viewer = await startViewer(repoDir);
+  t.after(() => new Promise((resolve) => {
+    viewer.server.close(resolve);
+    viewer.server.closeAllConnections();
+  }));
+  const apiRuns = await (await fetch(viewer.url + "api/runs")).json();
+  assert.equal(apiRuns.invalidRuns.length, 0);
+  assert.equal(apiRuns.runs.length, 1);
+  assert.deepEqual(apiRuns.runs[0].links, enriched.links);
+  assert.equal(apiRuns.runs[0].project.futureOwner, "qa-team");
+
+  // runs import copies a v2 run with unknown extra fields cleanly into another central store.
+  const secondDataDir = join(baseDir, "data-copy");
+  const imported = JSON.parse(execFileSync(process.execPath, [cliPath, "runs", "import", "--from", join(dataDir, "runs", started.id), "--json"], {
+    cwd: baseDir, encoding: "utf8", env: { ...env, ALIBAI_DATA_DIR: secondDataDir },
+  }));
+  assert.equal(imported.imported.length, 1);
+  assert.deepEqual(imported.invalid, []);
+  const copied = JSON.parse(await readFile(join(secondDataDir, "runs", started.id, "run.json"), "utf8"));
+  assert.deepEqual(copied.links, enriched.links);
+  assert.equal(copied.git.futureGitTag, "v2-extra");
+
+  // Known fields with invalid types are still flagged as invalid by RunStore and viewer.
+  const badId = randomUUID();
+  await mkdir(join(dataDir, "runs", badId), { recursive: true });
+  await writeFile(join(dataDir, "runs", badId, "run.json"), JSON.stringify({ ...afterMutation, id: badId, title: 12345 }));
+  const listedWithBad = await store.list();
+  assert.deepEqual(listedWithBad.invalidRuns.map(({ id }) => id), [badId]);
+});
+
+test("viewer renders project selector, branch/worktree stack, disambiguated duplicate names, and mobile wrap in Chromium", {
+  skip: !chromium, timeout: 30000,
+}, async (t) => {
+  const { execFileSync } = require("node:child_process");
+  const baseDir = await mkdtemp(join(tmpdir(), "alibai-viewer-projects-ui-"));
+  const dataDir = join(baseDir, "data");
+  const configDir = join(baseDir, "config");
+  const repoA = join(baseDir, "client-a", "app");
+  const repoAWorktree = join(baseDir, "client-a", "app-feat-wt");
+  const repoB = join(baseDir, "client-b", "app");
+  const prevData = process.env.ALIBAI_DATA_DIR;
+  const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = prevData;
+    if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+    return rm(baseDir, { recursive: true, force: true });
+  });
+
+  await mkdir(repoA, { recursive: true });
+  await mkdir(repoB, { recursive: true });
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const commit = (cwd, msg) => git(cwd, "-c", "user.email=t@e.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", msg);
+  git(repoA, "init", "-q", "-b", "main");
+  commit(repoA, "init A");
+  git(repoA, "worktree", "add", "-b", "feat/worktree-ui", repoAWorktree);
+  git(repoB, "init", "-q", "-b", "develop");
+  commit(repoB, "init B");
+
+  const cliPath = join(__dirname, "../dist/cli.js");
+  const runCli = (cwd, ...args) => JSON.parse(execFileSync(process.execPath, [cliPath, ...args, "--json"], {
+    cwd, encoding: "utf8", env: { ...process.env, ALIBAI_DATA_DIR: dataDir, ALIBAI_CONFIG_DIR: configDir },
+  }));
+
+  const mainRun = runCli(repoA, "run", "start", "--title", "Main checkout case");
+  runCli(repoA, "run", "end", "--run", mainRun.id, "--verdict", "pass");
+  const wtRun = runCli(repoAWorktree, "run", "start", "--title", "Linked checkout case");
+  runCli(repoAWorktree, "run", "end", "--run", wtRun.id, "--verdict", "fail");
+  const otherRun = runCli(repoB, "run", "start", "--title", "Second repo case");
+  runCli(repoB, "run", "end", "--run", otherRun.id, "--verdict", "pass");
+  await cp(join(__dirname, "../examples/cart-rounding"), join(dataDir, "runs", sample.id), { recursive: true });
+
+  const { server, url } = await startViewer(repoA);
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+
+  const { send, evaluate, waitFor } = await connectChromium(t, baseDir);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: url + "?lang=en" });
+  await waitFor('document.querySelector(".project-selector") && !document.querySelector(".project-selector").hidden && document.querySelectorAll("tbody tr").length === 2');
+
+  // Defaults to repoA ("app"), filter counts reflect repoA (2 total, 1 broken, 1 holds), worktree shown without project prefix.
+  const initialState = await evaluate(`(() => {
+    const trigger = document.querySelector(".project-selector");
+    const heading = document.querySelector(".case-list-heading");
+    const children = [...heading.children].filter((node) => !node.classList.contains("target-popover-outlet"));
+    const rows = [...document.querySelectorAll("tbody tr")].map((row) => ({
+      title: row.querySelector(".case-title a").textContent,
+      branch: row.querySelector(".branch").textContent,
+      worktree: row.querySelector(".worktree-meta")?.textContent ?? null,
+    }));
+    const chips = [...document.querySelectorAll(".filters .chip")].map((chip) => chip.textContent);
+    const branchTh = document.querySelectorAll("thead th")[1].textContent;
+    return {
+      triggerName: trigger.querySelector(".project-selector-name").textContent,
+      triggerCount: trigger.querySelector(".project-selector-count").textContent,
+      headingOrder: children.map((node) => node.tagName.toLowerCase() === "h1" ? "h1" : node.classList.contains("project-selector") ? "project" : "cleanup"),
+      branchTh,
+      chips,
+      rows,
+    };
+  })()`);
+  assert.equal(initialState.triggerName, "app");
+  assert.equal(initialState.triggerCount, "2");
+  assert.deepEqual(initialState.headingOrder, ["h1", "project", "cleanup"]);
+  assert.equal(initialState.branchTh, "Branch / Worktree");
+  assert.deepEqual(initialState.chips, ["All 2", "Broken 1", "Holds 1"]);
+  assert.deepEqual(initialState.rows, [
+    { title: "Linked checkout case", branch: "feat/worktree-ui", worktree: "app-feat-wt" },
+    { title: "Main checkout case", branch: "main", worktree: "app" },
+  ]);
+
+  // Open project menu: check All projects, disambiguated paths for duplicate "app" repos, and Other (unassigned v1).
+  await evaluate('document.querySelector(".project-selector").click()');
+  await waitFor('document.querySelector(".project-menu")');
+  const menuItems = await evaluate(`[...document.querySelectorAll(".project-menu .preset-option")].map((btn) => ({
+    current: btn.getAttribute("aria-current"),
+    text: btn.textContent,
+    path: btn.querySelector(".project-option-path")?.textContent ?? null,
+    count: btn.querySelector(".preset-count").textContent,
+  }))`);
+  assert.equal(menuItems.length, 4);
+  assert.equal(menuItems[0].count, "4");
+  assert.equal(menuItems[1].current, "true");
+  assert.match(menuItems[1].path, /client-a\/app$/);
+  assert.match(menuItems[2].path, /client-b\/app$/);
+  assert.equal(menuItems[3].count, "1");
+
+  // Switch to All projects: verify 4 rows, project·worktree display (no duplicate when equal), and v1 row omits worktree line.
+  await evaluate('document.querySelector(".project-menu .preset-option").click()');
+  await waitFor('document.querySelectorAll("tbody tr").length === 4');
+  const allState = await evaluate(`(() => ({
+    triggerName: document.querySelector(".project-selector-name").textContent,
+    chips: [...document.querySelectorAll(".filters .chip")].map((chip) => chip.textContent),
+    rows: [...document.querySelectorAll("tbody tr")].map((row) => ({
+      title: row.querySelector(".case-title a").textContent,
+      branch: row.querySelector(".branch").textContent,
+      worktree: row.querySelector(".worktree-meta")?.textContent ?? null,
+    })),
+  }))()`);
+  assert.equal(allState.triggerName, "All projects");
+  assert.deepEqual(allState.chips, ["All 4", "Broken 2", "Holds 2"]);
+  const byTitle = Object.fromEntries(allState.rows.map((r) => [r.title, r]));
+  assert.equal(byTitle["Linked checkout case"].worktree, "app · app-feat-wt");
+  assert.equal(byTitle["Main checkout case"].worktree, "app");
+  assert.equal(byTitle["Second repo case"].worktree, "app");
+  assert.equal(byTitle[sample.title].worktree, null);
+
+  // Search by worktree folder name filters rows.
+  await evaluate('(() => { const input = document.querySelector(".search"); input.value = "app-feat-wt"; input.dispatchEvent(new Event("input")); })()');
+  await waitFor('document.querySelectorAll("tbody tr").length === 1');
+  assert.equal(await evaluate('document.querySelector("tbody tr .case-title a").textContent'), "Linked checkout case");
+  await evaluate('(() => { const input = document.querySelector(".search"); input.value = ""; input.dispatchEvent(new Event("input")); })()');
+  await waitFor('document.querySelectorAll("tbody tr").length === 4');
+
+  // Verify Korean & Japanese localization of project selector and column header.
+  await evaluate('document.querySelector(\'[data-lang="ko"]\').click()');
+  await waitFor('document.querySelector(".project-selector-name").textContent === "전체 프로젝트"');
+  assert.equal(await evaluate('document.querySelectorAll("thead th")[1].textContent'), "브랜치 · 워크트리");
+  await evaluate('document.querySelector(\'[data-lang="ja"]\').click()');
+  await waitFor('document.querySelector(".project-selector-name").textContent === "すべてのプロジェクト"');
+  assert.equal(await evaluate('document.querySelectorAll("thead th")[1].textContent'), "ブランチ・ワークツリー");
+
+  // Mobile 390px: project selector wraps to 2nd row with full width and no horizontal overflow.
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  const mobileLayout = await evaluate(`(() => {
+    const h1 = document.querySelector(".case-list-heading h1").getBoundingClientRect();
+    const trigger = document.querySelector(".project-selector").getBoundingClientRect();
+    return {
+      wrappedBelowHeading: trigger.top >= h1.bottom - 1,
+      minHeightOk: trigger.height >= 44,
+      overflow: document.documentElement.scrollWidth > innerWidth,
+    };
+  })()`);
+  assert.deepEqual(mobileLayout, { wrappedBelowHeading: true, minHeightOk: true, overflow: false });
+
+  // Static Pages demo keeps project selector hidden.
+  const siteRoot = await mkdtemp(join(tmpdir(), "alibai-pages-check-"));
+  t.after(() => rm(siteRoot, { recursive: true, force: true }));
+  for (const dir of ["viewer", "examples"]) {
+    await cp(join(__dirname, "..", dir), join(siteRoot, dir), { recursive: true });
+  }
+  const built = await buildPages(siteRoot);
+  const demoUrl = await serveSite(t, built);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: demoUrl + "?lang=en" });
+  await waitFor('document.querySelectorAll("tbody tr").length > 0');
+  assert.deepEqual(await evaluate(`({
+    selectorHidden: document.querySelector(".project-selector").hidden,
+    worktreeLines: document.querySelectorAll(".worktree-meta").length,
+    branchTh: document.querySelectorAll("thead th")[1].textContent,
+  })`), { selectorHidden: true, worktreeLines: 0, branchTh: "Branch" });
 });

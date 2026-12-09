@@ -21,7 +21,15 @@ const cli = join(__dirname, "../dist/cli.js");
 
 function repository(t) {
   const root = mkdtempSync(join(tmpdir(), "alibai-devices-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = mkdtempSync(join(tmpdir(), "alibai-devices-data-"));
+  const previousData = process.env.ALIBAI_DATA_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  t.after(() => {
+    if (previousData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = previousData;
+    rmSync(root, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  });
   execFileSync("git", ["init", "-q", root]);
   return root;
 }
@@ -29,15 +37,20 @@ function repository(t) {
 function isolatedConfig(t, nested = "shared") {
   const base = mkdtempSync(join(tmpdir(), "alibai-config-"));
   const configDir = join(base, nested);
+  const dataDir = join(base, "data");
   const configPath = join(configDir, "config.json");
   const previous = process.env.ALIBAI_CONFIG_DIR;
+  const previousData = process.env.ALIBAI_DATA_DIR;
   process.env.ALIBAI_CONFIG_DIR = configDir;
+  process.env.ALIBAI_DATA_DIR = dataDir;
   t.after(() => {
     if (previous === undefined) delete process.env.ALIBAI_CONFIG_DIR;
     else process.env.ALIBAI_CONFIG_DIR = previous;
+    if (previousData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = previousData;
     rmSync(base, { recursive: true, force: true });
   });
-  return { configDir, configPath, env: { ...process.env, ALIBAI_CONFIG_DIR: configDir } };
+  return { configDir, dataDir, configPath, env: { ...process.env, ALIBAI_CONFIG_DIR: configDir, ALIBAI_DATA_DIR: dataDir } };
 }
 
 function write(path, body) {
@@ -583,7 +596,7 @@ test("step stores optional target fields and infers dimensions from PNG, WebP, a
   run("check", "--target", "total", "--input", "0", "--before", "0", "--after", "0",
     "--form-factor", "desktop", "--device", "Browser", "--os", "Linux 6", "--viewport", "1440x900");
   const { formatVersion, preset, steps, checks } = JSON.parse(readFileSync(path, "utf8"));
-  assert.equal(formatVersion, 1);
+  assert.equal(formatVersion, 2);
   assert.equal(preset, "Small phones");
   assert.deepEqual(steps.map(({ viewport }) => viewport), ["600x1304", "800x500", "1200x800", "mobile layout"]);
   assert.deepEqual([steps[0].formFactor, steps[0].device, steps[0].os], ["small-phone", "iPhone SE", "iOS 17.5"]);

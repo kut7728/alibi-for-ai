@@ -43,7 +43,7 @@ When authorized, commit the changes under test before starting the run. For a si
 
 Set `--platform flutter` for Flutter on an iOS simulator or Android emulator, `--platform ios` or `--platform android` for the corresponding native app, and `--platform web` for a web app.
 
-Keep all `alibai` commands in the head checkout. Use `--run <id>` for `step`, `check`, and `run end` if other runs may be open.
+Keep all recording `alibai` commands in the head checkout. Runs are stored centrally in `~/.local/share/alibai/runs/<run-id>/` (or `$XDG_DATA_HOME/alibai/runs/`, `%LOCALAPPDATA%\alibai\runs` on Windows, or an absolute `ALIBAI_DATA_DIR`) with `project` metadata (`commonDir` and `worktree`), so implicit open-run selection stays scoped to the exact same Git worktree. Pass `--run <id>` for `step`, `check`, and `run end` if multiple runs may be open in the same worktree. Use `alibai list` (current repository) or `alibai list --all` (all projects) to inspect recorded runs, and `alibai runs import` to copy any legacy `.alibai/runs/` records into central storage without touching originals.
 
 ## Replay and register UI checkpoints
 
@@ -131,9 +131,9 @@ git worktree remove "$base_worktree"
 
 Stop the base app before removing its clean worktree.
 
-After `alibai run end` succeeds, make the viewer available from the head checkout unless the requester opts out. Reuse a live `alibai open` session for that checkout when possible. If needed, inspect running `alibai open` processes and listening ports (for example, `ps` and `lsof` on macOS or Linux). Confirm the process's working directory belongs to the same Git root and verify that its loopback `/api/runs` returns the just-ended run ID. A matching project name alone is insufficient.
+After `alibai run end` succeeds, make the viewer available unless the requester opts out. Because runs are stored centrally, one live `alibai open` viewer serves every repository and linked worktree. Reuse a live `alibai open` session when possible: inspect running `alibai open` processes and listening ports (for example, `ps` and `lsof` on macOS or Linux) and verify that its loopback `/api/runs` returns the just-ended run ID (confirming it points to the same central run store).
 
-If no verified viewer is running, start `alibai open --json` in a background session that survives the shell command. In a POSIX shell, run this from head:
+If no verified viewer is running, start `alibai open --json` in a background session that survives the shell command. Running it from head defaults the viewer's project selector to the current repository (while still allowing switching to other projects or all projects), and `alibai open` also works outside any Git repository:
 
 ```sh
 viewer_log=$(mktemp "${TMPDIR:-/tmp}/alibai-viewer.XXXXXXXX") &&

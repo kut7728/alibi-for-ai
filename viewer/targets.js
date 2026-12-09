@@ -238,26 +238,30 @@ async function writeTargetPreset(change) {
   }
 }
 
-function targetPopover(trigger, outlet, content) {
+function targetPopover(trigger, outlet, content, options = {}) {
   const popover = el("div", "target-popover", content);
   popover.setAttribute("popover", "auto");
   popover.setAttribute("role", "dialog");
-  popover.setAttribute("aria-label", content.querySelector("h2")?.textContent ?? t("preset"));
+  popover.setAttribute("aria-label", options.label ?? content.querySelector("h2")?.textContent ?? t("preset"));
   outlet.replaceChildren(popover);
   popover.showPopover({ source: trigger });
   const rect = trigger.getBoundingClientRect();
-  const left = Math.min(innerWidth - popover.offsetWidth - 12, Math.max(12, rect.right - popover.offsetWidth));
+  const preferredLeft = options.align === "start" ? rect.left : rect.right - popover.offsetWidth;
+  const left = Math.min(innerWidth - popover.offsetWidth - 12, Math.max(12, preferredLeft));
   const top = rect.bottom + popover.offsetHeight + 6 < innerHeight
     ? rect.bottom + 6 : Math.max(12, rect.top - popover.offsetHeight - 6);
   popover.style.left = `${left}px`;
   popover.style.top = `${top}px`;
   popover.addEventListener("toggle", ({ newState }) => {
     if (newState === "closed") {
+      trigger.setAttribute("aria-expanded", "false");
       if (popover.contains(document.activeElement)) trigger.focus({ preventScroll: true });
       popover.remove();
     }
   });
+  trigger.setAttribute("aria-expanded", "true");
   popover.querySelector("input[type=text], button:not(:disabled)")?.focus({ preventScroll: true });
+  return popover;
 }
 
 function presetTag() {

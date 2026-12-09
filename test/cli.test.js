@@ -1,16 +1,29 @@
 const assert = require("node:assert/strict");
 const { execFile, execFileSync, spawnSync } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
-const { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { dirname, join } = require("node:path");
+const { basename, dirname, join } = require("node:path");
 const { test } = require("node:test");
 const { promisify } = require("node:util");
 
 const cli = join(__dirname, "../dist/cli.js");
 const exec = promisify(execFile);
 
+function isolatedDataDir(t) {
+  const dataDir = mkdtempSync(join(tmpdir(), "alibai-data-"));
+  const previous = process.env.ALIBAI_DATA_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = previous;
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  return dataDir;
+}
+
 function repo(t) {
+  isolatedDataDir(t);
   const cwd = mkdtempSync(join(tmpdir(), "alibai-test-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   git(cwd, "init", "--initial-branch=main");
@@ -229,7 +242,7 @@ test("saveCapture records mobile only when true and rejects mismatched mobile em
   git(cwd, "add", "app.html");
   const headSha = commit(cwd, "Final");
   const { id, path } = run(cwd, "run", "start", "--base", baseSha, "--title", "Mobile capture identity");
-  const store = new RunStore(cwd);
+  const store = new RunStore();
   const target = { device: "HeadlessChrome/130", os: "Darwin", viewport: "375x600", formFactor: "small-phone" };
   const png = minimalPng(375, 600);
   const acq = (side) => ({
@@ -856,7 +869,8 @@ test("CLI records evidence from a subdirectory and completes the run", (t) => {
   assert.deepEqual(run(nested, "list"), { runs: [], invalidRuns: [] });
   const started = run(nested, "run", "start", "--title", "Login", "--platform", "flutter", "--agent", "Codex");
   const { id, path } = started;
-  assert.equal(path, join(git(cwd, "rev-parse", "--show-toplevel"), ".alibai", "runs", id, "run.json"));
+  assert.equal(path, join(process.env.ALIBAI_DATA_DIR, "runs", id, "run.json"));
+  assert.equal(existsSync(join(cwd, ".alibai")), false);
   const paths = ["nested/after image.png", "nested/before image.png"];
   const hash = createHash("sha256").update("0\n0\n");
   addUntrackedToHash(hash, paths[0], after);
@@ -864,7 +878,12 @@ test("CLI records evidence from a subdirectory and completes the run", (t) => {
   const changes = { paths, diffSha256: hash.digest("hex") };
   assert.deepEqual(read(path).git, { branch: "feature", baseSha: base, headSha: head, dirty: true, startChanges: changes });
   assert.equal(read(path).agent, "Codex");
-  assert.equal(git(cwd, "check-ignore", path), path);
+  const realCwd = realpathSync(cwd);
+  assert.deepEqual(read(path).project, {
+    name: basename(realCwd),
+    commonDir: join(realCwd, ".git"),
+    worktree: realCwd,
+  });
   assert.deepEqual(run(nested, "step", "--action", "Tap sign in", "--before", "before image.png",
     "--after", "after image.png", "--note", "Uses a test account", "--result", "pass"), started);
   assert.deepEqual(run(nested, "step", "--action", "Open home", "--after", "after image.png"), started);
@@ -874,7 +893,7 @@ test("CLI records evidence from a subdirectory and completes the run", (t) => {
 
   const recorded = read(path);
   assert.deepEqual(recorded.git.endChanges, changes);
-  assert.equal(recorded.formatVersion, 1);
+  assert.equal(recorded.formatVersion, 2);
   assert.equal(recorded.platform, "flutter");
   assert.deepEqual(recorded.steps.map((step) => step.order), [1, 2]);
   assert.equal(recorded.steps[0].note, "Uses a test account");
@@ -896,7 +915,7 @@ test("CLI records evidence from a subdirectory and completes the run", (t) => {
   assert.equal(recorded.summary, "Login verified.");
   assertTimestamp(recorded.endedAt);
   assert.deepEqual(run(cwd, "list"), {
-    runs: [{ id, path, title: "Login", createdAt: recorded.createdAt, platform: "flutter", verdict: "pass" }],
+    runs: [{ id, path, title: "Login", createdAt: recorded.createdAt, platform: "flutter", verdict: "pass", project: recorded.project }],
     invalidRuns: [],
   });
   fail(cwd, ["run", "end", "--run", id, "--verdict", "pass"], /already completed/);
@@ -984,6 +1003,7 @@ test("dirty snapshots include untracked binary bytes and paths, with a per-file 
   const renamed = snapshot();
   assert.match(renamed.diffSha256, /^[0-9a-f]{64}$/);
   assert.notEqual(renamed.diffSha256, last.diffSha256);
+  mkdirSync(join(cwd, ".alibai"), { recursive: true });
   for (const file of ["large.ignored", ".alibai/large.bin"]) {
     const excluded = join(cwd, file);
     writeFileSync(excluded, "");
@@ -1447,4 +1467,274 @@ test("step infers logical Retina viewport from PNG pHYs or --dpr and warns on un
   assert.equal(iosStep.status, 0, iosStep.stderr);
   assert.equal(iosStep.stderr, "");
   assert.equal(read(iosRun.path).steps[0].viewport, "750x1624");
+});
+
+test("sharedDataDir resolves overrides and XDG paths and rejects relative or blank ALIBAI_DATA_DIR", (t) => {
+  const { sharedDataDir } = require("../dist/store");
+  const custom = join(tmpdir(), "alibai-data-override");
+  assert.equal(sharedDataDir({ ALIBAI_DATA_DIR: custom }), custom);
+  for (const invalid of ["", "   ", "relative/path", ".", "./local-data", "../up"]) {
+    assert.throws(() => sharedDataDir({ ALIBAI_DATA_DIR: invalid }), /ALIBAI_DATA_DIR must be an absolute path/);
+  }
+  if (process.platform !== "win32") {
+    const xdg = join(tmpdir(), "alibai-xdg-data");
+    assert.equal(sharedDataDir({ XDG_DATA_HOME: xdg }), join(xdg, "alibai"));
+    assert.notEqual(sharedDataDir({ XDG_DATA_HOME: "relative/xdg" }), join("relative/xdg", "alibai"));
+  }
+
+  const cwd = repo(t);
+  for (const bad of ["", "   ", "./relative-runs"]) {
+    const badEnv = { ...process.env, ALIBAI_DATA_DIR: bad };
+    for (const args of [
+      ["run", "start", "--title", "Bad data dir"],
+      ["list"],
+      ["prune", "--keep", "0", "--dry-run"],
+      ["open"],
+      ["runs", "import"],
+    ]) {
+      fail(cwd, args, /ALIBAI_DATA_DIR must be an absolute path/, badEnv);
+    }
+  }
+});
+
+test("gitProject normalizes sibling worktrees, strips remote credentials, and isolates concurrent open runs", (t) => {
+  const { sanitizeRemoteUrl } = require("../dist/git");
+  assert.equal(sanitizeRemoteUrl("https://user:ghp_secret@github.com/org/repo.git"), "https://github.com/org/repo.git");
+  assert.equal(sanitizeRemoteUrl("https://token@github.com/org/repo.git"), "https://github.com/org/repo.git");
+  assert.equal(sanitizeRemoteUrl("ssh://user:pass@github.com:22/org/repo.git"), "ssh://github.com:22/org/repo.git");
+  assert.equal(sanitizeRemoteUrl("git@github.com:kut7728/alibi-for-ai.git"), "git@github.com:kut7728/alibi-for-ai.git");
+  assert.equal(sanitizeRemoteUrl("alice:secret@github.com:org/repo.git"), "github.com:org/repo.git");
+  assert.equal(sanitizeRemoteUrl("   "), undefined);
+
+  const dataDir = isolatedDataDir(t);
+  const baseDir = mkdtempSync(join(tmpdir(), "alibai-multi-wt-"));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const repoA = join(baseDir, "repo-alpha");
+  const repoAWorktree = join(baseDir, "repo-alpha-feat");
+  const repoB = join(baseDir, "repo-beta");
+  mkdirSync(repoA);
+  mkdirSync(repoB);
+  git(repoA, "init", "--initial-branch=main");
+  git(repoA, "remote", "add", "origin", "https://alice:secret_token@github.com/example/repo-alpha.git");
+  commit(repoA, "init A");
+  git(repoA, "worktree", "add", "-b", "feat/ui", repoAWorktree);
+  git(repoB, "init", "--initial-branch=main");
+  commit(repoB, "init B");
+
+  const runMain = run(repoA, "run", "start", "--title", "Main worktree run");
+  const runLinked = run(repoAWorktree, "run", "start", "--title", "Linked worktree run");
+  const runB = run(repoB, "run", "start", "--title", "Repo B run");
+
+  const mainRecord = read(runMain.path);
+  const linkedRecord = read(runLinked.path);
+  const bRecord = read(runB.path);
+  assert.equal(mainRecord.formatVersion, 2);
+  assert.equal(linkedRecord.formatVersion, 2);
+  assert.equal(mainRecord.project.name, "repo-alpha");
+  assert.equal(linkedRecord.project.name, "repo-alpha");
+  assert.equal(mainRecord.project.commonDir, linkedRecord.project.commonDir);
+  assert.notEqual(mainRecord.project.worktree, linkedRecord.project.worktree);
+  assert.equal(mainRecord.project.remote, "https://github.com/example/repo-alpha.git");
+  assert.equal(linkedRecord.project.remote, "https://github.com/example/repo-alpha.git");
+  assert.equal(bRecord.project.remote, undefined);
+  assert.equal(dirname(dirname(runMain.path)), join(dataDir, "runs"));
+
+  // Implicit check in repoA main MUST attach to runMain, NOT the newer runLinked or runB!
+  const checkMain = run(repoA, "check", "--target", "calcMain", "--input", "1", "--before", "1", "--after", "2", "--result", "pass");
+  assert.equal(checkMain.id, runMain.id);
+  const checkLinked = run(repoAWorktree, "check", "--target", "calcLinked", "--input", "2", "--before", "2", "--after", "3", "--result", "pass");
+  assert.equal(checkLinked.id, runLinked.id);
+  const checkB = run(repoB, "check", "--target", "calcB", "--input", "3", "--before", "3", "--after", "4", "--result", "pass");
+  assert.equal(checkB.id, runB.id);
+
+  // Explicit --run <id> resolves any UUID in central storage even from a different worktree.
+  const explicit = run(repoA, "check", "--run", runLinked.id, "--target", "explicit", "--input", "0", "--before", "0", "--after", "1", "--result", "pass");
+  assert.equal(explicit.id, runLinked.id);
+  assert.equal(read(runMain.path).checks.length, 1);
+  assert.equal(read(runLinked.path).checks.length, 2);
+
+  // Ending main worktree run implicitly ends only runMain; second implicit end fails because no open run remains in main worktree.
+  assert.equal(run(repoA, "run", "end", "--verdict", "pass").id, runMain.id);
+  fail(repoA, ["run", "end", "--verdict", "pass"], /No open run/);
+  assert.equal(run(repoAWorktree, "run", "end", "--verdict", "fail").id, runLinked.id);
+  assert.equal(run(repoB, "run", "end", "--verdict", "pass").id, runB.id);
+
+  // list defaults to current repo (both sibling worktrees share repoA), --all spans all repos, outside git spans all repos.
+  const listA = run(repoA, "list");
+  assert.deepEqual(listA.runs.map(({ id }) => id).sort(), [runMain.id, runLinked.id].sort());
+  const listALinked = run(repoAWorktree, "list");
+  assert.deepEqual(listALinked.runs.map(({ id }) => id).sort(), [runMain.id, runLinked.id].sort());
+  const listB = run(repoB, "list");
+  assert.deepEqual(listB.runs.map(({ id }) => id), [runB.id]);
+  const listAllFromA = run(repoA, "list", "--all");
+  assert.deepEqual(listAllFromA.runs.map(({ id }) => id).sort(), [runMain.id, runLinked.id, runB.id].sort());
+
+  const outside = mkdtempSync(join(tmpdir(), "alibai-outside-git-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const listOutside = run(outside, "list");
+  assert.deepEqual(listOutside.runs.map(({ id }) => id).sort(), [runMain.id, runLinked.id, runB.id].sort());
+
+  // prune defaults to current repo (keeps repoB untouched), --all spans all repos, and outside git spans all repos.
+  const dryPruneA = run(repoA, "prune", "--keep", "1", "--dry-run");
+  assert.equal(dryPruneA.planned.length, 1);
+  assert.ok([runMain.id, runLinked.id].includes(dryPruneA.planned[0].id));
+  const pruneA = run(repoA, "prune", "--keep", "0", "--yes");
+  assert.deepEqual(pruneA.deleted.map(({ id }) => id).sort(), [runMain.id, runLinked.id].sort());
+  assert.deepEqual(run(repoB, "list").runs.map(({ id }) => id), [runB.id]);
+
+  // Outside git repo, prune operates across all remaining runs cleanly.
+  const pruneOutside = run(outside, "prune", "--keep", "0", "--yes");
+  assert.deepEqual(pruneOutside.deleted.map(({ id }) => id), [runB.id]);
+  assert.deepEqual(run(outside, "list").runs, []);
+});
+
+test("alibai runs import copies worktree and shared runs atomically, enriches v1 in repos, and preserves originals", (t) => {
+  const dataDir = isolatedDataDir(t);
+  const baseDir = mkdtempSync(join(tmpdir(), "alibai-import-"));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const repoDir = join(baseDir, "legacy-app");
+  const wtDir = join(baseDir, "legacy-app-wt");
+  const externalDir = join(baseDir, "external-share");
+  mkdirSync(repoDir);
+  mkdirSync(externalDir);
+  git(repoDir, "init", "--initial-branch=main");
+  commit(repoDir, "base");
+  git(repoDir, "worktree", "add", "-b", "feat/old", wtDir);
+
+  const sampleRun = require("../examples/cart-rounding/run.json");
+  const sampleComments = require("../examples/cart-rounding/comments.json");
+  const sampleShot = readFileSync(join(__dirname, "fixtures/cart-after.png"));
+
+  function makeLegacyV1Run(parentRunsDir, id, title, branch) {
+    const dir = join(parentRunsDir, id);
+    mkdirSync(join(dir, "screenshots"), { recursive: true });
+    const stepId = randomUUID();
+    const runObj = {
+      formatVersion: 1,
+      id,
+      title,
+      createdAt: sampleRun.createdAt,
+      endedAt: sampleRun.endedAt,
+      platform: "web",
+      git: { branch, baseSha: null, headSha: "a".repeat(40), dirty: false },
+      steps: [{
+        id: stepId, order: 1, action: "Check", after: "screenshots/shot.png", note: "", result: "pass",
+      }],
+      checks: [],
+      verdict: "pass",
+      summary: "Legacy summary.",
+    };
+    const commentsObj = { [stepId]: [{ id: randomUUID(), text: "Imported note", createdAt: sampleRun.createdAt }] };
+    const runText = JSON.stringify(runObj, null, 2) + "\n";
+    const commentsText = JSON.stringify(commentsObj, null, 2) + "\n";
+    writeFileSync(join(dir, "run.json"), runText);
+    writeFileSync(join(dir, "screenshots", "shot.png"), sampleShot);
+    writeFileSync(join(dir, "comments.json"), commentsText);
+    return { dir, runText, commentsText };
+  }
+
+  const mainId = randomUUID();
+  const wtId = randomUUID();
+  const extSingleId = randomUUID();
+  const extContainerId = randomUUID();
+
+  const mainLegacy = makeLegacyV1Run(join(repoDir, ".alibai", "runs"), mainId, "Main legacy run", "main");
+  const wtLegacy = makeLegacyV1Run(join(wtDir, ".alibai", "runs"), wtId, "Worktree legacy run", "feat/old");
+  const extSingle = makeLegacyV1Run(externalDir, extSingleId, "External shared single run", "release");
+  const extRunsDir = join(externalDir, "shared-runs");
+  const extContainer = makeLegacyV1Run(extRunsDir, extContainerId, "External container run", "hotfix");
+
+  // Never auto-migrate when listing!
+  assert.deepEqual(run(repoDir, "list").runs, []);
+  assert.deepEqual(run(repoDir, "list", "--all").runs, []);
+
+  // 1. Default `alibai runs import` discovers ALL worktrees of repoDir and upgrades copied runs v1 -> v2.
+  const firstImport = run(repoDir, "runs", "import");
+  assert.equal(firstImport.target, join(dataDir, "runs"));
+  assert.deepEqual(firstImport.imported.map(({ id }) => id).sort(), [mainId, wtId].sort());
+  assert.ok(firstImport.imported.every(({ upgraded }) => upgraded === true));
+  assert.deepEqual(firstImport.skipped, []);
+  assert.deepEqual(firstImport.invalid, []);
+
+  // Source files remain untouched byte-for-byte!
+  assert.equal(readFileSync(join(mainLegacy.dir, "run.json"), "utf8"), mainLegacy.runText);
+  assert.equal(readFileSync(join(wtLegacy.dir, "run.json"), "utf8"), wtLegacy.runText);
+
+  // Copied runs in central store are upgraded to v2 with each worktree's project metadata and preserve screenshots + comments.
+  const centralMain = read(join(dataDir, "runs", mainId, "run.json"));
+  const centralWt = read(join(dataDir, "runs", wtId, "run.json"));
+  assert.equal(centralMain.formatVersion, 2);
+  assert.equal(centralWt.formatVersion, 2);
+  assert.equal(centralMain.project.name, "legacy-app");
+  assert.equal(centralWt.project.name, "legacy-app");
+  assert.equal(centralMain.project.commonDir, centralWt.project.commonDir);
+  assert.equal(centralMain.project.worktree, realpathSync(repoDir));
+  assert.equal(centralWt.project.worktree, realpathSync(wtDir));
+  assert.deepEqual(readFileSync(join(dataDir, "runs", mainId, "screenshots", "shot.png")), sampleShot);
+  assert.equal(readFileSync(join(dataDir, "runs", mainId, "comments.json"), "utf8"), mainLegacy.commentsText);
+
+  // `alibai list` inside repoDir immediately shows both imported runs!
+  assert.deepEqual(run(repoDir, "list").runs.map(({ id }) => id).sort(), [mainId, wtId].sort());
+
+  // Re-running `alibai runs import` is idempotent and skips duplicates cleanly.
+  const secondImport = run(repoDir, "runs", "import");
+  assert.deepEqual(secondImport.imported, []);
+  assert.deepEqual(secondImport.skipped.map(({ id }) => id).sort(), [mainId, wtId].sort());
+  assert.deepEqual(secondImport.invalid, []);
+
+  // 2. `--from <singleRunDir>` outside a Git repo keeps v1 valid without project metadata.
+  const singleImport = run(externalDir, "runs", "import", "--from", extSingle.dir);
+  assert.deepEqual(singleImport.imported.map(({ id, upgraded }) => ({ id, upgraded })), [{ id: extSingleId, upgraded: false }]);
+  assert.equal(read(join(dataDir, "runs", extSingleId, "run.json")).formatVersion, 1);
+  assert.equal(Object.hasOwn(read(join(dataDir, "runs", extSingleId, "run.json")), "project"), false);
+  assert.equal(readFileSync(join(extSingle.dir, "run.json"), "utf8"), extSingle.runText);
+  assert.deepEqual(readFileSync(join(dataDir, "runs", extSingleId, "screenshots", "shot.png")), sampleShot);
+  // Duplicate single-run import skips cleanly.
+  const singleDup = run(externalDir, "runs", "import", "--from", extSingle.dir);
+  assert.deepEqual(singleDup.imported, []);
+  assert.deepEqual(singleDup.skipped.map(({ id }) => id), [extSingleId]);
+
+  // 3. `--from <runsDir>` outside a Git repo imports container runs as v1.
+  const containerImport = run(externalDir, "runs", "import", "--from", extRunsDir);
+  assert.deepEqual(containerImport.imported.map(({ id, upgraded }) => ({ id, upgraded })), [{ id: extContainerId, upgraded: false }]);
+  assert.equal(read(join(dataDir, "runs", extContainerId, "run.json")).formatVersion, 1);
+  assert.equal(readFileSync(join(extContainer.dir, "run.json"), "utf8"), extContainer.runText);
+
+  // External v1 runs do NOT show in repoDir's default list, but DO show in `list --all` and outside Git!
+  assert.deepEqual(run(repoDir, "list").runs.map(({ id }) => id).sort(), [mainId, wtId].sort());
+  assert.deepEqual(run(repoDir, "list", "--all").runs.map(({ id }) => id).sort(), [mainId, wtId, extSingleId, extContainerId].sort());
+  assert.deepEqual(run(externalDir, "list").runs.map(({ id }) => id).sort(), [mainId, wtId, extSingleId, extContainerId].sort());
+
+  // 4. Error & security validation: outside git without --from, non-existent --from, bad UUID, symlinks.
+  fail(externalDir, ["runs", "import"], /Run alibai runs import from a Git working tree or pass --from/);
+  fail(externalDir, ["runs", "import", "--from", join(externalDir, "missing")], /Import source was not found/);
+
+  const badRunsDir = join(externalDir, "bad-runs");
+  const badNameDir = join(badRunsDir, "not-a-uuid");
+  mkdirSync(badNameDir, { recursive: true });
+  writeFileSync(join(badNameDir, "run.json"), extSingle.runText);
+  const corruptId = randomUUID();
+  mkdirSync(join(badRunsDir, corruptId), { recursive: true });
+  writeFileSync(join(badRunsDir, corruptId, "run.json"), "{broken");
+  if (process.platform !== "win32") {
+    const symlinkId = randomUUID();
+    symlinkSync(extSingle.dir, join(badRunsDir, symlinkId));
+    const shotLinkId = randomUUID();
+    makeLegacyV1Run(badRunsDir, shotLinkId, "Symlink shot", "main");
+    rmSync(join(badRunsDir, shotLinkId, "screenshots", "shot.png"));
+    symlinkSync(join(extSingle.dir, "screenshots", "shot.png"), join(badRunsDir, shotLinkId, "screenshots", "shot.png"));
+    symlinkSync(extSingle.dir, join(externalDir, "symlink-source"));
+    fail(externalDir, ["runs", "import", "--from", join(externalDir, "symlink-source")], /real directory without symlinks/);
+  }
+  const badChild = spawnSync(process.execPath, [cli, "runs", "import", "--from", badRunsDir, "--json"], {
+    cwd: externalDir, encoding: "utf8",
+  });
+  assert.equal(badChild.status, 1);
+  const badReport = JSON.parse(badChild.stdout);
+  assert.deepEqual(badReport.imported, []);
+  assert.ok(badReport.invalid.length >= 2);
+  // Central store must have no leftover staging dirs and none of the invalid runs.
+  assert.equal(readdirSync(join(dataDir, "runs")).some((name) => name.startsWith(".import-")), false);
+  assert.equal(existsSync(join(dataDir, "runs", corruptId)), false);
+  assert.equal(existsSync(join(dataDir, "runs", "not-a-uuid")), false);
 });

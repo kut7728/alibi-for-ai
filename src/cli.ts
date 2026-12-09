@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { recordCapture } from "./capture";
 import { recordMobileCapture, startMobileCapture } from "./mobile-capture";
 import { formFactors } from "./device-state";
 import { importDevices, listDevices, pickDevices, saveDevices } from "./devices-cli";
-import { gitChanges, gitMetadata, gitRoot, optionalGitRoot } from "./git";
+import { gitChanges, gitCommonDir, gitMetadata, gitProject, gitRoot, optionalGitRoot } from "./git";
 import { legacyConfigPath } from "./presets";
 import { prune, pruneFilters } from "./prune";
 import { parseJson, type Platform, type Result, type Step } from "./report";
+import { importRuns } from "./runs-import";
 import { dimensionsMatch, logicalViewport, matchesViewportDimensions, type ImageDimensions } from "./screenshot";
 import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
@@ -26,8 +28,9 @@ const flagNames = {
   reference: ["run", "checkpoint", "image", ...targetFlags],
   check: ["run", "target", "input", "before", "after", "expected", "error", "result", ...targetFlags],
   "run end": ["run", "verdict", "summary"],
-  list: [],
-  prune: ["keep", "older-than", "dry-run", "yes"],
+  "runs import": ["from"],
+  list: ["all"],
+  prune: ["keep", "older-than", "all", "dry-run", "yes"],
   devices: ["preset"],
   "devices pick": [],
   "devices save": ["name", "target", "web-width", "default", "force"],
@@ -51,8 +54,9 @@ const usage = `Usage
                [--expected <json>] [--error <text>] [--result <result>] [--run <id>]
                [--form-factor <factor>] [--device <name>] [--os <name version>] [--viewport <WxH or label>]
   alibai run end --verdict <result> [--summary <text>] [--run <id>]
-  alibai list
-  alibai prune [--keep <n>] [--older-than <duration>] [--dry-run] [--yes] [--json]
+  alibai runs import [--from <dir>] [--json]
+  alibai list [--all] [--json]
+  alibai prune [--keep <n>] [--older-than <duration>] [--all] [--dry-run] [--yes] [--json]
   alibai devices [--preset <name>] [--json]
   alibai devices pick
   alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]
@@ -72,6 +76,7 @@ const results: readonly Result[] = ["pass", "fail", "info"];
 const options: ParseArgsOptionsConfig = {
   ...Object.fromEntries(Object.values(flagNames).flat().map((flag) => [flag, { type: "string" }])),
   agent: { type: "string", multiple: true },
+  all: { type: "boolean" },
   project: { type: "boolean" },
   force: { type: "boolean" },
   default: { type: "boolean" },
@@ -130,7 +135,7 @@ async function main(): Promise<void> {
   }
 
   const [first, second] = positionals;
-  const grouped = first === "run" || first === "skill" || (first === "capture" && second === "start") ||
+  const grouped = first === "run" || first === "runs" || first === "skill" || (first === "capture" && second === "start") ||
     (first === "devices" && (second === "pick" || second === "save" || second === "import"));
   const command = grouped ? `${first} ${second ?? ""}` : first;
   if (!command || !Object.hasOwn(flagNames, command)) {
@@ -184,9 +189,35 @@ async function main(): Promise<void> {
     os: flags.os === undefined ? undefined : textFlag(flags.os, "os"),
     viewport: flags.viewport === undefined ? undefined : textFlag(flags.viewport, "viewport"),
   });
+  const warnInvalid = (invalidRuns: InvalidRun[]) => {
+    for (const { path, error } of invalidRuns) console.error(`alibai: Skipping invalid run at ${path} (${error}).`);
+  };
   if (command === "open") {
     const lang = flags.lang === undefined ? undefined : choice(flags.lang, "lang", ["en", "ko", "ja"]);
-    await openViewer(gitRoot(), json, lang);
+    await openViewer(optionalGitRoot(), json, lang);
+    return;
+  }
+  if (command === "list") {
+    const store = new RunStore();
+    const repoRoot = optionalGitRoot();
+    const commonDir = values.all === true || !repoRoot ? undefined : gitCommonDir(repoRoot);
+    const { runs: stored, invalidRuns } = await store.list();
+    const scoped = commonDir === undefined ? stored : stored.filter(({ run }) => run.project?.commonDir === commonDir);
+    const runs = scoped.map(({ path, run }) => ({
+      id: run.id,
+      path,
+      title: run.title,
+      createdAt: run.createdAt,
+      platform: run.platform,
+      verdict: run.verdict ?? null,
+      ...(run.project ? { project: run.project } : {}),
+    }));
+    if (json) console.log(JSON.stringify({ runs, invalidRuns }));
+    else {
+      warnInvalid(invalidRuns);
+      if (runs.length === 0) console.log("No runs recorded.");
+      else for (const run of runs) console.log(`${run.id}\t${run.verdict ?? "open"}\t${run.title}\t${run.path}`);
+    }
     return;
   }
   if (command === "prune") {
@@ -197,8 +228,38 @@ async function main(): Promise<void> {
       seen.add(token.name);
     }
     const filters = pruneFilters(flags.keep, flags["older-than"]);
-    await prune(new RunStore(gitRoot()), filters,
-      { dryRun: values["dry-run"] === true, yes: values.yes === true, json });
+    const store = new RunStore();
+    const repoRoot = optionalGitRoot();
+    const commonDir = values.all === true || !repoRoot ? undefined : gitCommonDir(repoRoot);
+    await prune(store, filters,
+      { dryRun: values["dry-run"] === true, yes: values.yes === true, json, commonDir });
+    return;
+  }
+  if (command === "runs import") {
+    let fromCount = 0;
+    for (const token of tokens) {
+      if (token.kind === "option" && token.name === "from") {
+        if (++fromCount > 1) throw new Error("--from can only be specified once.");
+      }
+    }
+    const result = await importRuns({ from: flags.from === undefined ? undefined : textFlag(flags.from, "from") });
+    if (json) {
+      console.log(JSON.stringify(result));
+    } else {
+      for (const { path, error } of result.invalid) {
+        console.error(`alibai: Skipping invalid run at ${path} (${error}).`);
+      }
+      if (result.imported.length) {
+        for (const entry of result.imported) console.log(`${entry.id}\timported\t${entry.path}`);
+        const skippedNote = result.skipped.length ? ` (${result.skipped.length} duplicate(s) skipped)` : "";
+        console.log(`Imported ${result.imported.length} run(s) into ${result.target}${skippedNote}. Original files preserved.`);
+      } else if (result.skipped.length) {
+        console.log(`All ${result.skipped.length} run(s) already exist in ${result.target}. No changes written.`);
+      } else if (!result.invalid.length) {
+        console.log("No runs found to import.");
+      }
+    }
+    if (result.invalid.length) process.exitCode = 1;
     return;
   }
   if (command === "devices") {
@@ -245,18 +306,16 @@ async function main(): Promise<void> {
     return;
   }
   const root = gitRoot();
-  const store = new RunStore(root);
+  const currentWorktree = realpathSync(resolve(root));
+  const store = new RunStore();
   const printMutation = ({ path, run }: { path: string; run: { id: string } }) => {
     console.log(json ? JSON.stringify({ id: run.id, path }) : `${run.id}\t${path}`);
-  };
-  const warnInvalid = (invalidRuns: InvalidRun[]) => {
-    for (const { path, error } of invalidRuns) console.error(`alibai: Skipping invalid run at ${path} (${error}).`);
   };
   const selectRun = async () => {
     if (flags.run !== undefined) return flags.run;
     const { runs, invalidRuns } = await store.list();
     warnInvalid(invalidRuns);
-    const selected = runs.find(({ run }) => run.verdict === undefined);
+    const selected = runs.find(({ run }) => run.verdict === undefined && run.project?.worktree === currentWorktree);
     if (!selected) throw new Error("No open run. Start one with alibai run start.");
     return selected.run.id;
   };
@@ -269,11 +328,12 @@ async function main(): Promise<void> {
       const base = flags.base === undefined ? undefined : textFlag(flags.base, "base");
       const preset = flags.preset === undefined ? undefined : textFlag(flags.preset, "preset");
       printMutation(await store.start({
-        formatVersion: 1,
+        formatVersion: 2,
         id: randomUUID(),
         title,
         createdAt: new Date().toISOString(),
         platform,
+        project: gitProject(root),
         git: gitMetadata(root, base),
         agent,
         preset,
@@ -442,24 +502,6 @@ async function main(): Promise<void> {
         run.endedAt = new Date().toISOString();
         run.git.endChanges = gitChanges(root).changes;
       }));
-      break;
-    }
-    case "list": {
-      const { runs: stored, invalidRuns } = await store.list();
-      const runs = stored.map(({ path, run }) => ({
-        id: run.id,
-        path,
-        title: run.title,
-        createdAt: run.createdAt,
-        platform: run.platform,
-        verdict: run.verdict ?? null,
-      }));
-      if (json) console.log(JSON.stringify({ runs, invalidRuns }));
-      else {
-        warnInvalid(invalidRuns);
-        if (runs.length === 0) console.log("No runs recorded.");
-        else for (const run of runs) console.log(`${run.id}\t${run.verdict ?? "open"}\t${run.title}\t${run.path}`);
-      }
       break;
     }
   }

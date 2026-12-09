@@ -1,6 +1,6 @@
 # CLI reference
 
-[Quick start](../README.md#quick-start) covers installation and recording your first case. Run recording and viewer commands in the Git working tree you want to test.
+[Quick start](../README.md#quick-start) covers installation and recording your first case. Run recording commands (`run start`, `step`, `capture`, `design`, `reference`, `check`, `run end`) in the Git working tree you want to test; `alibai open`, `alibai list`, `alibai prune`, `alibai devices`, and `alibai runs import --from <dir>` also work outside a Git repository.
 
 ## Install the agent skill
 
@@ -45,7 +45,8 @@ alibai run end --verdict pass --summary "Login succeeds with a valid email."
 | `alibai check` | `--target <target>`, `--input <json>`, `--before <json>`, and at least one of `--after <json>` and `--error <text>` | `--expected <json>`, `--result <result>`, `--run <id>` |
 | `alibai run end` | `--verdict <result>` | `--summary <text>`, `--run <id>` |
 
-- **Run selection.** Recording commands and `run end` use the most recently started open run unless you specify `--run <id>`. Ended runs cannot accept new exhibits.
+- **Central storage.** Runs are stored centrally in a user-scoped data directory (`$XDG_DATA_HOME/alibai/runs/<run-id>/` or `~/.local/share/alibai/runs/<run-id>/` on macOS and Linux; `%LOCALAPPDATA%\alibai\runs\<run-id>\` on Windows) so one viewer can browse every repository and linked Git worktree without writing `.alibai/runs/` inside repositories. Set `ALIBAI_DATA_DIR` to an **absolute** directory path to override `<ALIBAI_DATA_DIR>/runs/<run-id>/` (relative or blank values are rejected upfront across the CLI and viewer).
+- **Run selection.** Recording commands and `run end` auto-select the most recently started open run from the **exact same Git worktree** so concurrent linked worktrees of the same repository never hijack each other's active run. Pass `--run <id>` to target any open run UUID in central storage directly. Ended runs cannot accept new exhibits.
 - **Screenshots.** Supported extensions are PNG, JPG, JPEG, and WebP, regardless of case. Step numbering starts at 1. Omit `--note` to leave it blank.
 - **Check values.** Use a JSON value, including `null` when you mean an explicit null result. Quote JSON strings as in `--after '"ok"'` and pass negative numbers as in `--before=-1`. To preserve integers outside JavaScript’s safe range (±9,007,199,254,740,991), pass them as JSON strings.
 - **Results and verdicts.** Use `pass`, `fail`, or `info`. Exhibit results default to `info`. The run verdict is required and Alibai generates a one-line summary if you omit `--summary`. Use one or two sentences on one line for observed results and important verification gaps. Leave out metadata already shown elsewhere in the viewer.
@@ -241,13 +242,18 @@ Send same-origin JSON to `PUT /api/devices` with the quoted revision in the `If-
 
 The Pages demo feeds the same helpers sample discovery data and stores preset edits in the browser's localStorage.
 
-## List cases and open the viewer
+## List cases, import runs, and open the viewer
 
-- `alibai list` lists recorded runs, newest first.
-- `alibai open [--lang <en|ko|ja>]` starts the viewer on `127.0.0.1` and opens your default browser. You can also visit the URL printed in the terminal. The local viewer refreshes as you record evidence. Press **Ctrl+C** in the terminal to stop the server.
+- `alibai list [--all] [--json]` lists recorded runs, newest first. Inside a Git working tree it defaults to the current repository (matching the repository's shared Git common directory across linked worktrees); pass `--all` (or run outside a Git repository) to list runs across all projects.
+- `alibai open [--lang <en|ko|ja>]` starts the viewer on `127.0.0.1` and opens your default browser. It works anywhere, including outside any Git repository. When launched inside a Git working tree, the viewer defaults to that repository's project while letting you switch to **All projects** or any other project; each case row shows its branch and worktree. The local viewer refreshes as you record evidence. Press **Ctrl+C** in the terminal to stop the server.
+- `alibai runs import [--from <dir>] [--json]` copies legacy `.alibai/runs/` records or a shared run directory into central storage without modifying or deleting the originals.
+  - Without `--from`, it discovers all linked worktrees of the current repository via `git worktree list --porcelain` and imports runs from each worktree's `.alibai/runs/`.
+  - With `--from <dir>`, it accepts either a `runs/` folder containing `<uuid>/run.json` subdirectories or a single `<uuid>/` run directory containing `run.json` directly.
+  - Duplicate run UUIDs already present in central storage are skipped idempotently. Legacy `formatVersion: 1` runs imported from a Git worktree have their copied central `run.json` enriched with that worktree's `project` metadata (`formatVersion: 2`) while leaving the source file untouched; external v1 runs outside a Git repository remain valid as `formatVersion: 1`.
+  - Runs are validated, checked against symlinks and path traversal, staged in a temporary directory inside central storage, and renamed atomically.
 - The viewer uses the URL’s `lang` parameter, then its saved language preference, then the browser’s preferences. It falls back to English. Switch languages in the viewer with **EN / 한 / 日** or set the initial language with `alibai open --lang ko`.
 
-After finishing a run, the bundled skill starts the local viewer in the background or reuses a verified viewer for the same checkout. The agent shares the viewer URL with the run ID, verdict, and summary. Ask the agent to skip opening the viewer if you prefer.
+After finishing a run, the bundled skill starts the local viewer in the background or reuses a verified local viewer connected to the same central run store. The agent shares the viewer URL with the run ID, verdict, and summary. Ask the agent to skip opening the viewer if you prefer.
 
 See [Share evidence](../README.md#share-evidence) for comments, selection, and HTML and PDF reports.
 
@@ -255,16 +261,17 @@ To preview grouped exports, append `?view=grouped&by=formFactor` to the case URL
 
 ## Clean up local records
 
-In the local viewer, use the trash button in a completed case's row or detail card. To delete several records, select them in the list and choose **Delete selected**. The inline confirmation shows how many comments will be erased. If a record’s comment count changes after preview, review the confirmation again before retrying. Deletion removes the entire record directory under `.alibai/runs/`, including screenshots and comments. In-progress records stay available.
+In the local viewer, use **Record cleanup** to select completed records and choose **Delete selected**. The confirmation dialog shows how many comments will be erased. If a record’s comment count changes after preview, review the confirmation again before retrying. Deletion removes the entire record directory under central run storage (`~/.local/share/alibai/runs/` or `$ALIBAI_DATA_DIR/runs/`), including screenshots and comments. In-progress records stay available.
 
 Open **Settings** to see the number of record directories and their combined file size. The count includes in-progress and unreadable records with a run UUID directory. The viewer measures regular files such as screenshots and comments without following symbolic links. Record deletion and storage usage are available in the local viewer.
 
 ```sh
 alibai prune --keep 25 --older-than 30d --dry-run
 alibai prune --keep 25 --older-than 30d --yes
+alibai prune --all --keep 25 --older-than 30d --dry-run
 ```
 
-`alibai prune [--keep <n>] [--older-than <duration>] [--dry-run] [--yes] [--json]` requires at least one filter. It considers valid records with a verdict, ordered newest first by `endedAt` (or `createdAt` for records that lack `endedAt`), then by descending run UUID when timestamps tie.
+`alibai prune [--keep <n>] [--older-than <duration>] [--all] [--dry-run] [--yes] [--json]` requires at least one filter. Inside a Git working tree, it scopes to completed runs belonging to the current repository by default; pass `--all` (or run outside a Git repository) to prune across all projects. It considers valid records with a verdict, ordered newest first by `endedAt` (or `createdAt` for records that lack `endedAt`), then by descending run UUID when timestamps tie.
 
 - `--keep <n>` protects the first `n` completed records in that order. Use a non-negative safe integer. With `--keep 0`, this filter protects zero records.
 - `--older-than <duration>` selects records whose timestamp is strictly earlier than the command's start time minus the duration. Use a positive whole number and one lowercase unit: `s` for seconds, `m` for minutes, `h` for hours, `d` for 24-hour days, and `w` for seven-day weeks. The duration in milliseconds must be a safe integer.
@@ -281,7 +288,8 @@ Add `--json` to any command for machine-readable output. `alibai --help` lists a
 | Command | Standard output with `--json` |
 | --- | --- |
 | `run start`, `step`, `check`, `run end` | `{"id":"…","path":"…"}` with the run ID and absolute path to `run.json` |
-| `list` | `{"runs":[…],"invalidRuns":[…]}` |
+| `list` | `{"runs":[…],"invalidRuns":[…]}` (each run includes `project` when recorded) |
+| `runs import` | `{"target":"…","sources":[…],"imported":[…],"skipped":[…],"invalid":[…]}` (exits with code 1 if `invalid` is non-empty) |
 | `prune` | `{"dryRun":false,"cancelled":false,"planned":[…],"deleted":[…],"bytes":0,"failed":[…],"invalidRuns":[…]}`. Planned entries include `id`, `path` to `run.json`, `title`, `timestamp`, and `bytes`. Deleted entries include `id` and `bytes`. The total counts planned bytes in a dry run and bytes from successful deletions otherwise. Per-record errors in `failed` include `id` and `error` and set exit code 1 after processing the batch. |
 | `devices` | The same fields as `GET /api/devices` plus `selection: { source, preset, targets }`. Source is `named`, `default`, or `booted`. |
 | `devices pick` | `{"name":"…","preset":{…},"setDefault":true}` after saving in a TTY |
@@ -300,14 +308,13 @@ A command-level error exits with code 1 and writes `{"error":"…"}` to stderr i
 
 ## Try the cart example
 
-From a clone of this repository, copy the [sample case](https://github.com/kut7728/alibi-for-ai/blob/main/examples/cart-rounding/run.json) and its screenshots into a temporary Git working tree and open the viewer.
+From a clone of this repository, copy the [sample case](https://github.com/kut7728/alibi-for-ai/blob/main/examples/cart-rounding/run.json) and its screenshots into a temporary `ALIBAI_DATA_DIR` and open the viewer.
 
 ```sh
-example_root="$(mktemp -d)"
-git init -q "$example_root"
-mkdir -p "$example_root/.alibai/runs"
-cp -R examples/cart-rounding "$example_root/.alibai/runs/8b37f2ac-7506-4585-9d86-4a0e21c44c12"
-(cd "$example_root" && npx alibai open)
+example_data="$(mktemp -d)"
+mkdir -p "$example_data/runs"
+cp -R examples/cart-rounding "$example_data/runs/8b37f2ac-7506-4585-9d86-4a0e21c44c12"
+ALIBAI_DATA_DIR="$example_data" npx alibai open
 ```
 
 ## Agent skill fallbacks

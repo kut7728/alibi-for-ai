@@ -9,7 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Centralize run storage across repositories and linked Git worktrees in a user-scoped data directory (`~/.local/share/alibai/runs/<uuid>/` or `$XDG_DATA_HOME/alibai/runs/<uuid>/` on macOS/Linux, `%LOCALAPPDATA%\alibai\runs\<uuid>\` on Windows, overridable with an absolute `ALIBAI_DATA_DIR`), and record forward-compatible `formatVersion: 2` runs with `project` metadata (`name`, `commonDir`, `worktree`, optional sanitized `remote`) that tolerate unknown future fields while preserving strict validation for known fields and continuing to read both `formatVersion: 1` and `2`.
+- Add `alibai runs import [--from <dir>] [--json]` to explicitly copy legacy `.alibai/runs/` across all worktrees of the current repository (`git worktree list --porcelain`) or from a supplied `runs/` or single `<uuid>/` directory into central storage without modifying originals, skipping duplicate UUIDs, and enriching copied worktree v1 runs to v2.
+- Add `--all` to `alibai list` and `alibai prune` (defaulting to the current repository inside a Git worktree, and operating across all runs with `--all` or outside a Git repository), allow `alibai open` outside any Git repository, and add project filtering (`?project=...`), a viewer project selector, and branch/worktree display in the case list.
 - Add Antigravity (`--agent antigravity`) support to `alibai skill install`, including automatic detection of Antigravity installations (`~/.gemini/config`, `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity-ide`), global installation to `~/.gemini/config/skills/alibai`, and `--project` installation to `.agents/skills/alibai` with shared-path deduplication alongside Codex and Cursor.
+
+### Changed
+
+- Scope implicit open-run selection in recording commands (`step`, `capture`, `design`, `reference`, `check`, `run end`) to the exact same Git worktree so concurrent sibling worktrees never interfere with each other's active run.
 
 ## [0.9.0] - 2026-12-09
 
