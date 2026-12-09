@@ -15,7 +15,7 @@ import { importRuns } from "./runs-import";
 import { dimensionsMatch, logicalViewport, matchesViewportDimensions, type ImageDimensions } from "./screenshot";
 import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
-import { openViewer } from "./viewer";
+import { openViewer, serveViewer } from "./viewer";
 import { checkStepDuplicateGuard, recordDesign, recordReference } from "./visual-evidence";
 
 const targetFlags = ["form-factor", "device", "os", "viewport"] as const;
@@ -36,6 +36,7 @@ const flagNames = {
   "devices save": ["name", "target", "web-width", "default", "force"],
   "devices import": ["from"],
   open: ["lang"],
+  serve: ["port", "no-browser", "lang"],
   "skill install": ["agent", "project", "force"],
   "skill path": [],
 } as const;
@@ -62,6 +63,7 @@ const usage = `Usage
   alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]
   alibai devices import [--from <path>] [--json]
   alibai open [--lang <en|ko|ja>]
+  alibai serve [--port <port>] [--no-browser] [--lang <en|ko|ja>] [--json]
   alibai skill install [--agent <${skillAgents.join("|")}>] [--project] [--force]
   alibai skill path
 
@@ -81,6 +83,7 @@ const options: ParseArgsOptionsConfig = {
   force: { type: "boolean" },
   default: { type: "boolean" },
   mobile: { type: "boolean" },
+  "no-browser": { type: "boolean" },
   "dry-run": { type: "boolean" },
   yes: { type: "boolean" },
   json: { type: "boolean" },
@@ -104,6 +107,17 @@ function dprFlag(value: string | undefined): number | undefined {
     throw new Error("--dpr must be a positive number up to 8.");
   }
   return dpr;
+}
+
+function portFlag(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) throw new Error("--port must be an integer between 0 and 65535.");
+  const port = Number(trimmed);
+  if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+    throw new Error("--port must be an integer between 0 and 65535.");
+  }
+  return port;
 }
 
 function choice<T extends string>(value: string | undefined, flag: string, allowed: readonly T[]): T {
@@ -195,6 +209,12 @@ async function main(): Promise<void> {
   if (command === "open") {
     const lang = flags.lang === undefined ? undefined : choice(flags.lang, "lang", ["en", "ko", "ja"]);
     await openViewer(optionalGitRoot(), json, lang);
+    return;
+  }
+  if (command === "serve") {
+    const lang = flags.lang === undefined ? undefined : choice(flags.lang, "lang", ["en", "ko", "ja"]);
+    const port = portFlag(flags.port);
+    await serveViewer(optionalGitRoot(), { port, json, lang });
     return;
   }
   if (command === "list") {
