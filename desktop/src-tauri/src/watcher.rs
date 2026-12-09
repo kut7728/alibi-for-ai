@@ -389,6 +389,40 @@ pub enum WatcherSignal {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DebounceState {
+    debounce: Duration,
+    max_wait: Duration,
+    burst_start: Option<Instant>,
+    deadline: Option<Instant>,
+}
+
+impl DebounceState {
+    fn new(debounce: Duration, max_wait: Duration) -> Self {
+        Self {
+            debounce,
+            max_wait,
+            burst_start: None,
+            deadline: None,
+        }
+    }
+
+    fn on_event(&mut self, now: Instant) {
+        let start = *self.burst_start.get_or_insert(now);
+        let cap = start + self.max_wait;
+        self.deadline = Some((now + self.debounce).min(cap));
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    fn on_timeout(&mut self) {
+        self.burst_start = None;
+        self.deadline = None;
+    }
+}
+
 /// Trailing debounce loop: coalesces bursts of `WatcherSignal::FsEvent` within `debounce`
 /// (capped at `max_wait` from the first event in a burst) into a single `on_tick()` call.
 pub fn run_debounce_loop<F>(
@@ -399,32 +433,21 @@ pub fn run_debounce_loop<F>(
 ) where
     F: FnMut(),
 {
-    let mut burst_start: Option<Instant> = None;
-    let mut deadline: Option<Instant> = None;
+    let mut state = DebounceState::new(debounce, max_wait);
 
     loop {
-        match deadline {
+        match state.deadline() {
             None => match rx.recv() {
-                Ok(WatcherSignal::FsEvent) => {
-                    let now = Instant::now();
-                    burst_start = Some(now);
-                    deadline = Some(now + debounce);
-                }
+                Ok(WatcherSignal::FsEvent) => state.on_event(Instant::now()),
                 Ok(WatcherSignal::Shutdown) | Err(_) => break,
             },
             Some(target_time) => {
                 let remaining = target_time.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(remaining) {
-                    Ok(WatcherSignal::FsEvent) => {
-                        let now = Instant::now();
-                        let start = burst_start.unwrap_or(now);
-                        let cap = start + max_wait;
-                        deadline = Some((now + debounce).min(cap));
-                    }
+                    Ok(WatcherSignal::FsEvent) => state.on_event(Instant::now()),
                     Ok(WatcherSignal::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        burst_start = None;
-                        deadline = None;
+                        state.on_timeout();
                         on_tick();
                     }
                 }
@@ -638,38 +661,90 @@ mod tests {
     }
 
     #[test]
+    fn debounce_state_extends_caps_at_max_wait_and_resets_deterministically() {
+        let debounce = Duration::from_millis(400);
+        let max_wait = Duration::from_millis(2000);
+        let mut state = DebounceState::new(debounce, max_wait);
+        let t0 = Instant::now();
+
+        assert_eq!(state.deadline(), None);
+
+        // First event schedules deadline at t0 + debounce.
+        state.on_event(t0);
+        assert_eq!(state.deadline(), Some(t0 + Duration::from_millis(400)));
+
+        // Subsequent event within the window slides the trailing deadline forward.
+        state.on_event(t0 + Duration::from_millis(250));
+        assert_eq!(state.deadline(), Some(t0 + Duration::from_millis(650)));
+
+        // Continuous burst is capped at burst_start + max_wait.
+        state.on_event(t0 + Duration::from_millis(1800));
+        assert_eq!(state.deadline(), Some(t0 + Duration::from_millis(2000)));
+
+        // Timeout resets both burst_start and deadline so the next burst starts fresh.
+        state.on_timeout();
+        assert_eq!(state.deadline(), None);
+
+        let t1 = t0 + Duration::from_millis(2500);
+        state.on_event(t1);
+        assert_eq!(state.deadline(), Some(t1 + Duration::from_millis(400)));
+    }
+
+    #[test]
     fn debounce_coalesces_rapid_burst_into_single_tick() {
         let (tx, rx) = mpsc::channel();
+        let (tick_tx, tick_rx) = mpsc::channel::<Instant>();
         let ticks = Arc::new(AtomicUsize::new(0));
         let ticks_clone = Arc::clone(&ticks);
+
+        // Pre-queue the entire first burst before spawning the loop so OS thread
+        // scheduling jitter cannot split the burst across debounce windows.
+        let before_first_burst = Instant::now();
+        for _ in 0..8 {
+            tx.send(WatcherSignal::FsEvent).unwrap();
+        }
 
         let handle = thread::spawn(move || {
             run_debounce_loop(
                 rx,
-                Duration::from_millis(50),
-                Duration::from_millis(400),
+                Duration::from_millis(200),
+                Duration::from_secs(2),
                 move || {
                     ticks_clone.fetch_add(1, Ordering::SeqCst);
+                    let _ = tick_tx.send(Instant::now());
                 },
             );
         });
 
-        for _ in 0..8 {
+        let first_tick_at = tick_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first burst should coalesce into one tick");
+        assert!(first_tick_at >= before_first_burst);
+        assert_eq!(ticks.load(Ordering::SeqCst), 1);
+        assert!(
+            tick_rx.try_recv().is_err(),
+            "first burst must not produce duplicate ticks"
+        );
+
+        // A second burst sent back-to-back after the first tick triggers a single second tick.
+        let before_second_burst = Instant::now();
+        for _ in 0..4 {
             tx.send(WatcherSignal::FsEvent).unwrap();
-            thread::sleep(Duration::from_millis(12));
         }
 
-        thread::sleep(Duration::from_millis(120));
-        assert_eq!(ticks.load(Ordering::SeqCst), 1);
-
-        // A second burst after quiet gap triggers a second tick.
-        tx.send(WatcherSignal::FsEvent).unwrap();
-        tx.send(WatcherSignal::FsEvent).unwrap();
-        thread::sleep(Duration::from_millis(120));
-        assert_eq!(ticks.load(Ordering::SeqCst), 2);
+        let second_tick_at = tick_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second burst should trigger a second tick");
+        assert!(second_tick_at >= before_second_burst);
 
         tx.send(WatcherSignal::Shutdown).unwrap();
         handle.join().unwrap();
+
+        assert_eq!(ticks.load(Ordering::SeqCst), 2);
+        assert!(
+            tick_rx.try_recv().is_err(),
+            "second burst must not produce extra ticks"
+        );
     }
 
     #[test]
