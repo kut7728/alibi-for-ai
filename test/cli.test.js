@@ -421,20 +421,30 @@ test("prune removes the locked directory and preserves a replacement writer's lo
 test("CLI detects agents and installs their bundled skill outside a Git work tree", (t) => {
   const { home, install, run } = skillHome(t);
   for (const name of [".claude", ".codex", ".cursor"]) mkdirSync(join(home, name));
+  mkdirSync(join(home, ".gemini", "antigravity"), { recursive: true });
   const agents = [
     { agent: "claude", path: join(home, ".claude", "skills", "alibai"), status: "installed" },
     { agent: "codex", path: join(home, ".agents", "skills", "alibai"), status: "installed" },
     { agent: "cursor", path: join(home, ".cursor", "skills", "alibai"), status: "installed" },
+    { agent: "antigravity", path: join(home, ".gemini", "config", "skills", "alibai"), status: "installed" },
   ];
   const bundled = join(__dirname, "../skills/alibai/SKILL.md");
   const pathCommand = run("skill", "path");
   assert.equal(pathCommand.status, 0, pathCommand.stderr);
   assert.equal(pathCommand.stdout.trim(), bundled);
   assert.deepEqual(JSON.parse(run("skill", "path", "--json").stdout), { path: bundled });
+  const help = run("--help");
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /alibai skill install \[--agent <claude\|codex\|cursor\|antigravity>\]/);
+  const helpJson = run("--help", "--json");
+  assert.equal(helpJson.status, 0, helpJson.stderr);
+  assert.match(JSON.parse(helpJson.stdout).usage, /alibai skill install \[--agent <claude\|codex\|cursor\|antigravity>\]/);
+
   assert.deepEqual(install(), { installed: agents, notice: "" });
   for (const { path } of agents) assert.deepEqual(readFileSync(join(path, "SKILL.md")), readFileSync(bundled));
 
   rmSync(join(home, ".codex"), { recursive: true });
+  rmSync(join(home, ".gemini", "antigravity"), { recursive: true });
   assert.deepEqual(install(), { installed: agents.map((agent) => ({ ...agent, status: "up to date" })), notice: "" });
 });
 
@@ -445,25 +455,76 @@ test("CLI falls back to .agents and allows explicit repeated and comma-separated
   assert.match(fallback.notice, /No supported agent detected/);
   assert.deepEqual(fallback.installed, [{ ...codex, status: "installed" }]);
 
-  fail(home, ["skill", "install", "--agent", "claude,other"], /--agent must be one of claude, codex, cursor/, env);
+  fail(home, ["skill", "install", "--agent", "claude,other"], /--agent must be one of claude, codex, cursor, antigravity/, env);
   fail(home, ["skill", "install", "--agent"], /--agent requires a value/, env);
   fail(home, ["skill", "install", "--force=true"], /--force does not take a value/, env);
   fail(home, ["skill", "path", "--project"], /Unknown option '--project'/, env);
   assert.deepEqual(readdirSync(home), [".agents"]);
-  assert.deepEqual(install("--agent", "claude, cursor", "--agent=codex", "--agent", "claude").installed, [
+  assert.deepEqual(install("--agent", "claude, cursor", "--agent=codex,antigravity", "--agent", "claude").installed, [
     { agent: "claude", path: join(home, ".claude", "skills", "alibai"), status: "installed" },
     { agent: "cursor", path: join(home, ".cursor", "skills", "alibai"), status: "installed" },
     { ...codex, status: "up to date" },
+    { agent: "antigravity", path: join(home, ".gemini", "config", "skills", "alibai"), status: "installed" },
   ]);
 });
 
-test("CLI installs project skills into the Git root and deduplicates Codex and Cursor", (t) => {
+test("CLI detects Antigravity installation traces without false positives on generic ~/.gemini", (t) => {
+  const bundled = readFileSync(join(__dirname, "../skills/alibai/SKILL.md"));
+
+  // Generic ~/.gemini without Antigravity directories should not trigger Antigravity detection.
+  {
+    const { home, install } = skillHome(t);
+    mkdirSync(join(home, ".gemini", "skills"), { recursive: true });
+    writeFileSync(join(home, ".gemini", "settings.json"), "{}");
+    writeFileSync(join(home, ".gemini", "GEMINI.md"), "# Generic Gemini");
+    writeFileSync(join(home, ".gemini", "config"), "not a directory");
+    const fallback = install();
+    assert.match(fallback.notice, /No supported agent detected/);
+    assert.deepEqual(fallback.installed, [
+      { agent: "codex", path: join(home, ".agents", "skills", "alibai"), status: "installed" },
+    ]);
+    assert.equal(readFileSync(join(home, ".gemini", "config"), "utf8"), "not a directory");
+  }
+
+  // Each genuine Antigravity directory under ~/.gemini is detected and installs to ~/.gemini/config/skills/alibai.
+  for (const trace of ["config", "antigravity", "antigravity-cli", "antigravity-ide"]) {
+    const { home, install } = skillHome(t);
+    mkdirSync(join(home, ".gemini", trace), { recursive: true });
+    const target = join(home, ".gemini", "config", "skills", "alibai");
+    assert.deepEqual(install(), {
+      installed: [{ agent: "antigravity", path: target, status: "installed" }],
+      notice: "",
+    });
+    assert.deepEqual(readFileSync(join(target, "SKILL.md")), bundled);
+    assert.deepEqual(install(), {
+      installed: [{ agent: "antigravity", path: target, status: "up to date" }],
+      notice: "",
+    });
+  }
+
+  // Explicit --agent antigravity creates ~/.gemini/config/skills/alibai from scratch.
+  {
+    const { home, install } = skillHome(t);
+    const target = join(home, ".gemini", "config", "skills", "alibai");
+    assert.deepEqual(install("--agent", "antigravity"), {
+      installed: [{ agent: "antigravity", path: target, status: "installed" }],
+      notice: "",
+    });
+    assert.deepEqual(readFileSync(join(target, "SKILL.md")), bundled);
+    assert.deepEqual(install("--agent", "antigravity"), {
+      installed: [{ agent: "antigravity", path: target, status: "up to date" }],
+      notice: "",
+    });
+  }
+});
+
+test("CLI installs project skills into the Git root and deduplicates Codex, Cursor, and Antigravity", (t) => {
   const { home, env } = skillHome(t);
   const root = repo(t);
   const nested = join(root, "nested");
   mkdirSync(nested);
   const child = spawnSync(process.execPath,
-    [cli, "skill", "install", "--project", "--agent", "claude,codex,cursor", "--json"],
+    [cli, "skill", "install", "--project", "--agent", "claude,codex,cursor,antigravity", "--json"],
     { cwd: nested, env, encoding: "utf8" });
   assert.equal(child.status, 0, child.stderr);
   const gitRoot = git(root, "rev-parse", "--show-toplevel");
@@ -474,6 +535,45 @@ test("CLI installs project skills into the Git root and deduplicates Codex and C
   assert.deepEqual(readdirSync(home), []);
   assert.deepEqual(readdirSync(nested), []);
   assert.ok(!existsSync(join(root, ".cursor")));
+  assert.ok(!existsSync(join(root, ".gemini")));
+
+  // Re-running with antigravity first is idempotent and deduplicates under antigravity.
+  const repeat = spawnSync(process.execPath,
+    [cli, "skill", "install", "--project", "--agent", "antigravity,codex,cursor", "--json"],
+    { cwd: nested, env, encoding: "utf8" });
+  assert.equal(repeat.status, 0, repeat.stderr);
+  assert.deepEqual(JSON.parse(repeat.stdout), { installed: [
+    { agent: "antigravity", path: join(gitRoot, ".agents", "skills", "alibai"), status: "up to date" },
+  ] });
+
+  // Auto-detected project install with only Antigravity present installs to .agents/skills/alibai without fallback notice.
+  const agyOnlyRoot = repo(t);
+  const agyGitRoot = git(agyOnlyRoot, "rev-parse", "--show-toplevel");
+  mkdirSync(join(home, ".gemini", "antigravity"), { recursive: true });
+  const autoAgy = spawnSync(process.execPath, [cli, "skill", "install", "--project", "--json"],
+    { cwd: agyOnlyRoot, env, encoding: "utf8" });
+  assert.equal(autoAgy.status, 0, autoAgy.stderr);
+  assert.equal(autoAgy.stderr, "");
+  assert.deepEqual(JSON.parse(autoAgy.stdout), { installed: [
+    { agent: "antigravity", path: join(agyGitRoot, ".agents", "skills", "alibai"), status: "installed" },
+  ] });
+  assert.ok(!existsSync(join(agyOnlyRoot, ".gemini")));
+
+  // Auto-detected project install alongside Claude, Codex, and Cursor deduplicates shared .agents cleanly.
+  const allRoot = repo(t);
+  const allGitRoot = git(allRoot, "rev-parse", "--show-toplevel");
+  for (const name of [".claude", ".codex", ".cursor"]) mkdirSync(join(home, name));
+  const autoAll = spawnSync(process.execPath, [cli, "skill", "install", "--project", "--json"],
+    { cwd: allRoot, env, encoding: "utf8" });
+  assert.equal(autoAll.status, 0, autoAll.stderr);
+  assert.equal(autoAll.stderr, "");
+  assert.deepEqual(JSON.parse(autoAll.stdout), { installed: [
+    { agent: "claude", path: join(allGitRoot, ".claude", "skills", "alibai"), status: "installed" },
+    { agent: "codex", path: join(allGitRoot, ".agents", "skills", "alibai"), status: "installed" },
+  ] });
+  assert.ok(!existsSync(join(allRoot, ".cursor")));
+  assert.ok(!existsSync(join(allRoot, ".gemini")));
+
   fail(home, ["skill", "install", "--project"], /Run alibai from a Git working tree/, env);
 });
 
@@ -527,6 +627,19 @@ test("CLI keeps skill installs inside the chosen directory when paths are symlin
   skillFailure(run("skill", "install", "--agent", "codex", "--json"), "codex", path, /Refusing to replace.*--force/);
   assert.deepEqual(install("--agent", "codex", "--force").installed, [{ agent: "codex", path, status: "replaced" }]);
   assert.equal(readFileSync(file, "utf8"), original);
+
+  // Nested Antigravity config parents (.gemini and .gemini/config) must also be real directories.
+  const gemini = join(home, ".gemini");
+  const agyPath = join(gemini, "config", "skills", "alibai");
+  symlinkSync(outside, gemini);
+  skillFailure(run("skill", "install", "--agent", "antigravity", "--json", "--force"), "antigravity", agyPath, /Expected a real directory/);
+  assert.deepEqual(readdirSync(outside), ["SKILL.md"]);
+
+  unlinkSync(gemini);
+  mkdirSync(gemini);
+  symlinkSync(outside, join(gemini, "config"));
+  skillFailure(run("skill", "install", "--agent", "antigravity", "--json", "--force"), "antigravity", agyPath, /Expected a real directory/);
+  assert.deepEqual(readdirSync(outside), ["SKILL.md"]);
 });
 
 test("CLI reports a successful replacement even when its old backup cannot be cleaned up", (t) => {
