@@ -58,7 +58,7 @@ const usage = `Usage
   alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]
   alibai devices import [--from <path>] [--json]
   alibai open [--lang <en|ko|ja>]
-  alibai skill install [--agent <claude|codex|cursor>] [--project] [--force]
+  alibai skill install [--agent <${skillAgents.join("|")}>] [--project] [--force]
   alibai skill path
 
 Provide at least one PNG, JPG, JPEG, or WebP screenshot for step.

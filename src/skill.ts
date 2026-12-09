@@ -5,16 +5,40 @@ import { parse } from "yaml";
 
 const bundled = resolve(__dirname, "../skills/alibai");
 export const skillPath = join(bundled, "SKILL.md");
-export const skillAgents = ["claude", "codex", "cursor"] as const;
+export const skillAgents = ["claude", "codex", "cursor", "antigravity"] as const;
 type Agent = typeof skillAgents[number];
 
-const userDirectory = { claude: ".claude", codex: ".agents", cursor: ".cursor" };
+const userSegments: Record<Agent, readonly string[]> = {
+  claude: [".claude"],
+  codex: [".agents"],
+  cursor: [".cursor"],
+  antigravity: [".gemini", "config"],
+};
+
+const projectSegments: Record<Agent, readonly string[]> = {
+  claude: [".claude"],
+  codex: [".agents"],
+  cursor: [".agents"],
+  antigravity: [".agents"],
+};
+
+const detectionDirectories: Record<Agent, readonly (readonly string[])[]> = {
+  claude: [[".claude"]],
+  codex: [[".agents"], [".codex"]],
+  cursor: [[".cursor"]],
+  antigravity: [
+    [".gemini", "config"],
+    [".gemini", "antigravity"],
+    [".gemini", "antigravity-cli"],
+    [".gemini", "antigravity-ide"],
+  ],
+};
 
 export function detectAgents(): Agent[] {
   const home = homedir();
-  const hasDirectory = (name: string) => statSync(join(home, name), { throwIfNoEntry: false })?.isDirectory();
-  return skillAgents.filter((agent) => hasDirectory(userDirectory[agent]) ||
-    (agent === "codex" && hasDirectory(".codex")));
+  const hasDirectory = (segments: readonly string[]) =>
+    statSync(join(home, ...segments), { throwIfNoEntry: false })?.isDirectory() ?? false;
+  return skillAgents.filter((agent) => detectionDirectories[agent].some(hasDirectory));
 }
 
 function identical(source: string, target: string): boolean {
@@ -116,6 +140,15 @@ function install(directory: string, target: string, force: boolean, warnings: st
   }
 }
 
+function ensureDirectoryChain(root: string, segments: readonly string[]): string {
+  let current = root;
+  for (const segment of segments) {
+    current = join(current, segment);
+    ensureDirectory(current);
+  }
+  return current;
+}
+
 export function installSkill(projectRoot: string | undefined, agents: Agent[], force: boolean) {
   const root = projectRoot ?? resolve(homedir());
   const seen = new Set<string>();
@@ -123,14 +156,14 @@ export function installSkill(projectRoot: string | undefined, agents: Agent[], f
   const failed = [];
   const warnings: string[] = [];
   for (const agent of agents) {
-    const config = join(root, projectRoot && agent === "cursor" ? ".agents" : userDirectory[agent]);
-    const directory = join(config, "skills");
+    const configSegments = projectRoot ? projectSegments[agent] : userSegments[agent];
+    const directorySegments = [...configSegments, "skills"];
+    const directory = join(root, ...directorySegments);
     const path = join(directory, "alibai");
     if (seen.has(path)) continue;
     seen.add(path);
     try {
-      ensureDirectory(config);
-      ensureDirectory(directory);
+      ensureDirectoryChain(root, directorySegments);
       installed.push({ agent, path, status: install(directory, path, force, warnings) });
     } catch (error) {
       failed.push({ agent, path, error: (error as Error).message });

@@ -102,7 +102,7 @@ Node.js 22 以降と Git が必要です。
 
 ## エージェントスキルの設定
 
-インストールコマンドは、検出した Claude Code、Codex、Cursor にスキルをインストールします。`alibai skill install --agent codex` でエージェントを指定できます。`--project` を追加すると、現在の Git 作業ツリーにインストールします。設定後、エージェントに「alibai でテストして」と依頼してください。Claude Code では `/alibai` でも呼び出せます。
+インストールコマンドは、検出した Claude Code、Codex、Cursor、Antigravity にスキルをインストールします。`alibai skill install --agent codex` のようにエージェント（`claude`、`codex`、`cursor`、`antigravity`）を指定できます。`--project` を追加すると、現在の Git 作業ツリーにインストールします。設定後、エージェントに「alibai でテストして」と依頼してください。Claude Code では `/alibai` でも呼び出せます。
 
 手動で設定する場合は、`alibai skill path` で `SKILL.md` の場所を確認し、そのファイルが入っている `alibai` ディレクトリをエージェントのスキルディレクトリにコピーしてください。エージェントがスキルを自動検出できない場合は、[プロジェクトの指示にファイルパスを追加してください](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks)。
 
