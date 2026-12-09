@@ -13,8 +13,16 @@ const { hasPngFigmaMetadata, normalizeScreenKey, targetsCompatible } = require("
 const cli = join(__dirname, "../dist/cli.js");
 
 function repo(t) {
+  const dataDir = mkdtempSync(join(tmpdir(), "alibai-visual-data-"));
+  const previousData = process.env.ALIBAI_DATA_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
   const cwd = mkdtempSync(join(tmpdir(), "alibai-visual-guard-"));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => {
+    if (previousData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = previousData;
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  });
   git(cwd, "init", "--initial-branch=main");
   return cwd;
 }
@@ -168,7 +176,7 @@ test("step rejects duplicate registration against a verified capture checkpoint 
 
   // Case 1: Verified capture checkpoint (chromium-html) rejects any manual step for the same checkpoint/image.
   const { data: { id, path } } = run(cwd, "run", "start", "--platform", "web", "--base", baseSha, "--title", "Verified capture dedup");
-  const store = new RunStore(cwd);
+  const store = new RunStore();
   const target = { device: "HeadlessChrome/130", os: "Darwin", viewport: "375x600", formFactor: "small-phone" };
   const basePng = pngBuffer(375, 600, { idatByte: 9 });
   const capturedPng = pngBuffer(375, 600, { idatByte: 10 });
@@ -363,7 +371,7 @@ test("reference rejects Figma/mockup uploads, warns on ambiguous design context,
   git(webCwd, "add", "app.html");
   const webHeadSha = commit(webCwd, "final");
   const { data: webRun } = run(webCwd, "run", "start", "--platform", "web", "--base", webBaseSha, "--title", "Verified capture ref hint");
-  const store = new RunStore(webCwd);
+  const store = new RunStore();
   await saveCapture(store, webRun.id, "open-booking", "final",
     { adapter: "chromium-html", entry: "app.html", replaySha256: "b".repeat(64) },
     { device: "HeadlessChrome/130", os: "Darwin", viewport: "375x640", formFactor: "small-phone" },
