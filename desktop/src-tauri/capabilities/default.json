@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capability for the Stage 0 Alibai desktop viewer spike",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
