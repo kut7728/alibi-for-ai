@@ -41,7 +41,7 @@
       }
     },
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJGQUREN0E4Nzk0QjAzQjUKUldTMUEwdDVxTmV0TDBoV1FqeWU4eGUvM3dydjg2dDNRc0JycUJoYUxJNVI5d1YyZlRUcnlXRFMK",
       "endpoints": [
         "https://github.com/kut7728/alibi-for-ai/releases/download/desktop-latest/latest.json"
       ]
