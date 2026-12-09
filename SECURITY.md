@@ -6,8 +6,8 @@ While `alibai` is in pre-1.0 (`0.x`) development, security fixes are applied to 
 
 | Version | Supported |
 | ------- | --------- |
-| `0.8.x` | Yes       |
-| `< 0.8` | No        |
+| `0.9.x` | Yes       |
+| `< 0.9` | No        |
 
 ## Reporting a Vulnerability
 

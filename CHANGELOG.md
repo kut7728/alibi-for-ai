@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-09
+
+### Added
+
+- Share device presets across all repositories and linked Git worktrees for the current user account in a user-scoped config file (`~/.config/alibai/config.json` or `$XDG_CONFIG_HOME/alibai/config.json` on macOS/Linux, `%APPDATA%\alibai\config.json` on Windows, overridable with an absolute `ALIBAI_CONFIG_DIR` path), and run `alibai devices`, `alibai devices pick`, and `alibai devices save` even outside a Git repository. Existing `0.8.2` users can migrate worktree `alibai.config.json` presets once without modifying the original file using `alibai devices import` (including `--from <path>` and `--json`). [#66](https://github.com/kut7728/alibi-for-ai/pull/66)
+- Add `--mobile` to `alibai capture` for mobile device and touch emulation (`pointer: coarse`, `hover: none`), and `--dpr <number>` to `alibai step` (plus automatic PNG `pHYs` DPI detection) to record accurate logical CSS viewports on Retina and HiDPI displays. [#63](https://github.com/kut7728/alibi-for-ai/pull/63)
+- Add repository community guidelines (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`), issue templates, and pull request CI validation. [#65](https://github.com/kut7728/alibi-for-ai/pull/65), [#72](https://github.com/kut7728/alibi-for-ai/pull/72)
+
+### Changed
+
+- Preserve explicit native device IDs (iOS simulator UDIDs, Android AVD names, and ADB serials) in saved presets so powered-off targets are not silently swapped for a different booted device with the same name and OS, and keep the local viewer's **Test targets** tab aligned with CLI preset resolution and legacy suppression. [#66](https://github.com/kut7728/alibi-for-ai/pull/66)
+- Update the bundled agent skill to use shared user presets, explain `alibai devices import` for legacy `alibai.config.json` files, boot installed powered-off iOS simulators and Android AVDs selected by a preset, and follow single-card `alibai design` and Retina/CDP web capture workflows. [#63](https://github.com/kut7728/alibi-for-ai/pull/63), [#64](https://github.com/kut7728/alibi-for-ai/pull/64), [#66](https://github.com/kut7728/alibi-for-ai/pull/66)
+- Simplify the viewer and exported reports by removing the browser capture details toggle panel while keeping capture provenance in the record and Figma frame links intact, and show phone, tablet, and desktop icons for web targets. [#63](https://github.com/kut7728/alibi-for-ai/pull/63)
+
+### Fixed
+
+- Validate screenshot dimensions and `--viewport` values in `alibai step`, pass screen metrics to Chromium device emulation, merge `WxH` and `<W>px` web viewports into one grouped column, prevent horizontal cropping of desktop thumbnails in grouped view, and show mismatched legacy screenshot pairs side by side in the comparison dialog with a dimension notice. [#63](https://github.com/kut7728/alibi-for-ai/pull/63)
+- Prevent duplicate Figma and app cards when mixing `alibai design`, `alibai capture`, and `alibai step`, and reject Figma mockups or wireframes uploaded through `alibai reference` with guidance to use `alibai design`. [#64](https://github.com/kut7728/alibi-for-ai/pull/64)
+
 ## [0.8.2] - 2026-12-04
 
 ### Changed
@@ -154,7 +173,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Accept loopback Host headers on the viewer port, show a browser tab icon, recognize regional language tags, and distinguish an omitted expectation from an explicit JSON `null` in exception evidence. [#6](https://github.com/kut7728/alibi-for-ai/pull/6)
 
-[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/kut7728/alibi-for-ai/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/kut7728/alibi-for-ai/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/kut7728/alibi-for-ai/compare/v0.7.0...v0.8.0
