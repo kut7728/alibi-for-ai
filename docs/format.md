@@ -2,11 +2,24 @@
 
 ## Files and versions
 
-Alibai stores [version 1 records](../src/run.schema.json) at `.alibai/runs/<run-id>/run.json` in the Git working tree root. It copies screenshots into the run’s `screenshots/` directory and stores their paths relative to the run directory. The local viewer saves comments in `comments.json` alongside the evidence. The public demo ships localized sample comments with the cases and stores visitor additions, edits, and deletions in the browser’s local storage.
+Alibai writes [version 2 records](../src/run.schema.json) (`formatVersion: 2`) into a user-scoped central data directory:
 
-On the first run, Alibai creates `.alibai/.gitignore` to keep evidence out of Git. To share a run another person can open locally, send `run.json`, `screenshots/`, and any `comments.json` under the original run ID directory.
+- macOS and Linux: `$XDG_DATA_HOME/alibai/runs/<run-id>/run.json` (default `~/.local/share/alibai/runs/<run-id>/run.json`)
+- Windows: `%LOCALAPPDATA%\alibai\runs\<run-id>\run.json`
+- Override: set `ALIBAI_DATA_DIR` to an **absolute** directory path to store runs under `<ALIBAI_DATA_DIR>/runs/<run-id>/run.json` (relative or blank values are rejected upfront).
 
-New UI steps and checks have a UTC `createdAt` timestamp. Completed runs also have a UTC `endedAt` timestamp. The viewer accepts older version 1 records that omit these timestamps, `git.dirty`, and the snapshot fields.
+Alibai copies screenshots into the run’s `screenshots/` directory and stores their paths relative to the run directory. The local viewer saves comments in `comments.json` alongside the evidence. The public demo ships localized sample comments with the cases and stores visitor additions, edits, and deletions in the browser’s local storage.
+
+Version 2 adds a required `project` object (`name`, `commonDir`, `worktree`, and optional `remote` with any embedded userinfo credentials stripped):
+
+- `commonDir` is the canonical absolute path of `git rev-parse --git-common-dir` so sibling linked Git worktrees of the same repository share the same project identity.
+- `name` is derived from the main repository folder name.
+- `worktree` is the canonical absolute path of the recording worktree (`git rev-parse --show-toplevel`), used to isolate concurrent sibling worktrees during open-run auto-selection.
+- `remote` is included only when an `origin` remote URL is configured and sanitized.
+
+Schema validation, `RunStore`, the CLI, and the viewer accept and read both `formatVersion: 1` (without `project`) and `formatVersion: 2` (with `project`). Version 2 is forward-compatible: unknown extra fields (such as future `links`, `related`, or QA metadata on the run, `git`, `project`, or exhibits) are ignored during validation and preserved across mutations while strict type validation remains enforced for all known fields. To share a run another person can open locally, send `run.json`, `screenshots/`, and any `comments.json` under the original `<run-id>/` directory; the recipient can import it with `alibai runs import --from <path>`.
+
+New UI steps and checks have a UTC `createdAt` timestamp. Completed runs also have a UTC `endedAt` timestamp. The viewer accepts older version 1 records that omit these timestamps, `project`, `git.dirty`, and the snapshot fields.
 
 UI steps and logic checks may include `formFactor`, `device`, `os`, and `viewport`. Runs started with `--preset <name>` record the preset name in `preset`. See the [case recording flags and viewport inference rules](cli.md#record-a-case).
 
