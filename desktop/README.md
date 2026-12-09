@@ -2,6 +2,13 @@
 
 macOS Tauri 2 desktop shell for the `alibai` viewer. Spawns the bundled `alibai` viewer sidecar (`alibai serve --port 0 --no-browser --json`), loads `http://127.0.0.1:<port>` inside a native `WKWebView`, and shuts down the sidecar cleanly on exit.
 
+## Desktop Features
+
+- **Menubar Tray & Dock Presence:** Runs with `ActivationPolicy::Regular` (both Dock and monochrome template menubar icon) with a Recent Cases menu (up to 8 newest runs from central storage) that jumps directly to `#case/<id>`.
+- **Close-to-Tray Lifecycle:** Closing the main window hides it to the menubar while keeping the sidecar running; clicking the Dock icon, **Open Alibai**, or a recent case reopens it. Explicit quit (**Quit Alibai** or `Cmd+Q`) exits the app and terminates the sidecar cleanly.
+- **Launch at Login:** Synced macOS LaunchAgent toggle available in both the menubar tray menu and the viewer's Settings popover (desktop-only).
+- **Single Instance & Window State:** Secondary launches focus the existing window without spawning a duplicate sidecar, and window size/position persist across restarts without trapping the window hidden.
+
 ## Prerequisites
 
 - Rust toolchain (`rustc`, `cargo`)

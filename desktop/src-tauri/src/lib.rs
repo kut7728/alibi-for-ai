@@ -1,8 +1,20 @@
+mod lifecycle;
 mod sidecar;
+mod tray;
 
+use lifecycle::{
+    AppLifecycle, CloseAction, ReopenAction, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
+    MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
 use sidecar::{resolve_assets_dir, resolve_sidecar_path, SidecarProcess};
 use std::sync::Mutex;
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
+use tauri_plugin_window_state::{AppHandleExt as WindowStateAppExt, WindowExt as WindowStateExt};
+use tray::TrayMenuState;
+use url::Url;
+
+pub const AUTOSTART_CHANGED_EVENT: &str = "alibai://autostart-changed";
 
 struct SidecarState(Mutex<Option<SidecarProcess>>);
 
@@ -16,6 +28,45 @@ impl SidecarState {
     }
 }
 
+pub(crate) struct SidecarUrlState(pub Mutex<Option<Url>>);
+
+pub(crate) fn autostart_is_enabled<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+pub(crate) fn set_autostart_state<R: Runtime>(
+    app: &AppHandle<R>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager
+            .enable()
+            .map_err(|err| format!("Failed to enable launch at login: {err}"))?;
+    } else {
+        manager
+            .disable()
+            .map_err(|err| format!("Failed to disable launch at login: {err}"))?;
+    }
+
+    let actual = manager.is_enabled().unwrap_or(enabled);
+    let _ = tray::refresh_tray_with_autostart(app, actual);
+    let _ = app.emit(AUTOSTART_CHANGED_EVENT, actual);
+    Ok(actual)
+}
+
+#[tauri::command]
+fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|err| format!("Failed to read launch at login state: {err}"))
+}
+
+#[tauri::command]
+fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    set_autostart_state(&app, enabled)
+}
+
 fn configured_port() -> u16 {
     std::env::var("ALIBAI_DESKTOP_PORT")
         .ok()
@@ -25,9 +76,41 @@ fn configured_port() -> u16 {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    // Per Tauri 2 guidelines, single-instance must be registered first so secondary
+    // launches exit before sidecar spawn or window initialization runs.
+    #[cfg(desktop)]
+    {
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                lifecycle::show_and_focus_main_window(app);
+                let _ = tray::refresh_recent_cases(app);
+            }))
+            .plugin(
+                tauri_plugin_window_state::Builder::default()
+                    .with_state_flags(lifecycle::window_state_flags())
+                    .build(),
+            )
+            .plugin(tauri_plugin_autostart::init(
+                MacosLauncher::LaunchAgent,
+                None,
+            ));
+    }
+
+    let app = builder
         .manage(SidecarState(Mutex::new(None)))
+        .manage(SidecarUrlState(Mutex::new(None)))
+        .manage(AppLifecycle::new())
+        .manage(TrayMenuState::default())
+        .invoke_handler(tauri::generate_handler![
+            get_autostart_enabled,
+            set_autostart_enabled
+        ])
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Regular);
+
             let sidecar_bin = resolve_sidecar_path()?;
             let resource_dir = app.path().resource_dir().ok();
             let assets_dir = resolve_assets_dir(resource_dir.as_deref());
@@ -49,21 +132,77 @@ pub fn run() {
                     .map_err(|_| "Failed to lock sidecar state".to_string())?;
                 *guard = Some(sidecar);
             }
+            {
+                let url_state = app.state::<SidecarUrlState>();
+                let mut guard = url_state
+                    .0
+                    .lock()
+                    .map_err(|_| "Failed to lock sidecar URL state".to_string())?;
+                *guard = Some(url.clone());
+            }
 
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("Alibai")
-                .inner_size(1280.0, 840.0)
-                .min_inner_size(640.0, 480.0)
-                .build()?;
+            let window = WebviewWindowBuilder::new(
+                app,
+                MAIN_WINDOW_LABEL,
+                WebviewUrl::External(url),
+            )
+            .title("Alibai")
+            .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+            .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+            .visible(false)
+            .build()?;
+
+            let _ = window.restore_state(lifecycle::window_state_flags());
+            lifecycle::ensure_valid_window_size(&window);
+            let _ = window.show();
+            let _ = window.set_focus();
+
+            let app_handle = app.handle().clone();
+            let window_for_events = window.clone();
+            window.on_window_event(move |event| match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if app_handle.state::<AppLifecycle>().on_close_requested()
+                        == CloseAction::HideToTray
+                    {
+                        let _ = app_handle.save_window_state(lifecycle::window_state_flags());
+                        api.prevent_close();
+                        let _ = window_for_events.hide();
+                    }
+                }
+                WindowEvent::Focused(true) => {
+                    let _ = tray::refresh_recent_cases(&app_handle);
+                }
+                _ => {}
+            });
+
+            tray::build_tray(app.handle())?;
 
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building Alibai desktop application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if app_handle
+                .state::<AppLifecycle>()
+                .on_reopen(has_visible_windows)
+                == ReopenAction::ShowMainWindow
+            {
+                lifecycle::show_and_focus_main_window(app_handle);
+            }
+            let _ = tray::refresh_recent_cases(app_handle);
+        }
+        RunEvent::ExitRequested { .. } => {
+            app_handle.state::<AppLifecycle>().request_quit();
+        }
+        RunEvent::Exit => {
             app_handle.state::<SidecarState>().shutdown();
         }
+        _ => {}
     });
 }
