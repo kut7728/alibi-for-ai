@@ -13,10 +13,12 @@ import { prune, pruneFilters } from "./prune";
 import { parseJson, type Platform, type Result, type Step } from "./report";
 import { importRuns } from "./runs-import";
 import { dimensionsMatch, logicalViewport, matchesViewportDimensions, type ImageDimensions } from "./screenshot";
-import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
+import { detectAgents, installSkill, resolveSkillPath, skillAgents } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
 import { openViewer, serveViewer } from "./viewer";
 import { checkStepDuplicateGuard, recordDesign, recordReference } from "./visual-evidence";
+
+const { version: cliVersion } = require("../package.json") as { version: string };
 
 const targetFlags = ["form-factor", "device", "os", "viewport"] as const;
 const flagNames = {
@@ -66,6 +68,7 @@ const usage = `Usage
   alibai serve [--port <port>] [--no-browser] [--lang <en|ko|ja>] [--json]
   alibai skill install [--agent <${skillAgents.join("|")}>] [--project] [--force]
   alibai skill path
+  alibai --version
 
 Provide at least one PNG, JPG, JPEG, or WebP screenshot for step.
 Provide --after for check unless recording --error. Results and verdicts are pass, fail, or info.
@@ -88,6 +91,7 @@ const options: ParseArgsOptionsConfig = {
   yes: { type: "boolean" },
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "v" },
 };
 
 function textFlag(value: string | undefined, flag: string): string {
@@ -139,10 +143,14 @@ const { values, positionals, tokens } = parseArgs({
 const json = values.json === true;
 
 async function main(): Promise<void> {
-  for (const flag of ["json", "help"]) {
+  for (const flag of ["json", "help", "version"]) {
     if (typeof values[flag] === "string") throw new Error(`--${flag} does not take a value.`);
   }
-  const optionNames = Object.keys(values).filter((flag) => flag !== "json" && flag !== "help");
+  const optionNames = Object.keys(values).filter((flag) => flag !== "json" && flag !== "help" && flag !== "version");
+  if (values.version === true && values.help !== true && positionals.length === 0 && trailing.length === 0 && optionNames.length === 0) {
+    console.log(json ? JSON.stringify({ version: cliVersion }) : cliVersion);
+    return;
+  }
   if (values.help === true || (positionals.length === 0 && trailing.length === 0 && optionNames.length === 0)) {
     console.log(json ? JSON.stringify({ usage }) : usage);
     return;
@@ -170,7 +178,8 @@ async function main(): Promise<void> {
   const unexpected = positionals[grouped ? 2 : 1] ?? trailing[0];
   if (unexpected !== undefined) throw new Error(`Unexpected argument "${unexpected}".`);
   if (command === "skill path") {
-    console.log(json ? JSON.stringify({ path: skillPath }) : skillPath);
+    const resolvedSkillPath = resolveSkillPath();
+    console.log(json ? JSON.stringify({ path: resolvedSkillPath }) : resolvedSkillPath);
     return;
   }
   if (command === "skill install") {

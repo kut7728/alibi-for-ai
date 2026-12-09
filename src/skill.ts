@@ -2,9 +2,12 @@ import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, r
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "yaml";
+import { resolveBundledSkillDir } from "./assets";
 
-const bundled = resolve(__dirname, "../skills/alibai");
-export const skillPath = join(bundled, "SKILL.md");
+export function resolveSkillPath(): string {
+  return join(resolveBundledSkillDir(), "SKILL.md");
+}
+export const skillPath = resolveSkillPath();
 export const skillAgents = ["claude", "codex", "cursor", "antigravity"] as const;
 type Agent = typeof skillAgents[number];
 
@@ -79,7 +82,7 @@ function ensureDirectory(path: string): void {
 
 const entry = (path: string) => lstatSync(path, { throwIfNoEntry: false });
 
-function matchesBundle(target: string, force: boolean): boolean {
+function matchesBundle(bundled: string, target: string, force: boolean): boolean {
   try {
     return identical(bundled, target);
   } catch (error) {
@@ -91,14 +94,14 @@ function matchesBundle(target: string, force: boolean): boolean {
 
 type InstallStatus = "installed" | "up to date" | "replaced";
 
-function install(directory: string, target: string, force: boolean, warnings: string[]): InstallStatus {
+function install(bundled: string, directory: string, target: string, force: boolean, warnings: string[]): InstallStatus {
   for (const name of readdirSync(directory)) {
     if (/^\.alibai-(?:install|backup)(?:-|$)/.test(name)) {
       warnings.push(`Left staging or backup untouched at ${join(directory, name)}.`);
     }
   }
   const existing = entry(target);
-  if (existing?.isDirectory() && matchesBundle(target, force)) return "up to date";
+  if (existing?.isDirectory() && matchesBundle(bundled, target, force)) return "up to date";
   if (existing && !force && !(existing.isDirectory() && ownsSkill(target))) {
     throw new Error(`Refusing to replace the unrecognized skill at ${target}. Use --force to replace it.`);
   }
@@ -150,6 +153,7 @@ function ensureDirectoryChain(root: string, segments: readonly string[]): string
 }
 
 export function installSkill(projectRoot: string | undefined, agents: Agent[], force: boolean) {
+  const bundled = resolveBundledSkillDir();
   const root = projectRoot ?? resolve(homedir());
   const seen = new Set<string>();
   const installed = [];
@@ -164,7 +168,7 @@ export function installSkill(projectRoot: string | undefined, agents: Agent[], f
     seen.add(path);
     try {
       ensureDirectoryChain(root, directorySegments);
-      installed.push({ agent, path, status: install(directory, path, force, warnings) });
+      installed.push({ agent, path, status: install(bundled, directory, path, force, warnings) });
     } catch (error) {
       failed.push({ agent, path, error: (error as Error).message });
     }
