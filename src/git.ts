@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync } from "node:fs";
-import { sep } from "node:path";
-import type { GitChanges, GitMetadata } from "./report";
+import { basename, dirname, resolve, sep } from "node:path";
+import type { GitChanges, GitMetadata, ProjectMetadata } from "./report";
 
 const readLimit = 32 * 1024 * 1024;
 
@@ -45,7 +45,92 @@ export function gitRoot(cwd = process.cwd()): string {
 export function gitCommonDir(root: string): string {
   const directory = gitText(gitCommand(root, "rev-parse", "--path-format=absolute", "--git-common-dir"));
   if (!directory) throw new Error("Could not identify the worktree repository.");
-  return realpathSync(directory);
+  return realpathSync(resolve(root, directory));
+}
+
+function projectNameFromCommonDir(commonDir: string, worktree: string): string {
+  const base = basename(commonDir);
+  if (base === ".git") {
+    const parentName = basename(dirname(commonDir));
+    if (parentName) return parentName;
+  } else if (base) {
+    const stripped = base.replace(/\.git$/i, "");
+    if (stripped) return stripped;
+  }
+  return basename(worktree) || commonDir;
+}
+
+export function sanitizeRemoteUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes("://")) {
+    const parsed = URL.parse(trimmed);
+    if (parsed) {
+      if (parsed.username || parsed.password) {
+        parsed.username = "";
+        parsed.password = "";
+      }
+      return parsed.href;
+    }
+  }
+  const scp = /^([^/\s@:]+)(?::([^/\s@]*))?@([^/\s:]+:.+)$/.exec(trimmed);
+  if (scp) {
+    const [, user, password, rest] = scp;
+    if (password !== undefined || user !== "git") return rest;
+    return `${user}@${rest}`;
+  }
+  return trimmed;
+}
+
+export function gitProject(root: string): ProjectMetadata {
+  const worktree = realpathSync(resolve(root));
+  const commonDir = gitCommonDir(worktree);
+  const name = projectNameFromCommonDir(commonDir, worktree);
+  const rawRemote = gitText(gitCommand(worktree, "remote", "get-url", "origin"));
+  const remote = rawRemote ? sanitizeRemoteUrl(rawRemote) : undefined;
+  return { name, commonDir, worktree, ...(remote ? { remote } : {}) };
+}
+
+export function gitWorktrees(root: string): string[] {
+  const nulOutput = gitBytes(gitCommand(root, "worktree", "list", "--porcelain", "-z"));
+  let lines: string[];
+  if (nulOutput !== null) {
+    lines = nulOutput.toString("utf8").split("\0");
+  } else {
+    const plain = gitBytes(gitCommand(root, "worktree", "list", "--porcelain"));
+    if (plain === null) return [realpathSync(resolve(root))];
+    lines = plain.toString("utf8").split(/\r?\n/);
+  }
+  const worktrees: string[] = [];
+  const seen = new Set<string>();
+  let currentPath: string | undefined;
+  let isBare = false;
+  const flush = () => {
+    if (currentPath && !isBare) {
+      try {
+        const canonical = realpathSync(resolve(currentPath));
+        if (lstatSync(canonical).isDirectory() && !seen.has(canonical)) {
+          seen.add(canonical);
+          worktrees.push(canonical);
+        }
+      } catch {
+        // Skip prunable or inaccessible worktrees.
+      }
+    }
+    currentPath = undefined;
+    isBare = false;
+  };
+  for (const line of lines) {
+    if (line === "") {
+      flush();
+    } else if (line.startsWith("worktree ")) {
+      currentPath = line.slice("worktree ".length);
+    } else if (line === "bare") {
+      isBare = true;
+    }
+  }
+  flush();
+  return worktrees;
 }
 
 export function isSourceFile(root: string, path: string): boolean {

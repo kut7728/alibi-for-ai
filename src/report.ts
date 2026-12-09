@@ -5,6 +5,12 @@ import type { EvidenceTarget } from "./device-state";
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Result = "pass" | "fail" | "info";
 export type Platform = "flutter" | "ios" | "android" | "web";
+export type ProjectMetadata = {
+  name: string;
+  commonDir: string;
+  worktree: string;
+  remote?: string;
+};
 export type GitChanges = {
   paths: string[];
   diffSha256: string | null;
@@ -68,7 +74,6 @@ export type Check = EvidenceTarget & {
   result: Result;
 } & ({ after: Json; error?: string } | { after?: never; error: string });
 export type Run = {
-  formatVersion: 1;
   id: string;
   title: string;
   createdAt: string;
@@ -79,6 +84,9 @@ export type Run = {
   steps: Step[];
   checks: Check[];
 } & (
+  | { formatVersion: 1; project?: never }
+  | { formatVersion: 2; project: ProjectMetadata }
+) & (
   | { verdict?: never; summary?: never; endedAt?: never }
   | { verdict: Result; summary: string; endedAt?: string }
 );
