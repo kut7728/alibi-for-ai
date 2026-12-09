@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { fstatSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
@@ -127,10 +128,40 @@ function summarizeProjects(runs: Run[], defaultProject?: ProjectMetadata) {
   return { projects, unassignedCount };
 }
 
-export async function startViewer(root?: string) {
+export type StartViewerOptions = {
+  port?: number;
+  assetsDir?: string;
+};
+
+function readSeaAsset(key: string): Buffer | undefined {
+  const sea = process.getBuiltinModule?.("node:sea");
+  if (!sea?.isSea()) return undefined;
+  try {
+    return Buffer.from(sea.getRawAsset(key));
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveAssetReader(assetsDir?: string) {
+  const customRoot = assetsDir?.trim() || process.env.ALIBAI_ASSETS_DIR?.trim() || "";
+  const resolvedRoot = customRoot ? resolve(customRoot) : undefined;
+  return async (kind: "browser" | "viewer", relativePath: string): Promise<Buffer> => {
+    if (resolvedRoot) {
+      return readFile(join(resolvedRoot, kind, relativePath));
+    }
+    const embedded = readSeaAsset(`${kind}/${relativePath}`);
+    if (embedded) return embedded;
+    return readFile(kind === "browser" ? join(__dirname, "browser", relativePath) : join(__dirname, "..", "viewer", relativePath));
+  };
+}
+
+export async function startViewer(root?: string, options: StartViewerOptions = {}) {
   sharedConfigDir();
   const dataDir = sharedDataDir();
   const store = new RunStore(dataDir);
+  const readAsset = resolveAssetReader(options.assetsDir);
+  const listenPort = options.port ?? 0;
   let defaultProject: ProjectMetadata | undefined;
   if (root) {
     try {
@@ -282,12 +313,12 @@ export async function startViewer(root?: string) {
         return text(405, "Method not allowed.");
       }
       if (path === "/device-state.js" || path === "/grouped-evidence.js") {
-        return send(200, "text/javascript; charset=utf-8", await readFile(join(__dirname, "browser", path.slice(1))));
+        return send(200, "text/javascript; charset=utf-8", await readAsset("browser", path.slice(1)));
       }
       const asset = assets.get(path);
       if (asset) {
         const [file, type] = asset;
-        return send(200, type, await readFile(join(__dirname, "..", "viewer", file)));
+        return send(200, type, await readAsset("viewer", file));
       }
       if (path === "/api/runs") {
         sharedDataDir();
@@ -333,11 +364,58 @@ export async function startViewer(root?: string) {
       return text(500, "Could not load viewer data.");
     }
   });
-  server.listen(0, host);
+  server.listen(listenPort, host);
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Could not start the viewer.");
-  return { server, url: `http://${host}:${address.port}/` };
+  return { server, port: address.port, url: `http://${host}:${address.port}/` };
+}
+
+function stdinIsParentPipe(): boolean {
+  try {
+    const stat = fstatSync(0);
+    return stat.isFIFO() || stat.isSocket();
+  } catch {
+    return false;
+  }
+}
+
+export async function serveViewer(
+  root: string | undefined,
+  options: { port?: number; json: boolean; lang?: string; assetsDir?: string },
+): Promise<void> {
+  const viewer = await startViewer(root, { port: options.port, assetsDir: options.assetsDir });
+  const baseUrl = `http://${host}:${viewer.port}`;
+  const url = options.lang ? `${baseUrl}/?lang=${encodeURIComponent(options.lang)}` : baseUrl;
+  console.log(options.json ? JSON.stringify({ url, port: viewer.port }) : `Alibi viewer: ${url}\nPress Ctrl+C to stop.`);
+
+  await new Promise<void>((resolveShutdown) => {
+    let closing = false;
+    const watchStdin = stdinIsParentPipe();
+    const shutdown = () => {
+      if (closing) return;
+      closing = true;
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      if (watchStdin) {
+        process.stdin.off("end", shutdown);
+        process.stdin.off("close", shutdown);
+        process.stdin.off("error", shutdown);
+        process.stdin.pause();
+        process.stdin.unref?.();
+      }
+      viewer.server.close(() => resolveShutdown());
+      viewer.server.closeAllConnections();
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    if (watchStdin) {
+      process.stdin.on("end", shutdown);
+      process.stdin.on("close", shutdown);
+      process.stdin.on("error", shutdown);
+      process.stdin.resume();
+    }
+  });
 }
 
 export async function openViewer(root: string | undefined, json: boolean, lang?: string): Promise<void> {

@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for the Alibai desktop viewer",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
