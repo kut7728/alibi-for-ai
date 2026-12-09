@@ -34,6 +34,8 @@ let viewportWidth;
 let loadFailed = false;
 let query = "";
 let filter = "all";
+let selectedProject = null;
+let projectInitialized = false;
 let refreshView;
 let activeComments;
 const selections = new Map();
@@ -270,11 +272,97 @@ applyTheme();
 applyLocale();
 scanTestTargets();
 
+function pathBasename(path) {
+  if (!path) return "";
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? trimmed;
+}
+
+function runWorktreeName(run) {
+  return pathBasename(run.project?.worktree);
+}
+
+function projectDirectory(commonDir) {
+  if (!commonDir) return "";
+  const trimmed = commonDir.replace(/[\\/]+$/, "");
+  if (pathBasename(trimmed) === ".git") {
+    return trimmed.slice(0, -4).replace(/[\\/]+$/, "") || trimmed;
+  }
+  return trimmed;
+}
+
+function disambiguatedProjectPaths(projects) {
+  const byName = new Map();
+  for (const project of projects) {
+    const list = byName.get(project.name) ?? [];
+    list.push(project);
+    byName.set(project.name, list);
+  }
+  const labels = new Map();
+  for (const group of byName.values()) {
+    if (group.length < 2) continue;
+    const dirs = group.map((project) => {
+      const dir = projectDirectory(project.commonDir);
+      return { key: project.key, dir, parts: dir.split(/[\\/]/).filter(Boolean) };
+    });
+    const maxDepth = Math.max(...dirs.map(({ parts }) => parts.length));
+    let depth = 2;
+    while (depth < maxDepth) {
+      const suffixes = new Set(dirs.map(({ parts }) => parts.slice(-depth).join("/")));
+      if (suffixes.size === dirs.length) break;
+      depth++;
+    }
+    for (const { key, dir, parts } of dirs) {
+      labels.set(key, parts.length <= depth ? dir : `…/${parts.slice(-depth).join("/")}`);
+    }
+  }
+  return labels;
+}
+
+function hasProjectSelector() {
+  if (demoRunsUrl || !files) return false;
+  const projects = files.projects ?? [];
+  const unassigned = files.unassignedCount ?? 0;
+  return projects.length > 1 || (projects.length === 1 && unassigned > 0);
+}
+
+function syncProjectSelection() {
+  if (demoRunsUrl || !files) {
+    selectedProject = null;
+    projectInitialized = true;
+    return;
+  }
+  const projects = files.projects ?? [];
+  const unassigned = files.unassignedCount ?? 0;
+  if (!projectInitialized) {
+    projectInitialized = true;
+    selectedProject = files.defaultProject ?? null;
+  }
+  if (selectedProject === "__unassigned__") {
+    if (unassigned === 0) selectedProject = null;
+  } else if (selectedProject !== null) {
+    const exists = projects.some(({ key }) => key === selectedProject);
+    if (!exists && selectedProject !== files.defaultProject) selectedProject = null;
+  }
+  if (!hasProjectSelector()) {
+    selectedProject = projects.length === 1 && unassigned === 0 ? projects[0].key : null;
+  }
+}
+
+function projectRuns() {
+  if (!files) return [];
+  if (selectedProject === null) return files.runs;
+  if (selectedProject === "__unassigned__") return files.runs.filter((run) => !run.project);
+  return files.runs.filter((run) => run.project?.commonDir === selectedProject);
+}
+
 function visibleRuns() {
   const term = query.trim().toLowerCase();
-  return files.runs.filter((run) =>
+  return projectRuns().filter((run) =>
     (filter === "all" || run.verdict === filter) &&
-    [run.title, run.git.branch ?? ""].some((value) => value.toLowerCase().includes(term)));
+    [run.title, run.git.branch ?? "", runWorktreeName(run), run.project?.name ?? ""]
+      .some((value) => value.toLowerCase().includes(term)));
 }
 
 async function requestRunDeletion(action, runs) {
@@ -301,7 +389,23 @@ function commitDeletedRuns(ids) {
   if (!ids.length) return;
   const deleted = new Set(ids);
   runsRevision++;
-  files = { ...files, runs: files.runs.filter(({ id }) => !deleted.has(id)) };
+  const remaining = files.runs.filter(({ id }) => !deleted.has(id));
+  const counts = new Map();
+  let unassignedCount = 0;
+  for (const run of remaining) {
+    if (!run.project) unassignedCount++;
+    else counts.set(run.project.commonDir, (counts.get(run.project.commonDir) ?? 0) + 1);
+  }
+  const projects = files.projects
+    ? files.projects
+      .map((project) => ({ ...project, count: counts.get(project.commonDir) ?? 0 }))
+      .filter((project) => project.count > 0 || project.commonDir === files.defaultProject)
+    : undefined;
+  files = {
+    ...files,
+    runs: remaining,
+    ...(projects !== undefined ? { projects, unassignedCount, totalCount: remaining.length } : {}),
+  };
   if (settings.matches(":popover-open")) refreshStorageUsage();
 }
 
@@ -388,10 +492,12 @@ function showList() {
   table.setAttribute("role", "table");
   const header = el("tr", "");
   header.setAttribute("role", "row");
+  let branchHeader;
   for (const key of ["title", "branch", "exhibits", "started", "verdict"]) {
     const cell = el("th", "", t(key));
     cell.scope = "col";
     cell.setAttribute("role", "columnheader");
+    if (key === "branch") branchHeader = cell;
     header.append(cell);
   }
   const selectVisible = el("input", "run-select");
@@ -410,8 +516,57 @@ function showList() {
   const cachedRows = new Map();
   let cleaning = false;
   const title = heading(t("caseFiles"));
+  const projectOutlet = el("div", "target-popover-outlet");
+  let projectPopover;
+  function selectProject(nextProject) {
+    if (selectedProject !== nextProject) {
+      selectedProject = nextProject;
+      cachedRows.clear();
+    }
+    projectPopover?.hidePopover();
+    refreshView();
+    projectTrigger.focus({ preventScroll: true });
+  }
+  function openProjectMenu() {
+    const projects = files.projects ?? [];
+    const unassigned = files.unassignedCount ?? 0;
+    const disambiguated = disambiguatedProjectPaths(projects);
+    const menu = el("div", "preset-menu project-menu");
+    const addOption = (key, label, count, { subline, titleText } = {}) => {
+      const current = selectedProject === key;
+      const option = targetButton("", "preset-option", () => selectProject(key));
+      if (current) option.setAttribute("aria-current", "true");
+      if (titleText) option.title = titleText;
+      const textWrap = subline
+        ? el("span", "project-option-label", el("span", "", label), el("span", "project-option-path mono muted", subline))
+        : el("span", "project-option-name", label);
+      option.append(
+        el("span", "preset-check", current ? "✓" : ""),
+        textWrap,
+        el("span", "preset-count mono", formats.count.format(count)),
+      );
+      menu.append(option);
+    };
+    addOption(null, t("allProjects"), files.runs.length);
+    menu.append(el("hr", ""));
+    for (const project of projects) {
+      const subline = disambiguated.get(project.key);
+      addOption(project.key, project.name, project.count, {
+        subline,
+        titleText: subline ? projectDirectory(project.commonDir) : undefined,
+      });
+    }
+    if (unassigned > 0) {
+      addOption("__unassigned__", t("unassignedProject"), unassigned);
+    }
+    projectPopover = targetPopover(projectTrigger, projectOutlet, menu, { label: t("project"), align: "start" });
+  }
+  const projectTrigger = targetButton("", "target-preset project-selector", openProjectMenu);
+  projectTrigger.setAttribute("aria-haspopup", "dialog");
+  projectTrigger.setAttribute("aria-expanded", "false");
+  projectTrigger.hidden = true;
   const manage = targetButton(t("recordCleanup"), "run-cleanup-toggle", () => setCleanup(!cleaning));
-  const listHeading = el("header", "case-list-heading", title, ...(!demoRunsUrl ? [manage] : []));
+  const listHeading = el("header", "case-list-heading", title, projectTrigger, projectOutlet, ...(!demoRunsUrl ? [manage] : []));
   const selected = el("strong", "");
   selected.setAttribute("role", "status");
   const bulkDelete = targetButton("", "comment-submit danger run-delete-bulk", () => {
@@ -523,9 +678,24 @@ function showList() {
       const web = run.platform === "web";
       const targetCount = web ? caseTargetLabels(run.platform, exhibits).length : new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
       const targetMetric = targetCount ? t(web ? "widthCount" : "deviceCount", { count: formats.count.format(targetCount) }) : "";
+      const branchStack = el("div", "branch-stack", branchChip(run.git.branch));
+      const worktreeName = runWorktreeName(run);
+      if (worktreeName) {
+        const meta = el("span", "worktree-meta");
+        const projectName = run.project?.name;
+        if (selectedProject === null && projectName) {
+          meta.append(el("span", "worktree-project", projectName));
+          if (projectName !== worktreeName) meta.append(` · ${worktreeName}`);
+          meta.title = projectName !== worktreeName ? `${projectName} · ${run.project.worktree}` : run.project.worktree;
+        } else {
+          meta.textContent = worktreeName;
+          meta.title = run.project.worktree;
+        }
+        branchStack.append(meta);
+      }
       const row = el("tr", "",
         el("td", "case-title", platformBadge(run.platform), caseName),
-        el("td", "branch-cell", branchChip(run.git.branch)),
+        el("td", "branch-cell", branchStack),
         el("td", "exhibit-cell", marks, el("span", "mono", formats.count.format(exhibits.length)),
           ...(targetMetric ? [el("span", "case-target-count muted", targetMetric)] : [])),
         el("td", "time-cell", timestamp(run.createdAt, true)),
@@ -585,6 +755,30 @@ function showList() {
   if (!demoRunsUrl) app.append(receipt, cleanup);
   app.append(tableBox, status, empty);
   refreshView = () => {
+    const previousProject = selectedProject;
+    syncProjectSelection();
+    if (previousProject !== selectedProject) cachedRows.clear();
+    const scopedRuns = projectRuns();
+    const showProjectPicker = hasProjectSelector();
+    projectTrigger.hidden = !showProjectPicker;
+    if (showProjectPicker) {
+      const projects = files.projects ?? [];
+      const activeLabel = selectedProject === null
+        ? t("allProjects")
+        : selectedProject === "__unassigned__"
+          ? t("unassignedProject")
+          : projects.find(({ key }) => key === selectedProject)?.name ?? t("allProjects");
+      const activeCount = formats.count.format(scopedRuns.length);
+      const chevron = el("span", "project-selector-chevron", "▾");
+      chevron.setAttribute("aria-hidden", "true");
+      projectTrigger.setAttribute("aria-label", `${t("project")}: ${activeLabel} (${activeCount})`);
+      projectTrigger.replaceChildren(
+        el("b", "project-selector-name", activeLabel),
+        el("span", "project-selector-count mono muted", activeCount),
+        chevron,
+      );
+    }
+    branchHeader.textContent = scopedRuns.some((run) => run.project?.worktree) ? t("branchWorktree") : t("branch");
     const byId = new Map(files.runs.map((run) => [run.id, run]));
     for (const id of cachedRows.keys()) if (!byId.has(id)) cachedRows.delete(id);
     for (const id of selection.keys()) {
@@ -592,7 +786,7 @@ function showList() {
       if (run?.verdict) selection.set(id, run);
       else if (run || !failedSelection.has(id)) selection.delete(id);
     }
-    manage.disabled = !cleaning && !files.runs.some(({ verdict }) => verdict);
+    manage.disabled = !cleaning && !scopedRuns.some(({ verdict }) => verdict);
     table.classList.toggle("run-cleanup-table", cleaning);
     const count = files.invalidRuns.length;
     warning.hidden = count === 0;
@@ -600,10 +794,10 @@ function showList() {
     warningList.replaceChildren(...files.invalidRuns.map(({ path, error }) =>
       el("li", "", el("code", "", path), el("p", "", error))));
     for (const { key, label, button } of buttons) {
-      const count = files.runs.filter((run) => key === "all" || run.verdict === key).length;
+      const count = scopedRuns.filter((run) => key === "all" || run.verdict === key).length;
       button.textContent = t("filterCount", { label: t(label), count: formats.count.format(count) });
     }
-    controls.hidden = !(files.runs.length);
+    controls.hidden = !(scopedRuns.length);
     empty.hidden = !controls.hidden;
     updateRows();
     if (controls.hidden) status.hidden = true;
@@ -647,7 +841,13 @@ function renderCaseSummary(run, exhibits, back) {
     if (value) code.title = value;
     return code;
   };
+  const worktreeValue = run.project?.worktree ? (() => {
+    const node = el("code", "", runWorktreeName(run));
+    node.title = run.project.worktree;
+    return node;
+  })() : null;
   for (const [label, value] of [
+    ...(back && run.project ? [["project", run.project.name], ["worktreeName", worktreeValue]] : []),
     ["branch", branchChip(run.git.branch)],
     ["commit", sha(run.git.headSha)],
     ["base", sha(run.git.baseSha)],
@@ -1551,6 +1751,7 @@ Promise.all([
     ({ timeline, groupEvidence, groupColumn, viewportWidth } = model);
     if (demoRunsUrl) demoFiles = snapshot?.data;
     files = demoFiles ? localizeDemoFiles(demoFiles) : snapshot?.data;
+    syncProjectSelection();
     runsEtag = snapshot?.etag;
     loadFailed = !snapshot;
     if (!onTargets()) render();
