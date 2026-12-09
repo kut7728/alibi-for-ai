@@ -131,9 +131,13 @@ git worktree remove "$base_worktree"
 
 Stop the base app before removing its clean worktree.
 
-After `alibai run end` succeeds, make the viewer available unless the requester opts out. Because runs are stored centrally, one live `alibai open` viewer serves every repository and linked worktree. Reuse a live `alibai open` session when possible: inspect running `alibai open` processes and listening ports (for example, `ps` and `lsof` on macOS or Linux) and verify that its loopback `/api/runs` returns the just-ended run ID (confirming it points to the same central run store).
+After `alibai run end` succeeds, make the viewer available unless the requester opts out.
 
-If no verified viewer is running, start `alibai open --json` in a background session that survives the shell command. Running it from head defaults the viewer's project selector to the current repository (while still allowing switching to other projects or all projects), and `alibai open` also works outside any Git repository:
+On macOS when `Alibai.app` is installed (and `ALIBAI_DATA_DIR` is not customized), `alibai open --run <id> --json` opens the case directly in the desktop app via `alibai://run/<id>` (or `alibai://` without `--run`), prints `{"url":"alibai://run/<id>","target":"desktop",...}`, and exits immediately with code `0`—no background HTTP server is needed. Pass `--browser` to force the browser viewer instead.
+
+When the desktop app is not installed (or on Linux/Windows, or when using `--browser` or a custom `ALIBAI_DATA_DIR`), `alibai open` serves the local browser viewer. Because runs are stored centrally, one live `alibai open` viewer serves every repository and linked worktree. Reuse a live `alibai open` session when possible: inspect running `alibai open` processes and listening ports (for example, `ps` and `lsof` on macOS or Linux) and verify that its loopback `/api/runs` returns the just-ended run ID (confirming it points to the same central run store).
+
+If no verified browser viewer is running (and no desktop app handled `alibai open`), start `alibai open --browser --json` (or `alibai open --json` when no desktop app is installed) in a background session that survives the shell command. Running it from head defaults the viewer's project selector to the current repository (while still allowing switching to other projects or all projects), and `alibai open` also works outside any Git repository:
 
 ```sh
 viewer_log=$(mktemp "${TMPDIR:-/tmp}/alibai-viewer.XXXXXXXX") &&
@@ -148,4 +152,4 @@ node -e '
 printf '%s\n' "$viewer_log"
 ```
 
-Read the emitted `url` from the log or session output. Allow a few seconds for startup, then check `/api/runs` at that URL with a short HTTP timeout. Always give the requester the run ID, verdict, and summary. Include the verified viewer URL when available. If the browser could not open but the URL responds, offer the URL for manual opening. If the server fails to start or the run is missing, report the failure.
+Read the emitted `url` from the log or session output. If the output has `"target":"desktop"` (`alibai://...`), share the run ID, verdict, summary, and deep link directly. Otherwise allow a few seconds for startup, then check `/api/runs` at the emitted `http://127.0.0.1:...` URL with a short HTTP timeout. Always give the requester the run ID, verdict, and summary. Include the verified viewer URL when available. If the browser could not open but the URL responds, offer the URL for manual opening. If the server fails to start or the run is missing, report the failure.

@@ -1,4 +1,5 @@
 mod cli_install;
+mod deeplink;
 mod export;
 mod lifecycle;
 mod notifications;
@@ -6,6 +7,7 @@ mod sidecar;
 mod tray;
 mod watcher;
 
+use deeplink::{DeepLinkAction, DeepLinkState};
 use export::ExportState;
 
 use lifecycle::{
@@ -15,8 +17,10 @@ use lifecycle::{
 use notifications::NotificationState;
 use sidecar::{resolve_assets_dir, resolve_sidecar_path, SidecarProcess};
 use std::sync::Mutex;
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
+use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_window_state::{AppHandleExt as WindowStateAppExt, WindowExt as WindowStateExt};
 use tray::TrayMenuState;
 use url::Url;
@@ -91,10 +95,15 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder
-            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-                lifecycle::show_and_focus_main_window(app);
-                let _ = tray::refresh_recent_cases(app);
+            .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+                if let Some(action) = deeplink::parse_deep_link_from_args(&args) {
+                    deeplink::handle_deep_link_action(app, action);
+                } else {
+                    lifecycle::show_and_focus_main_window(app);
+                    let _ = tray::refresh_recent_cases(app);
+                }
             }))
+            .plugin(tauri_plugin_deep_link::init())
             .plugin(
                 tauri_plugin_window_state::Builder::default()
                     .with_state_flags(lifecycle::window_state_flags())
@@ -116,6 +125,7 @@ pub fn run() {
         .manage(TrayMenuState::default())
         .manage(NotificationState::default())
         .manage(ExportState::default())
+        .manage(DeepLinkState::default())
         .manage(RunsWatcherState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             get_autostart_enabled,
@@ -126,6 +136,27 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Regular);
+
+            #[cfg(desktop)]
+            {
+                let deep_link_handle = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    if let Some(action) = deeplink::parse_deep_link_from_urls(&event.urls()) {
+                        deeplink::handle_deep_link_action(&deep_link_handle, action);
+                    }
+                });
+
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    if let Some(action) = deeplink::parse_deep_link_from_urls(&urls) {
+                        deeplink::handle_deep_link_action(app.handle(), action);
+                    }
+                }
+
+                let cli_args: Vec<String> = std::env::args().skip(1).collect();
+                if let Some(action) = deeplink::parse_deep_link_from_args(&cli_args) {
+                    deeplink::handle_deep_link_action(app.handle(), action);
+                }
+            }
 
             let sidecar_bin = resolve_sidecar_path()?;
             let resource_dir = app.path().resource_dir().ok();
@@ -157,10 +188,16 @@ pub fn run() {
                 *guard = Some(url.clone());
             }
 
+            let initial_pending = app.state::<DeepLinkState>().peek_pending();
+            let initial_url = match &initial_pending {
+                Some(DeepLinkAction::OpenRun(run_id)) => lifecycle::format_run_url(&url, run_id),
+                _ => url.clone(),
+            };
+
             let window = WebviewWindowBuilder::new(
                 app,
                 MAIN_WINDOW_LABEL,
-                WebviewUrl::External(url),
+                WebviewUrl::External(initial_url),
             )
             .title("Alibai")
             .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
@@ -173,6 +210,15 @@ pub fn run() {
             lifecycle::ensure_valid_window_size(&window);
             let _ = window.show();
             let _ = window.set_focus();
+
+            if let Some(pending) = app
+                .state::<DeepLinkState>()
+                .mark_ready_and_take_pending(Instant::now())
+            {
+                if initial_pending.as_ref() != Some(&pending) {
+                    deeplink::dispatch_action_now(app.handle(), pending);
+                }
+            }
 
             let app_handle = app.handle().clone();
             let window_for_events = window.clone();
@@ -212,6 +258,12 @@ pub fn run() {
         .expect("error while building Alibai desktop application");
 
     app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Opened { urls } => {
+            if let Some(action) = deeplink::parse_deep_link_from_urls(&urls) {
+                deeplink::handle_deep_link_action(app_handle, action);
+            }
+        }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen {
             has_visible_windows,

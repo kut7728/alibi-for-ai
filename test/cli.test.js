@@ -1,11 +1,14 @@
 const assert = require("node:assert/strict");
-const { execFile, execFileSync, spawnSync } = require("node:child_process");
+const { execFile, execFileSync, spawn, spawnSync } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
-const { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } = require("node:fs");
+const { once } = require("node:events");
+const { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { basename, dirname, join } = require("node:path");
 const { test } = require("node:test");
 const { promisify } = require("node:util");
+const { buildDeepLinkUrl, detectDesktopApp, resolveDesktopAppForOpen } = require("../dist/desktop-app");
+const { openViewer } = require("../dist/viewer");
 
 const cli = join(__dirname, "../dist/cli.js");
 const exec = promisify(execFile);
@@ -1737,4 +1740,307 @@ test("alibai runs import copies worktree and shared runs atomically, enriches v1
   assert.equal(readdirSync(join(dataDir, "runs")).some((name) => name.startsWith(".import-")), false);
   assert.equal(existsSync(join(dataDir, "runs", corruptId)), false);
   assert.equal(existsSync(join(dataDir, "runs", "not-a-uuid")), false);
+});
+
+test("alibai open validates --run, --port, and --browser options", (t) => {
+  const cwd = repo(t);
+  fail(cwd, ["open", "--run", "not-a-uuid"], /--run must be a valid run ID/);
+  fail(cwd, ["open", "--run", "../escape"], /--run must be a valid run ID/);
+  fail(cwd, ["open", "--run", randomUUID().toUpperCase()], /--run must be a valid run ID/);
+  fail(cwd, ["open", "--run"], /--run requires a value/);
+  fail(cwd, ["open", "--port", "70000"], /--port must be an integer between 0 and 65535/);
+  fail(cwd, ["open", "--port", "abc"], /--port must be an integer between 0 and 65535/);
+  fail(cwd, ["open", "--browser=true"], /--browser does not take a value/);
+  const help = run(cwd, "open", "--help").usage;
+  assert.match(help, /alibai open \[--lang <en\|ko\|ja>\] \[--run <id>\] \[--port <port>\] \[--browser\]/);
+});
+
+test("desktop app detection and openViewer handoff, bypasses, and fallback", async (t) => {
+  const dataDir = isolatedDataDir(t);
+  const workDir = mkdtempSync(join(tmpdir(), "alibai-open-unit-"));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  const sampleRunId = randomUUID();
+  const fakeHome = join(workDir, "home");
+  const userApp = join(fakeHome, "Applications", "Alibai.app");
+  const customApp = join(workDir, "CustomAlibai.app");
+  mkdirSync(join(userApp, "Contents"), { recursive: true });
+  writeFileSync(join(userApp, "Contents", "Info.plist"), "<plist/>");
+  mkdirSync(join(customApp, "Contents"), { recursive: true });
+  writeFileSync(join(customApp, "Contents", "Info.plist"), "<plist/>");
+
+  // buildDeepLinkUrl builds valid alibai:// URLs and rejects invalid run IDs.
+  assert.equal(buildDeepLinkUrl(), "alibai://");
+  assert.equal(buildDeepLinkUrl(sampleRunId), `alibai://run/${sampleRunId}`);
+  assert.throws(() => buildDeepLinkUrl("../bad"), /--run must be a valid run ID/);
+
+  // Non-macOS never detects the macOS desktop app.
+  assert.equal(detectDesktopApp({ platform: "linux", env: { ALIBAI_DESKTOP_APP_PATH: customApp } }), null);
+  assert.equal(detectDesktopApp({ platform: "win32", env: { ALIBAI_DESKTOP_APP_PATH: customApp } }), null);
+
+  // macOS detects ~/Applications/Alibai.app, /Applications/Alibai.app, and ALIBAI_DESKTOP_APP_PATH.
+  assert.equal(
+    detectDesktopApp({
+      platform: "darwin",
+      env: {},
+      homeDir: fakeHome,
+      isAppBundle: (candidate) => candidate === userApp,
+    }),
+    userApp,
+  );
+  assert.equal(
+    detectDesktopApp({
+      platform: "darwin",
+      env: { ALIBAI_DESKTOP_APP_PATH: customApp },
+    }),
+    customApp,
+  );
+  assert.equal(
+    detectDesktopApp({
+      platform: "darwin",
+      env: { ALIBAI_DESKTOP_APP_PATH: join(workDir, "Missing.app") },
+    }),
+    null,
+  );
+  assert.equal(
+    detectDesktopApp({
+      platform: "darwin",
+      env: { ALIBAI_DESKTOP_APP_PATH: customApp, ALIBAI_NO_DESKTOP_APP: "1" },
+    }),
+    null,
+  );
+
+  // All browser-forcing flags & isolated data dirs bypass desktop handoff.
+  const darwinInstalled = {
+    platform: "darwin",
+    env: { ALIBAI_DESKTOP_APP_PATH: customApp },
+  };
+  assert.equal(resolveDesktopAppForOpen(darwinInstalled), customApp);
+  assert.equal(resolveDesktopAppForOpen({ ...darwinInstalled, browser: true }), null);
+  assert.equal(resolveDesktopAppForOpen({ ...darwinInstalled, port: 0 }), null);
+  assert.equal(resolveDesktopAppForOpen({ ...darwinInstalled, lang: "ko" }), null);
+  assert.equal(
+    resolveDesktopAppForOpen({
+      platform: "darwin",
+      env: { ALIBAI_DESKTOP_APP_PATH: customApp, ALIBAI_DATA_DIR: dataDir },
+    }),
+    null,
+  );
+  assert.equal(
+    resolveDesktopAppForOpen({
+      platform: "darwin",
+      env: { ALIBAI_DESKTOP_APP_PATH: customApp, XDG_DATA_HOME: join(workDir, "custom-xdg") },
+    }),
+    null,
+  );
+  assert.equal(
+    resolveDesktopAppForOpen({
+      platform: "darwin",
+      env: { ALIBAI_DESKTOP_APP_PATH: customApp, ALIBAI_NO_DESKTOP_APP: "true" },
+    }),
+    null,
+  );
+
+  // openViewer hands off to desktop app for both bare open and --run <id> without starting an HTTP server.
+  const launchedDeepLinks = [];
+  const launchedBrowsers = [];
+  const desktopBare = await openViewer(undefined, {
+    json: true,
+    platform: "darwin",
+    env: { ALIBAI_DESKTOP_APP_PATH: customApp },
+    launchDeepLink: async (url) => { launchedDeepLinks.push(url); return true; },
+    launchBrowser: (url) => { launchedBrowsers.push(url); },
+  });
+  assert.deepEqual(desktopBare, { mode: "desktop", url: "alibai://", app: customApp });
+  assert.deepEqual(launchedDeepLinks, ["alibai://"]);
+  assert.deepEqual(launchedBrowsers, []);
+
+  const desktopRun = await openViewer(undefined, {
+    json: true,
+    run: sampleRunId,
+    platform: "darwin",
+    env: { ALIBAI_DESKTOP_APP_PATH: customApp },
+    launchDeepLink: async (url) => { launchedDeepLinks.push(url); return true; },
+    launchBrowser: (url) => { launchedBrowsers.push(url); },
+  });
+  assert.deepEqual(desktopRun, {
+    mode: "desktop",
+    url: `alibai://run/${sampleRunId}`,
+    app: customApp,
+    run: sampleRunId,
+  });
+  assert.deepEqual(launchedDeepLinks, ["alibai://", `alibai://run/${sampleRunId}`]);
+  assert.deepEqual(launchedBrowsers, []);
+
+  // Default npm user (no Alibai.app installed): opens local HTTP viewer + browser as before.
+  const noAppResult = await openViewer(undefined, {
+    json: true,
+    run: sampleRunId,
+    platform: "darwin",
+    env: { ALIBAI_DESKTOP_APP_PATH: join(workDir, "NotInstalled.app") },
+    launchDeepLink: async () => { throw new Error("should not attempt desktop launch"); },
+    launchBrowser: (url) => { launchedBrowsers.push(url); },
+  });
+  t.after(() => noAppResult.mode === "browser" && noAppResult.server.close());
+  assert.equal(noAppResult.mode, "browser");
+  assert.match(noAppResult.url, new RegExp(`^http://127\\.0\\.0\\.1:\\d+/#case/${sampleRunId}$`));
+  assert.equal(launchedBrowsers.at(-1), noAppResult.url);
+
+  // When desktop open fails, openViewer gracefully falls back to browser viewer.
+  const fallbackResult = await openViewer(undefined, {
+    json: true,
+    run: sampleRunId,
+    platform: "darwin",
+    env: { ALIBAI_DESKTOP_APP_PATH: customApp },
+    launchDeepLink: async () => false,
+    launchBrowser: (url) => { launchedBrowsers.push(url); },
+  });
+  t.after(() => fallbackResult.mode === "browser" && fallbackResult.server.close());
+  assert.equal(fallbackResult.mode, "browser");
+  assert.match(fallbackResult.url, new RegExp(`^http://127\\.0\\.0\\.1:\\d+/#case/${sampleRunId}$`));
+  assert.equal(launchedBrowsers.at(-1), fallbackResult.url);
+
+  // --browser bypasses desktop handoff even when Alibai.app is installed.
+  const browserFlagResult = await openViewer(undefined, {
+    json: true,
+    browser: true,
+    lang: "ja",
+    run: sampleRunId,
+    platform: "darwin",
+    env: { ALIBAI_DESKTOP_APP_PATH: customApp },
+    launchDeepLink: async () => { throw new Error("should not attempt desktop launch with --browser"); },
+    launchBrowser: (url) => { launchedBrowsers.push(url); },
+  });
+  t.after(() => browserFlagResult.mode === "browser" && browserFlagResult.server.close());
+  assert.equal(browserFlagResult.mode, "browser");
+  assert.match(browserFlagResult.url, new RegExp(`^http://127\\.0\\.0\\.1:\\d+/\\?lang=ja#case/${sampleRunId}$`));
+});
+
+test("macOS CLI subprocess alibai open hands off to desktop app and honors bypasses and fallback", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), "alibai-open-subproc-"));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  const fakeBin = join(workDir, "bin");
+  const fakeApp = join(workDir, "Alibai.app");
+  const fakeDataDir = join(workDir, "data");
+  const openLog = join(workDir, "open.log");
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(join(fakeApp, "Contents"), { recursive: true });
+  mkdirSync(fakeDataDir, { recursive: true });
+  writeFileSync(join(fakeApp, "Contents", "Info.plist"), "<plist/>");
+
+  const fakeOpen = join(fakeBin, "open");
+  writeFileSync(
+    fakeOpen,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "$ALIBAI_TEST_OPEN_LOG"
+if [ "$ALIBAI_TEST_FAIL_DEEPLINK" = "1" ]; then
+  case "$1" in
+    alibai://*) exit 1 ;;
+  esac
+fi
+exit 0
+`,
+  );
+  chmodSync(fakeOpen, 0o755);
+
+  const baseEnv = {
+    ...process.env,
+    PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+    ALIBAI_DESKTOP_APP_PATH: fakeApp,
+    ALIBAI_TEST_OPEN_LOG: openLog,
+  };
+  delete baseEnv.ALIBAI_DATA_DIR;
+  delete baseEnv.XDG_DATA_HOME;
+  delete baseEnv.ALIBAI_NO_DESKTOP_APP;
+
+  const sampleRunId = randomUUID();
+
+  // 1. Bare `alibai open --json` hands off to `alibai://` and exits 0 immediately.
+  const bare = spawnSync(process.execPath, [cli, "open", "--json"], {
+    cwd: workDir,
+    env: baseEnv,
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.deepEqual(JSON.parse(bare.stdout), {
+    url: "alibai://",
+    target: "desktop",
+    app: fakeApp,
+  });
+
+  // 2. `alibai open --run <id> --json` hands off to `alibai://run/<id>` and exits 0 immediately.
+  const withRun = spawnSync(process.execPath, [cli, "open", "--run", sampleRunId, "--json"], {
+    cwd: workDir,
+    env: baseEnv,
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  assert.equal(withRun.status, 0, withRun.stderr);
+  assert.deepEqual(JSON.parse(withRun.stdout), {
+    url: `alibai://run/${sampleRunId}`,
+    target: "desktop",
+    app: fakeApp,
+    run: sampleRunId,
+  });
+
+  assert.deepEqual(
+    readFileSync(openLog, "utf8").trim().split("\n"),
+    ["alibai://", `alibai://run/${sampleRunId}`],
+  );
+
+  // Helper to spawn `alibai open` when we expect browser mode (long-lived HTTP server) and read first JSON line.
+  async function expectBrowserOpen(args, env) {
+    const child = spawn(process.execPath, [cli, "open", ...args, "--json"], {
+      cwd: workDir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    let stdout = "";
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const line = await new Promise((resolveLine, rejectLine) => {
+      const timer = setTimeout(() => rejectLine(new Error(`Timed out waiting for open JSON; stderr=${stderr}`)), 5000);
+      child.stdout.setEncoding("utf8").on("data", (chunk) => {
+        stdout += chunk;
+        const nl = stdout.indexOf("\n");
+        if (nl !== -1) {
+          clearTimeout(timer);
+          resolveLine(stdout.slice(0, nl));
+        }
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        rejectLine(new Error(`Unexpected exit ${code}; stdout=${stdout}; stderr=${stderr}`));
+      });
+    });
+    const parsed = JSON.parse(line);
+    assert.match(parsed.url, /^http:\/\/127\.0\.0\.1:\d+\//);
+    child.kill("SIGTERM");
+    await once(child, "exit");
+    return parsed;
+  }
+
+  // 3. Bypasses: --browser, --port 0, custom ALIBAI_DATA_DIR, ALIBAI_NO_DESKTOP_APP=1, and fallback when `open alibai://` fails.
+  const viaBrowserFlag = await expectBrowserOpen(["--browser"], baseEnv);
+  assert.equal(viaBrowserFlag.target, undefined);
+
+  const viaPortFlag = await expectBrowserOpen(["--port", "0"], baseEnv);
+  assert.equal(viaPortFlag.target, undefined);
+
+  const viaCustomDataDir = await expectBrowserOpen([], { ...baseEnv, ALIBAI_DATA_DIR: fakeDataDir });
+  assert.equal(viaCustomDataDir.target, undefined);
+
+  const viaNoDesktopEnv = await expectBrowserOpen([], { ...baseEnv, ALIBAI_NO_DESKTOP_APP: "1" });
+  assert.equal(viaNoDesktopEnv.target, undefined);
+
+  const viaFallback = await expectBrowserOpen(["--run", sampleRunId], {
+    ...baseEnv,
+    ALIBAI_TEST_FAIL_DEEPLINK: "1",
+  });
+  assert.match(viaFallback.url, new RegExp(`#case/${sampleRunId}$`));
 });

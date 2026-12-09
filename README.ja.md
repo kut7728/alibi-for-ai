@@ -158,7 +158,7 @@ Node.js 22 以降と Git が必要です。
 | `alibai run end` | 判定と概要を保存します。 |
 | `alibai list` | 記録したケースを一覧表示します（既定は現在のリポジトリ、`--all` で全プロジェクト）。 |
 | `alibai runs import` | 既存の `.alibai/runs/` や共有された実行ディレクトリを一元保存先に取り込みます。 |
-| `alibai open` | どのディレクトリからでもローカルビューアーを開きます。 |
+| `alibai open` | どのディレクトリからでもビューアーを開きます（macOS デスクトップアプリが入っている場合は `alibai://` または `alibai://run/<id>` で開き、`--browser` でブラウザー表示を強制できます）。 |
 | `alibai prune` | 保持件数や経過期間で完了済みの記録を確認・削除します（`--all` で全プロジェクト）。 |
 
 ローカルビューアーでは、完了済みの記録を個別に削除したり、一覧から複数選んで削除したりできます。**設定**には記録の件数とローカルの使用容量が表示されます。`alibai prune --keep 25 --older-than 30d --dry-run` を実行すると、完了済みの最新25件を保持しつつ、30日より古い削除対象を確認できます。[ローカル記録の整理オプション](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)

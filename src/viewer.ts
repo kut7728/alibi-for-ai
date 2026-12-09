@@ -3,9 +3,10 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { fstatSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type IncomingMessage, type Server } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
 import { resolveAssetsDir } from "./assets";
+import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } from "./desktop-app";
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
@@ -418,16 +419,78 @@ export async function serveViewer(
   });
 }
 
-export async function openViewer(root: string | undefined, json: boolean, lang?: string): Promise<void> {
-  const viewer = await startViewer(root);
-  const url = lang ? `${viewer.url}?lang=${encodeURIComponent(lang)}` : viewer.url;
-  console.log(json ? JSON.stringify({ url }) : `Alibi viewer: ${url}\nPress Ctrl+C to stop.`);
-  const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32.exe" : "xdg-open";
-  const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
-  const browser = spawn(command, args, { stdio: "ignore", windowsHide: true });
-  const manual = () => console.error(json
-    ? JSON.stringify({ warning: "Could not open the default browser.", url })
-    : `Could not open the default browser. Open ${url} manually.`);
-  browser.once("error", manual);
-  browser.once("exit", (code) => { if (code !== 0) manual(); });
+export type OpenViewerOptions = {
+  json: boolean;
+  lang?: string;
+  run?: string;
+  port?: number;
+  browser?: boolean;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  isAppBundle?: (path: string) => boolean;
+  launchDeepLink?: (url: string) => Promise<boolean>;
+  launchBrowser?: (url: string) => void;
+};
+
+export type OpenViewerResult =
+  | { mode: "desktop"; url: string; app: string; run?: string }
+  | { mode: "browser"; url: string; port: number; server: Server };
+
+export async function openViewer(
+  root: string | undefined,
+  options: OpenViewerOptions,
+): Promise<OpenViewerResult> {
+  const deepLinkUrl = buildDeepLinkUrl(options.run);
+  const appPath = resolveDesktopAppForOpen({
+    browser: options.browser,
+    port: options.port,
+    lang: options.lang,
+    env: options.env,
+    platform: options.platform,
+    homeDir: options.homeDir,
+    isAppBundle: options.isAppBundle,
+  });
+
+  if (appPath) {
+    const launch = options.launchDeepLink ?? launchDesktopDeepLink;
+    if (await launch(deepLinkUrl)) {
+      console.log(options.json
+        ? JSON.stringify({
+            url: deepLinkUrl,
+            target: "desktop",
+            app: appPath,
+            ...(options.run ? { run: options.run } : {}),
+          })
+        : `Opened Alibai desktop app: ${deepLinkUrl}`);
+      return {
+        mode: "desktop",
+        url: deepLinkUrl,
+        app: appPath,
+        ...(options.run ? { run: options.run } : {}),
+      };
+    }
+    if (!options.json) {
+      console.error(`alibai: Could not open Alibai desktop app (${deepLinkUrl}); falling back to browser.`);
+    }
+  }
+
+  const viewer = await startViewer(root, { port: options.port });
+  const query = options.lang ? `?lang=${encodeURIComponent(options.lang)}` : "";
+  const hash = options.run ? `#case/${options.run}` : "";
+  const url = `${viewer.url}${query}${hash}`;
+  console.log(options.json ? JSON.stringify({ url }) : `Alibi viewer: ${url}\nPress Ctrl+C to stop.`);
+  if (options.launchBrowser) {
+    options.launchBrowser(url);
+  } else {
+    const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32.exe" : "xdg-open";
+    const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
+    const browser = spawn(command, args, { stdio: "ignore", windowsHide: true });
+    const manual = () => console.error(options.json
+      ? JSON.stringify({ warning: "Could not open the default browser.", url })
+      : `Could not open the default browser. Open ${url} manually.`);
+    browser.once("error", manual);
+    browser.once("exit", (code) => { if (code !== 0) manual(); });
+  }
+  return { mode: "browser", url, port: viewer.port, server: viewer.server };
 }
