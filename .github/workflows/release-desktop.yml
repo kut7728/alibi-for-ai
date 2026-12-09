@@ -201,7 +201,9 @@ jobs:
             ./desktop/scripts/build-sidecar.sh --universal
 
           file desktop/src-tauri/binaries/alibai-sidecar-aarch64-apple-darwin \
-               desktop/src-tauri/binaries/alibai-sidecar-x86_64-apple-darwin
+               desktop/src-tauri/binaries/alibai-sidecar-x86_64-apple-darwin \
+               desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin
+          lipo -info desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin
 
       - name: Build Universal Bun sidecar binaries (unsigned dry-run)
         if: steps.secrets_check.outputs.signing_enabled != 'true'
@@ -209,10 +211,15 @@ jobs:
           set -euo pipefail
           ./desktop/scripts/build-sidecar.sh --universal
           file desktop/src-tauri/binaries/alibai-sidecar-aarch64-apple-darwin \
-               desktop/src-tauri/binaries/alibai-sidecar-x86_64-apple-darwin
+               desktop/src-tauri/binaries/alibai-sidecar-x86_64-apple-darwin \
+               desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin
+          lipo -info desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin
 
-      - name: Verify host Bun sidecar endpoints
-        run: node desktop/scripts/verify-sidecar.mjs
+      - name: Verify host and Universal Bun sidecar endpoints
+        run: |
+          set -euo pipefail
+          node desktop/scripts/verify-sidecar.mjs
+          node desktop/scripts/verify-sidecar.mjs --bin desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin
 
       - name: Run Rust unit tests
         working-directory: desktop/src-tauri
@@ -232,7 +239,6 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: desktop
-          uploadUpdaterJson: false
           args: --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
       - name: Build Universal macOS app bundle (workflow_dispatch unsigned dry-run)
