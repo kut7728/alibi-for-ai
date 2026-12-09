@@ -15,7 +15,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc && tsc src/grouped-evidence.ts --strict --target ES2022 --module ES2022 --moduleResolution bundler --outDir dist/browser",
+    "build": "tsc && tsc --ignoreConfig src/grouped-evidence.ts --strict --target ES2022 --module ES2022 --moduleResolution bundler --outDir dist/browser",
     "build:pages": "npm run build && node scripts/build-pages.js",
     "test": "npm run build && node --test",
     "prepack": "npm run build"
@@ -26,6 +26,6 @@
   },
   "devDependencies": {
     "@types/node": "^22.20.7",
-    "typescript": "~5.9.3"
+    "typescript": "~7.0.2"
   }
 }
