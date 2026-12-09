@@ -143,7 +143,7 @@ If no verified browser viewer is running (and no desktop app handled `alibai ope
 viewer_log=$(mktemp "${TMPDIR:-/tmp}/alibai-viewer.XXXXXXXX") &&
 node -e '
   const log = require("node:fs").openSync(process.argv[1], "a");
-  const child = require("node:child_process").spawn("alibai", ["open", "--json"], {
+  const child = require("node:child_process").spawn("alibai", ["open", "--browser", "--json"], {
     detached: true, stdio: ["ignore", log, log]
   });
   child.on("error", (error) => { console.error(error.message); process.exitCode = 1; });
