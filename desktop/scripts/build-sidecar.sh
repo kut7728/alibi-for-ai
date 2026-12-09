@@ -86,11 +86,16 @@ case "$MODE" in
       aarch64-unknown-linux-gnu) BUN_TARGET_ARGS=(--target=bun-linux-arm64) ;;
     esac
     echo "==> Compiling sidecar with bun build --compile (${TARGET_TRIPLE})"
-    bun build --compile --minify "${BUN_TARGET_ARGS[@]}" \
+    bun build --compile --minify ${BUN_TARGET_ARGS[@]+"${BUN_TARGET_ARGS[@]}"} \
       "$REPO_ROOT/dist/cli.js" --outfile "$OUT_BIN"
+    chmod +x "$OUT_BIN"
     if [[ "$(uname -s)" == "Darwin" && "$TARGET_TRIPLE" == *apple-darwin* ]]; then
       # Bun's compiled Mach-O payload invalidates the linker signature; re-sign ad-hoc for local execution.
-      codesign --force --sign - "$OUT_BIN"
+      CODESIGN_ARGS=(--force --sign -)
+      if [[ -f "$TAURI_DIR/Entitlements.plist" ]]; then
+        CODESIGN_ARGS+=(--entitlements "$TAURI_DIR/Entitlements.plist")
+      fi
+      codesign "${CODESIGN_ARGS[@]}" "$OUT_BIN"
       codesign --verify --deep --strict "$OUT_BIN"
     fi
     ;;
