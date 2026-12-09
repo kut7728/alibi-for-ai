@@ -183,8 +183,8 @@ jobs:
         working-directory: desktop/src-tauri
         run: cargo test
 
-      - name: Create GitHub Release (make_latest=false)
-        id: create_release
+      - name: Inspect existing desktop GitHub Release
+        id: existing_release
         if: steps.secrets_check.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -198,29 +198,22 @@ jobs:
             prerelease="true"
           fi
 
-          existing_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.id' 2>/dev/null || true)"
-          if [[ -n "$existing_id" ]]; then
-            release_id="$existing_id"
-            created="false"
-            echo "Reusing existing GitHub Release id=${release_id} for ${tag}"
+          published_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.id' 2>/dev/null || true)"
+          if [[ -n "$published_id" ]]; then
+            existed_published="true"
+            echo "Found existing published GitHub Release id=${published_id} for ${tag}; will preserve on failure and enforce make_latest=false on publish."
           else
-            release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
-              -X POST \
-              -f tag_name="$tag" \
-              -f name="Alibai Desktop v${version}" \
-              -F draft=false \
-              -F prerelease="$prerelease" \
-              -f make_latest="false" \
-              -F generate_release_notes=true \
-              --jq '.id')"
-            created="true"
-            echo "Created GitHub Release id=${release_id} for ${tag} (make_latest=false)"
+            existed_published="false"
+            echo "No existing published GitHub Release for ${tag}; tauri-action will upload to a draft release until verification passes."
           fi
 
-          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
-          echo "created=${created}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "existed_published=${existed_published}" >> "$GITHUB_OUTPUT"
+          echo "published_id=${published_id}" >> "$GITHUB_OUTPUT"
 
-      - name: Build, sign, notarize, and upload Universal macOS release
+      - name: Build, sign, notarize, and upload Universal macOS release (draft)
+        id: tauri_release
         if: steps.secrets_check.outputs.publish_release == 'true'
         uses: tauri-apps/tauri-action@v0
         env:
@@ -235,7 +228,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: desktop
-          releaseId: ${{ steps.create_release.outputs.release_id }}
+          releaseId: ${{ steps.existing_release.outputs.published_id }}
+          tagName: ${{ github.ref_name }}
+          releaseName: Alibai Desktop v${{ steps.existing_release.outputs.version }}
+          releaseDraft: true
+          prerelease: ${{ steps.existing_release.outputs.prerelease }}
+          generateReleaseNotes: true
           includeUpdaterJson: true
           updaterJsonKeepUniversal: true
           args: --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":true}}'
@@ -337,6 +335,45 @@ jobs:
             codesign --verify --deep --strict "$sidecar_bin"
           fi
 
+      - name: Publish desktop GitHub Release (draft=false, make_latest=false)
+        if: steps.secrets_check.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_RELEASE_ID: ${{ steps.tauri_release.outputs.releaseId }}
+          EXISTING_PUBLISHED_ID: ${{ steps.existing_release.outputs.published_id }}
+        run: |
+          set -euo pipefail
+
+          tag="${GITHUB_REF_NAME}"
+          release_id="${TAURI_RELEASE_ID:-${EXISTING_PUBLISHED_ID:-}}"
+
+          if [[ -z "$release_id" ]]; then
+            release_id="$(
+              gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                | python3 -c '
+          import json, sys
+          tag = sys.argv[1]
+          pages = json.load(sys.stdin)
+          matches = [r for page in pages for r in page if r.get("tag_name") == tag]
+          drafts = [r for r in matches if r.get("draft") is True]
+          selected = drafts[0] if drafts else (matches[0] if matches else None)
+          if selected:
+            print(selected["id"])
+          ' "$tag"
+            )"
+          fi
+
+          if [[ -z "$release_id" ]]; then
+            echo "::error::Could not determine GitHub Release ID for ${tag}."
+            exit 1
+          fi
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" \
+            -X PATCH \
+            -F draft=false \
+            -f make_latest="false" \
+            --jq '"Published GitHub Release id=\(.id) tag=\(.tag_name) draft=\(.draft) prerelease=\(.prerelease) url=\(.html_url) (make_latest=false)"'
+
       - name: Mirror latest.json to rolling desktop-latest release (make_latest=false)
         if: steps.secrets_check.outputs.publish_release == 'true'
         env:
@@ -358,6 +395,7 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const expectedPrefix = `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/${encodeURIComponent(process.env.GITHUB_REF_NAME)}/`;
             if (!data.version || !data.platforms || typeof data.platforms !== "object") {
               throw new Error("latest.json missing version or platforms");
             }
@@ -366,8 +404,8 @@ jobs:
               if (!entry || !entry.url || !entry.signature) {
                 throw new Error(`latest.json missing required platform entry: ${key}`);
               }
-              if (!entry.url.startsWith("https://github.com/") || entry.url.includes("/untagged-")) {
-                throw new Error(`Invalid updater asset URL for ${key}: ${entry.url}`);
+              if (!entry.url.startsWith(expectedPrefix) || entry.url.includes("/untagged-")) {
+                throw new Error(`Invalid updater asset URL for ${key}: ${entry.url} (expected prefix ${expectedPrefix})`);
               }
             }
             console.log(`Validated latest.json for version ${data.version} with platforms: ${Object.keys(data.platforms).join(", ")}`);
@@ -379,6 +417,8 @@ jobs:
               --title "Alibai Desktop (Latest Updater Manifest)" \
               --notes "Rolling auto-updater manifest (\`latest.json\`) for Alibai Desktop. Download DMG installers from the versioned \`desktop-v*\` releases." \
               --latest=false
+          else
+            echo "Reusing existing desktop-latest release; uploading latest.json and enforcing make_latest=false."
           fi
 
           gh release upload desktop-latest "$latest_json" --clobber
@@ -389,15 +429,52 @@ jobs:
             -f make_latest="false" >/dev/null
           echo "Mirrored latest.json to desktop-latest release (make_latest=false)."
 
-      - name: Clean up empty release on failure
-        if: failure() && steps.create_release.outputs.created == 'true'
+      - name: Clean up draft release on failure
+        if: failure() && startsWith(github.ref, 'refs/tags/desktop-v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH_RELEASE: ${{ steps.secrets_check.outputs.publish_release }}
+          TAURI_RELEASE_OUTCOME: ${{ steps.tauri_release.outcome }}
+          EXISTED_PUBLISHED: ${{ steps.existing_release.outputs.existed_published }}
+          EXISTING_PUBLISHED_ID: ${{ steps.existing_release.outputs.published_id }}
         run: |
           set -euo pipefail
-          release_id="${{ steps.create_release.outputs.release_id }}"
-          asset_count="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets" --jq 'length' 2>/dev/null || echo 1)"
-          if [[ "$asset_count" == "0" ]]; then
-            gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -X DELETE
-            echo "Deleted empty GitHub Release ${release_id} after build failure."
+
+          tag="${GITHUB_REF_NAME}"
+
+          if [[ "${PUBLISH_RELEASE:-false}" != "true" || "${TAURI_RELEASE_OUTCOME:-skipped}" == "skipped" ]]; then
+            echo "Release upload step did not run for ${tag}; skipping draft cleanup."
+            exit 0
           fi
+
+          if [[ "${EXISTED_PUBLISHED:-false}" == "true" ]]; then
+            echo "Published GitHub Release id=${EXISTING_PUBLISHED_ID} already existed for ${tag} before this run; preserving it."
+          fi
+
+          draft_ids="$(
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              | python3 -c '
+          import json, sys
+          tag = sys.argv[1]
+          skip_id = sys.argv[2]
+          pages = json.load(sys.stdin)
+          ids = [
+            str(r["id"])
+            for page in pages
+            for r in page
+            if r.get("tag_name") == tag and r.get("draft") is True and str(r.get("id")) != skip_id
+          ]
+          print("\n".join(ids))
+          ' "$tag" "${EXISTING_PUBLISHED_ID:-}"
+          )"
+
+          if [[ -z "$draft_ids" ]]; then
+            echo "No draft GitHub Release found for ${tag}; nothing to delete (git tag preserved)."
+            exit 0
+          fi
+
+          while IFS= read -r release_id; do
+            [[ -z "$release_id" ]] && continue
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -X DELETE
+            echo "Deleted unverified draft GitHub Release id=${release_id} for ${tag} (git tag preserved)."
+          done <<< "$draft_ids"

@@ -112,8 +112,8 @@ Open **Repository → Settings → Secrets and variables → Actions** and creat
 Because this repository publishes both npm (`v*`) and desktop (`desktop-v*`) GitHub Releases, GitHub's `/releases/latest/download/latest.json` URL would return `404` whenever an npm `v*` release becomes the repository's Latest release.
 
 To prevent collisions:
-1. Every `desktop-v*` release is created with `make_latest: false` and receives its own Universal `.dmg`, `.app.tar.gz`, `.app.tar.gz.sig`, and `latest.json`.
-2. After post-build signature, entitlement, Universal `lipo`, and Gatekeeper (`spctl`) verification passes, `release-desktop.yml` mirrors that `latest.json` to a dedicated rolling GitHub Release tag **`desktop-latest`** (`make_latest: false`, `--clobber`).
+1. Every `desktop-v*` release is first uploaded as a **draft** (`releaseDraft: true`) with its Universal `.dmg`, `.app.tar.gz`, `.app.tar.gz.sig`, and `latest.json`, so unverified assets are never published publicly.
+2. Only after post-build signature, entitlement, Universal `lipo`, and Gatekeeper (`spctl`) verification passes does `release-desktop.yml` atomically publish the `desktop-v*` release (`draft: false`, `make_latest: "false"`) and mirror that `latest.json` to the dedicated rolling GitHub Release tag **`desktop-latest`** (always enforcing `make_latest: "false"` even when reusing an existing release). If verification fails, any draft `desktop-v*` release created by the run is deleted while preserving the git tag and any pre-existing published release.
 3. `desktop/src-tauri/tauri.conf.json` points `plugins.updater.endpoints` to:
    `https://github.com/kut7728/alibi-for-ai/releases/download/desktop-latest/latest.json`
 4. The URLs inside `latest.json` point directly to the immutable versioned `desktop-v*` assets, and `tauri-plugin-updater` cryptographically verifies every downloaded archive against `plugins.updater.pubkey` before installing.
@@ -130,7 +130,7 @@ Tauri CLI v2 fails local unsigned `tauri build` runs when `bundle.createUpdaterA
 
 1. `desktop/scripts/build-sidecar.sh --universal` compiles both `alibai-sidecar-aarch64-apple-darwin` (`--target=bun-darwin-arm64`) and `alibai-sidecar-x86_64-apple-darwin` (`--target=bun-darwin-x64`). When `APPLE_SIGNING_IDENTITY` is set, each slice is signed with `--options runtime --timestamp --entitlements desktop/src-tauri/Entitlements.plist` using an isolated temporary keychain that is deleted before `tauri-action` runs (preventing duplicate-certificate ambiguity).
 2. `tauri-apps/tauri-action` merges both slices into Universal `Alibai.app/Contents/MacOS/alibai-sidecar`, signs all nested executables and `Alibai.app` inside-out with the same `APPLE_SIGNING_IDENTITY` + Hardened Runtime + `Entitlements.plist`, and notarizes + staples `Alibai.app`.
-3. The post-build verification step fails the workflow (blocking `desktop-latest` mirroring) unless ALL checks pass:
+3. The post-build verification step fails the workflow (blocking `desktop-v*` publication and `desktop-latest` mirroring, and deleting any draft `desktop-v*` release created by this run) unless ALL checks pass:
    - `codesign --verify --deep --strict --verbose=2 Alibai.app`
    - `codesign -dv --entitlements -` confirms `Alibai.app` and `Alibai.app/Contents/MacOS/alibai-sidecar` share the exact same `Authority` and `TeamIdentifier == $APPLE_TEAM_ID`
    - Sidecar entitlements include both `com.apple.security.cs.allow-jit` and `com.apple.security.cs.allow-unsigned-executable-memory`
