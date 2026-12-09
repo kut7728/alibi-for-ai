@@ -10,7 +10,7 @@ import { importDevices, listDevices, pickDevices, saveDevices } from "./devices-
 import { gitChanges, gitCommonDir, gitMetadata, gitProject, gitRoot, optionalGitRoot } from "./git";
 import { legacyConfigPath } from "./presets";
 import { prune, pruneFilters } from "./prune";
-import { parseJson, type Platform, type Result, type Step } from "./report";
+import { parseJson, runId, type Platform, type Result, type Step } from "./report";
 import { importRuns } from "./runs-import";
 import { dimensionsMatch, logicalViewport, matchesViewportDimensions, type ImageDimensions } from "./screenshot";
 import { detectAgents, installSkill, resolveSkillPath, skillAgents } from "./skill";
@@ -37,7 +37,7 @@ const flagNames = {
   "devices pick": [],
   "devices save": ["name", "target", "web-width", "default", "force"],
   "devices import": ["from"],
-  open: ["lang"],
+  open: ["lang", "run", "port", "browser"],
   serve: ["port", "no-browser", "lang"],
   "skill install": ["agent", "project", "force"],
   "skill path": [],
@@ -64,7 +64,7 @@ const usage = `Usage
   alibai devices pick
   alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]
   alibai devices import [--from <path>] [--json]
-  alibai open [--lang <en|ko|ja>]
+  alibai open [--lang <en|ko|ja>] [--run <id>] [--port <port>] [--browser]
   alibai serve [--port <port>] [--no-browser] [--lang <en|ko|ja>] [--json]
   alibai skill install [--agent <${skillAgents.join("|")}>] [--project] [--force]
   alibai skill path
@@ -87,6 +87,7 @@ const options: ParseArgsOptionsConfig = {
   default: { type: "boolean" },
   mobile: { type: "boolean" },
   "no-browser": { type: "boolean" },
+  browser: { type: "boolean" },
   "dry-run": { type: "boolean" },
   yes: { type: "boolean" },
   json: { type: "boolean" },
@@ -217,7 +218,18 @@ async function main(): Promise<void> {
   };
   if (command === "open") {
     const lang = flags.lang === undefined ? undefined : choice(flags.lang, "lang", ["en", "ko", "ja"]);
-    await openViewer(optionalGitRoot(), json, lang);
+    const run = flags.run === undefined ? undefined : textFlag(flags.run, "run");
+    if (run !== undefined && (run.length !== 36 || !runId.test(run))) {
+      throw new Error("--run must be a valid run ID.");
+    }
+    const port = portFlag(flags.port);
+    await openViewer(optionalGitRoot(), {
+      json,
+      lang,
+      run,
+      port,
+      browser: values.browser === true,
+    });
     return;
   }
   if (command === "serve") {
