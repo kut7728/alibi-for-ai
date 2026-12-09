@@ -5,6 +5,7 @@ mod lifecycle;
 mod notifications;
 mod sidecar;
 mod tray;
+mod updater;
 mod watcher;
 
 use deeplink::{DeepLinkAction, DeepLinkState};
@@ -115,7 +116,8 @@ pub fn run() {
                 None,
             ))
             .plugin(tauri_plugin_dialog::init())
-            .plugin(tauri_plugin_notification::init());
+            .plugin(tauri_plugin_notification::init())
+            .plugin(tauri_plugin_updater::Builder::new().build());
     }
 
     let app = builder
@@ -126,6 +128,7 @@ pub fn run() {
         .manage(NotificationState::default())
         .manage(ExportState::default())
         .manage(DeepLinkState::default())
+        .manage(updater::UpdaterState::default())
         .manage(RunsWatcherState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             get_autostart_enabled,
@@ -240,6 +243,8 @@ pub fn run() {
 
             tray::build_tray(app.handle())?;
             notifications::setup_notifications(app.handle());
+            #[cfg(desktop)]
+            updater::spawn_startup_update_check(app.handle());
 
             match watcher::start_runs_watcher(app.handle().clone()) {
                 Ok(handle) => {

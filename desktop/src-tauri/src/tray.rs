@@ -18,6 +18,7 @@ pub const MENU_RECENT_PREFIX: &str = "recent-case:";
 pub const MENU_OPEN_ALIBAI: &str = "open-alibai";
 pub const MENU_LAUNCH_AT_LOGIN: &str = "launch-at-login";
 pub const MENU_INSTALL_CLI: &str = "install-cli";
+pub const MENU_CHECK_FOR_UPDATES: &str = "check-for-updates";
 pub const MENU_QUIT_ALIBAI: &str = "quit-alibai";
 
 const MAX_TITLE_CHARS_WITH_PROJECT: usize = 40;
@@ -314,6 +315,8 @@ fn build_menu<R: Runtime>(
         .build(app)?;
     let install_cli_item =
         MenuItemBuilder::with_id(MENU_INSTALL_CLI, "Install 'alibai' Command...").build(app)?;
+    let check_updates_item =
+        MenuItemBuilder::with_id(MENU_CHECK_FOR_UPDATES, "Check for Updates...").build(app)?;
     let quit_item = MenuItemBuilder::with_id(MENU_QUIT_ALIBAI, "Quit Alibai").build(app)?;
 
     builder
@@ -321,6 +324,7 @@ fn build_menu<R: Runtime>(
         .item(&open_item)
         .item(&autostart_item)
         .item(&install_cli_item)
+        .item(&check_updates_item)
         .separator()
         .item(&quit_item)
         .build()
@@ -425,6 +429,11 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
 
     if menu_id == MENU_INSTALL_CLI {
         crate::cli_install::install_cli_command_with_dialog(app);
+        return;
+    }
+
+    if menu_id == MENU_CHECK_FOR_UPDATES {
+        crate::updater::check_for_updates_interactive(app);
         return;
     }
 
