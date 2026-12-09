@@ -1,6 +1,6 @@
-# Alibai Desktop (Stage 0 Spike)
+# Alibai Desktop
 
-Minimal macOS Tauri 2 + sidecar viewer spike. Spawns the bundled `alibai` viewer server (`alibai serve --port 0 --no-browser --json`), loads `http://127.0.0.1:<port>` inside a native `WKWebView`, and shuts down the sidecar cleanly on exit.
+macOS Tauri 2 desktop shell for the `alibai` viewer. Spawns the bundled `alibai` viewer sidecar (`alibai serve --port 0 --no-browser --json`), loads `http://127.0.0.1:<port>` inside a native `WKWebView`, and shuts down the sidecar cleanly on exit.
 
 ## Prerequisites
 
@@ -17,7 +17,13 @@ Minimal macOS Tauri 2 + sidecar viewer spike. Spawns the bundled `alibai` viewer
 ./desktop/scripts/build-sidecar.sh
 ```
 
-2. Run Rust checks and unit tests:
+2. Verify the compiled Bun sidecar viewer and API endpoints:
+
+```sh
+node desktop/scripts/verify-sidecar.mjs
+```
+
+3. Run Rust checks and unit tests:
 
 ```sh
 cd desktop/src-tauri
@@ -25,14 +31,14 @@ cargo check
 cargo test
 ```
 
-3. Build the Apple Silicon `.app` bundle:
+4. Build the Apple Silicon `.app` bundle (uses `src-tauri/Entitlements.plist` for macOS Hardened Runtime JIT entitlements):
 
 ```sh
 cd desktop
 npx --yes @tauri-apps/cli@2 build --bundles app
 ```
 
-4. Launch with an isolated `ALIBAI_DATA_DIR` (optional):
+5. Launch with an isolated `ALIBAI_DATA_DIR` (optional):
 
 ```sh
 ALIBAI_DATA_DIR=/path/to/data ALIBAI_CONFIG_DIR=/path/to/config \
