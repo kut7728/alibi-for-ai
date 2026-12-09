@@ -100,7 +100,7 @@ To open an existing case without a global install, run `npx alibai open` in its 
 
 ## Set up the agent skill
 
-The installer sets up the skill for detected Claude Code, Codex, and Cursor installations. Use `alibai skill install --agent codex` to select an agent or add `--project` to install in the current Git work tree. Then ask your agent to “test this with alibai.” Claude Code also accepts `/alibai`.
+The installer sets up the skill for detected Claude Code, Codex, Cursor, and Antigravity installations. Use `alibai skill install --agent codex` to select an agent (`claude`, `codex`, `cursor`, or `antigravity`) or add `--project` to install in the current Git work tree. Then ask your agent to “test this with alibai.” Claude Code also accepts `/alibai`.
 
 For manual setup, use `alibai skill path` to locate `SKILL.md` and copy its enclosing `alibai` directory to your agent’s skills directory. If discovery is unavailable, [reference the bundled file in your project instructions](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks).
 

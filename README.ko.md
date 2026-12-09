@@ -102,7 +102,7 @@ Node.js 22 이상과 Git이 필요합니다.
 
 ## 에이전트 스킬 설치
 
-설치 명령은 감지된 Claude Code, Codex, Cursor에 스킬을 설치합니다. `alibai skill install --agent codex`로 에이전트를 지정하거나 `--project`를 추가해 현재 Git 작업 트리에 설치할 수 있습니다. 설치 후 에이전트에게 “alibai로 테스트해 줘”라고 요청하세요. Claude Code에서는 `/alibai`로도 실행할 수 있습니다.
+설치 명령은 감지된 Claude Code, Codex, Cursor, Antigravity에 스킬을 설치합니다. `alibai skill install --agent codex`처럼 에이전트(`claude`, `codex`, `cursor`, `antigravity`)를 지정하거나 `--project`를 추가해 현재 Git 작업 트리에 설치할 수 있습니다. 설치 후 에이전트에게 “alibai로 테스트해 줘”라고 요청하세요. Claude Code에서는 `/alibai`로도 실행할 수 있습니다.
 
 수동으로 설치하려면 `alibai skill path`로 `SKILL.md`의 위치를 확인한 뒤, 파일을 담고 있는 `alibai` 디렉터리를 에이전트의 스킬 디렉터리에 복사하세요. 에이전트가 스킬을 자동으로 찾지 못하면 [프로젝트 지침에 파일 경로를 추가하세요](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks).
 

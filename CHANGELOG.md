@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add Antigravity (`--agent antigravity`) support to `alibai skill install`, including automatic detection of Antigravity installations (`~/.gemini/config`, `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity-ide`), global installation to `~/.gemini/config/skills/alibai`, and `--project` installation to `.agents/skills/alibai` with shared-path deduplication alongside Codex and Cursor.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added

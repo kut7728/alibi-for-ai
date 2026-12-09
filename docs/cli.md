@@ -11,12 +11,13 @@
 | Claude Code (`claude`) | `~/.claude` | `~/.claude/skills/alibai` | `.claude/skills/alibai` |
 | Codex (`codex`) | `~/.codex` or `~/.agents` | `~/.agents/skills/alibai` | `.agents/skills/alibai` |
 | Cursor (`cursor`) | `~/.cursor` | `~/.cursor/skills/alibai` | `.agents/skills/alibai` |
+| Antigravity (`antigravity`) | `~/.gemini/config`, `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, or `~/.gemini/antigravity-ide` | `~/.gemini/config/skills/alibai` | `.agents/skills/alibai` |
 
-If no agent is detected, the installer uses the shared `.agents/skills/alibai` directory and prints a notice. With `--project`, paths are relative to the Git work tree root. Codex and Cursor share one project copy, which is reported once under the first selected agent for that path.
+If no agent is detected, the installer uses the shared `.agents/skills/alibai` directory and prints a notice. With `--project`, paths are relative to the Git work tree root. Codex, Cursor, and Antigravity share one project copy, which is reported once under the first selected agent for that path.
 
 Repeat the command to update an installed skill. An identical copy is `up to date`. An existing skill whose `SKILL.md` has `name: alibai` in its frontmatter is `replaced` when its contents differ. Replacement copies the bundled directory in full, including removing any previous files that are absent from the bundle. To replace any other entry at the target path, explicitly pass `--force`.
 
-The agent configuration directory and its `skills` directory must be real directories, even with `--force`. If the swap fails, the installer tries to restore the previous copy from that attempt. Staging directories and backups from earlier attempts stay in place, and the installer warns with their paths. If an interruption leaves the skill missing, the reported staging directory may contain the old copy under `previous` for manual restoration.
+The agent configuration directories along the target path and the `skills` directory must be real directories, even with `--force`. If the swap fails, the installer tries to restore the previous copy from that attempt. Staging directories and backups from earlier attempts stay in place, and the installer warns with their paths. If an interruption leaves the skill missing, the reported staging directory may contain the old copy under `previous` for manual restoration.
 
 `alibai skill path` prints the absolute path to the bundled `SKILL.md`. User-level installs and the path command also work outside a Git work tree.
 
@@ -315,6 +316,7 @@ To install manually, run `alibai skill path` and copy the enclosing `alibai` dir
 
 - **Codex.** Add the instruction to the project’s `AGENTS.md`.
 - **Cursor.** Create an **Apply Intelligently** rule in `.cursor/rules/alibai.mdc`. State in the description that it applies to Alibai test requests and put the instruction in the rule body. [Cursor rules documentation](https://cursor.com/docs/rules)
+- **Antigravity.** Add the instruction to the project’s `GEMINI.md` or `AGENTS.md`.
 
 ## Install from source
 
