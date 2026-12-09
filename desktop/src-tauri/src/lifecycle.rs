@@ -1,0 +1,212 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{AppHandle, LogicalSize, Manager, Runtime, WebviewWindow};
+use tauri_plugin_window_state::StateFlags;
+use url::Url;
+
+pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
+pub const DEFAULT_WINDOW_HEIGHT: f64 = 840.0;
+pub const MIN_WINDOW_WIDTH: f64 = 640.0;
+pub const MIN_WINDOW_HEIGHT: f64 = 480.0;
+
+pub fn window_state_flags() -> StateFlags {
+    // Exclude VISIBLE and FULLSCREEN so closing to tray or quitting while hidden
+    // never traps the window invisible on the next launch.
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    HideToTray,
+    AllowClose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReopenAction {
+    ShowMainWindow,
+    NoOp,
+}
+
+#[derive(Debug, Default)]
+pub struct AppLifecycle {
+    explicit_quit: AtomicBool,
+}
+
+impl AppLifecycle {
+    pub fn new() -> Self {
+        Self {
+            explicit_quit: AtomicBool::new(false),
+        }
+    }
+
+    pub fn request_quit(&self) {
+        self.explicit_quit.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.explicit_quit.load(Ordering::SeqCst)
+    }
+
+    pub fn on_close_requested(&self) -> CloseAction {
+        if self.is_quitting() {
+            CloseAction::AllowClose
+        } else {
+            CloseAction::HideToTray
+        }
+    }
+
+    pub fn on_reopen(&self, has_visible_windows: bool) -> ReopenAction {
+        if has_visible_windows || self.is_quitting() {
+            ReopenAction::NoOp
+        } else {
+            ReopenAction::ShowMainWindow
+        }
+    }
+}
+
+pub fn format_run_url(base_url: &Url, run_id: &str) -> Url {
+    let mut target = base_url.clone();
+    target.set_fragment(Some(&format!("case/{run_id}")));
+    target
+}
+
+pub fn resolve_navigation_url(
+    current_url: Option<&Url>,
+    sidecar_base_url: &Url,
+    run_id: &str,
+) -> Url {
+    if let Some(current) = current_url {
+        if current.scheme() == sidecar_base_url.scheme()
+            && current.host_str() == sidecar_base_url.host_str()
+            && current.port_or_known_default() == sidecar_base_url.port_or_known_default()
+        {
+            return format_run_url(current, run_id);
+        }
+    }
+    format_run_url(sidecar_base_url, run_id)
+}
+
+pub fn is_valid_window_dimensions(logical_width: f64, logical_height: f64) -> bool {
+    logical_width.is_finite()
+        && logical_height.is_finite()
+        && logical_width >= MIN_WINDOW_WIDTH
+        && logical_height >= MIN_WINDOW_HEIGHT
+}
+
+pub fn ensure_valid_window_size<R: Runtime>(window: &WebviewWindow<R>) {
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let valid = window
+        .inner_size()
+        .map(|size| {
+            let logical_w = f64::from(size.width) / scale;
+            let logical_h = f64::from(size.height) / scale;
+            is_valid_window_dimensions(logical_w, logical_h)
+        })
+        .unwrap_or(false);
+
+    if !valid {
+        let _ = window.set_size(LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
+    }
+}
+
+pub fn show_and_focus_main_window<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+pub fn navigate_main_window_to_run<R: Runtime>(
+    app: &AppHandle<R>,
+    sidecar_base_url: &Url,
+    run_id: &str,
+) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let current = window.url().ok();
+        let target = resolve_navigation_url(current.as_ref(), sidecar_base_url, run_id);
+        let _ = window.navigate(target);
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_hides_to_tray_until_explicit_quit() {
+        let lifecycle = AppLifecycle::new();
+        assert!(!lifecycle.is_quitting());
+        assert_eq!(lifecycle.on_close_requested(), CloseAction::HideToTray);
+        assert_eq!(lifecycle.on_reopen(false), ReopenAction::ShowMainWindow);
+        assert_eq!(lifecycle.on_reopen(true), ReopenAction::NoOp);
+
+        lifecycle.request_quit();
+        assert!(lifecycle.is_quitting());
+        assert_eq!(lifecycle.on_close_requested(), CloseAction::AllowClose);
+        assert_eq!(lifecycle.on_reopen(false), ReopenAction::NoOp);
+    }
+
+    #[test]
+    fn formats_viewer_case_hash_url() {
+        let base = Url::parse("http://127.0.0.1:43123/").unwrap();
+        let url = format_run_url(&base, "11111111-1111-4111-8111-111111111111");
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:43123/#case/11111111-1111-4111-8111-111111111111"
+        );
+    }
+
+    #[test]
+    fn preserves_same_origin_query_when_navigating_to_run() {
+        let base = Url::parse("http://127.0.0.1:43123/").unwrap();
+        let current = Url::parse("http://127.0.0.1:43123/?lang=ko#targets/app").unwrap();
+        let resolved = resolve_navigation_url(
+            Some(&current),
+            &base,
+            "22222222-2222-4222-8222-222222222222",
+        );
+        assert_eq!(
+            resolved.as_str(),
+            "http://127.0.0.1:43123/?lang=ko#case/22222222-2222-4222-8222-222222222222"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_sidecar_base_url_for_other_origin() {
+        let base = Url::parse("http://127.0.0.1:43123/").unwrap();
+        let other = Url::parse("http://127.0.0.1:9999/?lang=ja").unwrap();
+        let resolved = resolve_navigation_url(
+            Some(&other),
+            &base,
+            "33333333-3333-4333-8333-333333333333",
+        );
+        assert_eq!(
+            resolved.as_str(),
+            "http://127.0.0.1:43123/#case/33333333-3333-4333-8333-333333333333"
+        );
+    }
+
+    #[test]
+    fn window_state_flags_exclude_visible_and_fullscreen() {
+        let flags = window_state_flags();
+        assert!(flags.contains(StateFlags::SIZE));
+        assert!(flags.contains(StateFlags::POSITION));
+        assert!(flags.contains(StateFlags::MAXIMIZED));
+        assert!(!flags.contains(StateFlags::VISIBLE));
+        assert!(!flags.contains(StateFlags::FULLSCREEN));
+    }
+
+    #[test]
+    fn validates_window_dimensions_against_minimums() {
+        assert!(!is_valid_window_dimensions(0.0, 0.0));
+        assert!(!is_valid_window_dimensions(639.0, 480.0));
+        assert!(!is_valid_window_dimensions(640.0, 479.0));
+        assert!(!is_valid_window_dimensions(f64::NAN, 600.0));
+        assert!(is_valid_window_dimensions(640.0, 480.0));
+        assert!(is_valid_window_dimensions(1280.0, 840.0));
+    }
+}

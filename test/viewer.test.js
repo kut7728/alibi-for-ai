@@ -3504,3 +3504,110 @@ test("viewer renders project selector, branch/worktree stack, disambiguated dupl
     branchTh: document.querySelectorAll("thead th")[1].textContent,
   })`), { selectorHidden: true, worktreeLines: 0, branchTh: "Branch" });
 });
+
+test("Settings shows Launch at login only inside the Tauri desktop app", {
+  skip: !chromium, timeout: 15000,
+}, async (t) => {
+  const { url, root } = await fixture(t);
+
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") loadWaiters.shift()?.();
+  });
+  await send("Page.enable");
+  const navigateAndWait = async (targetUrl) => {
+    const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+    await send("Page.navigate", { url: targetUrl });
+    await loaded;
+  };
+
+  // Regular browser mode hides desktop-only settings completely.
+  await navigateAndWait(url + "?lang=en");
+  await waitFor('document.querySelectorAll("tbody tr").length === 1');
+  await evaluate("settings.showPopover()");
+  assert.deepEqual(await evaluate(`({
+    hidden: document.getElementById("settings-desktop").hidden,
+    displayed: getComputedStyle(document.getElementById("settings-desktop")).display,
+  })`), { hidden: true, displayed: "none" });
+  await evaluate("settings.hidePopover()");
+
+  // Inject Tauri desktop IPC bridge before reload to verify desktop mode, localization, toggle, and tray sync event.
+  const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        let enabled = false;
+        const listeners = new Map();
+        window.__mockAutostartCalls = [];
+        window.__emitMockAutostart = (value) => {
+          enabled = Boolean(value);
+          for (const cb of listeners.get("alibai://autostart-changed") ?? []) cb({ payload: enabled });
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd, args) => {
+              window.__mockAutostartCalls.push([cmd, args ?? null]);
+              if (cmd === "get_autostart_enabled") return enabled;
+              if (cmd === "set_autostart_enabled") {
+                enabled = Boolean(args?.enabled);
+                return enabled;
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: {
+            listen: async (eventName, cb) => {
+              const list = listeners.get(eventName) ?? [];
+              list.push(cb);
+              listeners.set(eventName, list);
+              return () => {};
+            },
+          },
+        };
+      })();
+    `,
+  });
+  const reloaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.reload", { ignoreCache: true });
+  await reloaded;
+  await waitFor('Boolean(window.__TAURI__) && document.querySelectorAll("tbody tr").length === 1');
+  await evaluate("settings.showPopover()");
+  await waitFor('!document.getElementById("settings-desktop").hidden');
+  assert.deepEqual(await evaluate(`({
+    heading: document.getElementById("settings-desktop-heading").textContent,
+    label: document.getElementById("settings-autostart-label").textContent,
+    checked: document.getElementById("settings-autostart").getAttribute("aria-checked"),
+  })`), { heading: "Desktop", label: "Launch at login", checked: "false" });
+
+  // Toggle ON from Settings popover.
+  await evaluate('document.getElementById("settings-autostart").click()');
+  await waitFor('document.getElementById("settings-autostart").getAttribute("aria-checked") === "true"');
+
+  // Sync event from menubar tray turns it OFF live.
+  await evaluate("window.__emitMockAutostart(false)");
+  await waitFor('document.getElementById("settings-autostart").getAttribute("aria-checked") === "false"');
+
+  // Verify Korean & Japanese translations.
+  await evaluate('document.querySelector(\'[data-lang="ko"]\').click()');
+  assert.deepEqual(await evaluate(`({
+    heading: document.getElementById("settings-desktop-heading").textContent,
+    label: document.getElementById("settings-autostart-label").textContent,
+  })`), { heading: "데스크톱", label: "로그인 시 자동 실행" });
+  await evaluate('document.querySelector(\'[data-lang="ja"]\').click()');
+  assert.deepEqual(await evaluate(`({
+    heading: document.getElementById("settings-desktop-heading").textContent,
+    label: document.getElementById("settings-autostart-label").textContent,
+  })`), { heading: "デスクトップ", label: "ログイン時に起動" });
+
+  // Static Pages mode hides desktop settings even if __TAURI__ were somehow present.
+  const siteRoot = await mkdtemp(join(tmpdir(), "alibai-pages-desktop-check-"));
+  t.after(() => rm(siteRoot, { recursive: true, force: true }));
+  for (const dir of ["viewer", "examples"]) {
+    await cp(join(__dirname, "..", dir), join(siteRoot, dir), { recursive: true });
+  }
+  const demoUrl = await serveSite(t, await buildPages(siteRoot));
+  await navigateAndWait(demoUrl + "?lang=en");
+  await waitFor('document.querySelectorAll("tbody tr").length > 0');
+  await evaluate("settings.showPopover()");
+  assert.equal(await evaluate('document.getElementById("settings-desktop").hidden'), true);
+  await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+});

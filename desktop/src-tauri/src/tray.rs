@@ -1,0 +1,622 @@
+use crate::lifecycle::{self, AppLifecycle};
+use crate::{autostart_is_enabled, set_autostart_state, SidecarUrlState};
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::image::Image;
+use tauri::menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, Runtime};
+
+pub const TRAY_ID: &str = "alibai-tray";
+pub const MAX_RECENT_CASES: usize = 8;
+
+pub const MENU_RECENT_HEADER: &str = "recent-header";
+pub const MENU_RECENT_EMPTY: &str = "recent-empty";
+pub const MENU_RECENT_PREFIX: &str = "recent-case:";
+pub const MENU_OPEN_ALIBAI: &str = "open-alibai";
+pub const MENU_LAUNCH_AT_LOGIN: &str = "launch-at-login";
+pub const MENU_QUIT_ALIBAI: &str = "quit-alibai";
+
+const MAX_TITLE_CHARS_WITH_PROJECT: usize = 40;
+const MAX_TITLE_CHARS_WITHOUT_PROJECT: usize = 56;
+const MAX_PROJECT_CHARS: usize = 20;
+
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray-icon.png");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Fail,
+    Info,
+    InProgress,
+}
+
+impl Verdict {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Pass => "✓",
+            Self::Fail => "✕",
+            Self::Info => "ℹ",
+            Self::InProgress => "…",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentCase {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    pub verdict: Verdict,
+    pub project_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuSnapshot {
+    pub cases: Vec<RecentCase>,
+    pub launch_at_login: bool,
+}
+
+#[derive(Default)]
+pub struct TrayMenuState(pub Mutex<Option<TrayMenuSnapshot>>);
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredRunMeta {
+    format_version: u32,
+    id: String,
+    title: String,
+    created_at: String,
+    #[serde(default)]
+    verdict: Option<String>,
+    #[serde(default)]
+    project: Option<StoredProjectMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredProjectMeta {
+    name: String,
+}
+
+pub fn is_valid_run_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if byte != b'-' {
+                return false;
+            }
+        } else if !matches!(byte, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn recent_case_menu_id(run_id: &str) -> String {
+    format!("{MENU_RECENT_PREFIX}{run_id}")
+}
+
+pub fn parse_recent_case_menu_id(menu_id: &str) -> Option<&str> {
+    let run_id = menu_id.strip_prefix(MENU_RECENT_PREFIX)?;
+    if is_valid_run_id(run_id) {
+        Some(run_id)
+    } else {
+        None
+    }
+}
+
+pub fn resolve_runs_dir() -> Option<PathBuf> {
+    let alibai_data_dir = std::env::var("ALIBAI_DATA_DIR").ok();
+    let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    resolve_runs_dir_from(
+        alibai_data_dir.as_deref(),
+        xdg_data_home.as_deref(),
+        local_app_data.as_deref(),
+        home.as_deref(),
+        cfg!(windows),
+    )
+}
+
+pub fn resolve_runs_dir_from(
+    alibai_data_dir: Option<&str>,
+    xdg_data_home: Option<&str>,
+    local_app_data: Option<&str>,
+    home: Option<&Path>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if let Some(raw) = alibai_data_dir {
+        let trimmed = raw.trim();
+        let path = Path::new(trimmed);
+        if trimmed.is_empty() || !path.is_absolute() {
+            return None;
+        }
+        return Some(path.join("runs"));
+    }
+
+    if is_windows {
+        let base = local_app_data
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.map(|dir| dir.join("AppData").join("Local")))?;
+        return Some(base.join("alibai").join("runs"));
+    }
+
+    let base = xdg_data_home
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && Path::new(value).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|dir| dir.join(".local").join("share")))?;
+
+    Some(base.join("alibai").join("runs"))
+}
+
+pub fn scan_recent_cases(runs_dir: &Path, limit: usize) -> Vec<RecentCase> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let entries = match fs::read_dir(runs_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut cases = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_valid_run_id(&dir_name) {
+            continue;
+        }
+        let run_path = entry.path().join("run.json");
+        if let Some(case) = read_recent_case(&run_path, &dir_name) {
+            cases.push(case);
+        }
+    }
+
+    cases.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    cases.truncate(limit);
+    cases
+}
+
+fn read_recent_case(run_path: &Path, expected_id: &str) -> Option<RecentCase> {
+    let raw = fs::read_to_string(run_path).ok()?;
+    let meta: StoredRunMeta = serde_json::from_str(&raw).ok()?;
+    if meta.id != expected_id {
+        return None;
+    }
+    let title = normalize_single_line(&meta.title);
+    let created_at = meta.created_at.trim();
+    if title.is_empty() || created_at.is_empty() {
+        return None;
+    }
+
+    let project_name = match meta.format_version {
+        1 => None,
+        2 => {
+            let name = normalize_single_line(&meta.project?.name);
+            if name.is_empty() {
+                return None;
+            }
+            Some(name)
+        }
+        _ => return None,
+    };
+
+    let verdict = match meta.verdict.as_deref() {
+        Some("pass") => Verdict::Pass,
+        Some("fail") => Verdict::Fail,
+        Some("info") => Verdict::Info,
+        None => Verdict::InProgress,
+        Some(_) => return None,
+    };
+
+    Some(RecentCase {
+        id: meta.id,
+        title,
+        created_at: created_at.to_owned(),
+        verdict,
+        project_name,
+    })
+}
+
+fn normalize_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let normalized = normalize_single_line(text);
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = normalized.chars().count();
+    if count <= max_chars {
+        return normalized;
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let prefix: String = normalized.chars().take(max_chars - 1).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+pub fn format_recent_case_label(case: &RecentCase) -> String {
+    let badge = case.verdict.badge();
+    match case.project_name.as_deref() {
+        Some(project) if !project.trim().is_empty() => format!(
+            "{badge} {} — {}",
+            truncate_chars(&case.title, MAX_TITLE_CHARS_WITH_PROJECT),
+            truncate_chars(project, MAX_PROJECT_CHARS),
+        ),
+        _ => format!(
+            "{badge} {}",
+            truncate_chars(&case.title, MAX_TITLE_CHARS_WITHOUT_PROJECT)
+        ),
+    }
+}
+
+pub fn load_recent_cases() -> Vec<RecentCase> {
+    resolve_runs_dir()
+        .map(|dir| scan_recent_cases(&dir, MAX_RECENT_CASES))
+        .unwrap_or_default()
+}
+
+fn build_menu<R: Runtime>(
+    app: &AppHandle<R>,
+    snapshot: &TrayMenuSnapshot,
+) -> tauri::Result<Menu<R>> {
+    let mut builder = MenuBuilder::new(app);
+
+    let header = MenuItemBuilder::with_id(MENU_RECENT_HEADER, "Recent Cases")
+        .enabled(false)
+        .build(app)?;
+    builder = builder.item(&header);
+
+    if snapshot.cases.is_empty() {
+        let empty = MenuItemBuilder::with_id(MENU_RECENT_EMPTY, "No recent cases")
+            .enabled(false)
+            .build(app)?;
+        builder = builder.item(&empty);
+    } else {
+        for case in &snapshot.cases {
+            let item = MenuItemBuilder::with_id(
+                recent_case_menu_id(&case.id),
+                format_recent_case_label(case),
+            )
+            .build(app)?;
+            builder = builder.item(&item);
+        }
+    }
+
+    let open_item = MenuItemBuilder::with_id(MENU_OPEN_ALIBAI, "Open Alibai").build(app)?;
+    let autostart_item = CheckMenuItemBuilder::with_id(MENU_LAUNCH_AT_LOGIN, "Launch at Login")
+        .checked(snapshot.launch_at_login)
+        .build(app)?;
+    let quit_item = MenuItemBuilder::with_id(MENU_QUIT_ALIBAI, "Quit Alibai").build(app)?;
+
+    builder
+        .separator()
+        .item(&open_item)
+        .item(&autostart_item)
+        .separator()
+        .item(&quit_item)
+        .build()
+}
+
+pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let snapshot = TrayMenuSnapshot {
+        cases: load_recent_cases(),
+        launch_at_login: autostart_is_enabled(app),
+    };
+    let menu = build_menu(app, &snapshot)?;
+
+    if let Ok(mut guard) = app.state::<TrayMenuState>().0.lock() {
+        *guard = Some(snapshot);
+    }
+
+    let icon = Image::from_bytes(TRAY_ICON_PNG)?;
+
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon_templated(icon)
+        .tooltip("Alibai")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Enter { .. }
+            | TrayIconEvent::Click {
+                button_state: MouseButtonState::Down,
+                ..
+            } => {
+                let _ = refresh_recent_cases(tray.app_handle());
+            }
+            _ => {}
+        })
+        .on_menu_event(|app, event| {
+            handle_menu_event(app, event.id().as_ref());
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+/// Refreshes the menubar tray's Recent Cases section and Launch at Login state.
+/// Shared helper intended to be called by tray interactions, autostart toggles,
+/// and PR C's filesystem watcher.
+pub fn refresh_recent_cases<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    refresh_tray_menu(app, None)
+}
+
+pub fn refresh_tray_with_autostart<R: Runtime>(
+    app: &AppHandle<R>,
+    launch_at_login: bool,
+) -> tauri::Result<()> {
+    refresh_tray_menu(app, Some(launch_at_login))
+}
+
+fn refresh_tray_menu<R: Runtime>(
+    app: &AppHandle<R>,
+    autostart_override: Option<bool>,
+) -> tauri::Result<()> {
+    let snapshot = TrayMenuSnapshot {
+        cases: load_recent_cases(),
+        launch_at_login: autostart_override.unwrap_or_else(|| autostart_is_enabled(app)),
+    };
+
+    if let Ok(guard) = app.state::<TrayMenuState>().0.lock() {
+        if guard.as_ref() == Some(&snapshot) {
+            return Ok(());
+        }
+    }
+
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return Ok(());
+    };
+
+    let menu = build_menu(app, &snapshot)?;
+    tray.set_menu(Some(menu))?;
+
+    if let Ok(mut guard) = app.state::<TrayMenuState>().0.lock() {
+        *guard = Some(snapshot);
+    }
+
+    Ok(())
+}
+
+fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
+    if menu_id == MENU_OPEN_ALIBAI {
+        lifecycle::show_and_focus_main_window(app);
+        return;
+    }
+
+    if menu_id == MENU_LAUNCH_AT_LOGIN {
+        let next = !autostart_is_enabled(app);
+        match set_autostart_state(app, next) {
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("[alibai-desktop] failed to toggle launch at login: {err}");
+                let _ = refresh_recent_cases(app);
+            }
+        }
+        return;
+    }
+
+    if menu_id == MENU_QUIT_ALIBAI {
+        app.state::<AppLifecycle>().request_quit();
+        app.exit(0);
+        return;
+    }
+
+    if let Some(run_id) = parse_recent_case_menu_id(menu_id) {
+        let base_url = app
+            .state::<SidecarUrlState>()
+            .0
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(url) = base_url {
+            lifecycle::navigate_main_window_to_run(app, &url, run_id);
+        } else {
+            lifecycle::show_and_focus_main_window(app);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "alibai-tray-test-{prefix}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_run_json(runs_dir: &Path, id: &str, content: &str) {
+        let run_dir = runs_dir.join(id);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("run.json"), content).unwrap();
+    }
+
+    #[test]
+    fn resolves_central_runs_dir_precedence() {
+        let home = Path::new("/Users/tester");
+
+        assert_eq!(
+            resolve_runs_dir_from(
+                Some("  /tmp/custom-data  "),
+                Some("/tmp/xdg"),
+                None,
+                Some(home),
+                false,
+            ),
+            Some(PathBuf::from("/tmp/custom-data/runs"))
+        );
+
+        assert_eq!(
+            resolve_runs_dir_from(Some("relative/path"), Some("/tmp/xdg"), None, Some(home), false),
+            None
+        );
+
+        assert_eq!(
+            resolve_runs_dir_from(None, Some("/tmp/xdg"), None, Some(home), false),
+            Some(PathBuf::from("/tmp/xdg/alibai/runs"))
+        );
+
+        assert_eq!(
+            resolve_runs_dir_from(None, Some("relative-xdg"), None, Some(home), false),
+            Some(PathBuf::from("/Users/tester/.local/share/alibai/runs"))
+        );
+
+        assert_eq!(
+            resolve_runs_dir_from(None, None, None, Some(home), false),
+            Some(PathBuf::from("/Users/tester/.local/share/alibai/runs"))
+        );
+
+        assert_eq!(
+            resolve_runs_dir_from(
+                None,
+                None,
+                Some("/Users/tester/AppData/Local"),
+                Some(home),
+                true,
+            ),
+            Some(PathBuf::from("/Users/tester/AppData/Local/alibai/runs"))
+        );
+    }
+
+    #[test]
+    fn scans_sorts_truncates_and_skips_invalid_runs() {
+        let root = make_temp_dir("scan");
+        let runs_dir = root.join("runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        // Missing directory returns empty.
+        assert!(scan_recent_cases(&root.join("missing"), MAX_RECENT_CASES).is_empty());
+
+        // Staging / non-UUID / invalid JSON / mismatched ID / bad formatVersion entries are skipped.
+        fs::create_dir_all(runs_dir.join(".start-temp")).unwrap();
+        fs::write(runs_dir.join("notes.txt"), "ignore me").unwrap();
+        write_run_json(
+            &runs_dir,
+            "00000000-0000-4000-8000-000000000001",
+            "{ not valid json",
+        );
+        write_run_json(
+            &runs_dir,
+            "00000000-0000-4000-8000-000000000002",
+            r#"{"formatVersion":1,"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","title":"Mismatch","createdAt":"2026-01-01T00:00:00.000Z"}"#,
+        );
+        write_run_json(
+            &runs_dir,
+            "00000000-0000-4000-8000-000000000003",
+            r#"{"formatVersion":99,"id":"00000000-0000-4000-8000-000000000003","title":"Future","createdAt":"2026-01-01T00:00:00.000Z"}"#,
+        );
+
+        // Seed 10 valid runs (mix of v1, v2, verdicts, and in-progress).
+        for idx in 1..=10u32 {
+            let id = format!("11111111-1111-4111-8111-{idx:012}");
+            let created_at = format!("2026-06-{idx:02}T10:00:00.000Z");
+            let json = match idx {
+                1 => format!(
+                    r#"{{"formatVersion":1,"id":"{id}","title":"Legacy v1 run","createdAt":"{created_at}","verdict":"info"}}"#
+                ),
+                10 => format!(
+                    r#"{{"formatVersion":2,"id":"{id}","title":"Active run","createdAt":"{created_at}","project":{{"name":"alibai-app","commonDir":"/tmp/a/.git","worktree":"/tmp/a"}}}}"#
+                ),
+                n if n % 2 == 0 => format!(
+                    r#"{{"formatVersion":2,"id":"{id}","title":"Case #{n}","createdAt":"{created_at}","verdict":"pass","project":{{"name":"web-shop","commonDir":"/tmp/w/.git","worktree":"/tmp/w"}}}}"#
+                ),
+                n => format!(
+                    r#"{{"formatVersion":2,"id":"{id}","title":"Case #{n}","createdAt":"{created_at}","verdict":"fail","project":{{"name":"mobile-kit","commonDir":"/tmp/m/.git","worktree":"/tmp/m"}}}}"#
+                ),
+            };
+            write_run_json(&runs_dir, &id, &json);
+        }
+
+        let cases = scan_recent_cases(&runs_dir, MAX_RECENT_CASES);
+        assert_eq!(cases.len(), MAX_RECENT_CASES);
+        assert_eq!(cases[0].id, "11111111-1111-4111-8111-000000000010");
+        assert_eq!(cases[0].verdict, Verdict::InProgress);
+        assert_eq!(cases[0].project_name.as_deref(), Some("alibai-app"));
+        assert_eq!(cases[1].id, "11111111-1111-4111-8111-000000000009");
+        assert_eq!(cases[1].verdict, Verdict::Fail);
+        assert_eq!(cases[7].id, "11111111-1111-4111-8111-000000000003");
+
+        // Confirm v1 run is parsed cleanly when limit covers all 10.
+        let all = scan_recent_cases(&runs_dir, 20);
+        assert_eq!(all.len(), 10);
+        let legacy = all.last().unwrap();
+        assert_eq!(legacy.title, "Legacy v1 run");
+        assert_eq!(legacy.verdict, Verdict::Info);
+        assert_eq!(legacy.project_name, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formats_and_truncates_recent_case_labels_safely() {
+        let v2_case = RecentCase {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            title: "장바구니 소수점 반올림 오류가 결제 단계에서 재현되지 않는지 전체 검증 시나리오 확인".into(),
+            created_at: "2026-06-10T10:00:00.000Z".into(),
+            verdict: Verdict::Pass,
+            project_name: Some("very-long-project-repository-name".into()),
+        };
+        let label = format_recent_case_label(&v2_case);
+        assert!(label.starts_with("✓ "));
+        assert!(label.contains(" — "));
+        assert!(label.contains('…'));
+
+        let v1_case = RecentCase {
+            id: "22222222-2222-4222-8222-222222222222".into(),
+            title: "Checkout\nrounding   fix".into(),
+            created_at: "2026-06-10T10:00:00.000Z".into(),
+            verdict: Verdict::Fail,
+            project_name: None,
+        };
+        assert_eq!(format_recent_case_label(&v1_case), "✕ Checkout rounding fix");
+    }
+
+    #[test]
+    fn parses_recent_case_menu_ids() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let menu_id = recent_case_menu_id(id);
+        assert_eq!(parse_recent_case_menu_id(&menu_id), Some(id));
+        assert_eq!(parse_recent_case_menu_id("recent-case:not-a-uuid"), None);
+        assert_eq!(parse_recent_case_menu_id(MENU_OPEN_ALIBAI), None);
+    }
+
+    #[test]
+    fn embedded_tray_icon_decodes_at_36x36() {
+        let image = Image::from_bytes(TRAY_ICON_PNG).expect("embedded tray PNG should decode");
+        assert_eq!(image.width(), 36);
+        assert_eq!(image.height(), 36);
+    }
+}
