@@ -3611,3 +3611,188 @@ test("Settings shows Launch at login only inside the Tauri desktop app", {
   assert.equal(await evaluate('document.getElementById("settings-desktop").hidden'), true);
   await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
 });
+
+test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filters, comment drafts, or open dialogs", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, runs } = await fixture(t);
+
+  const projectAlpha = { name: "app-alpha", commonDir: "/tmp/alpha/.git", worktree: "/tmp/alpha" };
+  const projectBeta = { name: "app-beta", commonDir: "/tmp/beta/.git", worktree: "/tmp/beta" };
+
+  const runAlphaId = "30000000-0000-4000-8000-000000000001";
+  const runBetaId = "30000000-0000-4000-8000-000000000002";
+  const runLiveDetailId = "30000000-0000-4000-8000-000000000003";
+  const runAddedAlphaId = "30000000-0000-4000-8000-000000000004";
+
+  const makeRun = (id, overrides) => ({
+    ...structuredClone(sample),
+    formatVersion: 2,
+    id,
+    project: projectAlpha,
+    steps: [],
+    checks: [],
+    ...overrides,
+  });
+
+  // Seed initial runs across two projects so the project selector is visible, plus an in-progress run with a screenshot step.
+  await mkdir(join(runs, runAlphaId, "screenshots"), { recursive: true });
+  await saveJson(join(runs, runAlphaId), "run.json", makeRun(runAlphaId, {
+    title: "Checkout baseline",
+    createdAt: "2026-06-01T10:00:00.000Z",
+    verdict: "pass",
+    summary: "Baseline holds",
+    endedAt: "2026-06-01T10:01:00.000Z",
+  }));
+
+  await mkdir(join(runs, runBetaId, "screenshots"), { recursive: true });
+  await saveJson(join(runs, runBetaId), "run.json", makeRun(runBetaId, {
+    title: "Checkout beta",
+    project: projectBeta,
+    createdAt: "2026-06-01T09:00:00.000Z",
+    verdict: "pass",
+    summary: "Beta holds",
+    endedAt: "2026-06-01T09:01:00.000Z",
+  }));
+
+  const exampleDir = join(__dirname, "../examples/cart-rounding");
+  await cp(join(exampleDir, "screenshots"), join(runs, runLiveDetailId, "screenshots"), { recursive: true });
+  const liveStep = structuredClone(sample.steps[0]);
+  const liveDetailBase = makeRun(runLiveDetailId, {
+    title: "Live detail checkout",
+    createdAt: "2026-06-01T11:00:00.000Z",
+    steps: [liveStep],
+    checks: [],
+  });
+  delete liveDetailBase.verdict;
+  delete liveDetailBase.summary;
+  delete liveDetailBase.endedAt;
+  await saveJson(join(runs, runLiveDetailId), "run.json", liveDetailBase);
+
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") loadWaiters.shift()?.();
+  });
+  await send("Page.enable");
+  const navigateAndWait = async (targetUrl) => {
+    const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+    await send("Page.navigate", { url: targetUrl });
+    await loaded;
+  };
+
+  // Regular browser mode works cleanly without __TAURI__.
+  await navigateAndWait(url + "?lang=en");
+  await waitFor('document.querySelectorAll("tbody tr").length >= 3');
+
+  // Inject Tauri desktop event listener mock (without core.invoke to confirm event.listen alone works).
+  const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        const listeners = new Map();
+        window.__mockSubscribedEvents = [];
+        window.__emitRunsChanged = (payload) => {
+          for (const cb of listeners.get("alibai://runs-changed") ?? []) cb({ payload });
+        };
+        window.__TAURI__ = {
+          event: {
+            listen: async (eventName, cb) => {
+              window.__mockSubscribedEvents.push(eventName);
+              const list = listeners.get(eventName) ?? [];
+              list.push(cb);
+              listeners.set(eventName, list);
+              return () => {};
+            },
+          },
+        };
+      })();
+    `,
+  });
+
+  const reloaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.reload", { ignoreCache: true });
+  await reloaded;
+  await waitFor('window.__mockSubscribedEvents?.includes("alibai://runs-changed") && document.querySelectorAll("tbody tr").length >= 3');
+
+  // Select project "app-alpha", set search query "Checkout", and activate "Holds" filter chip.
+  await evaluate('document.querySelector(".project-selector").click()');
+  await waitFor('document.querySelector(".project-menu")');
+  await evaluate(`[...document.querySelectorAll(".project-menu .preset-option")].find((btn) => btn.textContent.includes("app-alpha")).click()`);
+  await evaluate('(() => { const input = document.querySelector(".search"); input.value = "Checkout"; input.dispatchEvent(new Event("input")); })()');
+  await evaluate('[...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Holds")).click()');
+  await waitFor('document.querySelectorAll("tbody tr").length === 1');
+
+  // Add a new passing run to app-alpha and emit alibai://runs-changed immediately.
+  await mkdir(join(runs, runAddedAlphaId, "screenshots"), { recursive: true });
+  await saveJson(join(runs, runAddedAlphaId), "run.json", makeRun(runAddedAlphaId, {
+    title: "Checkout live watch",
+    createdAt: "2026-06-01T12:00:00.000Z",
+    verdict: "pass",
+    summary: "Added live",
+    endedAt: "2026-06-01T12:01:00.000Z",
+  }));
+
+  await evaluate(`window.__emitRunsChanged({ added: [${JSON.stringify(runAddedAlphaId)}], modified: [], removed: [] })`);
+  await waitFor('document.querySelectorAll("tbody tr").length === 2');
+
+  const listState = await evaluate(`({
+    titles: [...document.querySelectorAll("tbody tr .case-title a")].map((a) => a.textContent),
+    project: document.querySelector(".project-selector-name").textContent,
+    search: document.querySelector(".search").value,
+    holdsPressed: [...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Holds")).getAttribute("aria-pressed"),
+  })`);
+  assert.deepEqual(listState, {
+    titles: ["Checkout live watch", "Checkout baseline"],
+    project: "app-alpha",
+    search: "Checkout",
+    holdsPressed: "true",
+  });
+
+  // Navigate to the in-progress case detail, enter a comment draft, and open a screenshot lightbox modal.
+  await evaluate(`location.hash = "#case/${runLiveDetailId}"`);
+  await waitFor('document.querySelector(".case-detail") && document.querySelector(".comment-composer textarea") && !document.querySelector(".comment-composer textarea").disabled && document.querySelector("button.shot-open")');
+  await evaluate(`(() => {
+    const field = document.querySelector(".comment-composer textarea");
+    field.value = "Unsaved draft must survive live refresh";
+    field.dispatchEvent(new Event("input"));
+    document.querySelector("button.shot-open").click();
+  })()`);
+  await waitFor('Boolean(document.querySelector("dialog.screenshot-dialog[open]"))');
+
+  // Update the run on disk with a new check AND final "pass" verdict, then trigger alibai://runs-changed.
+  const updatedLiveDetail = {
+    ...liveDetailBase,
+    checks: [structuredClone(sample.checks[0])],
+    verdict: "pass",
+    summary: "Finished cleanly while viewing",
+    endedAt: "2026-06-01T11:05:00.000Z",
+  };
+  await saveJson(join(runs, runLiveDetailId), "run.json", updatedLiveDetail);
+  await evaluate(`window.__emitRunsChanged({ added: [], modified: [${JSON.stringify(runLiveDetailId)}], removed: [] })`);
+  await waitFor('document.querySelector(".summary .badge.pass") && document.querySelectorAll(".exhibit").length === 2');
+
+  const detailState = await evaluate(`({
+    verdict: document.querySelector(".summary .badge.pass")?.textContent ?? null,
+    exhibits: document.querySelectorAll(".exhibit").length,
+    draft: document.querySelector(".comment-composer textarea")?.value ?? null,
+    dialogOpen: Boolean(document.querySelector("dialog.screenshot-dialog[open]")),
+  })`);
+  assert.deepEqual(detailState, {
+    verdict: "Alibi holds",
+    exhibits: 2,
+    draft: "Unsaved draft must survive live refresh",
+    dialogOpen: true,
+  });
+
+  // Static Pages mode must NEVER subscribe to desktop live refresh events.
+  const siteRoot = await mkdtemp(join(tmpdir(), "alibai-pages-live-refresh-check-"));
+  t.after(() => rm(siteRoot, { recursive: true, force: true }));
+  for (const dir of ["viewer", "examples"]) {
+    await cp(join(__dirname, "..", dir), join(siteRoot, dir), { recursive: true });
+  }
+  const demoUrl = await serveSite(t, await buildPages(siteRoot));
+  await navigateAndWait(demoUrl + "?lang=en");
+  await waitFor('document.querySelectorAll("tbody tr").length > 0');
+  assert.deepEqual(await evaluate("window.__mockSubscribedEvents"), []);
+
+  await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+});

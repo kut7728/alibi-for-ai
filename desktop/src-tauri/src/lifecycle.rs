@@ -1,3 +1,5 @@
+use crate::tray::is_valid_run_id;
+use crate::SidecarUrlState;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, LogicalSize, Manager, Runtime, WebviewWindow};
 use tauri_plugin_window_state::StateFlags;
@@ -109,26 +111,81 @@ pub fn ensure_valid_window_size<R: Runtime>(window: &WebviewWindow<R>) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunClickAction {
+    NavigateAndShow(Url),
+    ShowMainWindowOnly,
+    IgnoreInvalidRunId,
+}
+
+pub fn resolve_run_click_target(
+    current_url: Option<&Url>,
+    sidecar_base_url: Option<&Url>,
+    run_id: &str,
+) -> RunClickAction {
+    if !is_valid_run_id(run_id) {
+        return RunClickAction::IgnoreInvalidRunId;
+    }
+    match sidecar_base_url {
+        Some(base_url) => {
+            RunClickAction::NavigateAndShow(resolve_navigation_url(current_url, base_url, run_id))
+        }
+        None => RunClickAction::ShowMainWindowOnly,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn activate_macos_app() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn activate_macos_app() {}
+
 pub fn show_and_focus_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+    activate_macos_app();
 }
 
-pub fn navigate_main_window_to_run<R: Runtime>(
-    app: &AppHandle<R>,
-    sidecar_base_url: &Url,
-    run_id: &str,
-) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let current = window.url().ok();
-        let target = resolve_navigation_url(current.as_ref(), sidecar_base_url, run_id);
-        let _ = window.navigate(target);
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+/// Shared helper used by both the menubar tray and native notification click handlers
+/// to bring the main window to the foreground (even when hidden in tray) and open a
+/// specific run (`#case/<run_id>`).
+pub fn open_run_in_window<R: Runtime>(app: &AppHandle<R>, run_id: &str) {
+    let base_url = app
+        .state::<SidecarUrlState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let current = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .and_then(|window| window.url().ok());
+
+    match resolve_run_click_target(current.as_ref(), base_url.as_ref(), run_id) {
+        RunClickAction::NavigateAndShow(target) => {
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                let _ = window.navigate(target);
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            activate_macos_app();
+        }
+        RunClickAction::ShowMainWindowOnly => {
+            show_and_focus_main_window(app);
+        }
+        RunClickAction::IgnoreInvalidRunId => {}
     }
 }
 
@@ -208,5 +265,35 @@ mod tests {
         assert!(!is_valid_window_dimensions(f64::NAN, 600.0));
         assert!(is_valid_window_dimensions(640.0, 480.0));
         assert!(is_valid_window_dimensions(1280.0, 840.0));
+    }
+
+    #[test]
+    fn resolves_notification_and_tray_run_click_targets() {
+        let base = Url::parse("http://127.0.0.1:43123/").unwrap();
+        let current = Url::parse("http://127.0.0.1:43123/?lang=ja#case/00000000-0000-4000-8000-000000000000").unwrap();
+        let run_id = "11111111-1111-4111-8111-111111111111";
+
+        assert_eq!(
+            resolve_run_click_target(Some(&current), Some(&base), run_id),
+            RunClickAction::NavigateAndShow(
+                Url::parse("http://127.0.0.1:43123/?lang=ja#case/11111111-1111-4111-8111-111111111111")
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            resolve_run_click_target(None, Some(&base), run_id),
+            RunClickAction::NavigateAndShow(
+                Url::parse("http://127.0.0.1:43123/#case/11111111-1111-4111-8111-111111111111")
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            resolve_run_click_target(None, None, run_id),
+            RunClickAction::ShowMainWindowOnly
+        );
+        assert_eq!(
+            resolve_run_click_target(Some(&current), Some(&base), "../escape"),
+            RunClickAction::IgnoreInvalidRunId
+        );
     }
 }

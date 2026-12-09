@@ -1,5 +1,5 @@
 use crate::lifecycle::{self, AppLifecycle};
-use crate::{autostart_is_enabled, set_autostart_state, SidecarUrlState};
+use crate::{autostart_is_enabled, set_autostart_state};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -239,7 +239,7 @@ fn read_recent_case(run_path: &Path, expected_id: &str) -> Option<RecentCase> {
     })
 }
 
-fn normalize_single_line(text: &str) -> String {
+pub(crate) fn normalize_single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -426,17 +426,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
     }
 
     if let Some(run_id) = parse_recent_case_menu_id(menu_id) {
-        let base_url = app
-            .state::<SidecarUrlState>()
-            .0
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone());
-        if let Some(url) = base_url {
-            lifecycle::navigate_main_window_to_run(app, &url, run_id);
-        } else {
-            lifecycle::show_and_focus_main_window(app);
-        }
+        lifecycle::open_run_in_window(app, run_id);
     }
 }
 

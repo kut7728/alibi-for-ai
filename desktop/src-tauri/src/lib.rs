@@ -1,11 +1,14 @@
 mod lifecycle;
+mod notifications;
 mod sidecar;
 mod tray;
+mod watcher;
 
 use lifecycle::{
     AppLifecycle, CloseAction, ReopenAction, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
     MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
+use notifications::NotificationState;
 use sidecar::{resolve_assets_dir, resolve_sidecar_path, SidecarProcess};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -13,6 +16,7 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_window_state::{AppHandleExt as WindowStateAppExt, WindowExt as WindowStateExt};
 use tray::TrayMenuState;
 use url::Url;
+use watcher::RunsWatcherState;
 
 pub const AUTOSTART_CHANGED_EVENT: &str = "alibai://autostart-changed";
 
@@ -95,7 +99,8 @@ pub fn run() {
             .plugin(tauri_plugin_autostart::init(
                 MacosLauncher::LaunchAgent,
                 None,
-            ));
+            ))
+            .plugin(tauri_plugin_notification::init());
     }
 
     let app = builder
@@ -103,6 +108,8 @@ pub fn run() {
         .manage(SidecarUrlState(Mutex::new(None)))
         .manage(AppLifecycle::new())
         .manage(TrayMenuState::default())
+        .manage(NotificationState::default())
+        .manage(RunsWatcherState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             get_autostart_enabled,
             set_autostart_enabled
@@ -176,6 +183,18 @@ pub fn run() {
             });
 
             tray::build_tray(app.handle())?;
+            notifications::setup_notifications(app.handle());
+
+            match watcher::start_runs_watcher(app.handle().clone()) {
+                Ok(handle) => {
+                    if let Ok(mut guard) = app.state::<RunsWatcherState>().0.lock() {
+                        *guard = Some(handle);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[alibai-desktop] runs watcher unavailable: {err}");
+                }
+            }
 
             Ok(())
         })
@@ -201,6 +220,7 @@ pub fn run() {
             app_handle.state::<AppLifecycle>().request_quit();
         }
         RunEvent::Exit => {
+            app_handle.state::<RunsWatcherState>().shutdown();
             app_handle.state::<SidecarState>().shutdown();
         }
         _ => {}
