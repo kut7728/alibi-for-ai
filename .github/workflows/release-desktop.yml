@@ -144,24 +144,57 @@ jobs:
           cert_path="$RUNNER_TEMP/sidecar-certificate.p12"
           keychain_path="$RUNNER_TEMP/sidecar-signing.keychain-db"
           keychain_password="$(openssl rand -hex 24)"
+          original_keychains=()
+          search_list_modified="false"
 
           cleanup() {
             rm -f "$cert_path"
+            if [[ "$search_list_modified" == "true" ]]; then
+              if [[ ${#original_keychains[@]} -gt 0 ]]; then
+                security list-keychains -d user -s "${original_keychains[@]}" >/dev/null 2>&1 || true
+              else
+                security list-keychains -d user -s >/dev/null 2>&1 || true
+              fi
+            fi
             security delete-keychain "$keychain_path" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
 
-          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert_path"
+          while IFS= read -r kc_line; do
+            kc_line="${kc_line#"${kc_line%%[![:space:]]*}"}"
+            kc_line="${kc_line%"${kc_line##*[![:space:]]}"}"
+            kc_line="${kc_line#\"}"
+            kc_line="${kc_line%\"}"
+            if [[ -n "$kc_line" ]]; then
+              original_keychains+=("$kc_line")
+            fi
+          done < <(security list-keychains -d user)
+
+          printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$cert_path"
           security create-keychain -p "$keychain_password" "$keychain_path"
           security set-keychain-settings -lut 21600 "$keychain_path"
           security unlock-keychain -p "$keychain_password" "$keychain_path"
           security import "$cert_path" \
             -P "$APPLE_CERTIFICATE_PASSWORD" \
-            -A \
-            -t cert \
+            -t agg \
             -f pkcs12 \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security \
             -k "$keychain_path"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain_path" >/dev/null
+          security list-keychains -d user -s "$keychain_path" ${original_keychains[@]+"${original_keychains[@]}"}
+          search_list_modified="true"
+
+          identity_count="$(security find-identity -v -p codesigning "$keychain_path" | awk '/valid identities found$/ { print $1; exit }')"
+          if [[ -z "$identity_count" || ! "$identity_count" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not determine valid codesigning identity count from temporary keychain."
+            exit 1
+          fi
+          echo "Temporary keychain codesigning check: ${identity_count} valid identities found"
+          if [[ "$identity_count" -eq 0 ]]; then
+            echo "::error::0 valid codesigning identities found in imported .p12 — verify the .p12 export includes the private key"
+            exit 1
+          fi
 
           APPLE_KEYCHAIN_PATH="$keychain_path" \
           APPLE_SIGNING_IDENTITY="$APPLE_SIGNING_IDENTITY" \
@@ -199,7 +232,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: desktop
-          includeUpdaterJson: false
+          uploadUpdaterJson: false
           args: --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
       - name: Build Universal macOS app bundle (workflow_dispatch unsigned dry-run)
@@ -238,7 +271,7 @@ jobs:
           done
 
           echo "==> Checking sidecar JIT entitlements"
-          sidecar_info="$(codesign -dv --entitlements - "$sidecar_bin" 2>&1)"
+          sidecar_info="$(codesign -dvv --entitlements - "$sidecar_bin" 2>&1)"
           echo "$sidecar_info"
           for entitlement in \
             "com.apple.security.cs.allow-jit" \
@@ -254,13 +287,13 @@ jobs:
             codesign --verify --deep --strict --verbose=2 "$app_path"
 
             echo "==> Comparing App vs Sidecar signing Authority and TeamIdentifier"
-            app_info="$(codesign -dv --entitlements - "$app_path" 2>&1)"
+            app_info="$(codesign -dvv --entitlements - "$app_path" 2>&1)"
             echo "$app_info"
 
-            app_authority="$(printf '%s\n' "$app_info" | awk -F= '/^Authority=/{print $2; exit}')"
-            sidecar_authority="$(printf '%s\n' "$sidecar_info" | awk -F= '/^Authority=/{print $2; exit}')"
-            app_team="$(printf '%s\n' "$app_info" | awk -F= '/^TeamIdentifier=/{print $2; exit}')"
-            sidecar_team="$(printf '%s\n' "$sidecar_info" | awk -F= '/^TeamIdentifier=/{print $2; exit}')"
+            app_authority="$(printf '%s\n' "$app_info" | awk '/^Authority=/{sub(/^Authority=/, ""); print; exit}')"
+            sidecar_authority="$(printf '%s\n' "$sidecar_info" | awk '/^Authority=/{sub(/^Authority=/, ""); print; exit}')"
+            app_team="$(printf '%s\n' "$app_info" | awk '/^TeamIdentifier=/{sub(/^TeamIdentifier=/, ""); print; exit}')"
+            sidecar_team="$(printf '%s\n' "$sidecar_info" | awk '/^TeamIdentifier=/{sub(/^TeamIdentifier=/, ""); print; exit}')"
 
             echo "App Authority:     ${app_authority}"
             echo "Sidecar Authority: ${sidecar_authority}"

@@ -132,7 +132,7 @@ Tauri CLI v2 fails local unsigned `tauri build` runs when `bundle.createUpdaterA
 2. `tauri-apps/tauri-action` merges both slices into Universal `Alibai.app/Contents/MacOS/alibai-sidecar`, signs all nested executables and `Alibai.app` inside-out with the same `APPLE_SIGNING_IDENTITY` + Hardened Runtime + `Entitlements.plist`, and notarizes + staples `Alibai.app`.
 3. The post-build verification step fails the workflow before any GitHub Release is created or modified (blocking `desktop-v*` asset upload/publication and `desktop-latest` mirroring, and leaving any pre-existing published release untouched) unless ALL checks pass:
    - `codesign --verify --deep --strict --verbose=2 Alibai.app`
-   - `codesign -dv --entitlements -` confirms `Alibai.app` and `Alibai.app/Contents/MacOS/alibai-sidecar` share the exact same `Authority` and `TeamIdentifier == $APPLE_TEAM_ID`
+   - `codesign -dvv --entitlements -` confirms `Alibai.app` and `Alibai.app/Contents/MacOS/alibai-sidecar` share the exact same `Authority` and `TeamIdentifier == $APPLE_TEAM_ID`
    - Sidecar entitlements include both `com.apple.security.cs.allow-jit` and `com.apple.security.cs.allow-unsigned-executable-memory`
    - `lipo -info` confirms both `alibai-desktop` and `alibai-sidecar` contain `arm64` and `x86_64`
    - `spctl -a -vvv -t exec Alibai.app` passes Gatekeeper / notarization verification
