@@ -43,7 +43,8 @@ Options:
 Signing (macOS targets on Darwin):
   When APPLE_SIGNING_IDENTITY is set, signs with Developer ID + Hardened Runtime
   (--options runtime --timestamp) and desktop/src-tauri/Entitlements.plist.
-  Optional APPLE_KEYCHAIN_PATH scopes codesign to a specific keychain.
+  Optional APPLE_KEYCHAIN_PATH (or APPLE_SIGNING_KEYCHAIN) scopes codesign to a
+  specific keychain.
   When unset, re-signs ad-hoc (codesign --force --sign -) for local execution.
 EOF
       exit 0
@@ -96,7 +97,12 @@ sign_macos_binary() {
     return 0
   fi
 
-  if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  local signing_identity="${APPLE_SIGNING_IDENTITY:-}"
+  signing_identity="${signing_identity#"${signing_identity%%[![:space:]]*}"}"
+  signing_identity="${signing_identity%"${signing_identity##*[![:space:]]}"}"
+  local signing_keychain="${APPLE_KEYCHAIN_PATH:-${APPLE_SIGNING_KEYCHAIN:-}}"
+
+  if [[ -n "$signing_identity" ]]; then
     if [[ ! -f "$entitlements" ]]; then
       echo "Missing required entitlements file for signed macOS sidecar: $entitlements" >&2
       exit 1
@@ -107,10 +113,10 @@ sign_macos_binary() {
       --options runtime
       --timestamp
       --entitlements "$entitlements"
-      --sign "$APPLE_SIGNING_IDENTITY"
+      --sign "$signing_identity"
     )
-    if [[ -n "${APPLE_KEYCHAIN_PATH:-}" ]]; then
-      codesign_args+=(--keychain "$APPLE_KEYCHAIN_PATH")
+    if [[ -n "$signing_keychain" ]]; then
+      codesign_args+=(--keychain "$signing_keychain")
     fi
     codesign "${codesign_args[@]}" "$out_bin"
     codesign --verify --deep --strict --verbose=2 "$out_bin"
