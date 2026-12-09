@@ -7,6 +7,11 @@ const settingsToggle = document.getElementById("settings-toggle");
 const settings = document.getElementById("settings");
 const languageButtons = settings.querySelectorAll("[data-lang]");
 const themeButtons = [...settings.querySelectorAll("[data-theme]")];
+const settingsDesktop = document.getElementById("settings-desktop");
+const settingsDesktopHeading = document.getElementById("settings-desktop-heading");
+const settingsAutostart = document.getElementById("settings-autostart");
+const settingsAutostartLabel = document.getElementById("settings-autostart-label");
+const settingsAutostartError = document.getElementById("settings-autostart-error");
 const copyStatus = el("p", "copy-status");
 copyStatus.setAttribute("role", "status");
 document.body.append(copyStatus);
@@ -16,6 +21,16 @@ const storedTheme = readPreference("alibai-theme");
 let theme = themeButtons.some((button) => button.dataset.theme === storedTheme) ? storedTheme : "System";
 const url = new URL(location.href);
 const demoRunsUrl = document.documentElement.dataset.runsUrl;
+const desktopInvoke = !demoRunsUrl && typeof window.__TAURI__?.core?.invoke === "function"
+  ? window.__TAURI__.core.invoke.bind(window.__TAURI__.core)
+  : null;
+const desktopListen = !demoRunsUrl && typeof window.__TAURI__?.event?.listen === "function"
+  ? window.__TAURI__.event.listen.bind(window.__TAURI__.event)
+  : null;
+let autostartEnabled = false;
+let autostartPending = false;
+let autostartRequest = 0;
+let autostartFailed = false;
 const storageUsage = demoRunsUrl ? null : el("p", "settings-section settings-usage");
 let usage;
 let usageRequest = 0;
@@ -174,7 +189,68 @@ function applyTheme() {
 settings.addEventListener("beforetoggle", ({ newState }) => {
   settingsToggle.setAttribute("aria-expanded", String(newState === "open"));
   if (newState === "open" && storageUsage) refreshStorageUsage();
+  if (newState === "open" && desktopInvoke) refreshAutostart();
 });
+
+function renderDesktopSettings() {
+  if (!settingsDesktop || !settingsAutostart) return;
+  settingsDesktop.hidden = !desktopInvoke;
+  if (!desktopInvoke) return;
+  settingsAutostart.setAttribute("aria-checked", String(autostartEnabled));
+  settingsAutostart.disabled = autostartPending;
+  if (settingsAutostartError) {
+    settingsAutostartError.hidden = !autostartFailed;
+    settingsAutostartError.textContent = autostartFailed ? t("autostartError") : "";
+  }
+}
+
+async function refreshAutostart() {
+  if (!desktopInvoke) return;
+  const request = ++autostartRequest;
+  try {
+    const enabled = await desktopInvoke("get_autostart_enabled");
+    if (request !== autostartRequest) return;
+    autostartEnabled = Boolean(enabled);
+    autostartFailed = false;
+  } catch {
+    if (request !== autostartRequest) return;
+    autostartFailed = true;
+  }
+  renderDesktopSettings();
+}
+
+if (desktopInvoke && settingsAutostart) {
+  renderDesktopSettings();
+  refreshAutostart();
+  settingsAutostart.addEventListener("click", async () => {
+    if (autostartPending) return;
+    const request = ++autostartRequest;
+    autostartPending = true;
+    autostartFailed = false;
+    renderDesktopSettings();
+    try {
+      const actual = await desktopInvoke("set_autostart_enabled", { enabled: !autostartEnabled });
+      if (request === autostartRequest) {
+        autostartEnabled = Boolean(actual);
+        autostartFailed = false;
+      }
+    } catch {
+      if (request === autostartRequest) autostartFailed = true;
+    } finally {
+      if (request === autostartRequest) {
+        autostartPending = false;
+        renderDesktopSettings();
+      }
+    }
+  });
+  if (desktopListen) {
+    desktopListen("alibai://autostart-changed", ({ payload }) => {
+      autostartEnabled = Boolean(payload);
+      autostartFailed = false;
+      renderDesktopSettings();
+    }).catch(() => {});
+  }
+}
 
 function showStorageUsage() {
   if (!storageUsage) return;
@@ -234,6 +310,9 @@ function applyLocale() {
   settingsToggle.title = t("settings");
   document.getElementById("settings-language").textContent = t("languageLabel");
   document.getElementById("settings-theme").textContent = t("theme");
+  if (settingsDesktopHeading) settingsDesktopHeading.textContent = t("desktopSection");
+  if (settingsAutostartLabel) settingsAutostartLabel.textContent = t("launchAtLogin");
+  renderDesktopSettings();
   showStorageUsage();
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
