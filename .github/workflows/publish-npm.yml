@@ -8,6 +8,8 @@ permissions: {}
 
 jobs:
   test:
+    # Only publish npm releases (v*); never run for desktop releases (desktop-v* / desktop-latest).
+    if: startsWith(github.event.release.tag_name, 'v') && !startsWith(github.event.release.tag_name, 'desktop-v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,6 +51,7 @@ jobs:
 
   publish:
     needs: test
+    if: success() && startsWith(github.event.release.tag_name, 'v') && !startsWith(github.event.release.tag_name, 'desktop-v')
     runs-on: ubuntu-latest
     permissions:
       id-token: write

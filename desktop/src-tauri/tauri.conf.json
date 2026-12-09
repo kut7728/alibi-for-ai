@@ -16,6 +16,7 @@
   "bundle": {
     "active": true,
     "targets": ["app"],
+    "createUpdaterArtifacts": false,
     "icon": [
       "icons/icon.icns",
       "icons/icon.png"
@@ -38,6 +39,12 @@
       "desktop": {
         "schemes": ["alibai"]
       }
+    },
+    "updater": {
+      "pubkey": "",
+      "endpoints": [
+        "https://github.com/kut7728/alibi-for-ai/releases/download/desktop-latest/latest.json"
+      ]
     }
   }
 }

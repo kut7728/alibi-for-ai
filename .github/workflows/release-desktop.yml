@@ -1,0 +1,403 @@
+name: Release Desktop (macOS)
+
+on:
+  push:
+    tags:
+      - 'desktop-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-macos:
+    name: Build Universal macOS Desktop
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check signing and updater secrets
+        id: secrets_check
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          is_tag_release="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/desktop-v* ]]; then
+            is_tag_release="true"
+          fi
+
+          missing=()
+          for name in \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID \
+            TAURI_SIGNING_PRIVATE_KEY; do
+            if [[ -z "${!name:-}" ]]; then
+              missing+=("Secret: ${name}")
+            fi
+          done
+
+          updater_pubkey="$(python3 -c 'import json; conf = json.load(open("desktop/src-tauri/tauri.conf.json", encoding="utf-8")); print(str(conf.get("plugins", {}).get("updater", {}).get("pubkey", "")).strip())')"
+          pubkey_lower="$(printf '%s' "$updater_pubkey" | tr '[:upper:]' '[:lower:]')"
+          if [[ ${#updater_pubkey} -lt 16 \
+             || "$updater_pubkey" == *[[:space:]]* \
+             || "$updater_pubkey" == \<* \
+             || "$updater_pubkey" == *\> \
+             || "$pubkey_lower" == *placeholder* \
+             || "$pubkey_lower" == *replace_me* \
+             || "$pubkey_lower" == *your_public_key* ]]; then
+            missing+=("Config: desktop/src-tauri/tauri.conf.json -> plugins.updater.pubkey")
+          fi
+
+          if [[ "$is_tag_release" == "true" ]]; then
+            conf_version="$(python3 -c 'import json; conf = json.load(open("desktop/src-tauri/tauri.conf.json", encoding="utf-8")); print(str(conf.get("version", "")).strip())')"
+            tag_version="${GITHUB_REF_NAME#desktop-v}"
+            if [[ "$tag_version" != "$conf_version" ]]; then
+              echo "::error::Desktop release tag '${GITHUB_REF_NAME}' (${tag_version}) does not match desktop/src-tauri/tauri.conf.json version (${conf_version})."
+              exit 1
+            fi
+          fi
+
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "Missing signing/updater configuration:"
+            printf '  - %s\n' "${missing[@]}"
+
+            if [[ "$is_tag_release" == "true" ]]; then
+              {
+                echo "### Desktop Release Blocked — Missing Signing/Updater Configuration"
+                echo ""
+                echo "Refusing to publish an unsigned or broken release for \`${GITHUB_REF_NAME}\`."
+                echo ""
+                echo "Missing items:"
+                printf -- '- `%s`\n' "${missing[@]}"
+                echo ""
+                echo "See \`docs/desktop-release.md\` for the complete setup checklist."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Cannot publish signed desktop release '${GITHUB_REF_NAME}' because required secrets or plugins.updater.pubkey are missing. See docs/desktop-release.md."
+              exit 1
+            fi
+
+            {
+              echo "### Unsigned Dry-Run Mode (\`workflow_dispatch\`)"
+              echo ""
+              echo "Signing, notarization, and GitHub Release upload are skipped because the following items are not yet configured:"
+              printf -- '- `%s`\n' "${missing[@]}"
+              echo ""
+              echo "Proceeding with an unsigned Universal macOS (\`arm64\` + \`x86_64\`) build and sidecar verification. See \`docs/desktop-release.md\` to configure secrets."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "signing_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "publish_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "All required Apple signing/notarization secrets, updater signing key, and plugins.updater.pubkey are present."
+            echo "signing_enabled=true" >> "$GITHUB_OUTPUT"
+            if [[ "$is_tag_release" == "true" ]]; then
+              echo "publish_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "workflow_dispatch dry-run: signed Universal build will run WITHOUT publishing a GitHub Release."
+              echo "publish_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Build and sign Universal Bun sidecar binaries (signed mode)
+        if: steps.secrets_check.outputs.signing_enabled == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+
+          cert_path="$RUNNER_TEMP/sidecar-certificate.p12"
+          keychain_path="$RUNNER_TEMP/sidecar-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+
+          cleanup() {
+            rm -f "$cert_path"
+            security delete-keychain "$keychain_path" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert_path"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$cert_path" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$keychain_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain_path"
+
+          APPLE_KEYCHAIN_PATH="$keychain_path" \
+          APPLE_SIGNING_IDENTITY="$APPLE_SIGNING_IDENTITY" \
+            ./desktop/scripts/build-sidecar.sh --universal
+
+          file desktop/src-tauri/binaries/alibai-sidecar-aarch64-apple-darwin \
+               desktop/src-tauri/binaries/alibai-sidecar-x86_64-apple-darwin
+
+      - name: Build Universal Bun sidecar binaries (unsigned dry-run)
+        if: steps.secrets_check.outputs.signing_enabled != 'true'
+        run: |
+          set -euo pipefail
+          ./desktop/scripts/build-sidecar.sh --universal
+          file desktop/src-tauri/binaries/alibai-sidecar-aarch64-apple-darwin \
+               desktop/src-tauri/binaries/alibai-sidecar-x86_64-apple-darwin
+
+      - name: Verify host Bun sidecar endpoints
+        run: node desktop/scripts/verify-sidecar.mjs
+
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test
+
+      - name: Create GitHub Release (make_latest=false)
+        id: create_release
+        if: steps.secrets_check.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#desktop-v}"
+          prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          existing_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.id' 2>/dev/null || true)"
+          if [[ -n "$existing_id" ]]; then
+            release_id="$existing_id"
+            created="false"
+            echo "Reusing existing GitHub Release id=${release_id} for ${tag}"
+          else
+            release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
+              -X POST \
+              -f tag_name="$tag" \
+              -f name="Alibai Desktop v${version}" \
+              -F draft=false \
+              -F prerelease="$prerelease" \
+              -f make_latest="false" \
+              -F generate_release_notes=true \
+              --jq '.id')"
+            created="true"
+            echo "Created GitHub Release id=${release_id} for ${tag} (make_latest=false)"
+          fi
+
+          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
+          echo "created=${created}" >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign, notarize, and upload Universal macOS release
+        if: steps.secrets_check.outputs.publish_release == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: desktop
+          releaseId: ${{ steps.create_release.outputs.release_id }}
+          includeUpdaterJson: true
+          updaterJsonKeepUniversal: true
+          args: --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":true}}'
+
+      - name: Build, sign, and notarize Universal macOS bundle (workflow_dispatch signed dry-run)
+        if: steps.secrets_check.outputs.publish_release != 'true' && steps.secrets_check.outputs.signing_enabled == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: desktop
+          includeUpdaterJson: false
+          args: --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":true}}'
+
+      - name: Build Universal macOS app bundle (workflow_dispatch unsigned dry-run)
+        if: steps.secrets_check.outputs.publish_release != 'true' && steps.secrets_check.outputs.signing_enabled != 'true'
+        working-directory: desktop
+        run: npx --yes @tauri-apps/cli@2 build --target universal-apple-darwin --bundles app
+
+      - name: Verify Universal binaries, sidecar signature, entitlements, and Gatekeeper
+        env:
+          SIGNING_ENABLED: ${{ steps.secrets_check.outputs.signing_enabled }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          app_path="desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/Alibai.app"
+          main_bin="${app_path}/Contents/MacOS/alibai-desktop"
+          sidecar_bin="${app_path}/Contents/MacOS/alibai-sidecar"
+
+          test -d "$app_path"
+          test -x "$main_bin"
+          test -x "$sidecar_bin"
+
+          echo "==> Checking Universal Mach-O architectures (lipo -info)"
+          main_lipo="$(lipo -info "$main_bin")"
+          sidecar_lipo="$(lipo -info "$sidecar_bin")"
+          echo "main:    $main_lipo"
+          echo "sidecar: $sidecar_lipo"
+
+          for line in "$main_lipo" "$sidecar_lipo"; do
+            if [[ "$line" != *arm64* || "$line" != *x86_64* ]]; then
+              echo "::error::Expected Universal binary containing both arm64 and x86_64, got: $line"
+              exit 1
+            fi
+          done
+
+          echo "==> Checking sidecar JIT entitlements"
+          sidecar_info="$(codesign -dv --entitlements - "$sidecar_bin" 2>&1)"
+          echo "$sidecar_info"
+          for entitlement in \
+            "com.apple.security.cs.allow-jit" \
+            "com.apple.security.cs.allow-unsigned-executable-memory"; do
+            if ! printf '%s\n' "$sidecar_info" | grep -q "$entitlement"; then
+              echo "::error::Sidecar binary is missing required entitlement: $entitlement"
+              exit 1
+            fi
+          done
+
+          if [[ "$SIGNING_ENABLED" == "true" ]]; then
+            echo "==> Verifying deep strict bundle signature"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+
+            echo "==> Comparing App vs Sidecar signing Authority and TeamIdentifier"
+            app_info="$(codesign -dv --entitlements - "$app_path" 2>&1)"
+            echo "$app_info"
+
+            app_authority="$(printf '%s\n' "$app_info" | awk -F= '/^Authority=/{print $2; exit}')"
+            sidecar_authority="$(printf '%s\n' "$sidecar_info" | awk -F= '/^Authority=/{print $2; exit}')"
+            app_team="$(printf '%s\n' "$app_info" | awk -F= '/^TeamIdentifier=/{print $2; exit}')"
+            sidecar_team="$(printf '%s\n' "$sidecar_info" | awk -F= '/^TeamIdentifier=/{print $2; exit}')"
+
+            echo "App Authority:     ${app_authority}"
+            echo "Sidecar Authority: ${sidecar_authority}"
+            echo "App TeamID:        ${app_team}"
+            echo "Sidecar TeamID:    ${sidecar_team}"
+
+            if [[ -z "$app_authority" || "$app_authority" != "$sidecar_authority" ]]; then
+              echo "::error::App Authority ('${app_authority}') and Sidecar Authority ('${sidecar_authority}') do not match."
+              exit 1
+            fi
+
+            if [[ -z "$app_team" || "$app_team" != "$APPLE_TEAM_ID" || "$sidecar_team" != "$APPLE_TEAM_ID" ]]; then
+              echo "::error::TeamIdentifier mismatch (expected '${APPLE_TEAM_ID}', app='${app_team}', sidecar='${sidecar_team}')."
+              exit 1
+            fi
+
+            echo "==> Checking Gatekeeper / Notarization acceptance (spctl)"
+            spctl -a -vvv -t exec "$app_path"
+          else
+            echo "==> Unsigned dry-run: verifying ad-hoc sidecar signature"
+            codesign --verify --deep --strict "$sidecar_bin"
+          fi
+
+      - name: Mirror latest.json to rolling desktop-latest release (make_latest=false)
+        if: steps.secrets_check.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          updater_dir="$RUNNER_TEMP/updater"
+          mkdir -p "$updater_dir"
+
+          gh release download "${GITHUB_REF_NAME}" \
+            --pattern "latest.json" \
+            --dir "$updater_dir" \
+            --clobber
+
+          latest_json="${updater_dir}/latest.json"
+          test -s "$latest_json"
+
+          node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (!data.version || !data.platforms || typeof data.platforms !== "object") {
+              throw new Error("latest.json missing version or platforms");
+            }
+            for (const key of ["darwin-aarch64", "darwin-x86_64"]) {
+              const entry = data.platforms[key];
+              if (!entry || !entry.url || !entry.signature) {
+                throw new Error(`latest.json missing required platform entry: ${key}`);
+              }
+              if (!entry.url.startsWith("https://github.com/") || entry.url.includes("/untagged-")) {
+                throw new Error(`Invalid updater asset URL for ${key}: ${entry.url}`);
+              }
+            }
+            console.log(`Validated latest.json for version ${data.version} with platforms: ${Object.keys(data.platforms).join(", ")}`);
+          ' "$latest_json"
+
+          if ! gh release view desktop-latest >/dev/null 2>&1; then
+            gh release create desktop-latest \
+              --target "${GITHUB_SHA}" \
+              --title "Alibai Desktop (Latest Updater Manifest)" \
+              --notes "Rolling auto-updater manifest (\`latest.json\`) for Alibai Desktop. Download DMG installers from the versioned \`desktop-v*\` releases." \
+              --latest=false
+          fi
+
+          gh release upload desktop-latest "$latest_json" --clobber
+
+          desktop_latest_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/desktop-latest" --jq '.id')"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${desktop_latest_id}" \
+            -X PATCH \
+            -f make_latest="false" >/dev/null
+          echo "Mirrored latest.json to desktop-latest release (make_latest=false)."
+
+      - name: Clean up empty release on failure
+        if: failure() && steps.create_release.outputs.created == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          release_id="${{ steps.create_release.outputs.release_id }}"
+          asset_count="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets" --jq 'length' 2>/dev/null || echo 1)"
+          if [[ "$asset_count" == "0" ]]; then
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -X DELETE
+            echo "Deleted empty GitHub Release ${release_id} after build failure."
+          fi
