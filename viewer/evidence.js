@@ -671,6 +671,8 @@ async function buildReport(run, exhibits, selected, groupBy) {
   return "<!doctype html>\n" + report.documentElement.outerHTML;
 }
 
+const AFTERPRINT_TIMEOUT_MS = 10_000;
+
 async function exportReport(run, exhibits, selected, print, groupBy) {
   const report = await buildReport(run, exhibits, selected, groupBy);
   if (!print) {
@@ -679,6 +681,11 @@ async function exportReport(run, exhibits, selected, print, groupBy) {
     download.download = `alibai-${run.id.slice(0, 8)}.html`;
     download.click();
     setTimeout(() => URL.revokeObjectURL(href), 30_000);
+    return;
+  }
+
+  if (typeof desktopInvoke === "function") {
+    await desktopInvoke("print_report_html", { html: report });
     return;
   }
 
@@ -693,11 +700,34 @@ async function exportReport(run, exhibits, selected, print, groupBy) {
     page.close();
     await Promise.all([...page.images].map((image) => image.decode().catch(() => {})));
     await page.fonts.ready;
-    await new Promise((resolve) => {
-      frame.contentWindow.addEventListener("afterprint", resolve, { once: true });
-      frame.contentWindow.print();
+    await new Promise((resolve, reject) => {
+      const printWindow = frame.contentWindow;
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        printWindow?.removeEventListener("afterprint", done);
+        resolve();
+      };
+      const timeoutMs = Number.isFinite(exportReport.afterprintTimeoutMs) && exportReport.afterprintTimeoutMs > 0
+        ? exportReport.afterprintTimeoutMs
+        : AFTERPRINT_TIMEOUT_MS;
+      const timer = setTimeout(done, timeoutMs);
+      printWindow.addEventListener("afterprint", done, { once: true });
+      try {
+        printWindow.print();
+      } catch (error) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          printWindow?.removeEventListener("afterprint", done);
+          reject(error);
+        }
+      }
     });
   } finally {
     frame.remove();
   }
 }
+exportReport.afterprintTimeoutMs = AFTERPRINT_TIMEOUT_MS;

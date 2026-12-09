@@ -3796,3 +3796,232 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
 
   await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
 });
+
+test("Browser PDF export recovers via afterprint timeout guard when afterprint never fires", {
+  skip: !chromium, timeout: 15000,
+}, async (t) => {
+  const { url, root } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Page.enable");
+  await send("Page.navigate", { url: `${url}?lang=en#case/${sample.id}` });
+  await waitFor('document.querySelector(".case-detail") && document.querySelector(".select-all input")');
+
+  const outcome = await evaluate(`(async () => {
+    exportReport.afterprintTimeoutMs = 150;
+    document.querySelector(".select-all input").click();
+    let printCalls = 0;
+    const origAppend = Element.prototype.append;
+    Element.prototype.append = function (...nodes) {
+      const result = origAppend.apply(this, nodes);
+      for (const node of nodes) {
+        if (node?.classList?.contains?.("report-print-frame")) {
+          // Override print() to return without ever firing afterprint.
+          Object.defineProperty(node.contentWindow, "print", {
+            configurable: true,
+            value: () => { printCalls++; },
+          });
+        }
+      }
+      return result;
+    };
+    try {
+      const pdfBtn = document.querySelector(".report-pdf");
+      pdfBtn.click();
+      await new Promise((r) => setTimeout(r, 400));
+      return {
+        printCalls,
+        disabled: pdfBtn.disabled,
+        status: document.querySelector(".export-status").textContent,
+        remainingFrames: document.querySelectorAll(".report-print-frame").length,
+      };
+    } finally {
+      Element.prototype.append = origAppend;
+    }
+  })()`);
+
+  assert.deepEqual(outcome, {
+    printCalls: 1,
+    disabled: false,
+    status: "",
+    remainingFrames: 0,
+  });
+});
+
+test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and stay inactive in static Pages", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root } = await fixture(t);
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") loadWaiters.shift()?.();
+  });
+  await send("Page.enable");
+  const navigateAndWait = async (targetUrl) => {
+    const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+    await send("Page.navigate", { url: targetUrl });
+    await loaded;
+  };
+
+  const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        const listeners = new Map();
+        window.__mockSubscribedEvents = [];
+        window.__mockInvokes = [];
+        window.__failNextPrint = false;
+        window.__emitDesktopEvent = (name, payload) => {
+          for (const cb of listeners.get(name) ?? []) cb({ payload });
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd, args) => {
+              window.__mockInvokes.push({ cmd, args });
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "print_report_html") {
+                if (window.__failNextPrint) {
+                  window.__failNextPrint = false;
+                  throw new Error("print failed");
+                }
+                return null;
+              }
+              if (cmd === "reveal_in_finder") return null;
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: {
+            listen: async (eventName, cb) => {
+              window.__mockSubscribedEvents.push(eventName);
+              const list = listeners.get(eventName) ?? [];
+              list.push(cb);
+              listeners.set(eventName, list);
+              return () => {};
+            },
+          },
+        };
+      })();
+    `,
+  });
+
+  await navigateAndWait(`${url}?lang=en#case/${sample.id}`);
+  await waitFor('document.querySelector(".case-detail") && document.querySelector(".select-all input")');
+  assert.ok((await evaluate("window.__mockSubscribedEvents")).includes("alibai://download-finished"));
+
+  // Select evidence so .export-remote becomes visible, then invoke desktop PDF export.
+  await evaluate('document.querySelector(".select-all input").click()');
+  await waitFor('!document.querySelector(".export-remote").hidden');
+  await evaluate('document.querySelector(".report-pdf").click()');
+  await waitFor('window.__mockInvokes.some((call) => call.cmd === "print_report_html") && !document.querySelector(".report-pdf").disabled');
+
+  const pdfCall = await evaluate(`(() => {
+    const call = window.__mockInvokes.find((entry) => entry.cmd === "print_report_html");
+    return {
+      hasDoctype: typeof call?.args?.html === "string" && call.args.html.startsWith("<!doctype html>"),
+      frames: document.querySelectorAll(".report-print-frame").length,
+      status: document.querySelector(".export-status").textContent,
+      disabled: document.querySelector(".report-pdf").disabled,
+    };
+  })()`);
+  assert.deepEqual(pdfCall, { hasDoctype: true, frames: 0, status: "", disabled: false });
+
+  // Trigger HTML download-finished toast while .export-remote is visible and verify layout, non-overlap, and reveal_in_finder.
+  const fullPath = "/Users/tester/Downloads/alibai-12345678.html";
+  const displayPath = "~/Downloads/alibai-12345678.html";
+  await evaluate(`(() => {
+    showDownloadToast.autoDismissMs = 350;
+    window.__emitDesktopEvent("alibai://download-finished", {
+      success: true,
+      path: ${JSON.stringify(fullPath)},
+      displayPath: ${JSON.stringify(displayPath)},
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(".download-toast"))');
+
+  // Pause via pointerenter so it doesn't auto-dismiss while inspecting, and wait for entrance animation to finish.
+  await evaluate(`(async () => {
+    const toast = document.querySelector(".download-toast");
+    toast.dispatchEvent(new Event("pointerenter"));
+    await new Promise((r) => setTimeout(r, 200));
+  })()`);
+  const toastInfo = await evaluate(`(() => {
+    const toast = document.querySelector(".download-toast");
+    const remote = document.querySelector(".export-remote");
+    const toastRect = toast.getBoundingClientRect();
+    const remoteRect = remote.getBoundingClientRect();
+    const pathEl = toast.querySelector(".download-toast-path");
+    return {
+      role: toast.getAttribute("role"),
+      ariaLive: toast.getAttribute("aria-live"),
+      title: toast.querySelector(".download-toast-title").textContent,
+      displayPath: pathEl.textContent,
+      fullPathTitle: pathEl.title,
+      revealLabel: toast.querySelector(".download-toast-reveal").textContent,
+      computedBottom: getComputedStyle(toast).bottom,
+      noOverlapWithExportRemote: toastRect.bottom <= remoteRect.top + 1 || toastRect.left >= remoteRect.right,
+    };
+  })()`);
+  assert.deepEqual(toastInfo, {
+    role: "status",
+    ariaLive: "polite",
+    title: "HTML report saved",
+    displayPath,
+    fullPathTitle: fullPath,
+    revealLabel: "Reveal in Finder",
+    computedBottom: "84px",
+    noOverlapWithExportRemote: true,
+  });
+
+  // Verify Reveal in Finder IPC invocation.
+  await evaluate('document.querySelector(".download-toast-reveal").click()');
+  await waitFor('window.__mockInvokes.some((call) => call.cmd === "reveal_in_finder")');
+  assert.deepEqual(
+    await evaluate('window.__mockInvokes.find((call) => call.cmd === "reveal_in_finder")?.args'),
+    { path: fullPath },
+  );
+
+  // Verify Korean & Japanese live localization on the active toast.
+  await evaluate('document.querySelector(\'[data-lang="ko"]\').click()');
+  assert.deepEqual(await evaluate(`({
+    title: document.querySelector(".download-toast-title").textContent,
+    reveal: document.querySelector(".download-toast-reveal").textContent,
+  })`), { title: "HTML 보고서가 저장되었습니다", reveal: "Finder에서 보기" });
+  await evaluate('document.querySelector(\'[data-lang="ja"]\').click()');
+  assert.deepEqual(await evaluate(`({
+    title: document.querySelector(".download-toast-title").textContent,
+    reveal: document.querySelector(".download-toast-reveal").textContent,
+  })`), { title: "HTML レポートを保存しました", reveal: "Finder で表示" });
+  await evaluate('document.querySelector(\'[data-lang="en"]\').click()');
+
+  // Verify Escape dismisses immediately.
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+  await waitFor('!document.querySelector(".download-toast")');
+
+  // Verify desktop PDF error still re-enables export buttons and surfaces reportError.
+  await evaluate('window.__failNextPrint = true; document.querySelector(".report-pdf").click();');
+  await waitFor('document.querySelector(".export-status").textContent.length > 0 && !document.querySelector(".report-pdf").disabled');
+
+  // Verify error toast uses role="alert", .is-error, and auto-dismisses when not hovered/focused.
+  await evaluate(`(() => {
+    showDownloadToast.autoDismissMs = 200;
+    window.__emitDesktopEvent("alibai://download-finished", { success: false, path: null, displayPath: null });
+  })()`);
+  await waitFor('Boolean(document.querySelector(".download-toast.is-error"))');
+  assert.deepEqual(await evaluate(`({
+    role: document.querySelector(".download-toast").getAttribute("role"),
+    title: document.querySelector(".download-toast-title").textContent,
+    hasReveal: Boolean(document.querySelector(".download-toast-reveal")),
+  })`), { role: "alert", title: "Could not save HTML report", hasReveal: false });
+  await waitFor('!document.querySelector(".download-toast")');
+
+  // Static Pages mode must NEVER subscribe to alibai://download-finished.
+  const siteRoot = await mkdtemp(join(tmpdir(), "alibai-pages-download-toast-check-"));
+  t.after(() => rm(siteRoot, { recursive: true, force: true }));
+  for (const dir of ["viewer", "examples"]) {
+    await cp(join(__dirname, "..", dir), join(siteRoot, dir), { recursive: true });
+  }
+  const demoUrl = await serveSite(t, await buildPages(siteRoot));
+  await navigateAndWait(demoUrl + "?lang=en");
+  await waitFor('document.querySelectorAll("tbody tr").length > 0');
+  assert.deepEqual(await evaluate("window.__mockSubscribedEvents"), []);
+
+  await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+});

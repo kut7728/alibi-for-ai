@@ -31,6 +31,14 @@ let autostartEnabled = false;
 let autostartPending = false;
 let autostartRequest = 0;
 let autostartFailed = false;
+const DOWNLOAD_TOAST_TIMEOUT_MS = 7000;
+let downloadToast = null;
+let downloadToastTimer = null;
+let downloadToastRemaining = 0;
+let downloadToastStartedAt = 0;
+let downloadToastPausedByPointer = false;
+let downloadToastPausedByFocus = false;
+let downloadToastState = null;
 const storageUsage = demoRunsUrl ? null : el("p", "settings-section settings-usage");
 let usage;
 let usageRequest = 0;
@@ -313,6 +321,7 @@ function applyLocale() {
   if (settingsDesktopHeading) settingsDesktopHeading.textContent = t("desktopSection");
   if (settingsAutostartLabel) settingsAutostartLabel.textContent = t("launchAtLogin");
   renderDesktopSettings();
+  refreshDownloadToastLocale();
   showStorageUsage();
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
@@ -1856,10 +1865,136 @@ async function pollRuns() {
   }
 }
 
+function onDownloadToastKeydown(event) {
+  if (event.key === "Escape") dismissDownloadToast();
+}
+
+function pauseDownloadToast() {
+  if (!downloadToastTimer) return;
+  clearTimeout(downloadToastTimer);
+  downloadToastTimer = null;
+  downloadToastRemaining = Math.max(0, downloadToastRemaining - (Date.now() - downloadToastStartedAt));
+}
+
+function scheduleDownloadToastDismiss() {
+  if (!downloadToast || downloadToastPausedByPointer || downloadToastPausedByFocus) return;
+  clearTimeout(downloadToastTimer);
+  downloadToastStartedAt = Date.now();
+  downloadToastTimer = setTimeout(dismissDownloadToast, Math.max(0, downloadToastRemaining));
+}
+
+function dismissDownloadToast() {
+  if (downloadToastTimer) {
+    clearTimeout(downloadToastTimer);
+    downloadToastTimer = null;
+  }
+  document.removeEventListener("keydown", onDownloadToastKeydown);
+  downloadToast?.remove();
+  downloadToast = null;
+  downloadToastState = null;
+  downloadToastRemaining = 0;
+  downloadToastPausedByPointer = false;
+  downloadToastPausedByFocus = false;
+}
+
+function refreshDownloadToastLocale() {
+  if (!downloadToastState) return;
+  const { success, titleNode, closeButton, revealButton, errorNode } = downloadToastState;
+  titleNode.textContent = t(success ? "downloadSavedTitle" : "downloadFailedTitle");
+  closeButton.setAttribute("aria-label", t("dismissToast"));
+  if (revealButton) revealButton.textContent = t("revealInFinder");
+  if (errorNode && !errorNode.hidden) errorNode.textContent = t("revealInFinderError");
+}
+
+function showDownloadToast(payload) {
+  dismissDownloadToast();
+  const success = Boolean(payload?.success);
+  const fullPath = typeof payload?.path === "string" && payload.path.trim() ? payload.path.trim() : "";
+  const displayPath = typeof payload?.displayPath === "string" && payload.displayPath.trim()
+    ? payload.displayPath.trim()
+    : fullPath;
+
+  const toast = el("div", success ? "download-toast" : "download-toast is-error");
+  toast.setAttribute("role", success ? "status" : "alert");
+  toast.setAttribute("aria-live", success ? "polite" : "assertive");
+  toast.setAttribute("aria-atomic", "true");
+
+  const titleNode = el("p", "download-toast-title", t(success ? "downloadSavedTitle" : "downloadFailedTitle"));
+  const copy = el("div", "download-toast-copy", titleNode);
+  if (displayPath) {
+    const pathNode = el("p", "download-toast-path", displayPath);
+    pathNode.title = fullPath || displayPath;
+    copy.append(pathNode);
+  }
+
+  const closeButton = el("button", "download-toast-close", "×");
+  closeButton.type = "button";
+  closeButton.setAttribute("aria-label", t("dismissToast"));
+  closeButton.addEventListener("click", dismissDownloadToast);
+
+  toast.append(el("div", "download-toast-head", copy, closeButton));
+
+  let revealButton = null;
+  let errorNode = null;
+  if (success && fullPath && desktopInvoke) {
+    revealButton = el("button", "evidence-button download-toast-reveal", t("revealInFinder"));
+    revealButton.type = "button";
+    errorNode = el("p", "download-toast-error");
+    errorNode.setAttribute("role", "alert");
+    errorNode.hidden = true;
+    revealButton.addEventListener("click", async () => {
+      revealButton.disabled = true;
+      errorNode.hidden = true;
+      try {
+        await desktopInvoke("reveal_in_finder", { path: fullPath });
+      } catch {
+        errorNode.textContent = t("revealInFinderError");
+        errorNode.hidden = false;
+      } finally {
+        revealButton.disabled = false;
+      }
+    });
+    toast.append(el("div", "download-toast-actions", revealButton, errorNode));
+  }
+
+  toast.addEventListener("pointerenter", () => {
+    downloadToastPausedByPointer = true;
+    pauseDownloadToast();
+  });
+  toast.addEventListener("pointerleave", () => {
+    downloadToastPausedByPointer = false;
+    scheduleDownloadToastDismiss();
+  });
+  toast.addEventListener("focusin", () => {
+    downloadToastPausedByFocus = true;
+    pauseDownloadToast();
+  });
+  toast.addEventListener("focusout", (event) => {
+    if (!toast.contains(event.relatedTarget)) {
+      downloadToastPausedByFocus = false;
+      scheduleDownloadToastDismiss();
+    }
+  });
+
+  const timeoutMs = Number.isFinite(showDownloadToast.autoDismissMs) && showDownloadToast.autoDismissMs > 0
+    ? showDownloadToast.autoDismissMs
+    : DOWNLOAD_TOAST_TIMEOUT_MS;
+  downloadToast = toast;
+  downloadToastState = { success, titleNode, closeButton, revealButton, errorNode };
+  downloadToastRemaining = timeoutMs;
+  document.body.append(toast);
+  document.addEventListener("keydown", onDownloadToastKeydown);
+  scheduleDownloadToastDismiss();
+}
+showDownloadToast.autoDismissMs = DOWNLOAD_TOAST_TIMEOUT_MS;
+
 if (desktopListen) {
   desktopListen("alibai://runs-changed", () => {
     if (timeline) schedulePollRuns();
     void refreshRunsNow();
+  }).catch(() => {});
+  desktopListen("alibai://download-finished", (event) => {
+    showDownloadToast(event?.payload ?? {});
   }).catch(() => {});
 }
 
