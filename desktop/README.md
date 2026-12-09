@@ -8,6 +8,8 @@ macOS Tauri 2 desktop shell for the `alibai` viewer. Spawns the bundled `alibai`
 - **Close-to-Tray Lifecycle:** Closing the main window hides it to the menubar while keeping the sidecar running; clicking the Dock icon, **Open Alibai**, or a recent case reopens it. Explicit quit (**Quit Alibai** or `Cmd+Q`) exits the app and terminates the sidecar cleanly.
 - **Launch at Login:** Synced macOS LaunchAgent toggle available in both the menubar tray menu and the viewer's Settings popover (desktop-only).
 - **Single Instance & Window State:** Secondary launches focus the existing window without spawning a duplicate sidecar, and window size/position persist across restarts without trapping the window hidden.
+- **Central `runs/` Watcher & Live Auto-Refresh:** Watches the central runs directory (or its nearest existing ancestor until `runs/` is created) with 400ms trailing debounce, keeps the menubar Recent Cases list live, and emits `alibai://runs-changed` so the viewer refreshes in place without losing filters, comment drafts, or open dialogs.
+- **Native macOS Notifications (Click-to-Open):** Uses `UNUserNotificationCenter` with a `UNUserNotificationCenterDelegate` (plus `tauri-plugin-notification` fallback) to notify on new runs and verdict transitions (`Holds` / `Broken` / `Info`), bringing the window forward and opening `#case/<id>` when clicked. Set `ALIBAI_DESKTOP_DISABLE_OS_NOTIFICATIONS=1` to suppress OS notification delivery during automated runs.
 
 ## Prerequisites
 
