@@ -3797,7 +3797,7 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
   await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
 });
 
-test("Browser PDF export recovers via afterprint timeout guard when afterprint never fires", {
+test("Browser PDF export recovers via afterprint timeout guard while keeping print iframe until afterprint or next export", {
   skip: !chromium, timeout: 15000,
 }, async (t) => {
   const { url, root } = await fixture(t);
@@ -3815,7 +3815,7 @@ test("Browser PDF export recovers via afterprint timeout guard when afterprint n
       const result = origAppend.apply(this, nodes);
       for (const node of nodes) {
         if (node?.classList?.contains?.("report-print-frame")) {
-          // Override print() to return without ever firing afterprint.
+          // Override print() to return without firing afterprint immediately.
           Object.defineProperty(node.contentWindow, "print", {
             configurable: true,
             value: () => { printCalls++; },
@@ -3826,13 +3826,42 @@ test("Browser PDF export recovers via afterprint timeout guard when afterprint n
     };
     try {
       const pdfBtn = document.querySelector(".report-pdf");
+
+      // 1. Timeout clears busy state & re-enables buttons while keeping print iframe attached.
       pdfBtn.click();
-      await new Promise((r) => setTimeout(r, 400));
-      return {
+      await new Promise((r) => setTimeout(r, 350));
+      const firstFrame = document.querySelector(".report-print-frame");
+      const afterTimeout = {
         printCalls,
         disabled: pdfBtn.disabled,
         status: document.querySelector(".export-status").textContent,
-        remainingFrames: document.querySelectorAll(".report-print-frame").length,
+        framesAttached: document.querySelectorAll(".report-print-frame").length,
+      };
+
+      // 2. Late afterprint cleanly removes the lingering print iframe.
+      firstFrame.contentWindow.dispatchEvent(new Event("afterprint"));
+      const framesAfterLateAfterprint = document.querySelectorAll(".report-print-frame").length;
+
+      // 3. If a lingering iframe never fires afterprint, starting a new PDF export replaces it cleanly without accumulating frames.
+      pdfBtn.click();
+      await new Promise((r) => setTimeout(r, 350));
+      const secondFrame = document.querySelector(".report-print-frame");
+      pdfBtn.click();
+      await new Promise((r) => setTimeout(r, 350));
+      const thirdFrame = document.querySelector(".report-print-frame");
+      const afterReplacement = {
+        secondRemoved: !secondFrame.isConnected,
+        thirdAttached: Boolean(thirdFrame && thirdFrame !== secondFrame && thirdFrame.isConnected),
+        framesCount: document.querySelectorAll(".report-print-frame").length,
+      };
+      thirdFrame.contentWindow.dispatchEvent(new Event("afterprint"));
+      const framesAtEnd = document.querySelectorAll(".report-print-frame").length;
+
+      return {
+        afterTimeout,
+        framesAfterLateAfterprint,
+        afterReplacement,
+        framesAtEnd,
       };
     } finally {
       Element.prototype.append = origAppend;
@@ -3840,10 +3869,19 @@ test("Browser PDF export recovers via afterprint timeout guard when afterprint n
   })()`);
 
   assert.deepEqual(outcome, {
-    printCalls: 1,
-    disabled: false,
-    status: "",
-    remainingFrames: 0,
+    afterTimeout: {
+      printCalls: 1,
+      disabled: false,
+      status: "",
+      framesAttached: 1,
+    },
+    framesAfterLateAfterprint: 0,
+    afterReplacement: {
+      secondRemoved: true,
+      thirdAttached: true,
+      framesCount: 1,
+    },
+    framesAtEnd: 0,
   });
 });
 
