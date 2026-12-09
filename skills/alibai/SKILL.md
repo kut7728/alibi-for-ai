@@ -3,6 +3,23 @@ name: alibai
 description: Run tests and record local evidence with Alibi for AI, including UI screenshots and logic outputs from base and current code. Use when asked to test with Alibai, for example "alibai로 테스트해줘".
 ---
 
+## Choose what to record
+
+Match the recorded evidence to the kind of change before choosing targets or starting a run:
+
+- **UI changed**: Capture matching checkpoints on `base` and `head` using identical reproduction steps (Before/After UI comparison via `alibai capture`, or `alibai step` when verified capture does not apply).
+- **Figma frame or link provided**: Attach the design export to the same checkpoint with `alibai design` (reusing the checkpoint's final capture for Figma + Before/After comparison; never use `alibai reference` or add a duplicate `alibai step`).
+- **Calculation or validation logic changed**: Record same-input before/after checks with `alibai check`.
+- **Multiple devices or viewports**: Repeat the same checkpoints for each target so the viewer compares them side by side in **Grouped** view.
+- **No before screen (design-only review)**: Record the Figma export and current app screenshot together with `alibai design --app` (and target flags) in a single command, without a separate `alibai step`.
+- **Change spans multiple types**: Record all applicable evidence (UI, design, and logic checks) together inside a single run/case.
+
+When the scope is ambiguous, apply these defaults:
+
+- Even for a logic change, if visible screen output changes, capture UI screenshots in addition to `alibai check`.
+- If a Figma link appears in the conversation, ticket, or PR description, find and attach it with `alibai design`; if none exists, omit design comparison without asking.
+- For backend or API changes, record before and after responses (HTTP status code and response body as JSON) for the same request via `alibai check`.
+
 ## Choose test targets
 
 1. Follow the targets and OS versions explicitly requested in the prompt. Verify their availability with `alibai devices --json`.
