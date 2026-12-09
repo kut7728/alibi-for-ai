@@ -1799,26 +1799,68 @@ function preservePageScroll(update) {
 
 let runsEtag;
 let runsRevision = 0;
-async function pollRuns() {
-  try {
-    if (onTargets()) return;
-    const route = location.hash;
-    const view = refreshView;
-    const revision = runsRevision;
-    try {
-      const snapshot = await readSnapshot("./api/runs", runsEtag);
-      if (location.hash !== route || refreshView !== view || runsRevision !== revision) return;
-      if (snapshot) {
-        files = snapshot.data;
-        runsEtag = snapshot.etag;
-        loadFailed = false;
-        preservePageScroll(view ?? render);
-      }
-    } catch { /* Retain the last successful view and retry on the next poll. */ }
-    if (location.hash === route) await activeComments?.refresh();
-  } finally {
-    setTimeout(pollRuns, 2000);
+let runsRefreshPromise = null;
+let runsRefreshQueued = false;
+let pollRunsTimer;
+
+function schedulePollRuns() {
+  clearTimeout(pollRunsTimer);
+  pollRunsTimer = setTimeout(pollRuns, 2000);
+}
+
+async function refreshRunsNow() {
+  if (demoRunsUrl || !timeline) {
+    if (!demoRunsUrl) runsRefreshQueued = true;
+    return;
   }
+  if (runsRefreshPromise) {
+    runsRefreshQueued = true;
+    return runsRefreshPromise;
+  }
+  const task = (async () => {
+    try {
+      const route = location.hash;
+      const view = refreshView;
+      const revision = runsRevision;
+      const targets = onTargets();
+      try {
+        const snapshot = await readSnapshot("./api/runs", runsEtag);
+        if (location.hash !== route || (!targets && refreshView !== view) || runsRevision !== revision) return;
+        if (snapshot) {
+          files = snapshot.data;
+          runsEtag = snapshot.etag;
+          loadFailed = false;
+          if (!targets) preservePageScroll(view ?? render);
+          if (settings.matches(":popover-open") && storageUsage) refreshStorageUsage();
+        }
+      } catch { /* Retain the last successful view and retry on the next refresh. */ }
+      if (!targets && location.hash === route) await activeComments?.refresh();
+    } finally {
+      runsRefreshPromise = null;
+      if (runsRefreshQueued) {
+        runsRefreshQueued = false;
+        void refreshRunsNow();
+      }
+    }
+  })();
+  runsRefreshPromise = task;
+  return task;
+}
+
+async function pollRuns() {
+  pollRunsTimer = undefined;
+  try {
+    if (!onTargets()) await refreshRunsNow();
+  } finally {
+    schedulePollRuns();
+  }
+}
+
+if (desktopListen) {
+  desktopListen("alibai://runs-changed", () => {
+    if (timeline) schedulePollRuns();
+    void refreshRunsNow();
+  }).catch(() => {});
 }
 
 window.addEventListener("hashchange", () => render(true));
@@ -1841,5 +1883,11 @@ Promise.all([
   })
   .finally(() => {
     app.removeAttribute("aria-busy");
-    if (!demoRunsUrl && timeline) setTimeout(pollRuns, 2000);
+    if (!demoRunsUrl && timeline) {
+      if (runsRefreshQueued) {
+        runsRefreshQueued = false;
+        void refreshRunsNow();
+      }
+      schedulePollRuns();
+    }
   });
