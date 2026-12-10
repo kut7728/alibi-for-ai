@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "startup-shell",
+  "description": "Local-only capability for the bundled Alibai startup shell",
+  "local": true,
+  "windows": ["main"],
+  "permissions": [
+    "allow-get-startup-state",
+    "allow-mark-startup-shell-ready",
+    "allow-retry-sidecar-startup",
+    "allow-quit-desktop-app"
+  ]
+}

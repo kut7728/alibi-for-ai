@@ -1,9 +1,12 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { fstatSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { createServer, type IncomingMessage } from "node:http";
-import { basename, extname, join } from "node:path";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import { basename, extname, join, resolve } from "node:path";
+import { resolveAssetsDir } from "./assets";
+import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } from "./desktop-app";
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
@@ -132,10 +135,39 @@ function summarizeProjects(runs: Run[], defaultProject?: ProjectMetadata) {
   return { projects, unassignedCount };
 }
 
-export async function startViewer(root?: string) {
+export type StartViewerOptions = {
+  port?: number;
+  assetsDir?: string;
+};
+
+function readSeaAsset(key: string): Buffer | undefined {
+  const sea = process.getBuiltinModule?.("node:sea");
+  if (!sea?.isSea()) return undefined;
+  try {
+    return Buffer.from(sea.getRawAsset(key));
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveAssetReader(assetsDir?: string) {
+  const resolvedRoot = resolveAssetsDir(assetsDir);
+  return async (kind: "browser" | "viewer", relativePath: string): Promise<Buffer> => {
+    if (resolvedRoot) {
+      return readFile(join(resolvedRoot, kind, relativePath));
+    }
+    const embedded = readSeaAsset(`${kind}/${relativePath}`);
+    if (embedded) return embedded;
+    return readFile(kind === "browser" ? join(__dirname, "browser", relativePath) : join(__dirname, "..", "viewer", relativePath));
+  };
+}
+
+export async function startViewer(root?: string, options: StartViewerOptions = {}) {
   sharedConfigDir();
   const dataDir = sharedDataDir();
   const store = new RunStore(dataDir);
+  const readAsset = resolveAssetReader(options.assetsDir);
+  const listenPort = options.port ?? 0;
   let defaultProject: ProjectMetadata | undefined;
   if (root) {
     try {
@@ -287,12 +319,12 @@ export async function startViewer(root?: string) {
         return text(405, "Method not allowed.");
       }
       if (path === "/device-state.js" || path === "/grouped-evidence.js") {
-        return send(200, "text/javascript; charset=utf-8", await readFile(join(__dirname, "browser", path.slice(1))));
+        return send(200, "text/javascript; charset=utf-8", await readAsset("browser", path.slice(1)));
       }
       const asset = assets.get(path);
       if (asset) {
         const [file, type] = asset;
-        return send(200, type, await readFile(join(__dirname, "..", "viewer", file)));
+        return send(200, type, await readAsset("viewer", file));
       }
       if (path === "/api/runs") {
         sharedDataDir();
@@ -338,23 +370,132 @@ export async function startViewer(root?: string) {
       return text(500, "Could not load viewer data.");
     }
   });
-  server.listen(0, host);
+  server.listen(listenPort, host);
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Could not start the viewer.");
-  return { server, url: `http://${host}:${address.port}/` };
+  return { server, port: address.port, url: `http://${host}:${address.port}/` };
 }
 
-export async function openViewer(root: string | undefined, json: boolean, lang?: string): Promise<void> {
-  const viewer = await startViewer(root);
-  const url = lang ? `${viewer.url}?lang=${encodeURIComponent(lang)}` : viewer.url;
-  console.log(json ? JSON.stringify({ url }) : `Alibi viewer: ${url}\nPress Ctrl+C to stop.`);
-  const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32.exe" : "xdg-open";
-  const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
-  const browser = spawn(command, args, { stdio: "ignore", windowsHide: true });
-  const manual = () => console.error(json
-    ? JSON.stringify({ warning: "Could not open the default browser.", url })
-    : `Could not open the default browser. Open ${url} manually.`);
-  browser.once("error", manual);
-  browser.once("exit", (code) => { if (code !== 0) manual(); });
+function stdinIsParentPipe(): boolean {
+  try {
+    const stat = fstatSync(0);
+    return stat.isFIFO() || stat.isSocket();
+  } catch {
+    return false;
+  }
+}
+
+export async function serveViewer(
+  root: string | undefined,
+  options: { port?: number; json: boolean; lang?: string; assetsDir?: string },
+): Promise<void> {
+  const viewer = await startViewer(root, { port: options.port, assetsDir: options.assetsDir });
+  const baseUrl = `http://${host}:${viewer.port}`;
+  const url = options.lang ? `${baseUrl}/?lang=${encodeURIComponent(options.lang)}` : baseUrl;
+  console.log(options.json ? JSON.stringify({ url, port: viewer.port }) : `Alibi viewer: ${url}\nPress Ctrl+C to stop.`);
+
+  await new Promise<void>((resolveShutdown) => {
+    let closing = false;
+    const watchStdin = stdinIsParentPipe();
+    const shutdown = () => {
+      if (closing) return;
+      closing = true;
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      if (watchStdin) {
+        process.stdin.off("end", shutdown);
+        process.stdin.off("close", shutdown);
+        process.stdin.off("error", shutdown);
+        process.stdin.pause();
+        process.stdin.unref?.();
+      }
+      viewer.server.close(() => resolveShutdown());
+      viewer.server.closeAllConnections();
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    if (watchStdin) {
+      process.stdin.on("end", shutdown);
+      process.stdin.on("close", shutdown);
+      process.stdin.on("error", shutdown);
+      process.stdin.resume();
+    }
+  });
+}
+
+export type OpenViewerOptions = {
+  json: boolean;
+  lang?: string;
+  run?: string;
+  port?: number;
+  browser?: boolean;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  isAppBundle?: (path: string) => boolean;
+  launchDeepLink?: (url: string) => Promise<boolean>;
+  launchBrowser?: (url: string) => void;
+};
+
+export type OpenViewerResult =
+  | { mode: "desktop"; url: string; app: string; run?: string }
+  | { mode: "browser"; url: string; port: number; server: Server };
+
+export async function openViewer(
+  root: string | undefined,
+  options: OpenViewerOptions,
+): Promise<OpenViewerResult> {
+  const deepLinkUrl = buildDeepLinkUrl(options.run);
+  const appPath = resolveDesktopAppForOpen({
+    browser: options.browser,
+    port: options.port,
+    lang: options.lang,
+    env: options.env,
+    platform: options.platform,
+    homeDir: options.homeDir,
+    isAppBundle: options.isAppBundle,
+  });
+
+  if (appPath) {
+    const launch = options.launchDeepLink ?? launchDesktopDeepLink;
+    if (await launch(deepLinkUrl)) {
+      console.log(options.json
+        ? JSON.stringify({
+            url: deepLinkUrl,
+            target: "desktop",
+            app: appPath,
+            ...(options.run ? { run: options.run } : {}),
+          })
+        : `Opened Alibai desktop app: ${deepLinkUrl}`);
+      return {
+        mode: "desktop",
+        url: deepLinkUrl,
+        app: appPath,
+        ...(options.run ? { run: options.run } : {}),
+      };
+    }
+    if (!options.json) {
+      console.error(`alibai: Could not open Alibai desktop app (${deepLinkUrl}); falling back to browser.`);
+    }
+  }
+
+  const viewer = await startViewer(root, { port: options.port });
+  const query = options.lang ? `?lang=${encodeURIComponent(options.lang)}` : "";
+  const hash = options.run ? `#case/${options.run}` : "";
+  const url = `${viewer.url}${query}${hash}`;
+  console.log(options.json ? JSON.stringify({ url }) : `Alibi viewer: ${url}\nPress Ctrl+C to stop.`);
+  if (options.launchBrowser) {
+    options.launchBrowser(url);
+  } else {
+    const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32.exe" : "xdg-open";
+    const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
+    const browser = spawn(command, args, { stdio: "ignore", windowsHide: true });
+    const manual = () => console.error(options.json
+      ? JSON.stringify({ warning: "Could not open the default browser.", url })
+      : `Could not open the default browser. Open ${url} manually.`);
+    browser.once("error", manual);
+    browser.once("exit", (code) => { if (code !== 0) manual(); });
+  }
+  return { mode: "browser", url, port: viewer.port, server: viewer.server };
 }

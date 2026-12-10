@@ -157,7 +157,7 @@ Runs are stored centrally in `~/.local/share/alibai/runs/<run-id>/` (following `
 | `alibai run end` | Save the verdict and summary. |
 | `alibai list` | List recorded cases (current repo by default, `--all` for all projects). |
 | `alibai runs import` | Import legacy `.alibai/runs/` or a shared run directory into central storage. |
-| `alibai open` | Open the local viewer from any directory. |
+| `alibai open` | Open the viewer from any directory (hands off to the macOS desktop app via `alibai://` / `alibai://run/<id>` when installed; pass `--browser` to force the browser viewer). |
 | `alibai prune` | Preview or delete completed records by age or retention count (`--all` for all projects). |
 
 In the local viewer, delete completed records individually or select several from the case list. **Settings** shows the record count and storage used locally. Use `alibai prune --keep 25 --older-than 30d --dry-run` to preview deleting records older than 30 days while protecting the 25 newest completed records. [Local cleanup options](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)

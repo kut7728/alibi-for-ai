@@ -7,6 +7,11 @@ const settingsToggle = document.getElementById("settings-toggle");
 const settings = document.getElementById("settings");
 const languageButtons = settings.querySelectorAll("[data-lang]");
 const themeButtons = [...settings.querySelectorAll("[data-theme]")];
+const settingsDesktop = document.getElementById("settings-desktop");
+const settingsDesktopHeading = document.getElementById("settings-desktop-heading");
+const settingsAutostart = document.getElementById("settings-autostart");
+const settingsAutostartLabel = document.getElementById("settings-autostart-label");
+const settingsAutostartError = document.getElementById("settings-autostart-error");
 const copyStatus = el("p", "copy-status");
 copyStatus.setAttribute("role", "status");
 document.body.append(copyStatus);
@@ -16,6 +21,24 @@ const storedTheme = readPreference("alibai-theme");
 let theme = themeButtons.some((button) => button.dataset.theme === storedTheme) ? storedTheme : "System";
 const url = new URL(location.href);
 const demoRunsUrl = document.documentElement.dataset.runsUrl;
+const desktopInvoke = !demoRunsUrl && typeof window.__TAURI__?.core?.invoke === "function"
+  ? window.__TAURI__.core.invoke.bind(window.__TAURI__.core)
+  : null;
+const desktopListen = !demoRunsUrl && typeof window.__TAURI__?.event?.listen === "function"
+  ? window.__TAURI__.event.listen.bind(window.__TAURI__.event)
+  : null;
+let autostartEnabled = false;
+let autostartPending = false;
+let autostartRequest = 0;
+let autostartFailed = false;
+const DOWNLOAD_TOAST_TIMEOUT_MS = 7000;
+let downloadToast = null;
+let downloadToastTimer = null;
+let downloadToastRemaining = 0;
+let downloadToastStartedAt = 0;
+let downloadToastPausedByPointer = false;
+let downloadToastPausedByFocus = false;
+let downloadToastState = null;
 const storageUsage = demoRunsUrl ? null : el("p", "settings-section settings-usage");
 let usage;
 let usageRequest = 0;
@@ -174,7 +197,68 @@ function applyTheme() {
 settings.addEventListener("beforetoggle", ({ newState }) => {
   settingsToggle.setAttribute("aria-expanded", String(newState === "open"));
   if (newState === "open" && storageUsage) refreshStorageUsage();
+  if (newState === "open" && desktopInvoke) refreshAutostart();
 });
+
+function renderDesktopSettings() {
+  if (!settingsDesktop || !settingsAutostart) return;
+  settingsDesktop.hidden = !desktopInvoke;
+  if (!desktopInvoke) return;
+  settingsAutostart.setAttribute("aria-checked", String(autostartEnabled));
+  settingsAutostart.disabled = autostartPending;
+  if (settingsAutostartError) {
+    settingsAutostartError.hidden = !autostartFailed;
+    settingsAutostartError.textContent = autostartFailed ? t("autostartError") : "";
+  }
+}
+
+async function refreshAutostart() {
+  if (!desktopInvoke) return;
+  const request = ++autostartRequest;
+  try {
+    const enabled = await desktopInvoke("get_autostart_enabled");
+    if (request !== autostartRequest) return;
+    autostartEnabled = Boolean(enabled);
+    autostartFailed = false;
+  } catch {
+    if (request !== autostartRequest) return;
+    autostartFailed = true;
+  }
+  renderDesktopSettings();
+}
+
+if (desktopInvoke && settingsAutostart) {
+  renderDesktopSettings();
+  refreshAutostart();
+  settingsAutostart.addEventListener("click", async () => {
+    if (autostartPending) return;
+    const request = ++autostartRequest;
+    autostartPending = true;
+    autostartFailed = false;
+    renderDesktopSettings();
+    try {
+      const actual = await desktopInvoke("set_autostart_enabled", { enabled: !autostartEnabled });
+      if (request === autostartRequest) {
+        autostartEnabled = Boolean(actual);
+        autostartFailed = false;
+      }
+    } catch {
+      if (request === autostartRequest) autostartFailed = true;
+    } finally {
+      if (request === autostartRequest) {
+        autostartPending = false;
+        renderDesktopSettings();
+      }
+    }
+  });
+  if (desktopListen) {
+    desktopListen("alibai://autostart-changed", ({ payload }) => {
+      autostartEnabled = Boolean(payload);
+      autostartFailed = false;
+      renderDesktopSettings();
+    }).catch(() => {});
+  }
+}
 
 function showStorageUsage() {
   if (!storageUsage) return;
@@ -234,6 +318,10 @@ function applyLocale() {
   settingsToggle.title = t("settings");
   document.getElementById("settings-language").textContent = t("languageLabel");
   document.getElementById("settings-theme").textContent = t("theme");
+  if (settingsDesktopHeading) settingsDesktopHeading.textContent = t("desktopSection");
+  if (settingsAutostartLabel) settingsAutostartLabel.textContent = t("launchAtLogin");
+  renderDesktopSettings();
+  refreshDownloadToastLocale();
   showStorageUsage();
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
@@ -1720,26 +1808,194 @@ function preservePageScroll(update) {
 
 let runsEtag;
 let runsRevision = 0;
-async function pollRuns() {
-  try {
-    if (onTargets()) return;
-    const route = location.hash;
-    const view = refreshView;
-    const revision = runsRevision;
-    try {
-      const snapshot = await readSnapshot("./api/runs", runsEtag);
-      if (location.hash !== route || refreshView !== view || runsRevision !== revision) return;
-      if (snapshot) {
-        files = snapshot.data;
-        runsEtag = snapshot.etag;
-        loadFailed = false;
-        preservePageScroll(view ?? render);
-      }
-    } catch { /* Retain the last successful view and retry on the next poll. */ }
-    if (location.hash === route) await activeComments?.refresh();
-  } finally {
-    setTimeout(pollRuns, 2000);
+let runsRefreshPromise = null;
+let runsRefreshQueued = false;
+let pollRunsTimer;
+
+function schedulePollRuns() {
+  clearTimeout(pollRunsTimer);
+  pollRunsTimer = setTimeout(pollRuns, 2000);
+}
+
+async function refreshRunsNow() {
+  if (demoRunsUrl || !timeline) {
+    if (!demoRunsUrl) runsRefreshQueued = true;
+    return;
   }
+  if (runsRefreshPromise) {
+    runsRefreshQueued = true;
+    return runsRefreshPromise;
+  }
+  const task = (async () => {
+    try {
+      const route = location.hash;
+      const view = refreshView;
+      const revision = runsRevision;
+      const targets = onTargets();
+      try {
+        const snapshot = await readSnapshot("./api/runs", runsEtag);
+        if (location.hash !== route || (!targets && refreshView !== view) || runsRevision !== revision) return;
+        if (snapshot) {
+          files = snapshot.data;
+          runsEtag = snapshot.etag;
+          loadFailed = false;
+          if (!targets) preservePageScroll(view ?? render);
+          if (settings.matches(":popover-open") && storageUsage) refreshStorageUsage();
+        }
+      } catch { /* Retain the last successful view and retry on the next refresh. */ }
+      if (!targets && location.hash === route) await activeComments?.refresh();
+    } finally {
+      runsRefreshPromise = null;
+      if (runsRefreshQueued) {
+        runsRefreshQueued = false;
+        void refreshRunsNow();
+      }
+    }
+  })();
+  runsRefreshPromise = task;
+  return task;
+}
+
+async function pollRuns() {
+  pollRunsTimer = undefined;
+  try {
+    if (!onTargets()) await refreshRunsNow();
+  } finally {
+    schedulePollRuns();
+  }
+}
+
+function onDownloadToastKeydown(event) {
+  if (event.key === "Escape") dismissDownloadToast();
+}
+
+function pauseDownloadToast() {
+  if (!downloadToastTimer) return;
+  clearTimeout(downloadToastTimer);
+  downloadToastTimer = null;
+  downloadToastRemaining = Math.max(0, downloadToastRemaining - (Date.now() - downloadToastStartedAt));
+}
+
+function scheduleDownloadToastDismiss() {
+  if (!downloadToast || downloadToastPausedByPointer || downloadToastPausedByFocus) return;
+  clearTimeout(downloadToastTimer);
+  downloadToastStartedAt = Date.now();
+  downloadToastTimer = setTimeout(dismissDownloadToast, Math.max(0, downloadToastRemaining));
+}
+
+function dismissDownloadToast() {
+  if (downloadToastTimer) {
+    clearTimeout(downloadToastTimer);
+    downloadToastTimer = null;
+  }
+  document.removeEventListener("keydown", onDownloadToastKeydown);
+  downloadToast?.remove();
+  downloadToast = null;
+  downloadToastState = null;
+  downloadToastRemaining = 0;
+  downloadToastPausedByPointer = false;
+  downloadToastPausedByFocus = false;
+}
+
+function refreshDownloadToastLocale() {
+  if (!downloadToastState) return;
+  const { success, titleNode, closeButton, revealButton, errorNode } = downloadToastState;
+  titleNode.textContent = t(success ? "downloadSavedTitle" : "downloadFailedTitle");
+  closeButton.setAttribute("aria-label", t("dismissToast"));
+  if (revealButton) revealButton.textContent = t("revealInFinder");
+  if (errorNode && !errorNode.hidden) errorNode.textContent = t("revealInFinderError");
+}
+
+function showDownloadToast(payload) {
+  dismissDownloadToast();
+  const success = Boolean(payload?.success);
+  const fullPath = typeof payload?.path === "string" && payload.path.trim() ? payload.path.trim() : "";
+  const displayPath = typeof payload?.displayPath === "string" && payload.displayPath.trim()
+    ? payload.displayPath.trim()
+    : fullPath;
+
+  const toast = el("div", success ? "download-toast" : "download-toast is-error");
+  toast.setAttribute("role", success ? "status" : "alert");
+  toast.setAttribute("aria-live", success ? "polite" : "assertive");
+  toast.setAttribute("aria-atomic", "true");
+
+  const titleNode = el("p", "download-toast-title", t(success ? "downloadSavedTitle" : "downloadFailedTitle"));
+  const copy = el("div", "download-toast-copy", titleNode);
+  if (displayPath) {
+    const pathNode = el("p", "download-toast-path", displayPath);
+    pathNode.title = fullPath || displayPath;
+    copy.append(pathNode);
+  }
+
+  const closeButton = el("button", "download-toast-close", "×");
+  closeButton.type = "button";
+  closeButton.setAttribute("aria-label", t("dismissToast"));
+  closeButton.addEventListener("click", dismissDownloadToast);
+
+  toast.append(el("div", "download-toast-head", copy, closeButton));
+
+  let revealButton = null;
+  let errorNode = null;
+  if (success && fullPath && desktopInvoke) {
+    revealButton = el("button", "evidence-button download-toast-reveal", t("revealInFinder"));
+    revealButton.type = "button";
+    errorNode = el("p", "download-toast-error");
+    errorNode.setAttribute("role", "alert");
+    errorNode.hidden = true;
+    revealButton.addEventListener("click", async () => {
+      revealButton.disabled = true;
+      errorNode.hidden = true;
+      try {
+        await desktopInvoke("reveal_in_finder", { path: fullPath });
+      } catch {
+        errorNode.textContent = t("revealInFinderError");
+        errorNode.hidden = false;
+      } finally {
+        revealButton.disabled = false;
+      }
+    });
+    toast.append(el("div", "download-toast-actions", revealButton, errorNode));
+  }
+
+  toast.addEventListener("pointerenter", () => {
+    downloadToastPausedByPointer = true;
+    pauseDownloadToast();
+  });
+  toast.addEventListener("pointerleave", () => {
+    downloadToastPausedByPointer = false;
+    scheduleDownloadToastDismiss();
+  });
+  toast.addEventListener("focusin", () => {
+    downloadToastPausedByFocus = true;
+    pauseDownloadToast();
+  });
+  toast.addEventListener("focusout", (event) => {
+    if (!toast.contains(event.relatedTarget)) {
+      downloadToastPausedByFocus = false;
+      scheduleDownloadToastDismiss();
+    }
+  });
+
+  const timeoutMs = Number.isFinite(showDownloadToast.autoDismissMs) && showDownloadToast.autoDismissMs > 0
+    ? showDownloadToast.autoDismissMs
+    : DOWNLOAD_TOAST_TIMEOUT_MS;
+  downloadToast = toast;
+  downloadToastState = { success, titleNode, closeButton, revealButton, errorNode };
+  downloadToastRemaining = timeoutMs;
+  document.body.append(toast);
+  document.addEventListener("keydown", onDownloadToastKeydown);
+  scheduleDownloadToastDismiss();
+}
+showDownloadToast.autoDismissMs = DOWNLOAD_TOAST_TIMEOUT_MS;
+
+if (desktopListen) {
+  desktopListen("alibai://runs-changed", () => {
+    if (timeline) schedulePollRuns();
+    void refreshRunsNow();
+  }).catch(() => {});
+  desktopListen("alibai://download-finished", (event) => {
+    showDownloadToast(event?.payload ?? {});
+  }).catch(() => {});
 }
 
 window.addEventListener("hashchange", () => render(true));
@@ -1762,5 +2018,11 @@ Promise.all([
   })
   .finally(() => {
     app.removeAttribute("aria-busy");
-    if (!demoRunsUrl && timeline) setTimeout(pollRuns, 2000);
+    if (!demoRunsUrl && timeline) {
+      if (runsRefreshQueued) {
+        runsRefreshQueued = false;
+        void refreshRunsNow();
+      }
+      schedulePollRuns();
+    }
   });

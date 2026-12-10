@@ -10,13 +10,15 @@ import { importDevices, listDevices, pickDevices, saveDevices } from "./devices-
 import { gitChanges, gitCommonDir, gitMetadata, gitProject, gitRoot, optionalGitRoot } from "./git";
 import { legacyConfigPath } from "./presets";
 import { prune, pruneFilters } from "./prune";
-import { parseJson, type Platform, type Result, type Step } from "./report";
+import { parseJson, runId, type Platform, type Result, type Step } from "./report";
 import { importRuns } from "./runs-import";
 import { dimensionsMatch, logicalViewport, matchesViewportDimensions, type ImageDimensions } from "./screenshot";
-import { detectAgents, installSkill, skillAgents, skillPath } from "./skill";
+import { detectAgents, installSkill, resolveSkillPath, skillAgents } from "./skill";
 import { RunStore, type InvalidRun } from "./store";
-import { openViewer } from "./viewer";
+import { openViewer, serveViewer } from "./viewer";
 import { checkStepDuplicateGuard, recordDesign, recordReference } from "./visual-evidence";
+
+const { version: cliVersion } = require("../package.json") as { version: string };
 
 const targetFlags = ["form-factor", "device", "os", "viewport"] as const;
 const flagNames = {
@@ -35,7 +37,8 @@ const flagNames = {
   "devices pick": [],
   "devices save": ["name", "target", "web-width", "default", "force"],
   "devices import": ["from"],
-  open: ["lang"],
+  open: ["lang", "run", "port", "browser"],
+  serve: ["port", "no-browser", "lang"],
   "skill install": ["agent", "project", "force"],
   "skill path": [],
 } as const;
@@ -61,9 +64,11 @@ const usage = `Usage
   alibai devices pick
   alibai devices save --name <name> [--target <id|name>]... [--web-width <px>]... [--default] [--force] [--json]
   alibai devices import [--from <path>] [--json]
-  alibai open [--lang <en|ko|ja>]
+  alibai open [--lang <en|ko|ja>] [--run <id>] [--port <port>] [--browser]
+  alibai serve [--port <port>] [--no-browser] [--lang <en|ko|ja>] [--json]
   alibai skill install [--agent <${skillAgents.join("|")}>] [--project] [--force]
   alibai skill path
+  alibai --version
 
 Provide at least one PNG, JPG, JPEG, or WebP screenshot for step.
 Provide --after for check unless recording --error. Results and verdicts are pass, fail, or info.
@@ -81,10 +86,13 @@ const options: ParseArgsOptionsConfig = {
   force: { type: "boolean" },
   default: { type: "boolean" },
   mobile: { type: "boolean" },
+  "no-browser": { type: "boolean" },
+  browser: { type: "boolean" },
   "dry-run": { type: "boolean" },
   yes: { type: "boolean" },
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "v" },
 };
 
 function textFlag(value: string | undefined, flag: string): string {
@@ -106,6 +114,17 @@ function dprFlag(value: string | undefined): number | undefined {
   return dpr;
 }
 
+function portFlag(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) throw new Error("--port must be an integer between 0 and 65535.");
+  const port = Number(trimmed);
+  if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+    throw new Error("--port must be an integer between 0 and 65535.");
+  }
+  return port;
+}
+
 function choice<T extends string>(value: string | undefined, flag: string, allowed: readonly T[]): T {
   const selected = allowed.find((option) => option === value);
   if (!selected) throw new Error(`--${flag} must be one of ${allowed.join(", ")}.`);
@@ -125,10 +144,14 @@ const { values, positionals, tokens } = parseArgs({
 const json = values.json === true;
 
 async function main(): Promise<void> {
-  for (const flag of ["json", "help"]) {
+  for (const flag of ["json", "help", "version"]) {
     if (typeof values[flag] === "string") throw new Error(`--${flag} does not take a value.`);
   }
-  const optionNames = Object.keys(values).filter((flag) => flag !== "json" && flag !== "help");
+  const optionNames = Object.keys(values).filter((flag) => flag !== "json" && flag !== "help" && flag !== "version");
+  if (values.version === true && values.help !== true && positionals.length === 0 && trailing.length === 0 && optionNames.length === 0) {
+    console.log(json ? JSON.stringify({ version: cliVersion }) : cliVersion);
+    return;
+  }
   if (values.help === true || (positionals.length === 0 && trailing.length === 0 && optionNames.length === 0)) {
     console.log(json ? JSON.stringify({ usage }) : usage);
     return;
@@ -156,7 +179,8 @@ async function main(): Promise<void> {
   const unexpected = positionals[grouped ? 2 : 1] ?? trailing[0];
   if (unexpected !== undefined) throw new Error(`Unexpected argument "${unexpected}".`);
   if (command === "skill path") {
-    console.log(json ? JSON.stringify({ path: skillPath }) : skillPath);
+    const resolvedSkillPath = resolveSkillPath();
+    console.log(json ? JSON.stringify({ path: resolvedSkillPath }) : resolvedSkillPath);
     return;
   }
   if (command === "skill install") {
@@ -194,7 +218,24 @@ async function main(): Promise<void> {
   };
   if (command === "open") {
     const lang = flags.lang === undefined ? undefined : choice(flags.lang, "lang", ["en", "ko", "ja"]);
-    await openViewer(optionalGitRoot(), json, lang);
+    const run = flags.run === undefined ? undefined : textFlag(flags.run, "run");
+    if (run !== undefined && (run.length !== 36 || !runId.test(run))) {
+      throw new Error("--run must be a valid run ID.");
+    }
+    const port = portFlag(flags.port);
+    await openViewer(optionalGitRoot(), {
+      json,
+      lang,
+      run,
+      port,
+      browser: values.browser === true,
+    });
+    return;
+  }
+  if (command === "serve") {
+    const lang = flags.lang === undefined ? undefined : choice(flags.lang, "lang", ["en", "ko", "ja"]);
+    const port = portFlag(flags.port);
+    await serveViewer(optionalGitRoot(), { port, json, lang });
     return;
   }
   if (command === "list") {

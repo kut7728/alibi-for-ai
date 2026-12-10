@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capability for the Alibai local desktop viewer",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*/*"]
+  },
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-get-autostart-enabled",
+    "allow-set-autostart-enabled",
+    "allow-print-report-html",
+    "allow-reveal-in-finder"
+  ]
+}

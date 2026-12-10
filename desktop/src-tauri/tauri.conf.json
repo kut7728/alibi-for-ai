@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Alibai",
+  "version": "0.1.0",
+  "identifier": "dev.alibai.desktop",
+  "build": {
+    "frontendDist": "../frontend"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "createUpdaterArtifacts": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "externalBin": [
+      "binaries/alibai-sidecar"
+    ],
+    "resources": {
+      "resources/viewer": "viewer",
+      "resources/browser": "browser",
+      "resources/skills": "skills"
+    },
+    "macOS": {
+      "entitlements": "Entitlements.plist",
+      "minimumSystemVersion": "12.0"
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["alibai"]
+      }
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJGQUREN0E4Nzk0QjAzQjUKUldTMUEwdDVxTmV0TDBoV1FqeWU4eGUvM3dydjg2dDNRc0JycUJoYUxJNVI5d1YyZlRUcnlXRFMK",
+      "endpoints": [
+        "https://github.com/kut7728/alibi-for-ai/releases/download/desktop-latest/latest.json"
+      ]
+    }
+  }
+}

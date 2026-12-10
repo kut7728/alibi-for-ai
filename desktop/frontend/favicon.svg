@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <style>
+    .f-ac{fill:#E0582E}
+    .s-ac{stroke:#E0582E}
+    @media (prefers-color-scheme:dark){
+      .f-ac{fill:#F2754B}
+      .s-ac{stroke:#F2754B}
+    }
+  </style>
+  <defs>
+    <mask id="ma" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#fff"/>
+      <polyline points="19.5,33.5 27.5,41.5 60,9" fill="none" stroke="#000" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+    <clipPath id="oa">
+      <path clip-rule="evenodd" d="M-10-10H74V74H-10ZM6 34a24 24 0 1 0 48 0a24 24 0 1 0-48 0Z"/>
+    </clipPath>
+  </defs>
+  <g transform="translate(32 32) scale(1.185) translate(-33.25 -33.25)">
+    <circle cx="30" cy="34" r="20" class="f-ac" mask="url(#ma)"/>
+    <line x1="27.5" y1="41.5" x2="53" y2="16" class="s-ac" stroke-width="7" stroke-linecap="round" clip-path="url(#oa)"/>
+  </g>
+</svg>
