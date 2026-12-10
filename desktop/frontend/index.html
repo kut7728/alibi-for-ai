@@ -312,24 +312,15 @@
 
       function waitForFirstPaint() {
         return new Promise((resolve) => {
-          let settled = false;
-          const done = () => {
-            if (settled) return;
-            settled = true;
+          if (typeof requestAnimationFrame !== "function") {
             resolve();
-          };
-          const timer = setTimeout(done, 150);
-          if (typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => {
-              requestAnimationFrame(() => {
-                clearTimeout(timer);
-                done();
-              });
-            });
-          } else {
-            clearTimeout(timer);
-            done();
+            return;
           }
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              resolve();
+            });
+          });
         });
       }
 

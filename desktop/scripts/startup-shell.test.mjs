@@ -272,3 +272,43 @@ test("ignores stale attempt payloads after Retry advances attempt and handles Qu
   assert.ok(invoked.includes("quit_desktop_app"));
   assert.equal(harness.el("quit-btn").disabled, true);
 });
+
+test("does not call mark_startup_shell_ready when requestAnimationFrame never fires even after >150ms", async () => {
+  const invoked = [];
+
+  const harness = mountShell({
+    listen() {
+      return Promise.resolve(() => {});
+    },
+    invoke(command) {
+      invoked.push(command);
+      if (command === "get_startup_state") {
+        return Promise.resolve({ status: "starting", attempt: 1 });
+      }
+      if (command === "mark_startup_shell_ready") {
+        return Promise.resolve();
+      }
+      throw new Error(`unexpected command ${command}`);
+    },
+    manualRaf: true,
+  });
+
+  await flushMicrotasks();
+  assert.deepEqual(invoked, ["get_startup_state"]);
+
+  // Wait > 150ms without firing any requestAnimationFrame callbacks:
+  // shell must NOT signal readiness early via any timer fallback.
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  await flushMicrotasks();
+  assert.deepEqual(invoked, ["get_startup_state"]);
+
+  // One rAF is still not enough (requires two frames to confirm paint).
+  harness.flushRaf();
+  await flushMicrotasks();
+  assert.deepEqual(invoked, ["get_startup_state"]);
+
+  // Second rAF confirms paint and finally invokes mark_startup_shell_ready.
+  harness.flushRaf();
+  await flushMicrotasks();
+  assert.deepEqual(invoked, ["get_startup_state", "mark_startup_shell_ready"]);
+});
