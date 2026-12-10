@@ -1,0 +1,845 @@
+const assert = require("node:assert/strict");
+const { execFileSync, spawn } = require("node:child_process");
+const { existsSync } = require("node:fs");
+const { mkdir, mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { test } = require("node:test");
+const { randomUUID } = require("node:crypto");
+const { startViewer } = require("../dist/viewer");
+const { RunStore } = require("../dist/store");
+
+const REAL_HOME = process.env.HOME;
+
+function findChromium() {
+  if (process.env.ALIBAI_TEST_CHROMIUM) return process.env.ALIBAI_TEST_CHROMIUM;
+  for (const candidate of [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+  ]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+const chromium = findChromium();
+
+async function isolatedFixture(t, { agents = ["claude", "codex"], seedPresets = null, seedRun = false } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "alibai-desktop-e2e-"));
+  const homeDir = join(root, "home");
+  const configDir = join(root, "config");
+  const dataDir = join(root, "data");
+  await Promise.all([
+    mkdir(homeDir, { recursive: true }),
+    mkdir(configDir, { recursive: true }),
+    mkdir(dataDir, { recursive: true }),
+  ]);
+
+  for (const agent of agents) {
+    if (agent === "claude") await mkdir(join(homeDir, ".claude"), { recursive: true });
+    if (agent === "codex") await mkdir(join(homeDir, ".agents"), { recursive: true });
+    if (agent === "cursor") await mkdir(join(homeDir, ".cursor"), { recursive: true });
+    if (agent === "antigravity") await mkdir(join(homeDir, ".gemini", "config"), { recursive: true });
+  }
+
+  if (seedPresets) {
+    await writeFile(join(configDir, "config.json"), JSON.stringify(seedPresets, null, 2) + "\n", "utf8");
+  }
+
+  const prevHome = process.env.HOME;
+  const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+  const prevData = process.env.ALIBAI_DATA_DIR;
+  process.env.HOME = homeDir;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+
+  let seededRunId = null;
+  if (seedRun) {
+    const store = new RunStore(dataDir);
+    seededRunId = randomUUID();
+    await store.start({
+      formatVersion: 2,
+      id: seededRunId,
+      title: "Pre-existing run",
+      platform: "web",
+      createdAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      verdict: "pass",
+      summary: "Existing run untouched.",
+      git: { baseSha: "a".repeat(40), branch: "main", headSha: "a".repeat(40), dirty: false },
+      project: { name: "existing-repo", commonDir: join(root, "existing/.git"), worktree: join(root, "existing") },
+      steps: [],
+      checks: [],
+    });
+  }
+
+  const { server, url } = await startViewer(undefined);
+  t.after(async () => {
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections();
+    });
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+    if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = prevData;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  return { root, homeDir, configDir, dataDir, url, seededRunId };
+}
+
+async function connectChromium(t, root, onEvent) {
+  const profile = await mkdtemp(`${root}-chromium-`);
+  const browser = spawn(chromium, [
+    "--headless",
+    "--no-first-run",
+    "--remote-debugging-pipe",
+    `--user-data-dir=${profile}`,
+  ], {
+    stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+    env: { ...process.env, ...(REAL_HOME ? { HOME: REAL_HOME } : {}) },
+  });
+  const closed = new Promise((resolve) => browser.once("close", resolve));
+  t.after(async () => {
+    browser.kill();
+    const forceKill = setTimeout(() => browser.kill("SIGKILL"), 2000);
+    forceKill.unref();
+    await closed;
+    clearTimeout(forceKill);
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  let seq = 0;
+  let buffer = "";
+  let sessionId;
+  const pending = new Map();
+  browser.stdio[4].setEncoding("utf8").on("data", (data) => {
+    const packets = (buffer + data).split("\0");
+    buffer = packets.pop();
+    for (const packet of packets) {
+      const { id, error, result, method, params } = JSON.parse(packet);
+      if (method) onEvent?.(method, params);
+      const req = pending.get(id);
+      if (!req) continue;
+      pending.delete(id);
+      if (error) req.reject(new Error(error.message));
+      else req.resolve(result);
+    }
+  });
+  browser.once("exit", (code) => {
+    for (const { reject } of pending.values()) reject(new Error(`Chromium exited (${code})`));
+  });
+
+  const send = (method, params) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0");
+  });
+
+  const target = await send("Target.createTarget", { url: "about:blank" });
+  ({ sessionId } = await send("Target.attachToTarget", { ...target, flatten: true }));
+  await send("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 840,
+    deviceScaleFactor: 2,
+    mobile: false,
+  });
+
+  const evaluate = async (expression) => {
+    const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    assert.equal(result.exceptionDetails, undefined, JSON.stringify(result.exceptionDetails));
+    return result.result.value;
+  };
+  const waitFor = (predicate) => evaluate(`new Promise((resolve, reject) => {
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (${predicate}) { clearInterval(timer); resolve(true); }
+      else if (Date.now() - started > 10000) { clearInterval(timer); reject(new Error("waitFor timeout: " + ${JSON.stringify(predicate)})); }
+    }, 25);
+  })`);
+  return { send, evaluate, waitFor };
+}
+
+test("/api/skills inspects detected, outdated, custom, and installs with partial-failure safety", async (t) => {
+  const { homeDir, url } = await isolatedFixture(t, { agents: ["claude", "cursor"] });
+
+  // Seed an outdated official skill for claude and a custom foreign skill for cursor.
+  const claudeDir = join(homeDir, ".claude", "skills", "alibai");
+  await mkdir(claudeDir, { recursive: true });
+  await writeFile(join(claudeDir, "SKILL.md"), "---\nname: alibai\nversion: 0.9.4\n---\nOld skill\n", "utf8");
+
+  const cursorDir = join(homeDir, ".cursor", "skills", "alibai");
+  await mkdir(cursorDir, { recursive: true });
+  await writeFile(join(cursorDir, "SKILL.md"), "---\nname: custom-user-skill\n---\nKeep me\n", "utf8");
+
+  const snap = await (await fetch(`${url}api/skills`)).json();
+  assert.equal(snap.outdatedCount, 1);
+  assert.equal(snap.agents.find((a) => a.id === "claude").status, "outdated");
+  assert.equal(snap.agents.find((a) => a.id === "claude").installedVersion, "0.9.4");
+  assert.equal(snap.agents.find((a) => a.id === "cursor").status, "custom");
+  assert.equal(snap.agents.find((a) => a.id === "codex").detected, false);
+  assert.equal(snap.agents.find((a) => a.id === "codex").status, "not_installed");
+
+  // Reject invalid payloads and cross-origin requests.
+  assert.equal((await fetch(`${url}api/skills/install`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "http://evil.example" },
+    body: JSON.stringify({ agents: ["claude"] }),
+  })).status, 403);
+  assert.equal((await fetch(`${url}api/skills/install`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agents: ["../escape"] }),
+  })).status, 400);
+
+  // Without force: claude updates, cursor fails safely without overwriting user file!
+  const partialRes = await fetch(`${url}api/skills/install`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agents: ["claude", "cursor"], force: false }),
+  });
+  assert.equal(partialRes.status, 200);
+  const partial = await partialRes.json();
+  assert.equal(partial.installed.length, 1);
+  assert.equal(partial.installed[0].agent, "claude");
+  assert.equal(partial.failed.length, 1);
+  assert.equal(partial.failed[0].agent, "cursor");
+  assert.match(await readFile(join(cursorDir, "SKILL.md"), "utf8"), /Keep me/);
+
+  // Explicit force replaces cursor on retry.
+  const retryRes = await fetch(`${url}api/skills/install`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agents: ["cursor"], force: true }),
+  });
+  const retried = await retryRes.json();
+  assert.equal(retried.failed.length, 0);
+  assert.equal(retried.snapshot.agents.find((a) => a.id === "cursor").status, "up_to_date");
+});
+
+test("two separate git repos read the exact same shared preset & default without mutating originals", async (t) => {
+  const { root, configDir, dataDir } = await isolatedFixture(t, {
+    seedPresets: {
+      presets: {
+        "공통 모바일+웹": { targets: [], web: { widths: [375, 1440] } },
+      },
+      defaultPreset: "공통 모바일+웹",
+    },
+    seedRun: true,
+  });
+
+  const repoA = join(root, "repo-a");
+  const repoB = join(root, "repo-b");
+  for (const repo of [repoA, repoB]) {
+    await mkdir(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+  }
+
+  const cliPath = join(__dirname, "..", "dist", "cli.js");
+  const env = { ...process.env, ALIBAI_CONFIG_DIR: configDir, ALIBAI_DATA_DIR: dataDir };
+  const outA = JSON.parse(execFileSync(process.execPath, [cliPath, "devices", "--json"], { cwd: repoA, env, encoding: "utf8" }));
+  const outB = JSON.parse(execFileSync(process.execPath, [cliPath, "devices", "--json"], { cwd: repoB, env, encoding: "utf8" }));
+
+  assert.deepEqual(Object.keys(outA.presets), ["공통 모바일+웹"]);
+  assert.deepEqual(outA.presets, outB.presets);
+  assert.equal(outA.defaultPreset, "공통 모바일+웹");
+  assert.equal(outB.defaultPreset, "공통 모바일+웹");
+});
+
+test("first-run onboarding v2 end-to-end: centered Welcome, CLI install, skill install, shared preset save, and live run arrival", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, homeDir, configDir, dataDir, url } = await isolatedFixture(t, {
+    agents: ["claude", "codex"],
+  });
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") consoleErrors.push(JSON.stringify(params));
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        const listeners = new Map();
+        window.__mockState = {
+          onboardingCompleted: false,
+          onboardingSkipped: false,
+          autoCheckUpdates: true,
+          reduceTransparency: false,
+          cliInstalled: false,
+          calls: [],
+        };
+        window.__emitEvent = (name, payload) => {
+          for (const cb of listeners.get(name) ?? []) cb({ payload });
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd, args) => {
+              window.__mockState.calls.push({ cmd, args: args ?? null });
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "set_autostart_enabled") return Boolean(args?.enabled);
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.1.0",
+                  onboardingCompleted: window.__mockState.onboardingCompleted,
+                  onboardingSkipped: window.__mockState.onboardingSkipped,
+                  shouldShowOnboarding: !window.__mockState.onboardingCompleted && !window.__mockState.onboardingSkipped,
+                  autoCheckUpdates: window.__mockState.autoCheckUpdates,
+                  reduceTransparency: window.__mockState.reduceTransparency,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "set_onboarding_state") {
+                window.__mockState.onboardingCompleted = Boolean(args?.completed);
+                window.__mockState.onboardingSkipped = Boolean(args?.skipped);
+                return { ok: true };
+              }
+              if (cmd === "get_cli_status") {
+                return {
+                  status: window.__mockState.cliInstalled ? "installed_bundled" : "not_installed",
+                  linkPath: "/tmp/isolated-bin/alibai",
+                  targetPath: window.__mockState.cliInstalled ? "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar" : null,
+                  bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                  bundledVersion: "0.10.0",
+                  existingPath: null,
+                  existingVersion: null,
+                  existingKind: null,
+                  pathConflict: false,
+                  canReplaceDirectly: true,
+                  isLegacyOutdated: false,
+                  manualInstallCommand: "sudo ln -s /app/sidecar /tmp/isolated-bin/alibai",
+                  npmUninstallCommand: "npm uninstall -g alibai",
+                  error: null,
+                };
+              }
+              if (cmd === "install_cli_command") {
+                window.__mockState.cliInstalled = true;
+                return {
+                  outcome: "installed",
+                  status: await window.__TAURI__.core.invoke("get_cli_status"),
+                  manualCommand: null,
+                  message: null,
+                };
+              }
+              if (cmd === "get_updater_status") {
+                return {
+                  phase: "up_to_date",
+                  currentVersion: "0.1.0",
+                  availableVersion: null,
+                  releaseNotes: null,
+                  downloadedBytes: 0,
+                  totalBytes: null,
+                  lastCheckedAt: null,
+                  autoCheckEnabled: window.__mockState.autoCheckUpdates,
+                  configured: true,
+                  error: null,
+                };
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: {
+            listen: async (name, cb) => {
+              const list = listeners.get(name) ?? [];
+              list.push(cb);
+              listeners.set(name, list);
+              return () => {};
+            },
+          },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Step 1: Welcome v2 — centered, NO step indicator, NO install-order card grid!
+  await waitFor('document.querySelector(".welcome-title")?.textContent === "Alibai에 오신 것을 환영합니다"');
+  const welcomeCheck = await evaluate(`({
+    hasStepsNav: Boolean(document.querySelector(".ob-steps")),
+    hasOrderGrid: Boolean(document.querySelector(".welcome-steps-grid")),
+    isCentered: document.querySelector(".ob-body")?.classList.contains("ob-body--center"),
+    prominentCount: document.querySelectorAll(".al-desktop-overlay .al-btn--prominent").length,
+    startText: document.querySelector(".ob-footer .al-btn--prominent")?.textContent,
+    laterText: document.querySelector(".ob-footer .al-btn--quiet")?.textContent,
+  })`);
+  assert.deepEqual(welcomeCheck, {
+    hasStepsNav: false,
+    hasOrderGrid: false,
+    isCentered: true,
+    prominentCount: 1,
+    startText: "시작하기",
+    laterText: "나중에 설정에서 진행",
+  });
+
+  // Step 1 -> Step 2 (CLI install): step indicators appear from Step 2!
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".step-title")?.textContent === "alibai 명령을 터미널에 연결하세요"');
+  assert.equal(await evaluate('Boolean(document.querySelector(".ob-steps"))'), true);
+  assert.equal(await evaluate('document.querySelectorAll(".al-desktop-overlay .al-btn--prominent").length'), 1);
+
+  // Install CLI -> transitions to installed -> Next
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "alibai 명령이 연결되었습니다"');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+
+  // Step 3: Real /api/skills detects isolated ~/.claude & ~/.agents and installs real SKILL.md!
+  await waitFor('document.querySelector(".step-title")?.textContent === "사용 중인 AI 에이전트에 스킬을 설치하세요"');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "선택한 에이전트에 alibai 스킬을 설치했습니다"');
+  assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai", "SKILL.md")), true);
+  assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true);
+
+  // Step 3 -> Step 4 (Shared Device Presets)
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".step-title")?.textContent === "자주 검수할 기기와 웹 폭을 골라 두세요"');
+  await waitFor('!document.querySelector(".ob-footer .al-btn--prominent")?.disabled');
+  const sharedNotice = await evaluate('document.querySelector(".al-banner--info .al-banner__desc")?.textContent');
+  assert.match(sharedNotice, /이 Mac의 공통 프리셋이에요/);
+  assert.match(sharedNotice, /어느 저장소나 워크트리에서 검수하든/);
+
+  // Save preset via real PUT /api/devices into isolated ALIBAI_CONFIG_DIR/config.json
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".step-title")?.textContent === "에이전트에게 첫 검수를 요청해 보세요"');
+  const savedConfig = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.equal(savedConfig.defaultPreset, "기본 검수");
+  assert.deepEqual(savedConfig.presets["기본 검수"].web.widths, [375, 1440]);
+
+  // Step 5: Switch UI/Logic prompt + Copy + Live Run Arrival -> Open Review Result!
+  await evaluate('document.querySelectorAll(".al-prompt-bar .al-seg button")[1].click()');
+  assert.match(await evaluate('document.querySelector(".al-prompt-quote").textContent'), /계산·API 로직/);
+  await evaluate('document.querySelector(".al-prompt-bar .al-btn").click()');
+  assert.match(await evaluate('document.querySelector(".al-prompt-bar .al-btn").textContent'), /복사됨/);
+
+  // Record a real run in isolated ALIBAI_DATA_DIR and emit alibai://runs-changed
+  const store = new RunStore(dataDir);
+  const newRunId = randomUUID();
+  await store.start({
+    formatVersion: 2,
+    id: newRunId,
+    title: "장바구니 소계 반올림 수정",
+    platform: "web",
+    agent: "Claude Code",
+    createdAt: new Date().toISOString(),
+    endedAt: new Date().toISOString(),
+    verdict: "pass",
+    summary: "Rounded cleanly.",
+    git: { baseSha: "a".repeat(40), branch: "feat/cart-rounding", headSha: "b".repeat(40), dirty: false },
+    project: { name: "shop-app", commonDir: join(root, "shop/.git"), worktree: join(root, "shop") },
+    steps: [],
+    checks: [{
+      id: randomUUID(),
+      createdAt: new Date().toISOString(),
+      target: "roundSubtotal",
+      input: { cents: 125 },
+      before: 120,
+      after: 130,
+      expected: 130,
+      result: "pass",
+    }],
+  });
+
+  await evaluate('window.__emitEvent("alibai://runs-changed", { added: ["' + newRunId + '"], modified: [], removed: [] })');
+  await waitFor('Boolean(document.querySelector(".al-run-arrival-card"))');
+  assert.equal(await evaluate('document.querySelector(".al-run-arrival-title").textContent'), "장바구니 소계 반올림 수정");
+
+  // Click "검수 결과 열기" -> completes onboarding and navigates to #case/<id>
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('!document.querySelector(".al-desktop-overlay") && location.hash === "#case/' + newRunId + '"');
+  assert.equal(await evaluate('window.__mockState.onboardingCompleted'), true);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test("Settings 4 tabs: broken CLI repair, npm conflict, partial skill retry, outdated skill alert jump, updater IPC, and reduce transparency", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, homeDir, url } = await isolatedFixture(t, {
+    agents: ["claude", "cursor"],
+    seedPresets: {
+      presets: { "기존 프리셋": { targets: [], web: { widths: [375, 1440] } } },
+      defaultPreset: "기존 프리셋",
+    },
+    seedRun: true,
+  });
+
+  // Seed outdated claude skill + custom cursor skill
+  await mkdir(join(homeDir, ".claude", "skills", "alibai"), { recursive: true });
+  await writeFile(join(homeDir, ".claude", "skills", "alibai", "SKILL.md"), "---\nname: alibai\nversion: 0.9.4\n---\nOld\n", "utf8");
+  await mkdir(join(homeDir, ".cursor", "skills", "alibai"), { recursive: true });
+  await writeFile(join(homeDir, ".cursor", "skills", "alibai", "SKILL.md"), "---\nname: user-custom\n---\nCustom\n", "utf8");
+
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        const listeners = new Map();
+        window.__mock = {
+          cliMode: "broken",
+          autoCheck: true,
+          updater: {
+            phase: "idle",
+            currentVersion: "0.1.0",
+            availableVersion: null,
+            releaseNotes: null,
+            downloadedBytes: 0,
+            totalBytes: null,
+            lastCheckedAt: null,
+            autoCheckEnabled: true,
+            configured: true,
+            error: null,
+          },
+          repaired: false,
+          invokes: [],
+        };
+        window.__emitEvent = (name, payload) => {
+          for (const cb of listeners.get(name) ?? []) cb({ payload });
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd, args) => {
+              window.__mock.invokes.push({ cmd, args: args ?? null });
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "set_autostart_enabled") return Boolean(args?.enabled);
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.1.0",
+                  onboardingCompleted: true,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: false,
+                  autoCheckUpdates: window.__mock.autoCheck,
+                  reduceTransparency: true,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "get_cli_status") {
+                if (window.__mock.cliMode === "broken") {
+                  return {
+                    status: "broken_symlink",
+                    linkPath: "/tmp/bin/alibai",
+                    targetPath: "~/Downloads/Alibai.app/Contents/MacOS/alibai-sidecar",
+                    bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                    bundledVersion: "0.10.0",
+                    existingPath: "/tmp/bin/alibai",
+                    existingVersion: null,
+                    existingKind: "broken_app_symlink",
+                    pathConflict: false,
+                    canReplaceDirectly: true,
+                    isLegacyOutdated: false,
+                    manualInstallCommand: "sudo ln -sf /app/sidecar /tmp/bin/alibai",
+                    npmUninstallCommand: "npm uninstall -g alibai",
+                    error: null,
+                  };
+                }
+                if (window.__mock.cliMode === "npm_conflict") {
+                  return {
+                    status: "existing_npm",
+                    linkPath: "/opt/homebrew/bin/alibai",
+                    targetPath: "/opt/homebrew/lib/node_modules/alibai/dist/cli.js",
+                    bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                    bundledVersion: "0.10.0",
+                    existingPath: "/opt/homebrew/bin/alibai",
+                    existingVersion: "0.9.4",
+                    existingKind: "npm",
+                    pathConflict: true,
+                    canReplaceDirectly: false,
+                    isLegacyOutdated: true,
+                    manualInstallCommand: "sudo ln -sf /app/sidecar /usr/local/bin/alibai",
+                    npmUninstallCommand: "npm uninstall -g alibai",
+                    error: null,
+                  };
+                }
+                return {
+                  status: "installed_bundled",
+                  linkPath: "/tmp/bin/alibai",
+                  targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                  bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                  bundledVersion: "0.10.0",
+                  existingPath: null,
+                  existingVersion: null,
+                  existingKind: null,
+                  pathConflict: false,
+                  canReplaceDirectly: true,
+                  isLegacyOutdated: false,
+                  manualInstallCommand: "sudo ln -sf /app/sidecar /tmp/bin/alibai",
+                  npmUninstallCommand: "npm uninstall -g alibai",
+                  error: null,
+                };
+              }
+              if (cmd === "repair_cli_command") {
+                window.__mock.cliMode = "connected";
+                window.__mock.repaired = true;
+                return { outcome: "repaired", status: await window.__TAURI__.core.invoke("get_cli_status"), manualCommand: null, message: null };
+              }
+              if (cmd === "get_updater_status") return window.__mock.updater;
+              if (cmd === "check_for_updates") {
+                window.__mock.updater = {
+                  ...window.__mock.updater,
+                  phase: "available",
+                  availableVersion: "0.2.0",
+                  releaseNotes: "- Added onboarding and 4-tab settings",
+                  lastCheckedAt: new Date().toISOString(),
+                };
+                return window.__mock.updater;
+              }
+              if (cmd === "set_auto_check_updates") {
+                window.__mock.autoCheck = Boolean(args?.enabled);
+                window.__mock.updater = { ...window.__mock.updater, autoCheckEnabled: window.__mock.autoCheck };
+                return window.__mock.updater;
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: {
+            listen: async (name, cb) => {
+              const list = listeners.get(name) ?? [];
+              list.push(cb);
+              listeners.set(name, list);
+              return () => {};
+            },
+          },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Verify native Reduce Transparency attribute applied
+  await waitFor('document.documentElement.dataset.reduceTransparency === "true"');
+
+  // Open Settings via Cmd+, keyboard shortcut
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true }))');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "CLI"');
+
+  // Verify broken CLI banner + sidebar 복구 badge + 1-click repair
+  assert.match(await evaluate('document.querySelector(\'[data-settings-tab="cli"]\').textContent'), /복구/);
+  await evaluate('document.querySelector(".al-banner--fail .al-btn--prominent").click()');
+  await waitFor('window.__mock.repaired === true && !document.querySelector(".al-banner--fail")');
+
+  // Verify npm PATH conflict + legacy < 0.10.0 alibai runs import guidance
+  await evaluate('window.__mock.cliMode = "npm_conflict"');
+  await evaluate('document.querySelector(".al-settings-pane-body .al-btn--outline").click()');
+  await waitFor('document.querySelector(".al-code-card code")?.textContent === "npm uninstall -g alibai"');
+  assert.match(await evaluate('document.querySelector(".al-settings-pane-body").textContent'), /alibai runs import/);
+
+  // Switch to Updates tab -> verify outdated skill alert banner & updater check
+  await evaluate('document.querySelector(\'[data-settings-tab="updates"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "업데이트"');
+  assert.match(await evaluate('document.querySelector(".al-settings-pane-body").textContent'), /앱에 포함된 CLI는 앱 업데이트 시 함께 갱신/);
+  assert.match(await evaluate('document.querySelector(".al-settings-pane-body").textContent'), /새 스킬 버전/);
+
+  // Trigger check_for_updates -> shows available v0.2.0 + release notes + download progress event
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn")).find((b) => b.textContent.includes("업데이트 확인")).click()');
+  await waitFor('document.querySelector(".al-settings-pane-body").textContent.includes("Alibai v0.2.0 업데이트 가능")');
+  await evaluate('window.__emitEvent("alibai://updater-status", { ...window.__mock.updater, phase: "downloading", downloadedBytes: 500, totalBytes: 1000 })');
+  await waitFor('document.querySelector("progress.al-progress")?.value === 50');
+
+  // Click "에이전트 탭에서 업데이트" -> jumps straight to Agents tab with outdated claude pre-selected!
+  await evaluate('Array.from(document.querySelectorAll(".al-banner .al-btn")).find((b) => b.textContent.includes("에이전트 탭에서 업데이트")).click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "에이전트"');
+
+  // Test Devices tab preserves existing preset & shows shared notice
+  await evaluate('document.querySelector(\'[data-settings-tab="devices"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "테스트 기기"');
+  await waitFor('document.querySelector(".al-settings-pane-body").textContent.includes("기존 프리셋")');
+  const devicesText = await evaluate('document.querySelector(".al-settings-pane-body").textContent');
+  assert.match(devicesText, /기존 프리셋/);
+  assert.match(devicesText, /이 Mac의 공통 프리셋이에요/);
+});
+
+test("onboarding failure & retry flows: npm keep vs confirmed switch, CLI permission retry, no-agents empty state, partial skill retry, and existing preset preservation", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const originalPresets = {
+    presets: { "기존 보존 프리셋": { targets: [], web: { widths: [375, 1280] } } },
+    defaultPreset: "기존 보존 프리셋",
+  };
+  const { root, homeDir, configDir, url } = await isolatedFixture(t, {
+    agents: [], // Start with 0 detected agents to test empty state!
+    seedPresets: originalPresets,
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__flow = {
+          cliMode: "npm_direct",
+          permFailOnce: false,
+          replaceCalls: 0,
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd, args) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.1.0",
+                  onboardingCompleted: false,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: true,
+                  autoCheckUpdates: true,
+                  reduceTransparency: false,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "set_onboarding_state") return { ok: true };
+              if (cmd === "get_cli_status") {
+                if (window.__flow.cliMode === "npm_direct") {
+                  return {
+                    status: "existing_npm",
+                    linkPath: "/tmp/usr-local-bin/alibai",
+                    targetPath: "/tmp/npm/node_modules/alibai/dist/cli.js",
+                    bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                    bundledVersion: "0.10.0",
+                    existingPath: "/tmp/usr-local-bin/alibai",
+                    existingVersion: "0.9.4",
+                    existingKind: "npm",
+                    pathConflict: false,
+                    canReplaceDirectly: true,
+                    isLegacyOutdated: true,
+                    manualInstallCommand: "sudo ln -sf /app/sidecar /tmp/usr-local-bin/alibai",
+                    npmUninstallCommand: "npm uninstall -g alibai",
+                    error: null,
+                  };
+                }
+                if (window.__flow.cliMode === "not_installed") {
+                  return {
+                    status: "not_installed",
+                    linkPath: "/tmp/usr-local-bin/alibai",
+                    targetPath: null,
+                    bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                    bundledVersion: "0.10.0",
+                    existingPath: null,
+                    existingVersion: null,
+                    existingKind: null,
+                    pathConflict: false,
+                    canReplaceDirectly: true,
+                    isLegacyOutdated: false,
+                    manualInstallCommand: "sudo mkdir -p '/tmp/usr-local-bin' && sudo ln -s '/app/sidecar' '/tmp/usr-local-bin/alibai'",
+                    npmUninstallCommand: "npm uninstall -g alibai",
+                    error: null,
+                  };
+                }
+                return {
+                  status: "installed_bundled",
+                  linkPath: "/tmp/usr-local-bin/alibai",
+                  targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                  bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                  bundledVersion: "0.10.0",
+                  existingPath: null,
+                  existingVersion: null,
+                  existingKind: null,
+                  pathConflict: false,
+                  canReplaceDirectly: true,
+                  isLegacyOutdated: false,
+                  manualInstallCommand: "sudo ln -sf /app/sidecar /tmp/usr-local-bin/alibai",
+                  npmUninstallCommand: "npm uninstall -g alibai",
+                  error: null,
+                };
+              }
+              if (cmd === "install_cli_command") {
+                if (args?.replaceExisting) {
+                  window.__flow.replaceCalls++;
+                  window.__flow.cliMode = "installed";
+                  return { outcome: "switched", status: await window.__TAURI__.core.invoke("get_cli_status"), manualCommand: null, message: null };
+                }
+                if (window.__flow.permFailOnce) {
+                  window.__flow.permFailOnce = false;
+                  return {
+                    outcome: "permission_denied",
+                    status: await window.__TAURI__.core.invoke("get_cli_status"),
+                    manualCommand: "sudo mkdir -p '/tmp/usr-local-bin' && sudo ln -s '/app/sidecar' '/tmp/usr-local-bin/alibai'",
+                    message: "Permission denied",
+                  };
+                }
+                window.__flow.cliMode = "installed";
+                return { outcome: "installed", status: await window.__TAURI__.core.invoke("get_cli_status"), manualCommand: null, message: null };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "unconfigured", currentVersion: "0.1.0", autoCheckEnabled: true, configured: false, downloadedBytes: 0, totalBytes: null };
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Step 1 -> Step 2 (npm direct detected): first keep existing npm CLI (verify replaceCalls === 0!)
+  await waitFor('document.querySelector(".welcome-title")');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-banner--info .al-banner__title")?.textContent === "기존 npm CLI가 이미 설치되어 있습니다"');
+  await evaluate('Array.from(document.querySelectorAll(".al-banner .al-btn")).find((b) => b.textContent.includes("기존 npm CLI 유지")).click()');
+
+  // Step 3: No agents detected -> empty state!
+  await waitFor('document.querySelector(".al-empty-box__title")?.textContent === "감지된 AI 에이전트가 없습니다"');
+  assert.equal(await evaluate('window.__flow.replaceCalls'), 0);
+
+  // Back to Step 2 -> test user-confirmed switch (click 앱 CLI로 전환 -> requires 전환 확인!)
+  await evaluate('document.querySelector(".ob-footer .al-btn--quiet").click()');
+  await waitFor('document.querySelector(".ob-footer .al-btn--prominent")?.textContent === "앱 CLI로 전환"');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-banner .al-btn--prominent")?.textContent === "전환 확인"');
+  assert.equal(await evaluate('window.__flow.replaceCalls'), 0);
+  await evaluate('document.querySelector(".al-banner .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "alibai 명령이 연결되었습니다"');
+  assert.equal(await evaluate('window.__flow.replaceCalls'), 1);
+
+  // Also test CLI permission_denied -> sudo command + retry succeeds
+  await evaluate('window.__flow.cliMode = "not_installed"; window.__flow.permFailOnce = true;');
+  await evaluate('document.querySelectorAll(".ob-step-dot")[1].click()');
+  await waitFor('document.querySelector(".ob-footer .al-btn--prominent")?.textContent === "CLI 설치"');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-code-card code")?.textContent.includes("sudo ln -s")');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "alibai 명령이 연결되었습니다"');
+
+  // Seed 1 clean agent (.claude) and 1 custom-conflict agent (.cursor) -> Step 3 rescan -> partial failure -> retry failed!
+  await mkdir(join(homeDir, ".claude"), { recursive: true });
+  await mkdir(join(homeDir, ".cursor", "skills", "alibai"), { recursive: true });
+  await writeFile(join(homeDir, ".cursor", "skills", "alibai", "SKILL.md"), "---\nname: foreign\n---\nUser custom\n", "utf8");
+
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".step-title")?.textContent === "사용 중인 AI 에이전트에 스킬을 설치하세요"');
+  // Select cursor too (which has custom skill) without force -> partial success (1 installed, 1 failed)
+  await evaluate('Array.from(document.querySelectorAll(".ob-body input.al-check")).forEach((el) => { if (!el.checked) el.click(); })');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-banner--fail .al-banner__title")?.textContent === "1개 설치됨 · 1개 실패"');
+
+  // Enable explicit force overwrite checkbox and click "실패 항목 재시도 (1)"
+  await evaluate('Array.from(document.querySelectorAll(".ob-body label")).find((l) => l.textContent.includes("덮어쓰기")).querySelector("input").click()');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "선택한 에이전트에 alibai 스킬을 설치했습니다"');
+
+  // Step 4: Existing presets detected -> defaults to "기존 프리셋 사용" & preserves existing config untouched!
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".ob-body .al-seg button[aria-selected=\\"true\\"]")?.textContent === "기존 프리셋 사용"');
+  const configAfter = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(configAfter, originalPresets);
+});
