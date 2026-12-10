@@ -10,22 +10,34 @@
       color-scheme: light dark;
       --paper: #F3F4F7;
       --surface: #FFFFFF;
+      --surface-2: #E9ECF1;
       --line: #D6DAE2;
       --brand-accent: #E0582E;
+      --brand-accent-hover: #C94B24;
+      --brand-accent-ink: #FFFFFF;
       --brand-wordmark: #14171D;
       --brand-subtitle: #5A6172;
       --status-text: #5A6172;
+      --fail: #C2332A;
+      --fail-bg: #FBE5E2;
+      --fail-line: #F0C2BC;
     }
 
     @media (prefers-color-scheme: dark) {
       :root {
         --paper: #0E1014;
         --surface: #161A21;
+        --surface-2: #1E232C;
         --line: #2A313C;
         --brand-accent: #F2754B;
+        --brand-accent-hover: #FF875E;
+        --brand-accent-ink: #160D0A;
         --brand-wordmark: #F3F4F7;
         --brand-subtitle: #A3AAB8;
         --status-text: #A3AAB8;
+        --fail: #F06A5E;
+        --fail-bg: #3B1815;
+        --fail-line: #612924;
       }
     }
 
@@ -42,6 +54,7 @@
     body {
       display: grid;
       place-items: center;
+      padding: 24px;
       background: var(--paper);
       color: var(--brand-wordmark);
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "IBM Plex Sans", system-ui, sans-serif;
@@ -53,10 +66,12 @@
       flex-direction: column;
       align-items: center;
       gap: 20px;
-      padding: 36px 44px;
+      width: min(440px, 100%);
+      padding: 36px 40px;
       border-radius: 14px;
       background: var(--surface);
       border: 1px solid var(--line);
+      text-align: center;
     }
 
     .brand-lockup {
@@ -84,6 +99,7 @@
     .status {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 10px;
       margin: 0;
       font-size: 13px;
@@ -91,12 +107,88 @@
       color: var(--status-text);
     }
 
+    .shell[data-state="failed"] .status {
+      color: var(--fail);
+      font-weight: 600;
+    }
+
     .pulse {
       width: 8px;
       height: 8px;
+      flex: 0 0 auto;
       border-radius: 999px;
       background: var(--brand-accent);
       animation: alibai-pulse 1.4s ease-in-out infinite;
+    }
+
+    .shell[data-state="failed"] .pulse {
+      background: var(--fail);
+      animation: none;
+      opacity: 1;
+    }
+
+    .error-detail {
+      width: 100%;
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--fail-bg);
+      border: 1px solid var(--fail-line);
+      color: var(--brand-wordmark);
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      text-align: left;
+      overflow-wrap: anywhere;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      width: 100%;
+    }
+
+    .btn {
+      appearance: none;
+      border-radius: 8px;
+      padding: 8px 16px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.25;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    }
+
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    .btn-primary {
+      border: 1px solid transparent;
+      background: var(--brand-accent);
+      color: var(--brand-accent-ink);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--brand-accent-hover);
+    }
+
+    .btn-secondary {
+      border: 1px solid var(--line);
+      background: var(--surface-2);
+      color: var(--brand-wordmark);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      border-color: var(--brand-subtitle);
+    }
+
+    [hidden] {
+      display: none !important;
     }
 
     @keyframes alibai-pulse {
@@ -119,7 +211,7 @@
   </style>
 </head>
 <body>
-  <main class="shell" aria-busy="true">
+  <main class="shell" id="shell" data-state="starting" aria-busy="true">
     <svg class="brand-lockup" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 175 64" role="img" aria-label="alibai — Alibi for AI">
       <defs>
         <mask id="ma" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
@@ -139,8 +231,84 @@
     </svg>
     <p class="status" role="status" aria-live="polite">
       <span class="pulse" aria-hidden="true"></span>
-      <span>Starting Alibai viewer…</span>
+      <span id="status-text">Starting Alibai viewer…</span>
     </p>
+    <p class="error-detail" id="error-detail" role="alert" hidden></p>
+    <div class="actions" id="actions" hidden>
+      <button type="button" class="btn btn-primary" id="retry-btn">Retry</button>
+      <button type="button" class="btn btn-secondary" id="quit-btn">Quit Alibai</button>
+    </div>
   </main>
+  <script>
+    (() => {
+      const shell = document.getElementById("shell");
+      const statusText = document.getElementById("status-text");
+      const errorDetail = document.getElementById("error-detail");
+      const actions = document.getElementById("actions");
+      const retryBtn = document.getElementById("retry-btn");
+      const quitBtn = document.getElementById("quit-btn");
+
+      function applyState(state) {
+        if (!state || typeof state !== "object") return;
+        if (state.status === "failed") {
+          shell.dataset.state = "failed";
+          shell.setAttribute("aria-busy", "false");
+          statusText.textContent = "Unable to start Alibai viewer";
+          errorDetail.textContent = typeof state.message === "string" && state.message.trim()
+            ? state.message
+            : "The local Alibai viewer service failed to start.";
+          errorDetail.hidden = false;
+          actions.hidden = false;
+          retryBtn.disabled = false;
+          return;
+        }
+        shell.dataset.state = "starting";
+        shell.setAttribute("aria-busy", "true");
+        statusText.textContent = state.status === "ready"
+          ? "Opening Alibai viewer…"
+          : "Starting Alibai viewer…";
+        errorDetail.hidden = true;
+        errorDetail.textContent = "";
+        actions.hidden = true;
+      }
+
+      const tauri = window.__TAURI__;
+      const invoke = tauri && tauri.core && typeof tauri.core.invoke === "function"
+        ? tauri.core.invoke.bind(tauri.core)
+        : null;
+      const listen = tauri && tauri.event && typeof tauri.event.listen === "function"
+        ? tauri.event.listen.bind(tauri.event)
+        : null;
+
+      retryBtn.addEventListener("click", () => {
+        if (!invoke) return;
+        retryBtn.disabled = true;
+        applyState({ status: "starting" });
+        invoke("retry_sidecar_startup")
+          .then(applyState)
+          .catch((err) => {
+            applyState({ status: "failed", message: String(err) });
+          });
+      });
+
+      quitBtn.addEventListener("click", () => {
+        if (!invoke) return;
+        quitBtn.disabled = true;
+        invoke("quit_desktop_app").catch(() => {
+          quitBtn.disabled = false;
+        });
+      });
+
+      if (listen) {
+        listen("alibai://startup-state", (event) => {
+          applyState(event && event.payload);
+        }).catch(() => {});
+      }
+
+      if (invoke) {
+        invoke("get_startup_state").then(applyState).catch(() => {});
+      }
+    })();
+  </script>
 </body>
 </html>

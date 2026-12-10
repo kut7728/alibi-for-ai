@@ -5,6 +5,9 @@ fn main() {
             "set_autostart_enabled",
             "print_report_html",
             "reveal_in_finder",
+            "get_startup_state",
+            "retry_sidecar_startup",
+            "quit_desktop_app",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

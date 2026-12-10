@@ -2,12 +2,14 @@ use serde::Deserialize;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -140,6 +142,51 @@ fn target_triple() -> &'static str {
     }
 }
 
+#[derive(Default)]
+struct SidecarSlot {
+    process: Option<SidecarProcess>,
+    shutdown_requested: bool,
+}
+
+#[derive(Default)]
+pub struct SidecarState(Mutex<SidecarSlot>);
+
+impl SidecarState {
+    /// Installs a newly spawned sidecar process unless shutdown has already been requested.
+    /// If shutdown was already requested, immediately terminates `process` and returns `false`.
+    pub fn install(&self, mut process: SidecarProcess) -> bool {
+        let previous = {
+            let Ok(mut guard) = self.0.lock() else {
+                process.shutdown();
+                return false;
+            };
+            if guard.shutdown_requested {
+                drop(guard);
+                process.shutdown();
+                return false;
+            }
+            guard.process.replace(process)
+        };
+        if let Some(mut prev) = previous {
+            prev.shutdown();
+        }
+        true
+    }
+
+    pub fn shutdown(&self) {
+        let existing = {
+            let Ok(mut guard) = self.0.lock() else {
+                return;
+            };
+            guard.shutdown_requested = true;
+            guard.process.take()
+        };
+        if let Some(mut proc) = existing {
+            proc.shutdown();
+        }
+    }
+}
+
 pub struct SidecarProcess {
     child: Child,
     // Keeping stdin open lets `alibai serve` exit cleanly on EOF even if the parent terminates abruptly.
@@ -148,11 +195,16 @@ pub struct SidecarProcess {
 }
 
 impl SidecarProcess {
-    pub fn spawn(
+    pub fn spawn_cancellable(
         sidecar_bin: &Path,
         assets_dir: Option<&Path>,
         port: u16,
+        cancel: &AtomicBool,
     ) -> Result<(Self, ReadyPayload), String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Sidecar startup cancelled".to_string());
+        }
+
         let mut command = Command::new(sidecar_bin);
         command
             .args([
@@ -171,13 +223,18 @@ impl SidecarProcess {
             command.env("ALIBAI_ASSETS_DIR", dir);
         }
 
-        Self::spawn_command(command, STARTUP_TIMEOUT)
+        Self::spawn_command_cancellable(command, STARTUP_TIMEOUT, cancel)
     }
 
-    fn spawn_command(
+    fn spawn_command_cancellable(
         mut command: Command,
         timeout: Duration,
+        cancel: &AtomicBool,
     ) -> Result<(Self, ReadyPayload), String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Sidecar startup cancelled".to_string());
+        }
+
         let mut child = command
             .spawn()
             .map_err(|err| format!("Failed to spawn alibai sidecar: {err}"))?;
@@ -221,20 +278,41 @@ impl SidecarProcess {
             exited: false,
         };
 
-        let ready_line = match rx.recv_timeout(timeout) {
-            Ok(Ok(line)) => line,
-            Ok(Err(err)) => {
+        let deadline = Instant::now() + timeout;
+        let ready_line = loop {
+            if cancel.load(Ordering::SeqCst) {
                 process.shutdown();
-                return Err(err);
+                return Err("Sidecar startup cancelled".to_string());
             }
-            Err(_) => {
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 process.shutdown();
                 return Err(format!(
                     "Timed out after {}s waiting for sidecar ready JSON",
                     timeout.as_secs()
                 ));
             }
+
+            let step = remaining.min(CANCEL_POLL_INTERVAL);
+            match rx.recv_timeout(step) {
+                Ok(Ok(line)) => break line,
+                Ok(Err(err)) => {
+                    process.shutdown();
+                    return Err(err);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    process.shutdown();
+                    return Err("Sidecar exited before printing a ready JSON line".to_string());
+                }
+            }
         };
+
+        if cancel.load(Ordering::SeqCst) {
+            process.shutdown();
+            return Err("Sidecar startup cancelled".to_string());
+        }
 
         match parse_ready_line(&ready_line) {
             Ok(payload) => Ok((process, payload)),
@@ -327,6 +405,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn spawns_reads_ready_json_and_exits_on_stdin_eof() {
+        let cancel = AtomicBool::new(false);
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
@@ -337,10 +416,66 @@ mod tests {
         .stderr(Stdio::piped());
 
         let (mut proc, payload) =
-            SidecarProcess::spawn_command(cmd, Duration::from_secs(5)).expect("spawn mock sidecar");
+            SidecarProcess::spawn_command_cancellable(cmd, Duration::from_secs(5), &cancel)
+                .expect("spawn mock sidecar");
         assert_eq!(payload.port, 41234);
         assert!(proc.pid() > 0);
         proc.shutdown();
         assert!(proc.exited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancels_in_flight_spawn_and_terminates_child_cleanly() {
+        use std::sync::Arc;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let err = SidecarProcess::spawn_command_cancellable(cmd, Duration::from_secs(10), &cancel)
+            .err()
+            .expect("cancelled spawn must return error");
+        assert!(err.contains("cancelled"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "cancelled spawn should abort promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_state_install_after_shutdown_immediately_stops_process() {
+        let cancel = AtomicBool::new(false);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"printf '{"url":"http://127.0.0.1:41235","port":41235}\n'; cat >/dev/null"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let (proc, _) =
+            SidecarProcess::spawn_command_cancellable(cmd, Duration::from_secs(5), &cancel)
+                .expect("spawn mock sidecar");
+        let state = SidecarState::default();
+        state.shutdown();
+        assert!(
+            !state.install(proc),
+            "install after shutdown must reject and shut down the late sidecar"
+        );
+        assert!(state.0.lock().unwrap().process.is_none());
     }
 }

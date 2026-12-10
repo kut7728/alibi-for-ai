@@ -1,5 +1,5 @@
-use crate::lifecycle::{self, AppLifecycle};
-use crate::{autostart_is_enabled, set_autostart_state};
+use crate::lifecycle;
+use crate::{autostart_is_enabled, request_app_quit, set_autostart_state};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -438,7 +438,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
     }
 
     if menu_id == MENU_QUIT_ALIBAI {
-        app.state::<AppLifecycle>().request_quit();
+        request_app_quit(app);
         app.exit(0);
         return;
     }

@@ -1,6 +1,8 @@
+use crate::deeplink::{self, DeepLinkAction, DeepLinkState};
 use crate::tray::is_valid_run_id;
 use crate::SidecarUrlState;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use tauri::{AppHandle, LogicalSize, Manager, Runtime, WebviewWindow};
 use tauri_plugin_window_state::StateFlags;
 use url::Url;
@@ -183,7 +185,17 @@ pub fn open_run_in_window<R: Runtime>(app: &AppHandle<R>, run_id: &str) {
             activate_macos_app();
         }
         RunClickAction::ShowMainWindowOnly => {
-            show_and_focus_main_window(app);
+            // Sidecar is not ready yet: queue the valid run target so the readiness
+            // transition navigates directly to `#case/<run_id>` (or dispatch immediately
+            // if readiness completed concurrently).
+            if let Some(action) = app.state::<DeepLinkState>().record_or_dispatch(
+                DeepLinkAction::OpenRun(run_id.to_owned()),
+                Instant::now(),
+            ) {
+                deeplink::dispatch_action_now(app, action);
+            } else {
+                show_and_focus_main_window(app);
+            }
         }
         RunClickAction::IgnoreInvalidRunId => {}
     }
