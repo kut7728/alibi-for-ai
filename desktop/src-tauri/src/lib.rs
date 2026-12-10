@@ -12,7 +12,7 @@ mod watcher;
 
 use cli_install::{CliActionResult, CliStatus};
 use deeplink::DeepLinkState;
-use desktop_prefs::{load_desktop_prefs, save_desktop_prefs};
+use desktop_prefs::{load_desktop_prefs, update_desktop_prefs};
 use export::ExportState;
 use lifecycle::{
     AppLifecycle, CloseAction, ReopenAction, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
@@ -20,7 +20,10 @@ use lifecycle::{
 };
 use notifications::NotificationState;
 use serde::Serialize;
-use sidecar::{resolve_assets_dir, resolve_sidecar_path, SidecarProcess, SidecarState};
+use sidecar::{
+    generate_desktop_session_token, resolve_assets_dir, resolve_sidecar_path, SidecarProcess,
+    SidecarState,
+};
 use startup::{
     is_bundled_shell_url, PendingViewerTransition, SidecarReadyOutcome, StartupCoordinator,
     StartupStatus, SHELL_READY_FALLBACK_POLL, SHELL_READY_FALLBACK_TIMEOUT, STARTUP_STATE_EVENT,
@@ -47,6 +50,7 @@ const APP_MENU_SETTINGS: &str = "app-settings";
 const APP_MENU_QUIT: &str = "app-quit";
 
 pub(crate) struct SidecarUrlState(pub Mutex<Option<Url>>);
+pub(crate) struct DesktopSessionToken(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +77,7 @@ pub struct DesktopStateSnapshot {
     pub should_show_onboarding: bool,
     pub auto_check_updates: bool,
     pub reduce_transparency: bool,
+    pub desktop_session_token: String,
     pub pending_settings: Option<OpenSettingsPayload>,
 }
 
@@ -111,9 +116,10 @@ pub(crate) fn open_settings_tab<R: Runtime>(app: &AppHandle<R>, tab: &str, check
         "cli" | "agents" | "devices" | "updates" => tab,
         _ => "cli",
     };
+    let should_check = check_updates && !app.state::<updater::UpdaterState>().is_installing();
     let payload = OpenSettingsPayload {
         tab: valid_tab.to_owned(),
-        check_updates,
+        check_updates: should_check,
     };
 
     if let Ok(mut guard) = app.state::<PendingSettingsIntent>().0.lock() {
@@ -123,7 +129,7 @@ pub(crate) fn open_settings_tab<R: Runtime>(app: &AppHandle<R>, tab: &str, check
     lifecycle::show_and_focus_main_window(app);
     let _ = app.emit_to(MAIN_WINDOW_LABEL, OPEN_SETTINGS_EVENT, payload);
 
-    if check_updates {
+    if should_check {
         let _ = updater::check_for_updates_via_ipc(app);
     }
 }
@@ -140,16 +146,15 @@ pub(crate) fn macos_reduce_transparency() -> bool {
 }
 
 fn is_local_viewer_url(current: Option<&Url>, sidecar_url: Option<&Url>) -> bool {
-    let Some(url) = current else {
+    let (Some(url), Some(expected)) = (current, sidecar_url) else {
         return false;
     };
-    if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
-        return false;
-    }
-    if let Some(expected) = sidecar_url {
-        return url.port_or_known_default() == expected.port_or_known_default();
-    }
-    url.port().is_some()
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && expected.scheme() == "http"
+        && expected.host_str() == Some("127.0.0.1")
+        && url.port().is_some()
+        && url.port() == expected.port()
 }
 
 fn require_local_viewer_origin<R: Runtime>(
@@ -204,6 +209,7 @@ fn get_desktop_state(
         should_show_onboarding: prefs.should_show_onboarding(),
         auto_check_updates: prefs.auto_check_updates,
         reduce_transparency: macos_reduce_transparency(),
+        desktop_session_token: app.state::<DesktopSessionToken>().0.clone(),
         pending_settings,
     })
 }
@@ -216,10 +222,10 @@ fn set_onboarding_state(
     skipped: bool,
 ) -> Result<DesktopStateSnapshot, String> {
     require_local_viewer_origin(&window, &app)?;
-    let mut prefs = load_desktop_prefs();
-    prefs.onboarding_completed = completed;
-    prefs.onboarding_skipped = skipped;
-    save_desktop_prefs(&prefs)?;
+    let prefs = update_desktop_prefs(|p| {
+        p.onboarding_completed = completed;
+        p.onboarding_skipped = skipped;
+    })?;
     Ok(DesktopStateSnapshot {
         app_version: app.package_info().version.to_string(),
         onboarding_completed: prefs.onboarding_completed,
@@ -227,6 +233,7 @@ fn set_onboarding_state(
         should_show_onboarding: prefs.should_show_onboarding(),
         auto_check_updates: prefs.auto_check_updates,
         reduce_transparency: macos_reduce_transparency(),
+        desktop_session_token: app.state::<DesktopSessionToken>().0.clone(),
         pending_settings: None,
     })
 }
@@ -489,6 +496,7 @@ fn spawn_sidecar_async<R: Runtime>(app: &AppHandle<R>) {
     let cancel = app.state::<StartupCoordinator>().cancel_flag();
     let resource_dir = app.path().resource_dir().ok();
     let port = configured_port();
+    let session_token = app.state::<DesktopSessionToken>().0.clone();
     let app_handle = app.clone();
 
     std::thread::spawn(move || {
@@ -499,6 +507,7 @@ fn spawn_sidecar_async<R: Runtime>(app: &AppHandle<R>) {
                 &sidecar_bin,
                 assets_dir.as_deref(),
                 port,
+                Some(&session_token),
                 &cancel,
             )?;
             let url = ready.parsed_url()?;
@@ -590,6 +599,7 @@ pub fn run() {
     let app = builder
         .manage(SidecarState::default())
         .manage(SidecarUrlState(Mutex::new(None)))
+        .manage(DesktopSessionToken(generate_desktop_session_token()))
         .manage(PendingSettingsIntent::default())
         .manage(StartupCoordinator::new())
         .manage(AppLifecycle::new())
@@ -781,6 +791,12 @@ mod origin_tests {
             Some(&Url::parse("tauri://localhost/index.html").unwrap()),
             Some(&expected)
         ));
+        // When SidecarUrlState is not populated yet (None), NEVER accept arbitrary loopback ports!
+        assert!(!is_local_viewer_url(
+            Some(&Url::parse("http://127.0.0.1:43123/").unwrap()),
+            None
+        ));
         assert!(!is_local_viewer_url(None, Some(&expected)));
+        assert!(!is_local_viewer_url(None, None));
     }
 }

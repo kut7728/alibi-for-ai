@@ -1,7 +1,6 @@
-use crate::desktop_prefs::{load_desktop_prefs, save_desktop_prefs};
+use crate::desktop_prefs::{load_desktop_prefs, update_desktop_prefs};
 use crate::lifecycle::{AppLifecycle, MAIN_WINDOW_LABEL};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -30,6 +29,12 @@ pub enum UpdaterPhase {
     Installing,
     Error,
     Unconfigured,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdaterOperation {
+    Checking,
+    Installing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -73,34 +78,90 @@ impl UpdaterStatusSnapshot {
     }
 }
 
+#[derive(Default)]
 struct UpdaterRuntimeData {
+    active_op: Option<UpdaterOperation>,
     snapshot: Option<UpdaterStatusSnapshot>,
     pending_update: Option<Update>,
 }
 
-impl Default for UpdaterRuntimeData {
-    fn default() -> Self {
-        Self {
-            snapshot: None,
-            pending_update: None,
+/// Shared concurrency coordinator for BOTH update checks (Settings, tray, startup)
+/// and update installation (`download_and_install`) so checks and installs never overlap.
+#[derive(Default)]
+pub struct UpdaterState {
+    runtime: Arc<Mutex<UpdaterRuntimeData>>,
+}
+
+struct UpdaterOpGuard {
+    runtime: Arc<Mutex<UpdaterRuntimeData>>,
+}
+
+impl Drop for UpdaterOpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.runtime.lock() {
+            guard.active_op = None;
         }
     }
 }
 
-#[derive(Default)]
-pub struct UpdaterState {
-    checking: Arc<AtomicBool>,
-    runtime: Mutex<UpdaterRuntimeData>,
-}
-
 impl UpdaterState {
-    fn try_acquire(&self) -> Option<CheckInFlightGuard> {
-        self.checking
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()?;
-        Some(CheckInFlightGuard {
-            flag: Arc::clone(&self.checking),
+    fn try_acquire_check(&self) -> Option<UpdaterOpGuard> {
+        let mut guard = self.runtime.lock().ok()?;
+        if guard.active_op.is_some() {
+            return None;
+        }
+        guard.active_op = Some(UpdaterOperation::Checking);
+        Some(UpdaterOpGuard {
+            runtime: Arc::clone(&self.runtime),
         })
+    }
+
+    fn try_acquire_install(&self) -> Result<(UpdaterOpGuard, Update), String> {
+        let mut guard = self
+            .runtime
+            .lock()
+            .map_err(|_| "Updater state lock poisoned.".to_owned())?;
+        match guard.active_op {
+            Some(UpdaterOperation::Installing) => {
+                return Err("An update installation is already in progress.".to_owned());
+            }
+            Some(UpdaterOperation::Checking) => {
+                return Err("An update check is currently in progress.".to_owned());
+            }
+            None => {}
+        }
+        let Some(update) = guard.pending_update.take() else {
+            return Err("No available update is pending installation.".to_owned());
+        };
+        guard.active_op = Some(UpdaterOperation::Installing);
+        Ok((
+            UpdaterOpGuard {
+                runtime: Arc::clone(&self.runtime),
+            },
+            update,
+        ))
+    }
+
+    #[cfg(test)]
+    fn try_acquire_install_lock_for_test(&self) -> Result<UpdaterOpGuard, String> {
+        let mut guard = self
+            .runtime
+            .lock()
+            .map_err(|_| "Updater state lock poisoned.".to_owned())?;
+        if guard.active_op.is_some() {
+            return Err("Another updater operation is already in progress.".to_owned());
+        }
+        guard.active_op = Some(UpdaterOperation::Installing);
+        Ok(UpdaterOpGuard {
+            runtime: Arc::clone(&self.runtime),
+        })
+    }
+
+    pub fn is_installing(&self) -> bool {
+        self.runtime
+            .lock()
+            .map(|guard| guard.active_op == Some(UpdaterOperation::Installing))
+            .unwrap_or(false)
     }
 
     fn snapshot_or_init(
@@ -157,23 +218,6 @@ impl UpdaterState {
             guard.pending_update = update;
         }
     }
-
-    fn take_pending_update(&self) -> Option<Update> {
-        self.runtime
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.pending_update.take())
-    }
-}
-
-struct CheckInFlightGuard {
-    flag: Arc<AtomicBool>,
-}
-
-impl Drop for CheckInFlightGuard {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
-    }
 }
 
 fn now_iso_utc() -> String {
@@ -185,7 +229,6 @@ fn now_iso_utc() -> String {
 }
 
 fn format_unix_seconds_iso(secs: u64) -> String {
-    // Civil date conversion (Howard Hinnant's algorithm) avoids adding chrono dependency.
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3_600;
@@ -205,9 +248,6 @@ fn format_unix_seconds_iso(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// Returns true only when `pubkey` is a non-empty, non-placeholder public key string.
-/// Empty or placeholder keys (such as local dev builds before a signing keypair is configured)
-/// return false so the app starts cleanly without attempting unsigned update verification.
 pub fn is_updater_configured(pubkey: Option<&str>) -> bool {
     let Some(raw) = pubkey else {
         return false;
@@ -244,7 +284,6 @@ pub fn is_updater_configured(pubkey: Option<&str>) -> bool {
     trimmed.is_ascii()
 }
 
-/// Validates that an updater manifest endpoint is an HTTPS URL with a non-empty host and path.
 pub fn is_valid_updater_endpoint(raw: &str) -> bool {
     let trimmed = raw.trim();
     let Ok(url) = Url::parse(trimmed) else {
@@ -253,15 +292,12 @@ pub fn is_valid_updater_endpoint(raw: &str) -> bool {
     url.scheme() == "https" && url.host_str().is_some() && url.path().len() > 1
 }
 
-/// Returns true when both a valid signing public key and at least one valid HTTPS endpoint exist.
 pub fn is_updater_ready(pubkey: Option<&str>, endpoints: &[String]) -> bool {
     is_updater_configured(pubkey)
         && !endpoints.is_empty()
         && endpoints.iter().all(|url| is_valid_updater_endpoint(url))
 }
 
-/// Parses a desktop release tag (`desktop-vX.Y.Z` or `desktop-vX.Y.Z-prerelease`)
-/// and returns the SemVer version portion when valid.
 pub fn parse_desktop_release_version(tag: &str) -> Option<&str> {
     let version = tag.strip_prefix("desktop-v")?;
     if is_valid_semver_version(version) {
@@ -271,8 +307,6 @@ pub fn parse_desktop_release_version(tag: &str) -> Option<&str> {
     }
 }
 
-/// Normalizes a version string or desktop/npm tag (`desktop-v0.2.0`, `v0.2.0`, `0.2.0`)
-/// into a clean SemVer display string without leading `v` / `desktop-v`.
 pub fn normalize_display_version(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(version) = parse_desktop_release_version(trimmed) {
@@ -286,14 +320,11 @@ pub fn normalize_display_version(raw: &str) -> &str {
     trimmed
 }
 
-/// Returns true when `tag` matches the desktop release workflow tag prefix (`desktop-v*`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn is_desktop_release_tag(tag: &str) -> bool {
     parse_desktop_release_version(tag).is_some()
 }
 
-/// Mirrors `.github/workflows/publish-npm.yml`'s release tag guard:
-/// npm releases use `v*` and must never match `desktop-v*` or `desktop-latest`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn is_npm_release_tag(tag: &str) -> bool {
     tag.starts_with('v')
@@ -381,9 +412,9 @@ pub fn set_auto_check_updates<R: Runtime>(
     app: &AppHandle<R>,
     enabled: bool,
 ) -> Result<UpdaterStatusSnapshot, String> {
-    let mut prefs = load_desktop_prefs();
-    prefs.auto_check_updates = enabled;
-    save_desktop_prefs(&prefs)?;
+    update_desktop_prefs(|prefs| {
+        prefs.auto_check_updates = enabled;
+    })?;
     let fallback = current_updater_snapshot(app);
     let updated = app.state::<UpdaterState>().update_snapshot(fallback, |snap| {
         snap.auto_check_enabled = enabled;
@@ -392,7 +423,9 @@ pub fn set_auto_check_updates<R: Runtime>(
     Ok(updated)
 }
 
-/// Non-blocking IPC update check triggered from Settings -> Updates tab.
+/// Non-blocking IPC update check triggered from Settings -> Updates tab or menubar tray.
+/// Serialized with `install_available_update_via_ipc` under one shared lock so an in-flight
+/// download/install is never overwritten or duplicated.
 pub fn check_for_updates_via_ipc<R: Runtime>(app: &AppHandle<R>) -> UpdaterStatusSnapshot {
     let fallback = current_updater_snapshot(app);
     if !fallback.configured {
@@ -407,7 +440,8 @@ pub fn check_for_updates_via_ipc<R: Runtime>(app: &AppHandle<R>) -> UpdaterStatu
         return snap;
     }
 
-    let Some(guard) = app.state::<UpdaterState>().try_acquire() else {
+    let Some(guard) = app.state::<UpdaterState>().try_acquire_check() else {
+        // Another check or an active download/install is already in progress: preserve its status.
         return current_updater_snapshot(app);
     };
 
@@ -425,9 +459,9 @@ pub fn check_for_updates_via_ipc<R: Runtime>(app: &AppHandle<R>) -> UpdaterStatu
     tauri::async_runtime::spawn(async move {
         let _guard = guard;
         let checked_at = now_iso_utc();
-        let mut prefs = load_desktop_prefs();
-        prefs.last_update_check_at = Some(checked_at.clone());
-        let _ = save_desktop_prefs(&prefs);
+        let _ = update_desktop_prefs(|prefs| {
+            prefs.last_update_check_at = Some(checked_at.clone());
+        });
 
         let updater = match app_handle.updater() {
             Ok(u) => u,
@@ -496,12 +530,12 @@ pub fn check_for_updates_via_ipc<R: Runtime>(app: &AppHandle<R>) -> UpdaterStatu
 }
 
 /// Downloads, verifies signature, installs the pending update, and restarts Alibai.
+/// Holds the shared updater operation lock for the entire download + install lifecycle,
+/// releasing it cleanly on error so retries succeed.
 pub fn install_available_update_via_ipc<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<UpdaterStatusSnapshot, String> {
-    let Some(update) = app.state::<UpdaterState>().take_pending_update() else {
-        return Err("No available update is pending installation.".to_owned());
-    };
+    let (guard, update) = app.state::<UpdaterState>().try_acquire_install()?;
 
     let downloading = app.state::<UpdaterState>().update_snapshot(
         current_updater_snapshot(app),
@@ -517,6 +551,7 @@ pub fn install_available_update_via_ipc<R: Runtime>(
     let app_handle = app.clone();
     let display_version = normalize_display_version(&update.version).to_owned();
     tauri::async_runtime::spawn(async move {
+        let _guard = guard;
         let progress_app = app_handle.clone();
         let finish_app = app_handle.clone();
         match update
@@ -631,39 +666,15 @@ fn prompt_and_install_update<R: Runtime>(app: AppHandle<R>, update: Update) {
                 return;
             }
             let app_handle = app_for_install.clone();
-            tauri::async_runtime::spawn(async move {
-                let display_version = normalize_display_version(&new_version).to_owned();
-                eprintln!("[alibai-desktop] downloading verified update v{display_version}");
-                match update
-                    .download_and_install(
-                        |_chunk_length, _content_length| {},
-                        || {
-                            eprintln!(
-                                "[alibai-desktop] update v{display_version} verified; installing"
-                            );
-                        },
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        app_handle.state::<AppLifecycle>().request_quit();
-                        app_handle.restart();
-                    }
-                    Err(err) => {
-                        eprintln!("[alibai-desktop] update install failed: {err}");
-                        show_message(
-                            &app_handle,
-                            MessageDialogKind::Error,
-                            "Update Failed",
-                            format!("Could not install Alibai v{display_version}.\n\n{err}"),
-                        );
-                    }
-                }
-            });
+            app_handle
+                .state::<UpdaterState>()
+                .store_pending_update(Some(update));
+            if let Err(err) = install_available_update_via_ipc(&app_handle) {
+                show_message(&app_handle, MessageDialogKind::Error, "Update Failed", err);
+            }
         });
 }
 
-/// Interactive update check triggered from the menubar tray (`Check for Updates...`).
 #[allow(dead_code)]
 pub fn check_for_updates_interactive<R: Runtime>(app: &AppHandle<R>) {
     let pubkey = configured_pubkey(app);
@@ -678,8 +689,8 @@ pub fn check_for_updates_interactive<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
 
-    let Some(guard) = app.state::<UpdaterState>().try_acquire() else {
-        eprintln!("[alibai-desktop] update check already in progress");
+    let Some(guard) = app.state::<UpdaterState>().try_acquire_check() else {
+        eprintln!("[alibai-desktop] updater busy (check or install already in progress)");
         return;
     };
 
@@ -727,8 +738,6 @@ pub fn check_for_updates_interactive<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-/// Non-blocking startup update check. Runs only when `plugins.updater.pubkey` and endpoints
-/// are configured, user preference `autoCheckUpdates` is enabled, and `ALIBAI_DESKTOP_DISABLE_UPDATER` is not enabled.
 pub fn spawn_startup_update_check<R: Runtime>(app: &AppHandle<R>) {
     if startup_update_check_disabled() {
         eprintln!("[alibai-desktop] startup update check disabled via {UPDATER_DISABLE_ENV}");
@@ -751,7 +760,7 @@ pub fn spawn_startup_update_check<R: Runtime>(app: &AppHandle<R>) {
         std::thread::sleep(STARTUP_CHECK_DELAY);
 
         tauri::async_runtime::spawn(async move {
-            let Some(guard) = app_handle.state::<UpdaterState>().try_acquire() else {
+            let Some(guard) = app_handle.state::<UpdaterState>().try_acquire_check() else {
                 return;
             };
             let _guard = guard;
@@ -782,9 +791,9 @@ pub fn spawn_startup_update_check<R: Runtime>(app: &AppHandle<R>) {
                             s.error = None;
                         },
                     );
-                    let mut prefs = load_desktop_prefs();
-                    prefs.last_update_check_at = Some(checked_at);
-                    let _ = save_desktop_prefs(&prefs);
+                    let _ = update_desktop_prefs(|prefs| {
+                        prefs.last_update_check_at = Some(checked_at);
+                    });
                     emit_updater_status(&app_handle, &snap);
                 }
                 Ok(None) => {
@@ -798,9 +807,9 @@ pub fn spawn_startup_update_check<R: Runtime>(app: &AppHandle<R>) {
                             s.error = None;
                         },
                     );
-                    let mut prefs = load_desktop_prefs();
-                    prefs.last_update_check_at = Some(checked_at);
-                    let _ = save_desktop_prefs(&prefs);
+                    let _ = update_desktop_prefs(|prefs| {
+                        prefs.last_update_check_at = Some(checked_at);
+                    });
                     emit_updater_status(&app_handle, &snap);
                 }
                 Err(err) => {
@@ -922,13 +931,30 @@ mod tests {
     }
 
     #[test]
-    fn updater_state_prevents_overlapping_checks_and_tracks_snapshots() {
+    fn updater_state_serializes_checks_and_installs_under_one_shared_lock() {
         let state = UpdaterState::default();
-        let guard = state.try_acquire();
-        assert!(guard.is_some());
-        assert!(state.try_acquire().is_none());
-        drop(guard);
-        assert!(state.try_acquire().is_some());
+
+        // 1. Active check blocks both overlapping check AND concurrent install.
+        let check_guard = state.try_acquire_check();
+        assert!(check_guard.is_some());
+        assert!(state.try_acquire_check().is_none());
+        assert!(state.try_acquire_install().is_err());
+        assert!(state.try_acquire_install_lock_for_test().is_err());
+        drop(check_guard);
+
+        // 2. Active install blocks both concurrent check (e.g. menubar tray) AND duplicate install.
+        let install_guard = state
+            .try_acquire_install_lock_for_test()
+            .expect("install lock acquired");
+        assert!(state.is_installing());
+        assert!(state.try_acquire_check().is_none());
+        assert!(state.try_acquire_install().is_err());
+        assert!(state.try_acquire_install_lock_for_test().is_err());
+
+        // 3. Releasing install guard (on failure/cancellation) unlocks cleanly for retry.
+        drop(install_guard);
+        assert!(!state.is_installing());
+        assert!(state.try_acquire_check().is_some());
 
         let initial = state.snapshot_or_init("0.1.0".into(), true, true, None);
         assert_eq!(initial.phase, UpdaterPhase::Idle);

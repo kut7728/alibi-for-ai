@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
@@ -72,6 +72,7 @@ pub struct CliStatus {
     pub existing_path: Option<String>,
     pub existing_version: Option<String>,
     pub existing_kind: Option<ExistingCliKind>,
+    pub shadowed_path: Option<String>,
     pub path_conflict: bool,
     pub can_replace_directly: bool,
     pub is_legacy_outdated: bool,
@@ -190,6 +191,57 @@ fn collect_search_dirs(path_dirs: &[PathBuf], include_standard_dirs: bool) -> Ve
     collect_search_dirs_with_extra(path_dirs, &extra)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn validate_bundled_sidecar(
+    sidecar_bin: Option<&Path>,
+    require_version_probe: bool,
+) -> Result<(PathBuf, Option<String>), String> {
+    let Some(path) = sidecar_bin else {
+        return Err("Bundled sidecar path could not be resolved.".to_owned());
+    };
+    let canonical = fs::canonicalize(path)
+        .map_err(|err| format!("Bundled sidecar not found at {}: {err}", path.display()))?;
+    if !canonical.is_file() {
+        return Err(format!(
+            "Bundled sidecar is not a regular file: {}",
+            canonical.display()
+        ));
+    }
+    if !is_executable_file(&canonical) {
+        return Err(format!(
+            "Bundled sidecar is not executable: {}",
+            canonical.display()
+        ));
+    }
+    if !require_version_probe {
+        return Ok((canonical, None));
+    }
+    match probe_cli_version(&canonical) {
+        Some(version) => Ok((canonical, Some(version))),
+        None => Err(format!(
+            "Bundled sidecar failed executable version check: {}",
+            canonical.display()
+        )),
+    }
+}
+
 fn points_to_canonical_target(candidate: &Path, expected_canonical: &Path) -> bool {
     fs::canonicalize(candidate)
         .map(|resolved| resolved == expected_canonical)
@@ -292,7 +344,7 @@ pub fn is_legacy_outdated_version(version: Option<&str>) -> bool {
 }
 
 fn probe_cli_version(binary: &Path) -> Option<String> {
-    if !binary.exists() {
+    if !is_executable_file(binary) {
         return None;
     }
     let mut child = Command::new(binary)
@@ -348,54 +400,38 @@ pub fn inspect_cli_status(
     extra_dirs: &[PathBuf],
     probe_versions: bool,
 ) -> CliStatus {
-    let sidecar_canonical = match sidecar_bin {
-        Some(path) => match fs::canonicalize(path) {
-            Ok(resolved) if resolved.is_file() => Ok(resolved),
-            Ok(resolved) => Err(format!(
-                "Bundled sidecar is not a file: {}",
-                resolved.display()
-            )),
-            Err(err) => Err(format!(
-                "Bundled sidecar not found at {}: {err}",
-                path.display()
-            )),
-        },
-        None => Err("Bundled sidecar path could not be resolved.".to_owned()),
-    };
+    let (sidecar_canonical, bundled_version) =
+        match validate_bundled_sidecar(sidecar_bin, probe_versions) {
+            Ok(validated) => validated,
+            Err(reason) => {
+                return CliStatus {
+                    status: CliStatusKind::SidecarMissing,
+                    link_path: target_link.display().to_string(),
+                    target_path: None,
+                    bundled_path: None,
+                    bundled_version: None,
+                    existing_path: None,
+                    existing_version: None,
+                    existing_kind: None,
+                    shadowed_path: None,
+                    path_conflict: false,
+                    can_replace_directly: false,
+                    is_legacy_outdated: false,
+                    manual_install_command: format_manual_install_command(
+                        target_link,
+                        Path::new("/Applications/Alibai.app/Contents/MacOS/alibai-sidecar"),
+                    ),
+                    npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                    error: Some(reason),
+                };
+            }
+        };
 
-    let sidecar_canonical = match sidecar_canonical {
-        Ok(path) => path,
-        Err(reason) => {
-            return CliStatus {
-                status: CliStatusKind::SidecarMissing,
-                link_path: target_link.display().to_string(),
-                target_path: None,
-                bundled_path: None,
-                bundled_version: None,
-                existing_path: None,
-                existing_version: None,
-                existing_kind: None,
-                path_conflict: false,
-                can_replace_directly: false,
-                is_legacy_outdated: false,
-                manual_install_command: format_manual_install_command(
-                    target_link,
-                    Path::new("/Applications/Alibai.app/Contents/MacOS/alibai-sidecar"),
-                ),
-                npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
-                error: Some(reason),
-            };
-        }
-    };
-
-    let bundled_version = if probe_versions {
-        probe_cli_version(&sidecar_canonical)
-    } else {
-        None
-    };
-
+    // Walk PATH directories first, then standard extra directories, preserving exact
+    // executable precedence: the FIRST matching `alibai` entry wins.
     let search_dirs = collect_search_dirs_with_extra(path_dirs, extra_dirs);
-    let mut installed_in_path: Option<PathBuf> = None;
+    let mut winning_bundled: Option<PathBuf> = None;
+    let mut shadowed_non_bundled: Option<PathBuf> = None;
 
     for dir in &search_dirs {
         let candidate = dir.join("alibai");
@@ -403,8 +439,17 @@ pub fn inspect_cli_status(
             continue;
         }
         if points_to_canonical_target(&candidate, &sidecar_canonical) {
-            if installed_in_path.is_none() {
-                installed_in_path = Some(candidate);
+            if winning_bundled.is_none() {
+                winning_bundled = Some(candidate);
+            }
+            continue;
+        }
+
+        // If a bundled CLI already won earlier in PATH, record this later non-bundled
+        // entry only as informational `shadowed_path` instead of misclassifying primary status.
+        if winning_bundled.is_some() {
+            if shadowed_non_bundled.is_none() {
+                shadowed_non_bundled = Some(candidate);
             }
             continue;
         }
@@ -413,7 +458,9 @@ pub fn inspect_cli_status(
         let kind = classify_existing_cli(&candidate, resolved_target.as_deref());
         let same_slot = paths_refer_to_same_slot(&candidate, target_link);
         let path_conflict = !same_slot;
-        let existing_version = if probe_versions && kind != ExistingCliKind::BrokenAppSymlink {
+        // Safety: only probe `--version` on recognized npm/Alibai CLI installations,
+        // never on arbitrary unrecognized `ExistingCliKind::Other` executables.
+        let existing_version = if probe_versions && kind == ExistingCliKind::Npm {
             probe_cli_version(&candidate)
         } else {
             None
@@ -435,6 +482,7 @@ pub fn inspect_cli_status(
             existing_path: Some(candidate.display().to_string()),
             existing_version,
             existing_kind: Some(kind),
+            shadowed_path: None,
             path_conflict,
             can_replace_directly: same_slot,
             is_legacy_outdated,
@@ -448,6 +496,38 @@ pub fn inspect_cli_status(
         };
     }
 
+    // If a bundled CLI won in PATH, report InstalledBundled immediately (alongside any shadowed path).
+    if let Some(existing_ours) = winning_bundled {
+        if shadowed_non_bundled.is_none()
+            && fs::symlink_metadata(target_link).is_ok()
+            && !points_to_canonical_target(target_link, &sidecar_canonical)
+        {
+            shadowed_non_bundled = Some(target_link.to_path_buf());
+        }
+        return CliStatus {
+            status: CliStatusKind::InstalledBundled,
+            link_path: existing_ours.display().to_string(),
+            target_path: Some(sidecar_canonical.display().to_string()),
+            bundled_path: Some(sidecar_canonical.display().to_string()),
+            bundled_version,
+            existing_path: None,
+            existing_version: None,
+            existing_kind: None,
+            shadowed_path: shadowed_non_bundled.map(|p| p.display().to_string()),
+            path_conflict: false,
+            can_replace_directly: true,
+            is_legacy_outdated: false,
+            manual_install_command: format_manual_install_command_with_force(
+                target_link,
+                &sidecar_canonical,
+                true,
+            ),
+            npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+            error: None,
+        };
+    }
+
+    // Inspect target_link directly when its parent was not in search_dirs.
     if fs::symlink_metadata(target_link).is_ok() {
         if points_to_canonical_target(target_link, &sidecar_canonical) {
             return CliStatus {
@@ -459,6 +539,7 @@ pub fn inspect_cli_status(
                 existing_path: None,
                 existing_version: None,
                 existing_kind: None,
+                shadowed_path: None,
                 path_conflict: false,
                 can_replace_directly: true,
                 is_legacy_outdated: false,
@@ -474,7 +555,7 @@ pub fn inspect_cli_status(
 
         let resolved_target = describe_existing_target(target_link);
         let kind = classify_existing_cli(target_link, resolved_target.as_deref());
-        let existing_version = if probe_versions && kind != ExistingCliKind::BrokenAppSymlink {
+        let existing_version = if probe_versions && kind == ExistingCliKind::Npm {
             probe_cli_version(target_link)
         } else {
             None
@@ -495,32 +576,10 @@ pub fn inspect_cli_status(
             existing_path: Some(target_link.display().to_string()),
             existing_version,
             existing_kind: Some(kind),
+            shadowed_path: None,
             path_conflict: false,
             can_replace_directly: true,
             is_legacy_outdated,
-            manual_install_command: format_manual_install_command_with_force(
-                target_link,
-                &sidecar_canonical,
-                true,
-            ),
-            npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
-            error: None,
-        };
-    }
-
-    if let Some(existing_ours) = installed_in_path {
-        return CliStatus {
-            status: CliStatusKind::InstalledBundled,
-            link_path: existing_ours.display().to_string(),
-            target_path: Some(sidecar_canonical.display().to_string()),
-            bundled_path: Some(sidecar_canonical.display().to_string()),
-            bundled_version,
-            existing_path: None,
-            existing_version: None,
-            existing_kind: None,
-            path_conflict: false,
-            can_replace_directly: true,
-            is_legacy_outdated: false,
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -540,6 +599,7 @@ pub fn inspect_cli_status(
         existing_path: None,
         existing_version: None,
         existing_kind: None,
+        shadowed_path: None,
         path_conflict: false,
         can_replace_directly: true,
         is_legacy_outdated: false,
@@ -556,9 +616,10 @@ pub fn install_or_switch_cli(
     extra_dirs: &[PathBuf],
     replace_existing: bool,
     repair_only: bool,
-    probe_versions: bool,
+    _probe_versions: bool,
 ) -> CliActionResult {
-    let initial = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, probe_versions);
+    // ALWAYS require a valid executable bundled sidecar + version probe before writing any symlink.
+    let initial = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
 
     let Some(bundled_str) = initial.bundled_path.clone() else {
         return CliActionResult {
@@ -580,18 +641,11 @@ pub fn install_or_switch_cli(
                     message: None,
                 };
             }
-            // Reinstall/refresh target_link cleanly if requested.
             let link_to_update = PathBuf::from(&initial.link_path);
-            if let Err(err) = replace_symlink(&sidecar_canonical, &link_to_update) {
+            if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &link_to_update) {
                 return handle_link_error(err, &link_to_update, &sidecar_canonical, initial, true);
             }
-            let updated = inspect_cli_status(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                probe_versions,
-            );
+            let updated = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
             CliActionResult {
                 outcome: if repair_only {
                     CliActionOutcomeKind::Repaired
@@ -613,16 +667,10 @@ pub fn install_or_switch_cli(
                     message: None,
                 };
             }
-            if let Err(err) = replace_symlink(&sidecar_canonical, &broken_link) {
+            if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &broken_link) {
                 return handle_link_error(err, &broken_link, &sidecar_canonical, initial, true);
             }
-            let updated = inspect_cli_status(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                probe_versions,
-            );
+            let updated = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
             CliActionResult {
                 outcome: CliActionOutcomeKind::Repaired,
                 status: updated,
@@ -653,16 +701,10 @@ pub fn install_or_switch_cli(
                     status: initial,
                 };
             }
-            if let Err(err) = replace_symlink(&sidecar_canonical, target_link) {
+            if let Err(err) = replace_symlink_atomic(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, initial, true);
             }
-            let updated = inspect_cli_status(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                probe_versions,
-            );
+            let updated = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
             CliActionResult {
                 outcome: CliActionOutcomeKind::Switched,
                 status: updated,
@@ -674,13 +716,7 @@ pub fn install_or_switch_cli(
             if let Err(err) = ensure_parent_and_create_symlink(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, initial, false);
             }
-            let updated = inspect_cli_status(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                probe_versions,
-            );
+            let updated = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
             CliActionResult {
                 outcome: CliActionOutcomeKind::Installed,
                 status: updated,
@@ -706,11 +742,32 @@ fn ensure_parent_and_create_symlink(target: &Path, link_path: &Path) -> std::io:
     create_symlink(target, link_path)
 }
 
-fn replace_symlink(target: &Path, link_path: &Path) -> std::io::Result<()> {
-    if fs::symlink_metadata(link_path).is_ok() {
-        fs::remove_file(link_path)?;
+/// Atomically replaces `link_path` with a symlink to `target` by creating a sibling
+/// temporary symlink and renaming it over `link_path`. If symlink creation or rename fails,
+/// any pre-existing file/symlink at `link_path` stays completely untouched.
+fn replace_symlink_atomic(target: &Path, link_path: &Path) -> std::io::Result<()> {
+    let parent = link_path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Link path has no parent"))?;
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
     }
-    ensure_parent_and_create_symlink(target, link_path)
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_link = parent.join(format!(
+        ".alibai-link-tmp-{}-{nanos}",
+        std::process::id()
+    ));
+
+    create_symlink(target, &tmp_link)?;
+    if let Err(err) = fs::rename(&tmp_link, link_path) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn handle_link_error(
@@ -751,27 +808,12 @@ pub fn inspect_and_install(
     path_dirs: &[PathBuf],
     include_standard_dirs: bool,
 ) -> InstallOutcome {
-    let sidecar_canonical = match fs::canonicalize(sidecar_bin) {
-        Ok(path) if path.is_file() => path,
-        Ok(path) => {
-            return InstallOutcome::SidecarMissing {
-                reason: format!("Bundled sidecar is not a file: {}", path.display()),
-            };
-        }
-        Err(err) => {
-            return InstallOutcome::SidecarMissing {
-                reason: format!(
-                    "Bundled sidecar not found at {}: {err}",
-                    sidecar_bin.display()
-                ),
-            };
-        }
+    let sidecar_canonical = match validate_bundled_sidecar(Some(sidecar_bin), true) {
+        Ok((path, _)) => path,
+        Err(reason) => return InstallOutcome::SidecarMissing { reason },
     };
 
-    // 1. Check all PATH / standard search directories first so any existing `alibai`
-    // (for example an npm global install in /opt/homebrew/bin or ~/.nvm) is never shadowed or overwritten.
     let search_dirs = collect_search_dirs(path_dirs, include_standard_dirs);
-    let mut installed_in_path: Option<PathBuf> = None;
 
     for dir in &search_dirs {
         let candidate = dir.join("alibai");
@@ -779,10 +821,9 @@ pub fn inspect_and_install(
             continue;
         }
         if points_to_canonical_target(&candidate, &sidecar_canonical) {
-            if installed_in_path.is_none() {
-                installed_in_path = Some(candidate);
-            }
-            continue;
+            return InstallOutcome::AlreadyInstalled {
+                link_path: candidate,
+            };
         }
         return InstallOutcome::ExistingCommandFound {
             resolved_target: describe_existing_target(&candidate),
@@ -790,7 +831,6 @@ pub fn inspect_and_install(
         };
     }
 
-    // 2. Inspect target_link directly (covers target_link even if its parent isn't in PATH).
     if fs::symlink_metadata(target_link).is_ok() {
         if points_to_canonical_target(target_link, &sidecar_canonical) {
             return InstallOutcome::AlreadyInstalled {
@@ -803,13 +843,6 @@ pub fn inspect_and_install(
         };
     }
 
-    if let Some(existing_ours) = installed_in_path {
-        return InstallOutcome::AlreadyInstalled {
-            link_path: existing_ours,
-        };
-    }
-
-    // 3. Ensure parent directory exists and create the symlink cleanly.
     if let Some(parent) = target_link.parent() {
         if !parent.exists() {
             if let Err(err) = fs::create_dir_all(parent) {
@@ -980,7 +1013,6 @@ pub fn install_cli_command_with_dialog<R: Runtime>(app: &AppHandle<R>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1059,7 +1091,7 @@ mod tests {
         let root = make_temp_dir("existing");
         let sidecar = create_fake_binary(
             &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
-            "sidecar",
+            "#!/bin/sh\necho 0.10.0\n",
         );
         let bin_dir = root.join("local-bin");
         let target_link = bin_dir.join("alibai");
@@ -1083,7 +1115,7 @@ mod tests {
         fs::remove_file(&target_link).unwrap();
         let npm_cli = create_fake_binary(
             &root.join("npm/lib/node_modules/alibai/dist/cli.js"),
-            "npm-cli",
+            "#!/bin/sh\necho 0.9.4\n",
         );
         std::os::unix::fs::symlink(&npm_cli, &target_link).unwrap();
 
@@ -1132,10 +1164,13 @@ mod tests {
         let root = make_temp_dir("path-conflict");
         let sidecar = create_fake_binary(
             &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
-            "sidecar",
+            "#!/bin/sh\necho 0.10.0\n",
         );
         let homebrew_bin = root.join("homebrew-bin");
-        let npm_cli = create_fake_binary(&root.join("node_modules/alibai/dist/cli.js"), "npm");
+        let npm_cli = create_fake_binary(
+            &root.join("node_modules/alibai/dist/cli.js"),
+            "#!/bin/sh\necho 0.9.4\n",
+        );
         fs::create_dir_all(&homebrew_bin).unwrap();
         let homebrew_alibai = homebrew_bin.join("alibai");
         std::os::unix::fs::symlink(&npm_cli, &homebrew_alibai).unwrap();
@@ -1164,40 +1199,183 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reports_permission_denied_with_manual_command() {
+    fn reports_installed_bundled_when_bundled_link_wins_path_before_later_npm_install() {
+        let root = make_temp_dir("bundled-wins-path");
+        let sidecar = create_fake_binary(
+            &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let first_bin = root.join("first-bin");
+        let later_bin = root.join("later-npm-bin");
+        fs::create_dir_all(&first_bin).unwrap();
+        fs::create_dir_all(&later_bin).unwrap();
+
+        let bundled_link = first_bin.join("alibai");
+        std::os::unix::fs::symlink(&sidecar, &bundled_link).unwrap();
+
+        let npm_cli = create_fake_binary(
+            &root.join("node_modules/alibai/dist/cli.js"),
+            "#!/bin/sh\necho 0.9.4\n",
+        );
+        let later_npm_link = later_bin.join("alibai");
+        std::os::unix::fs::symlink(&npm_cli, &later_npm_link).unwrap();
+
+        let status = inspect_cli_status(
+            &bundled_link,
+            Some(&sidecar),
+            &[first_bin.clone(), later_bin.clone()],
+            &[],
+            true,
+        );
+        assert_eq!(status.status, CliStatusKind::InstalledBundled);
+        assert_eq!(status.link_path, bundled_link.display().to_string());
+        assert_eq!(
+            status.shadowed_path.as_deref(),
+            Some(later_npm_link.to_string_lossy().as_ref())
+        );
+        assert!(!status.path_conflict);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_executable_or_invalid_bundled_sidecar_without_creating_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("invalid-sidecar");
+        let bin_dir = root.join("usr-local-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target_link = bin_dir.join("alibai");
+
+        // Case 1: Non-executable regular file at sidecar path
+        let non_exec = root.join("Alibai.app/Contents/MacOS/alibai-sidecar");
+        fs::create_dir_all(non_exec.parent().unwrap()).unwrap();
+        fs::write(&non_exec, "plain text not executable").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let res1 = install_or_switch_cli(
+            &target_link,
+            Some(&non_exec),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            false,
+            false,
+            true,
+        );
+        assert_eq!(res1.outcome, CliActionOutcomeKind::SidecarMissing);
+        assert_eq!(res1.status.status, CliStatusKind::SidecarMissing);
+        assert!(fs::symlink_metadata(&target_link).is_err());
+
+        // Case 2: Executable script that fails `--version` check
+        let bad_exec = create_fake_binary(
+            &root.join("Broken.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho not-a-version\nexit 1\n",
+        );
+        let res2 = install_or_switch_cli(
+            &target_link,
+            Some(&bad_exec),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            false,
+            false,
+            true,
+        );
+        assert_eq!(res2.outcome, CliActionOutcomeKind::SidecarMissing);
+        assert!(fs::symlink_metadata(&target_link).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_execute_arbitrary_unrecognized_other_binary_during_inspection() {
+        let root = make_temp_dir("no-exec-other");
+        let sidecar = create_fake_binary(
+            &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let marker = root.join("executed-marker");
+        let other_bin = create_fake_binary(
+            &bin_dir.join("alibai"),
+            &format!("#!/bin/sh\ntouch '{}'\necho 0.9.0\n", marker.display()),
+        );
+
+        let status = inspect_cli_status(
+            &other_bin,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            true,
+        );
+        assert_eq!(status.status, CliStatusKind::ExistingOther);
+        assert_eq!(status.existing_version, None);
+        assert!(
+            !marker.exists(),
+            "inspect_cli_status must never execute unrecognized non-npm binaries"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_permission_denied_with_manual_command_and_preserves_existing_link_atomically() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = make_temp_dir("readonly");
         let sidecar = create_fake_binary(
             &root.join("App With Spaces.app/Contents/MacOS/alibai-sidecar"),
-            "sidecar",
+            "#!/bin/sh\necho 0.10.0\n",
         );
         let readonly_bin = root.join("readonly-bin");
         fs::create_dir_all(&readonly_bin).unwrap();
-        fs::set_permissions(&readonly_bin, fs::Permissions::from_mode(0o555)).unwrap();
         let target_link = readonly_bin.join("alibai");
 
-        let outcome = inspect_and_install(
+        // Fresh install permission denied via install_or_switch_cli
+        fs::set_permissions(&readonly_bin, fs::Permissions::from_mode(0o555)).unwrap();
+        let fresh_denied = install_or_switch_cli(
             &target_link,
-            &sidecar,
+            Some(&sidecar),
             std::slice::from_ref(&readonly_bin),
+            &[],
             false,
+            false,
+            true,
         );
+        assert_eq!(fresh_denied.outcome, CliActionOutcomeKind::PermissionDenied);
+        assert!(fresh_denied
+            .manual_command
+            .as_deref()
+            .unwrap()
+            .contains("sudo ln -s '"));
 
+        // Broken app link repair permission denied preserves the original link untouched
+        fs::set_permissions(&readonly_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let old_target = root.join("Downloads/Alibai.app/Contents/MacOS/alibai-sidecar");
+        std::os::unix::fs::symlink(&old_target, &target_link).unwrap();
+        fs::set_permissions(&readonly_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let repair_denied = install_or_switch_cli(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&readonly_bin),
+            &[],
+            false,
+            true,
+            true,
+        );
         let _ = fs::set_permissions(&readonly_bin, fs::Permissions::from_mode(0o755));
 
-        match outcome {
-            InstallOutcome::PermissionDenied {
-                link_path,
-                manual_command,
-                ..
-            } => {
-                assert_eq!(link_path, target_link);
-                assert!(manual_command.contains("sudo ln -s '"));
-                assert!(manual_command.contains("App With Spaces.app"));
-            }
-            other => panic!("expected PermissionDenied, got {other:?}"),
-        }
+        assert_eq!(repair_denied.outcome, CliActionOutcomeKind::PermissionDenied);
+        assert!(repair_denied
+            .manual_command
+            .as_deref()
+            .unwrap()
+            .contains("sudo ln -sf '"));
+        assert_eq!(fs::read_link(&target_link).unwrap(), old_target);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1230,7 +1408,6 @@ mod tests {
         assert!(!status.path_conflict);
         assert_eq!(status.bundled_version.as_deref(), Some("0.10.0"));
 
-        // Non-replace install must still refuse without repair/replace confirmation.
         let non_replace = install_or_switch_cli(
             &target_link,
             Some(&moved_sidecar),
@@ -1242,7 +1419,6 @@ mod tests {
         );
         assert_eq!(non_replace.outcome, CliActionOutcomeKind::ExistingCommandFound);
 
-        // One-click repair replaces the dangling app link cleanly.
         let repaired = install_or_switch_cli(
             &target_link,
             Some(&moved_sidecar),
@@ -1298,7 +1474,6 @@ mod tests {
         assert!(conflict_status.path_conflict);
         assert!(!conflict_status.can_replace_directly);
 
-        // Even with replace_existing=true, must NOT delete /opt/homebrew/bin/alibai or shadow it.
         let blocked = install_or_switch_cli(
             &target_link,
             Some(&sidecar),
@@ -1312,7 +1487,7 @@ mod tests {
         assert!(fs::symlink_metadata(&homebrew_link).is_ok());
         assert!(fs::symlink_metadata(&target_link).is_err());
 
-        // Case B: Existing npm CLI at target_link itself -> explicit replace_existing=true switches cleanly.
+        // Case B: Existing npm CLI at target_link itself -> explicit replace_existing=true switches atomically.
         fs::remove_file(&homebrew_link).unwrap();
         std::os::unix::fs::symlink(&npm_cli, &target_link).unwrap();
         let direct_status = inspect_cli_status(
@@ -1326,7 +1501,6 @@ mod tests {
         assert!(!direct_status.path_conflict);
         assert!(direct_status.can_replace_directly);
 
-        // Without confirmation, npm CLI remains untouched.
         let untouched = install_or_switch_cli(
             &target_link,
             Some(&sidecar),
@@ -1342,7 +1516,6 @@ mod tests {
             fs::canonicalize(&npm_cli).unwrap()
         );
 
-        // With explicit confirmation, switches cleanly to bundled sidecar.
         let switched = install_or_switch_cli(
             &target_link,
             Some(&sidecar),

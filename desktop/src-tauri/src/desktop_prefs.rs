@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DESKTOP_PREFS_FILE: &str = "desktop.json";
+
+static PREFS_LOCK: Mutex<()> = Mutex::new(());
 
 fn default_auto_check_updates() -> bool {
     true
@@ -107,6 +110,7 @@ pub fn load_desktop_prefs_from(path: &Path) -> DesktopPrefs {
 }
 
 pub fn load_desktop_prefs() -> DesktopPrefs {
+    let _guard = PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     desktop_prefs_path()
         .map(|path| load_desktop_prefs_from(&path))
         .unwrap_or_default()
@@ -116,13 +120,20 @@ pub fn save_desktop_prefs_to(path: &Path, prefs: &DesktopPrefs) -> Result<(), St
     let parent = path
         .parent()
         .ok_or_else(|| format!("Invalid desktop prefs path: {}", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|err| format!("Failed to create config directory {}: {err}", parent.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    let created_parent = !parent.exists();
+    if created_parent {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "Failed to create config directory {}: {err}",
+                parent.display()
+            )
+        })?;
+        // Only tighten permissions on a newly created directory; never chmod pre-existing parent dirs.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let serialized = serde_json::to_string_pretty(prefs)
@@ -151,9 +162,18 @@ pub fn save_desktop_prefs_to(path: &Path, prefs: &DesktopPrefs) -> Result<(), St
     })
 }
 
-pub fn save_desktop_prefs(prefs: &DesktopPrefs) -> Result<(), String> {
+/// Serialized read-modify-write for desktop preferences so concurrent onboarding
+/// and updater preference changes never overwrite each other's fields.
+pub fn update_desktop_prefs<F>(mutate: F) -> Result<DesktopPrefs, String>
+where
+    F: FnOnce(&mut DesktopPrefs),
+{
+    let _guard = PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = desktop_prefs_path()?;
-    save_desktop_prefs_to(&path, prefs)
+    let mut prefs = load_desktop_prefs_from(&path);
+    mutate(&mut prefs);
+    save_desktop_prefs_to(&path, &prefs)?;
+    Ok(prefs)
 }
 
 #[cfg(test)]
@@ -215,8 +235,13 @@ mod tests {
     }
 
     #[test]
-    fn persists_desktop_prefs_without_touching_sibling_config_json() {
+    fn persists_desktop_prefs_without_touching_sibling_config_json_or_existing_dir_mode() {
         let root = make_temp_dir("roundtrip");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let presets_path = root.join("config.json");
         let original_presets = r#"{"presets":{"Default":{"targets":[],"web":{"widths":[375,1440]}}}}"#;
         fs::write(&presets_path, original_presets).unwrap();
@@ -238,6 +263,15 @@ mod tests {
         assert_eq!(reloaded, updated);
         assert!(!reloaded.should_show_onboarding());
         assert_eq!(fs::read_to_string(&presets_path).unwrap(), original_presets);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+            assert_eq!(parent_mode, 0o755, "must not chmod pre-existing parent dir");
+            let file_mode = fs::metadata(&prefs_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "desktop.json should be 0600");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
