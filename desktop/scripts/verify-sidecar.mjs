@@ -61,6 +61,7 @@ function resolveSidecarBin(explicitBin) {
 }
 
 const proofViewerAssets = [
+  ["/tokens.css", "tokens.css", "text/css; charset=utf-8"],
   ["/symbol.svg", "symbol.svg", "image/svg+xml"],
   ["/favicon.svg", "favicon.svg", "image/svg+xml"],
   ["/favicon.ico", "favicon.ico", "image/x-icon"],
@@ -343,7 +344,6 @@ async function main() {
       ["/tokens.css", /text\/css/],
       ["/grouped-evidence.js", /text\/javascript/],
       ["/device-state.js", /text\/javascript/],
-      ["/fonts/IBMPlexSans-Regular-Latin1.woff2", /font\/woff2/],
     ];
     for (const [route, expectedType] of staticChecks) {
       const res = await fetch(`${baseUrl}${route}`);

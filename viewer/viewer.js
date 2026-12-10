@@ -64,7 +64,7 @@ let activeComments;
 const selections = new Map();
 const exhibitGroups = { width: "screenWidth", device: "deviceLabel", os: "osLabel" };
 
-const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational" };
+const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", skip: "skip" };
 const t = (key, values) => translate(locale, key, values);
 const sameData = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -89,10 +89,37 @@ function heading(text) {
   return node;
 }
 
+const badgeIconPaths = {
+  pass: "M3.5 6.2 5.2 7.9 8.6 4.2",
+  fail: "M4.1 4.1 7.9 7.9M7.9 4.1 4.1 7.9",
+  skip: "M3.8 6h4.4",
+};
+
+function badgeIcon(result) {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 12 12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+  const circle = document.createElementNS(namespace, "circle");
+  circle.setAttribute("cx", "6");
+  circle.setAttribute("cy", "6");
+  circle.setAttribute("r", "5");
+  circle.setAttribute("fill", "currentColor");
+  circle.setAttribute("fill-opacity", "0.16");
+  const path = document.createElementNS(namespace, "path");
+  path.setAttribute("d", badgeIconPaths[result] ?? badgeIconPaths.skip);
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.6");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.append(circle, path);
+  return svg;
+}
+
 function badge(result, key) {
-  const node = el("span", `badge ${result}`, t(key));
-  if (key === "holdsVerdict" || key === "brokenVerdict") node.lang = "en";
-  return node;
+  const tone = result === "pass" || result === "fail" || result === "skip" ? result : `${result} skip`;
+  return el("span", `badge ${tone}`, badgeIcon(result), t(key));
 }
 
 function link(text, href, className) {
@@ -711,6 +738,9 @@ function showList() {
   }
   const status = el("p", "empty");
   status.setAttribute("role", "status");
+  const verdictSegment = el("div", "seg glass");
+  verdictSegment.setAttribute("role", "group");
+  verdictSegment.setAttribute("aria-label", t("verdict"));
   const buttons = Object.entries({ all: "all", fail: "broken", pass: "holds" }).map(([key, label]) => {
     const button = el("button", "chip");
     button.type = "button";
@@ -718,10 +748,10 @@ function showList() {
       filter = key;
       updateRows();
     });
-    controls.append(button);
+    verdictSegment.append(button);
     return { key, label, button };
   });
-  controls.append(search);
+  controls.append(verdictSegment, search);
 
   function updateSelection() {
     const eligible = visibleRuns().filter(({ verdict }) => verdict);
@@ -1039,7 +1069,7 @@ function showCase(run, params = new URLSearchParams()) {
       !sameData(run.steps, latest.steps) || !sameData(run.checks, latest.checks);
     if (run.verdict !== latest.verdict) {
       announcement.textContent = t(verdicts[latest.verdict] ?? "inProgress");
-      announcement.lang = ["pass", "fail"].includes(latest.verdict) ? "en" : locale;
+      announcement.lang = locale;
     }
     run = latest;
     if (exhibitsChanged) exhibits = timeline(run);
@@ -1153,7 +1183,7 @@ function showEvidence(evidence, run, exhibits, state) {
   const pdf = el("button", "evidence-button report-pdf", "PDF");
   const exportStatus = el("p", "export-status");
   exportStatus.setAttribute("role", "status");
-  const remote = el("div", "export-remote",
+  const remote = el("div", "export-remote glass",
     el("div", "remote-selection", count, clear), el("div", "report-actions", pdf, html), exportStatus);
   remote.setAttribute("role", "group");
   remote.setAttribute("aria-label", t("reportActions"));
@@ -1555,6 +1585,7 @@ function renderLiveScreenshots(runId, step, sides) {
         return el("div", "", ...screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false));
       }));
       let frame;
+      let comparisonControl;
       if (mismatched) {
         const notice = el("p", "compare-mismatch", t("dimensionMismatch", {
           before: `${leftImage.naturalWidth}×${leftImage.naturalHeight}`,
@@ -1570,7 +1601,8 @@ function renderLiveScreenshots(runId, step, sides) {
         }));
         frame = el("div", "capture-frame capture-mismatched", notice, sideBySide, actions);
       } else {
-        frame = el("div", "capture-frame", ...comparisonContent(step.action, images, pair.map(([label]) => label), position), actions);
+        comparisonControl = comparisonContent(step.action, images, pair.map(([label]) => label), position);
+        frame = el("div", "capture-frame", ...comparisonControl.nodes, actions);
       }
       const layout = el("div", "capture-layout", ...groups.flatMap(({ sides }) => sides === pair ? [frame] : sides.map(fixedStill)));
       const width = Math.max(...images.map((image) => image.naturalWidth));
@@ -1585,6 +1617,7 @@ function renderLiveScreenshots(runId, step, sides) {
       const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
       dialog.classList.add("compare-dialog");
       dialog.addEventListener("close", () => {
+        comparisonControl?.cleanup();
         if (slider) position = slider.value;
         for (const [image, mount] of mounts) mount.append(image);
         stills.style.minHeight = "";
@@ -1594,6 +1627,7 @@ function renderLiveScreenshots(runId, step, sides) {
       }, { once: true });
       enlarge.focus({ preventScroll: true });
       showScreenshotDialog(gallery, dialog, enlarge);
+      comparisonControl?.observe();
     });
     gallery.append(el("div", "capture-footer", ...(note ? [note] : []), enlarge));
   });
@@ -1678,8 +1712,25 @@ function comparisonLabel(action, labels) {
 
 function comparisonContent(action, images, labels, position) {
   const label = comparisonLabel(action, labels);
-  const handle = el("span", "handle");
+  const knobSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  knobSvg.setAttribute("viewBox", "0 0 18 18");
+  knobSvg.setAttribute("fill", "none");
+  knobSvg.setAttribute("aria-hidden", "true");
+  const knobPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  knobPath.setAttribute("d", "M6.5 5 2.5 9l4 4M11.5 5l4 4-4 4");
+  knobPath.setAttribute("stroke", "currentColor");
+  knobPath.setAttribute("stroke-width", "2");
+  knobPath.setAttribute("stroke-linecap", "round");
+  knobPath.setAttribute("stroke-linejoin", "round");
+  knobSvg.append(knobPath);
+  const knob = el("span", "handle-knob", knobSvg);
+  const handle = el("span", "handle", knob);
   handle.setAttribute("aria-hidden", "true");
+  const caps = labels.map((side, index) => {
+    const cap = el("span", `compare-cap ${index === 0 ? "compare-cap-left" : "compare-cap-right"} glass`, t(side));
+    cap.setAttribute("aria-hidden", "true");
+    return cap;
+  });
   const slider = el("input", "");
   slider.type = "range";
   slider.min = "0";
@@ -1688,7 +1739,7 @@ function comparisonContent(action, images, labels, position) {
   slider.setAttribute("aria-label", label);
   const [before, after] = images;
   after.classList.add("after");
-  const comparison = el("div", "comparison", ...images, handle, slider);
+  const comparison = el("div", "comparison", ...images, ...caps, slider, handle);
   const proportion = el("span", "mono");
   proportion.setAttribute("aria-hidden", "true");
   const update = () => {
@@ -1700,13 +1751,115 @@ function comparisonContent(action, images, labels, position) {
       left: t(labels[0]), right: t(labels[1]),
     }));
   };
+  let activePointerId = null;
+  let touchDragging = false;
+  const setPositionFromClientX = (clientX) => {
+    const rect = comparison.getBoundingClientRect();
+    if (!rect.width) return;
+    const next = Math.round(Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100)));
+    if (String(next) !== slider.value) {
+      slider.value = String(next);
+      update();
+    }
+  };
+  const onPointerMove = (event) => {
+    if (activePointerId !== event.pointerId) return;
+    setPositionFromClientX(event.clientX);
+  };
+  const endPointerDrag = (event) => {
+    if (activePointerId === null || (event && activePointerId !== event.pointerId)) return;
+    const pointerId = activePointerId;
+    activePointerId = null;
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", endPointerDrag);
+    window.removeEventListener("pointercancel", endPointerDrag);
+    try {
+      if (knob.hasPointerCapture?.(pointerId)) knob.releasePointerCapture(pointerId);
+    } catch {}
+  };
+  knob.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    activePointerId = event.pointerId;
+    try { knob.setPointerCapture?.(event.pointerId); } catch {}
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", endPointerDrag);
+    window.addEventListener("pointercancel", endPointerDrag);
+    slider.focus({ preventScroll: true });
+    setPositionFromClientX(event.clientX);
+  });
+  const onTouchMove = (event) => {
+    if (!touchDragging || !event.touches.length) return;
+    event.preventDefault();
+    setPositionFromClientX(event.touches[0].clientX);
+  };
+  const endTouchDrag = () => {
+    if (!touchDragging) return;
+    touchDragging = false;
+    window.removeEventListener("touchmove", onTouchMove);
+    window.removeEventListener("touchend", endTouchDrag);
+    window.removeEventListener("touchcancel", endTouchDrag);
+  };
+  knob.addEventListener("touchstart", (event) => {
+    if (activePointerId !== null || !event.touches.length) return;
+    event.preventDefault();
+    touchDragging = true;
+    window.addEventListener("touchmove", onTouchMove, { passive: false });
+    window.addEventListener("touchend", endTouchDrag);
+    window.addEventListener("touchcancel", endTouchDrag);
+    slider.focus({ preventScroll: true });
+    setPositionFromClientX(event.touches[0].clientX);
+  }, { passive: false });
   slider.addEventListener("input", update);
   update();
-  return [
-    el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side)))),
-    el("div", "compare-viewport", comparison),
-    el("p", "compare-help muted", t("sliderHelp"), proportion),
-  ];
+  let leftCapWidth = 0;
+  let rightCapWidth = 0;
+  let observer;
+  const syncCaps = () => {
+    const boxWidth = comparison.clientWidth;
+    const boxHeight = comparison.clientHeight;
+    if (!boxWidth || !boxHeight) return;
+    if (!leftCapWidth || !rightCapWidth) {
+      const wasCompact = comparison.hasAttribute("data-compact-caps");
+      if (wasCompact) comparison.removeAttribute("data-compact-caps");
+      leftCapWidth = Math.ceil(caps[0].getBoundingClientRect().width);
+      rightCapWidth = Math.ceil(caps[1].getBoundingClientRect().width);
+    }
+    // Left inset (8) + left cap + center clearance (16) + right cap + right inset (8) = +32px.
+    const minWidth = leftCapWidth + rightCapWidth + 32;
+    const minHeight = 56;
+    if (boxWidth < minWidth || boxHeight < minHeight) {
+      comparison.setAttribute("data-compact-caps", "true");
+    } else {
+      comparison.removeAttribute("data-compact-caps");
+    }
+  };
+  const observe = () => {
+    syncCaps();
+    for (const image of images) {
+      if (!image.complete) image.addEventListener("load", syncCaps, { once: true });
+    }
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(syncCaps);
+      observer.observe(comparison);
+    }
+  };
+  const cleanup = () => {
+    endPointerDrag();
+    endTouchDrag();
+    observer?.disconnect();
+    observer = undefined;
+    for (const image of images) image.removeEventListener("load", syncCaps);
+  };
+  return {
+    nodes: [
+      el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side)))),
+      el("div", "compare-viewport", comparison),
+      el("p", "compare-help muted", t("sliderHelp"), proportion),
+    ],
+    observe,
+    cleanup,
+  };
 }
 
 function renderCheck(check) {

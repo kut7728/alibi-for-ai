@@ -262,7 +262,7 @@ function commentMenu(items) {
   button.type = "button";
   button.setAttribute("aria-haspopup", "menu");
   button.setAttribute("aria-expanded", "false");
-  const menu = el("div", "comment-menu");
+  const menu = el("div", "comment-menu glass");
   menu.setAttribute("role", "menu");
   menu.hidden = true;
   const wrap = el("div", "comment-menu-wrap", button, menu);
@@ -493,13 +493,7 @@ function inlineReportStyles() {
     const response = await fetch(path);
     if (!response.ok) throw new Error(String(response.status));
     return response.text();
-  })).then(async (sheets) => {
-    const css = sheets.join("\n");
-    const fonts = new Map(await Promise.all(
-      [...css.matchAll(/url\("(\.\/fonts\/[^"]+)"\)/g)].map(async ([, path]) =>
-        [path, await inlineAsset(path)])));
-    return css.replace(/url\("(\.\/fonts\/[^"]+)"\)/g, (match, path) => `url("${fonts.get(path)}")`);
-  }).catch((error) => {
+  })).then((sheets) => sheets.join("\n")).catch((error) => {
     reportStyles = undefined;
     throw error;
   });
