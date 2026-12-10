@@ -724,7 +724,7 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
         const { width, height } = image.getBoundingClientRect();
         return [width, height, getComputedStyle(image).objectFit];
       });
-      const controls = [...large.querySelectorAll("button, a, .compare-help, .compare-captions")].filter(node => node.getClientRects().length);
+      const controls = [...large.querySelectorAll("button, a, .compare-captions, figure figcaption")].filter(node => node.getClientRects().length);
       const layout = large.querySelector(".capture-layout");
       return {
         measures,
@@ -4229,8 +4229,8 @@ test("design system v0.3 enforces cream segmented control in light/dark, SVG sta
   }
 });
 
-test("compare caps hide on narrow comparison stages and stay visible without overlap on normal stages", {
-  skip: !chromium, timeout: 20000,
+test("compare dialog removes overlay caps and help text, aligns captions with actual photos, and stacks actions outside sides across portrait, landscape, design trio, and 667x230", {
+  skip: !chromium, timeout: 25000,
 }, async (t) => {
   const { url, root, run } = await fixture(t);
   const { send, evaluate, waitFor } = await connectChromium(t, root);
@@ -4240,72 +4240,229 @@ test("compare caps hide on narrow comparison stages and stay visible without ove
     const stage = dialog.querySelector(".comparison");
     const stageRect = stage.getBoundingClientRect();
     const dialogRect = dialog.getBoundingClientRect();
-    const [leftCap, rightCap] = [...stage.querySelectorAll(".compare-cap")];
-    const [leftOuter, rightOuter] = [...dialog.querySelectorAll(".compare-captions span")];
-    const leftCapRect = leftCap.getBoundingClientRect();
-    const rightCapRect = rightCap.getBoundingClientRect();
+    const captionsWrap = dialog.querySelector(".compare-captions");
+    const [leftOuter, rightOuter] = [...captionsWrap.querySelectorAll("span")];
+    const captionsRect = captionsWrap.getBoundingClientRect();
     const leftOuterRect = leftOuter.getBoundingClientRect();
     const rightOuterRect = rightOuter.getBoundingClientRect();
+    const leftBtns = [...dialog.querySelectorAll(".capture-actions-left :is(button, a)")].map((b) => b.getBoundingClientRect());
+    const rightBtns = [...dialog.querySelectorAll(".capture-actions-right :is(button, a)")].map((b) => b.getBoundingClientRect());
+    const slider = stage.querySelector("input[type=range]");
+    const designFigure = dialog.querySelector(".capture-layout > figure");
+    let design = null;
+    if (designFigure) {
+      const dImg = designFigure.querySelector("img");
+      const dThumb = designFigure.querySelector(".thumb");
+      const dCap = designFigure.querySelector("figcaption");
+      const dTools = [...designFigure.querySelectorAll(".shot-tools :is(button, a)")].map((b) => b.getBoundingClientRect());
+      const imgR = dImg.getBoundingClientRect();
+      const thumbR = dThumb.getBoundingClientRect();
+      const capR = dCap.getBoundingClientRect();
+      design = {
+        captionText: dCap.textContent,
+        captionAbovePhoto: capR.bottom <= thumbR.top + 1,
+        captionCenteredDelta: Math.abs((capR.left + capR.width / 2) - (imgR.left + imgR.width / 2)),
+        captionInsideDialog: capR.left >= dialogRect.left - 0.5 && capR.right <= dialogRect.right + 0.5 && capR.top >= dialogRect.top - 0.5,
+        toolsCount: dTools.length,
+        toolsBesidePhoto: dTools.every((r) => r.left >= thumbR.right + 4 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5),
+        toolsVertical: dTools.length < 2 || dTools.every((r, i) => i === 0 || (r.top >= dTools[i - 1].bottom - 0.5 && Math.abs(r.left - dTools[0].left) <= 1)),
+        toolsClearOfBeforeBtns: dTools.every((dr) => leftBtns.every((lr) => dr.right < lr.left)),
+      };
+    }
+    const isVertical = (rects) => rects.length >= 2 && rects.every((r, i) => i === 0 || (r.top >= rects[i - 1].bottom - 0.5 && Math.abs(r.left - rects[0].left) <= 1));
+    const insideDialog = (rects) => rects.every((r) => r.width >= 35 && r.height >= 35 && r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5);
     return {
+      overlayCapsCount: dialog.querySelectorAll(".compare-cap").length,
+      helpCount: dialog.querySelectorAll(".compare-help").length,
       compactAttr: stage.getAttribute("data-compact-caps"),
+      sliderAriaLabel: slider.getAttribute("aria-label"),
+      sliderAriaValueText: slider.getAttribute("aria-valuetext"),
       stageWidth: stageRect.width,
       stageHeight: stageRect.height,
-      capsDisplay: [getComputedStyle(leftCap).display, getComputedStyle(rightCap).display],
-      capsNonOverlapping: leftCapRect.right < rightCapRect.left,
-      capsInsideStage:
-        leftCapRect.width > 0 && rightCapRect.width > 0 &&
-        leftCapRect.left >= stageRect.left && rightCapRect.right <= stageRect.right &&
-        leftCapRect.top >= stageRect.top && leftCapRect.bottom <= stageRect.bottom &&
-        rightCapRect.top >= stageRect.top && rightCapRect.bottom <= stageRect.bottom,
+      dialogWidth: dialogRect.width,
+      captionsAboveStage: captionsRect.bottom <= stageRect.top + 1,
+      captionsLeftDelta: Math.abs(leftOuterRect.left - stageRect.left),
+      captionsRightDelta: Math.abs(rightOuterRect.right - stageRect.right),
+      captionsWidthMatchesStage: Math.abs(captionsRect.width - stageRect.width) <= 1.5,
       outerTexts: [leftOuter.textContent, rightOuter.textContent],
       outerVisible: leftOuterRect.width > 0 && leftOuterRect.height > 0 && rightOuterRect.width > 0 && rightOuterRect.height > 0,
       outerNonOverlapping: leftOuterRect.right < rightOuterRect.left,
       outerInsideDialog:
-        leftOuterRect.left >= dialogRect.left && rightOuterRect.right <= dialogRect.right &&
-        leftOuterRect.top >= dialogRect.top && rightOuterRect.bottom <= dialogRect.bottom,
+        leftOuterRect.left >= dialogRect.left - 0.5 && rightOuterRect.right <= dialogRect.right + 0.5 &&
+        leftOuterRect.top >= dialogRect.top - 0.5 && rightOuterRect.bottom <= dialogRect.bottom + 0.5,
+      leftBtnsCount: leftBtns.length,
+      rightBtnsCount: rightBtns.length,
+      leftVertical: isVertical(leftBtns),
+      rightVertical: isVertical(rightBtns),
+      leftOutsideImageWithKnobClearance: leftBtns.every((r) => r.right <= stageRect.left - 28),
+      rightOutsideImageWithKnobClearance: rightBtns.every((r) => r.left >= stageRect.right + 28),
+      allActionsInsideDialog: insideDialog(leftBtns) && insideDialog(rightBtns),
+      photoInsideDialog: stageRect.left >= dialogRect.left - 0.5 && stageRect.right <= dialogRect.right + 0.5 && stageRect.top >= dialogRect.top - 0.5 && stageRect.bottom <= dialogRect.bottom + 0.5,
+      noOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+      design,
     };
   })()`);
 
-  // (a) Open directly in short/narrow 667x230 viewport with tall 375x667 portrait comparison image.
-  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  // (a) Desktop 1280x800 portrait Before/After pair (exhibit 1 has 375x667 before + after).
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
   await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
   await waitFor('document.querySelector(".exhibit:first-child .compare-toggle")');
   await evaluate('document.querySelector(".exhibit:first-child .compare-toggle").click()');
-  await waitFor('document.querySelector(".compare-dialog[open] .comparison[data-compact-caps=true]")');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const desktopPortrait = await inspectCompare();
+  assert.equal(desktopPortrait.overlayCapsCount, 0);
+  assert.equal(desktopPortrait.helpCount, 0);
+  assert.equal(desktopPortrait.compactAttr, null);
+  assert.ok(desktopPortrait.sliderAriaLabel.includes("Before and after"));
+  assert.equal(desktopPortrait.sliderAriaValueText, "50% before, 50% after");
+  assert.equal(desktopPortrait.captionsAboveStage, true);
+  assert.ok(desktopPortrait.captionsLeftDelta <= 1.5, JSON.stringify(desktopPortrait));
+  assert.ok(desktopPortrait.captionsRightDelta <= 1.5, JSON.stringify(desktopPortrait));
+  assert.equal(desktopPortrait.captionsWidthMatchesStage, true, JSON.stringify(desktopPortrait));
+  assert.ok(desktopPortrait.stageWidth < desktopPortrait.dialogWidth - 200, "captions should match image width, not dialog width");
+  assert.deepEqual(desktopPortrait.outerTexts, ["Before", "After"]);
+  assert.equal(desktopPortrait.outerNonOverlapping, true);
+  assert.equal(desktopPortrait.leftVertical, true);
+  assert.equal(desktopPortrait.rightVertical, true);
+  assert.equal(desktopPortrait.leftOutsideImageWithKnobClearance, true, JSON.stringify(desktopPortrait));
+  assert.equal(desktopPortrait.rightOutsideImageWithKnobClearance, true, JSON.stringify(desktopPortrait));
+  assert.equal(desktopPortrait.allActionsInsideDialog, true, JSON.stringify(desktopPortrait));
+  assert.equal(desktopPortrait.photoInsideDialog, true);
+  assert.equal(desktopPortrait.noOverflow, true);
+
+  // (b) Short/narrow 667x230 viewport on portrait Before/After: no caption collision, no clipped photos or buttons.
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width < 120');
 
   const narrow = await inspectCompare();
-  assert.equal(narrow.compactAttr, "true");
-  assert.ok(narrow.stageWidth > 0 && narrow.stageWidth < 100, `expected narrow stage, got ${narrow.stageWidth}`);
+  assert.equal(narrow.overlayCapsCount, 0);
+  assert.equal(narrow.helpCount, 0);
+  assert.equal(narrow.compactAttr, null);
+  assert.ok(narrow.stageWidth > 0 && narrow.stageWidth < 120, `expected narrow stage, got ${narrow.stageWidth}`);
   assert.ok(narrow.stageHeight > 0, `expected non-collapsed stage height, got ${narrow.stageHeight}`);
-  assert.deepEqual(narrow.capsDisplay, ["none", "none"]);
+  assert.equal(narrow.captionsAboveStage, true);
   assert.deepEqual(narrow.outerTexts, ["Before", "After"]);
   assert.equal(narrow.outerVisible, true);
-  assert.equal(narrow.outerNonOverlapping, true);
-  assert.equal(narrow.outerInsideDialog, true);
+  assert.equal(narrow.outerNonOverlapping, true, JSON.stringify(narrow));
+  assert.equal(narrow.outerInsideDialog, true, JSON.stringify(narrow));
+  assert.equal(narrow.leftVertical, true);
+  assert.equal(narrow.rightVertical, true);
+  assert.equal(narrow.leftOutsideImageWithKnobClearance, true, JSON.stringify(narrow));
+  assert.equal(narrow.rightOutsideImageWithKnobClearance, true, JSON.stringify(narrow));
+  assert.equal(narrow.allActionsInsideDialog, true, JSON.stringify(narrow));
+  assert.equal(narrow.photoInsideDialog, true);
+  assert.equal(narrow.noOverflow, true);
 
-  // (b) Resize dynamically to normal desktop 1280x800: caps reappear cleanly inside .comparison without overlap.
-  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
-  await waitFor('!document.querySelector(".compare-dialog[open] .comparison").hasAttribute("data-compact-caps")');
-
-  const wide = await inspectCompare();
-  assert.equal(wide.compactAttr, null);
-  assert.ok(wide.stageWidth > 200, `expected wide stage, got ${wide.stageWidth}`);
-  assert.deepEqual(wide.capsDisplay, ["flex", "flex"]);
-  assert.equal(wide.capsNonOverlapping, true);
-  assert.equal(wide.capsInsideStage, true);
-  assert.deepEqual(wide.outerTexts, ["Before", "After"]);
-  assert.equal(wide.outerVisible, true);
-  assert.equal(wide.outerNonOverlapping, true);
-  assert.equal(wide.outerInsideDialog, true);
-
-  // Resize back to narrow 667x230 to confirm ResizeObserver hides caps again, then close cleanly.
-  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
-  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getAttribute("data-compact-caps") === "true"');
   await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (c) Portrait design trio (375x667 design + before + after with Figma link) at 1280x800 and 667x230.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(() => {
+    const mkImg = (w, h, fill) => {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, w, h);
+      return c.toDataURL("image/png");
+    };
+    window.__trioOrigUrl = screenshotUrl;
+    const map = {
+      "screenshots/port-design.png": mkImg(375, 667, "#e8eef5"),
+      "screenshots/port-before.png": mkImg(375, 667, "#f0f0f4"),
+      "screenshots/port-after.png": mkImg(375, 667, "#dce8ff"),
+      "screenshots/land-design.png": mkImg(960, 640, "#e8eef5"),
+      "screenshots/land-before.png": mkImg(1280, 720, "#f0f0f4"),
+      "screenshots/land-after.png": mkImg(1280, 720, "#dce8ff"),
+    };
+    screenshotUrl = (_runId, path) => map[path];
+    window.__portGallery = renderScreenshots("port", {
+      action: "Portrait design trio",
+      design: { image: "screenshots/port-design.png", frameUrl: "https://www.figma.com/design/TestPort123" },
+      before: "screenshots/port-before.png",
+      after: "screenshots/port-after.png",
+    });
+    document.body.append(window.__portGallery);
+  })()`);
+  await waitFor('window.__portGallery.querySelector(".compare-toggle")');
+  await evaluate('window.__portGallery.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const portraitTrio = await inspectCompare();
+  assert.ok(portraitTrio.design, "expected design figure in portrait trio");
+  assert.equal(portraitTrio.design.captionAbovePhoto, true);
+  assert.ok(portraitTrio.design.captionCenteredDelta <= 1.5, JSON.stringify(portraitTrio.design));
+  assert.equal(portraitTrio.design.captionInsideDialog, true);
+  assert.equal(portraitTrio.design.toolsCount, 2);
+  assert.equal(portraitTrio.design.toolsBesidePhoto, true, JSON.stringify(portraitTrio.design));
+  assert.equal(portraitTrio.design.toolsVertical, true, JSON.stringify(portraitTrio.design));
+  assert.equal(portraitTrio.design.toolsClearOfBeforeBtns, true, JSON.stringify(portraitTrio.design));
+  assert.equal(portraitTrio.captionsWidthMatchesStage, true, JSON.stringify(portraitTrio));
+  assert.equal(portraitTrio.noOverflow, true);
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width < 120');
+  const shortPortraitTrio = await inspectCompare();
+  assert.equal(shortPortraitTrio.outerNonOverlapping, true, JSON.stringify(shortPortraitTrio));
+  assert.equal(shortPortraitTrio.allActionsInsideDialog, true, JSON.stringify(shortPortraitTrio));
+  assert.equal(shortPortraitTrio.photoInsideDialog, true, JSON.stringify(shortPortraitTrio));
+  assert.equal(shortPortraitTrio.noOverflow, true, JSON.stringify(shortPortraitTrio));
+  assert.ok(shortPortraitTrio.design.captionCenteredDelta <= 1.5, JSON.stringify(shortPortraitTrio.design));
+  assert.equal(shortPortraitTrio.design.toolsBesidePhoto, true, JSON.stringify(shortPortraitTrio.design));
+  assert.equal(shortPortraitTrio.design.toolsClearOfBeforeBtns, true, JSON.stringify(shortPortraitTrio.design));
+
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click(); window.__portGallery.remove();');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (d) Landscape design trio (960x640 design + 1280x720 before/after) at 1280x800 and 667x230.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(() => {
+    window.__landGallery = renderScreenshots("land", {
+      action: "Landscape design trio",
+      design: { image: "screenshots/land-design.png", frameUrl: "https://www.figma.com/design/TestLand123" },
+      before: "screenshots/land-before.png",
+      after: "screenshots/land-after.png",
+    });
+    document.body.append(window.__landGallery);
+  })()`);
+  await waitFor('window.__landGallery.querySelector(".compare-toggle")');
+  await evaluate('window.__landGallery.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const desktopLandscape = await inspectCompare();
+  assert.equal(desktopLandscape.overlayCapsCount, 0);
+  assert.equal(desktopLandscape.helpCount, 0);
+  assert.ok(desktopLandscape.captionsLeftDelta <= 1.5, JSON.stringify(desktopLandscape));
+  assert.ok(desktopLandscape.captionsRightDelta <= 1.5, JSON.stringify(desktopLandscape));
+  assert.equal(desktopLandscape.captionsWidthMatchesStage, true, JSON.stringify(desktopLandscape));
+  assert.equal(desktopLandscape.leftOutsideImageWithKnobClearance, true);
+  assert.equal(desktopLandscape.rightOutsideImageWithKnobClearance, true);
+  assert.equal(desktopLandscape.allActionsInsideDialog, true);
+  assert.equal(desktopLandscape.noOverflow, true);
+  assert.ok(desktopLandscape.design.captionCenteredDelta <= 1.5, JSON.stringify(desktopLandscape.design));
+  assert.equal(desktopLandscape.design.toolsCount, 2);
+  assert.equal(desktopLandscape.design.toolsBesidePhoto, true, JSON.stringify(desktopLandscape.design));
+  assert.equal(desktopLandscape.design.toolsVertical, true, JSON.stringify(desktopLandscape.design));
+  assert.equal(desktopLandscape.design.toolsClearOfBeforeBtns, true, JSON.stringify(desktopLandscape.design));
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width < 260');
+  const shortLandscape = await inspectCompare();
+  assert.equal(shortLandscape.outerNonOverlapping, true, JSON.stringify(shortLandscape));
+  assert.equal(shortLandscape.allActionsInsideDialog, true, JSON.stringify(shortLandscape));
+  assert.equal(shortLandscape.photoInsideDialog, true, JSON.stringify(shortLandscape));
+  assert.equal(shortLandscape.noOverflow, true, JSON.stringify(shortLandscape));
+  assert.ok(shortLandscape.design.captionCenteredDelta <= 1.5, JSON.stringify(shortLandscape.design));
+  assert.equal(shortLandscape.design.toolsBesidePhoto, true, JSON.stringify(shortLandscape.design));
+  assert.equal(shortLandscape.design.toolsClearOfBeforeBtns, true, JSON.stringify(shortLandscape.design));
+
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click(); window.__landGallery.remove(); screenshotUrl = window.__trioOrigUrl;');
   await waitFor('!document.querySelector(".compare-dialog")');
 });
 
-test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px knob, centered under-image hint, and works with keyboard/pointer/touch across light & dark themes and bright/dark images", {
+test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px knob, image-aligned captions without help text, and works with keyboard/pointer/touch across light & dark themes and bright/dark images", {
   skip: !chromium, timeout: 25000,
 }, async (t) => {
   const { url, root, run } = await fixture(t);
@@ -4362,16 +4519,16 @@ test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px kn
         const knob = stage.querySelector(".handle-knob");
         const svg = knob.querySelector("svg");
         const slider = stage.querySelector("input[type=range]");
-        const help = dialog.querySelector(".compare-help");
+        const captions = dialog.querySelector(".compare-captions");
+        const [leftCap, rightCap] = [...captions.querySelectorAll("span")];
         const handleStyle = getComputedStyle(handle);
         const knobStyle = getComputedStyle(knob);
         const stageRect = stage.getBoundingClientRect();
         const knobRect = knob.getBoundingClientRect();
         const sliderRect = slider.getBoundingClientRect();
-        const helpRect = help.getBoundingClientRect();
-        const dialogRect = dialog.getBoundingClientRect();
-        const stageCenterX = stageRect.left + stageRect.width / 2;
-        const helpCenterX = helpRect.left + helpRect.width / 2;
+        const capRect = captions.getBoundingClientRect();
+        const leftRect = leftCap.getBoundingClientRect();
+        const rightRect = rightCap.getBoundingClientRect();
         return {
           handleBg: handleStyle.backgroundColor,
           handleBorderLeft: handleStyle.borderLeftColor,
@@ -4386,9 +4543,13 @@ test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px kn
           knobSize: [Math.round(knobRect.width), Math.round(knobRect.height)],
           sliderHitOk: sliderRect.width >= 44 && sliderRect.height >= 44,
           hasArrowsSvg: Boolean(svg && svg.querySelector("path")?.getAttribute("d")?.includes("M")),
-          helpBelowStage: helpRect.top >= stageRect.bottom - 1 && helpRect.top - stageRect.bottom < 40,
-          helpCentered: Math.abs(helpCenterX - stageCenterX) <= 2,
-          helpInsideDialog: helpRect.left >= dialogRect.left && helpRect.right <= dialogRect.right && helpRect.bottom <= dialogRect.bottom,
+          noOverlayCaps: dialog.querySelector(".compare-cap") === null,
+          noHelpText: dialog.querySelector(".compare-help") === null,
+          captionsFlushWithStage:
+            capRect.bottom <= stageRect.top + 1 &&
+            Math.abs(leftRect.left - stageRect.left) <= 1.5 &&
+            Math.abs(rightRect.right - stageRect.right) <= 1.5,
+          sliderAriaOk: Boolean(slider.getAttribute("aria-label") && slider.getAttribute("aria-valuetext")),
         };
       })()`);
 
@@ -4405,18 +4566,21 @@ test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px kn
       assert.ok(audit.knobSize[0] >= 44 && audit.knobSize[1] >= 44, JSON.stringify(audit.knobSize));
       assert.equal(audit.sliderHitOk, true);
       assert.equal(audit.hasArrowsSvg, true);
-      assert.equal(audit.helpBelowStage, true, JSON.stringify(audit));
-      assert.equal(audit.helpCentered, true, JSON.stringify(audit));
-      assert.equal(audit.helpInsideDialog, true, JSON.stringify(audit));
+      assert.equal(audit.noOverlayCaps, true);
+      assert.equal(audit.noHelpText, true);
+      assert.equal(audit.captionsFlushWithStage, true, JSON.stringify(audit));
+      assert.equal(audit.sliderAriaOk, true);
 
       // Verify keyboard (ArrowLeft/ArrowRight), pointer drag, and touch drag move split position cleanly.
       if (themeName === "Light" && imgVar === "__brightImg") {
         await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").focus()');
         await press("ArrowRight", "ArrowRight", 39);
         assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'), "51");
+        assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").getAttribute("aria-valuetext")'), "51% before, 49% after");
         await press("ArrowLeft", "ArrowLeft", 37);
         await press("ArrowLeft", "ArrowLeft", 37);
         assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'), "49");
+        assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").getAttribute("aria-valuetext")'), "49% before, 51% after");
 
         const pts = await evaluate(`(() => {
           const r = window.__probeGallery.querySelector(".compare-dialog input[type=range]").getBoundingClientRect();
@@ -4446,42 +4610,44 @@ test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px kn
   }
 
   // Restore original screenshotUrl and check short 667x230 viewport with tall 375x667 image:
-  // compact caps hidden, outer Before/After readable, slider & under-image hint cleanly visible without clipping.
+  // no overlay caps or help text, captions readable & non-overlapping, slider & vertical side buttons cleanly visible without clipping.
   await evaluate('screenshotUrl = window.__origScreenshotUrl;');
   await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
   await evaluate('document.querySelector(".exhibit:first-child .compare-toggle").click()');
-  await waitFor('document.querySelector(".compare-dialog[open] .comparison[data-compact-caps=true]")');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
   const shortAudit = await evaluate(`(() => {
     const dialog = document.querySelector(".compare-dialog[open]");
     const stage = dialog.querySelector(".comparison");
     const knob = stage.querySelector(".handle-knob");
     const slider = stage.querySelector("input[type=range]");
-    const help = dialog.querySelector(".compare-help");
     const [leftOuter, rightOuter] = [...dialog.querySelectorAll(".compare-captions span")];
+    const sideBtns = [...dialog.querySelectorAll(".capture-actions :is(button, a), .compare-stage > .shot-tools :is(button, a)")];
     const dialogRect = dialog.getBoundingClientRect();
     const stageRect = stage.getBoundingClientRect();
     const knobRect = knob.getBoundingClientRect();
     const sliderRect = slider.getBoundingClientRect();
-    const helpRect = help.getBoundingClientRect();
     const lRect = leftOuter.getBoundingClientRect();
     const rRect = rightOuter.getBoundingClientRect();
     return {
-      compact: stage.getAttribute("data-compact-caps"),
-      capsHidden: [...stage.querySelectorAll(".compare-cap")].every((c) => getComputedStyle(c).display === "none"),
+      noOverlayCaps: dialog.querySelectorAll(".compare-cap").length === 0 && !stage.hasAttribute("data-compact-caps"),
+      noHelpText: dialog.querySelector(".compare-help") === null,
       outerReadable: lRect.width > 0 && rRect.width > 0 && lRect.right < rRect.left,
       knobHitOk: knobRect.width >= 44 && knobRect.height >= 44 && getComputedStyle(knob).pointerEvents === "auto" && Math.abs(sliderRect.width - stageRect.width) <= 1 && Math.abs(sliderRect.height - stageRect.height) <= 1,
       knobUnclipped: knobRect.left >= dialogRect.left && knobRect.right <= dialogRect.right && knobRect.top >= dialogRect.top && knobRect.bottom <= dialogRect.bottom,
-      helpVisible: helpRect.width > 0 && helpRect.height > 0 && helpRect.top >= stageRect.bottom - 1 && helpRect.bottom <= dialogRect.bottom,
+      sideButtonsUnclipped: sideBtns.length >= 4 && sideBtns.every((btn) => {
+        const r = btn.getBoundingClientRect();
+        return r.width >= 35 && r.height >= 35 && r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5;
+      }),
       noScrollOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
     };
   })()`);
   assert.deepEqual(shortAudit, {
-    compact: "true",
-    capsHidden: true,
+    noOverlayCaps: true,
+    noHelpText: true,
     outerReadable: true,
     knobHitOk: true,
     knobUnclipped: true,
-    helpVisible: true,
+    sideButtonsUnclipped: true,
     noScrollOverflow: true,
   });
   await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
@@ -4511,16 +4677,19 @@ test("compare slider initiates mouse and touch drag from outer half of 44px knob
         const targets = [
           ["close", dialog.querySelector(".dialog-close")],
           ...[...dialog.querySelectorAll(".compare-captions span")].map((el, i) => ["caption-" + i, el]),
-          ["help", dialog.querySelector(".compare-help")],
-          ...[...dialog.querySelectorAll(".capture-actions button")].map((el, i) => ["action-" + i, el]),
+          ...[...dialog.querySelectorAll(".capture-actions :is(button, a)")].map((el, i) => ["action-" + i, el]),
+          ...[...dialog.querySelectorAll(".compare-stage > .shot-tools :is(button, a)")].map((el, i) => ["design-tool-" + i, el]),
         ].filter(([, el]) => el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
+        const knobRect = knob.getBoundingClientRect();
+        const overlaps = (a, b) => !(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top);
         return targets.map(([name, el]) => {
           const r = el.getBoundingClientRect();
           const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
           return {
             name,
-            ok: Boolean(hit && (hit === el || el.contains(hit)) && hit !== knob && hit !== slider),
+            ok: Boolean(hit && (hit === el || el.contains(hit)) && hit !== knob && hit !== slider && !overlaps(r, knobRect)),
             hitClass: hit ? hit.className : null,
+            overlapsKnob: overlaps(r, knobRect),
           };
         });
       })()`);
@@ -4531,10 +4700,10 @@ test("compare slider initiates mouse and touch drag from outer half of 44px knob
     }
   };
 
-  // 1) Short/narrow viewport (667x230): tall 375x667 image scales to ~38px wide so outer halves of 44px knob protrude outside image edges at 0% and 100%.
+  // 1) Short/narrow viewport (667x230): tall 375x667 image scales to ~74px wide so outer halves of 44px knob protrude outside image edges at 0% and 100%.
   await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
   await evaluate('document.querySelector(".exhibit:first-child .compare-toggle").click()');
-  await waitFor('document.querySelector(".compare-dialog[open] .comparison[data-compact-caps=true]")');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
 
   const getGeometry = async (pos) => {
     await evaluate(`(() => {
@@ -4655,7 +4824,7 @@ test("compare slider initiates mouse and touch drag from outer half of 44px knob
 
   // 2) Normal desktop viewport (1280x800): accurate image-space mapping (zero 22px offset drift) + unoccluded adjacent controls.
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
-  await waitFor('!document.querySelector(".compare-dialog[open] .comparison").hasAttribute("data-compact-caps")');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width > 200');
 
   const d0 = await getGeometry(0);
   assert.ok(d0.stage.width > 200, `expected wide desktop stage, got ${d0.stage.width}`);

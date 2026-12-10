@@ -1545,12 +1545,18 @@ function renderLiveScreenshots(runId, step, sides) {
 
     function fixedStill(side) {
       const figure = still(side);
+      const image = pictures.get(side);
+      const caption = figure.querySelector("figcaption");
       const thumb = figure.querySelector(".thumb");
       const tools = thumb.querySelector(".shot-tools");
-      const viewport = el("div", "compare-viewport");
-      thumb.replaceWith(viewport);
-      viewport.append(thumb);
-      if (tools) figure.append(tools);
+      const stage = el("div", "compare-stage compare-stage-still", caption, thumb);
+      if (tools) stage.append(tools);
+      if (image) {
+        stage.style.setProperty("--photo-ratio", image.naturalWidth / image.naturalHeight);
+        stage.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
+      }
+      const viewport = el("div", "compare-viewport", stage);
+      figure.replaceChildren(viewport);
       return figure;
     }
 
@@ -1580,13 +1586,16 @@ function renderLiveScreenshots(runId, step, sides) {
       const leftRatio = leftImage.naturalWidth / leftImage.naturalHeight;
       const rightRatio = rightImage.naturalWidth / rightImage.naturalHeight;
       const mismatched = Math.abs(leftRatio - rightRatio) / Math.max(leftRatio, rightRatio) > 0.02;
-      const actions = el("div", "capture-actions", ...pair.map(([label], index) => {
+      const actionGroups = pair.map(([label], index) => {
         const image = images[index];
-        return el("div", "", ...screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false));
-      }));
+        return screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false);
+      });
+      const width = Math.max(...images.map((image) => image.naturalWidth));
+      const height = Math.max(...images.map((image) => image.naturalHeight));
       let frame;
       let comparisonControl;
       if (mismatched) {
+        const actions = el("div", "capture-actions capture-actions-row", ...actionGroups.map((controls) => el("div", "", ...controls)));
         const notice = el("p", "compare-mismatch", t("dimensionMismatch", {
           before: `${leftImage.naturalWidth}×${leftImage.naturalHeight}`,
           after: `${rightImage.naturalWidth}×${rightImage.naturalHeight}`,
@@ -1601,12 +1610,12 @@ function renderLiveScreenshots(runId, step, sides) {
         }));
         frame = el("div", "capture-frame capture-mismatched", notice, sideBySide, actions);
       } else {
-        comparisonControl = comparisonContent(step.action, images, pair.map(([label]) => label), position);
-        frame = el("div", "capture-frame", ...comparisonControl.nodes, actions);
+        const sideActions = actionGroups.map((controls, index) =>
+          el("div", `capture-actions ${index === 0 ? "capture-actions-left" : "capture-actions-right"}`, ...controls));
+        comparisonControl = comparisonContent(step.action, images, pair.map(([label]) => label), position, sideActions, width / height);
+        frame = el("div", "capture-frame", ...comparisonControl.nodes);
       }
       const layout = el("div", "capture-layout", ...groups.flatMap(({ sides }) => sides === pair ? [frame] : sides.map(fixedStill)));
-      const width = Math.max(...images.map((image) => image.naturalWidth));
-      const height = Math.max(...images.map((image) => image.naturalHeight));
       layout.style.setProperty("--capture-ratio", width / height);
       layout.classList.toggle("portrait", !mismatched && width < height);
       const slider = frame.querySelector("input");
@@ -1627,7 +1636,6 @@ function renderLiveScreenshots(runId, step, sides) {
       }, { once: true });
       enlarge.focus({ preventScroll: true });
       showScreenshotDialog(gallery, dialog, enlarge);
-      comparisonControl?.observe();
     });
     gallery.append(el("div", "capture-footer", ...(note ? [note] : []), enlarge));
   });
@@ -1710,7 +1718,7 @@ function comparisonLabel(action, labels) {
   return isBeforeAfter(labels) ? t("comparison", { action }) : t("namedComparison", { action, left: t(labels[0]), right: t(labels[1]) });
 }
 
-function comparisonContent(action, images, labels, position) {
+function comparisonContent(action, images, labels, position, sideActions = [], ratio) {
   const label = comparisonLabel(action, labels);
   const knobSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   knobSvg.setAttribute("viewBox", "0 0 18 18");
@@ -1726,11 +1734,6 @@ function comparisonContent(action, images, labels, position) {
   const knob = el("span", "handle-knob", knobSvg);
   const handle = el("span", "handle", knob);
   handle.setAttribute("aria-hidden", "true");
-  const caps = labels.map((side, index) => {
-    const cap = el("span", `compare-cap ${index === 0 ? "compare-cap-left" : "compare-cap-right"} glass`, t(side));
-    cap.setAttribute("aria-hidden", "true");
-    return cap;
-  });
   const slider = el("input", "");
   slider.type = "range";
   slider.min = "0";
@@ -1739,13 +1742,10 @@ function comparisonContent(action, images, labels, position) {
   slider.setAttribute("aria-label", label);
   const [before, after] = images;
   after.classList.add("after");
-  const comparison = el("div", "comparison", ...images, ...caps, slider, handle);
-  const proportion = el("span", "mono");
-  proportion.setAttribute("aria-hidden", "true");
+  const comparison = el("div", "comparison", ...images, slider, handle);
   const update = () => {
     comparison.style.setProperty("--position", `${slider.value}%`);
     const position = Number(slider.value) / 100;
-    proportion.textContent = `${formats.percent.format(position)} / ${formats.percent.format(1 - position)}`;
     slider.setAttribute("aria-valuetext", t(isBeforeAfter(labels) ? "position" : "namedPosition", {
       before: formats.percent.format(position), after: formats.percent.format(1 - position),
       left: t(labels[0]), right: t(labels[1]),
@@ -1812,52 +1812,23 @@ function comparisonContent(action, images, labels, position) {
   }, { passive: false });
   slider.addEventListener("input", update);
   update();
-  let leftCapWidth = 0;
-  let rightCapWidth = 0;
-  let observer;
-  const syncCaps = () => {
-    const boxWidth = comparison.clientWidth;
-    const boxHeight = comparison.clientHeight;
-    if (!boxWidth || !boxHeight) return;
-    if (!leftCapWidth || !rightCapWidth) {
-      const wasCompact = comparison.hasAttribute("data-compact-caps");
-      if (wasCompact) comparison.removeAttribute("data-compact-caps");
-      leftCapWidth = Math.ceil(caps[0].getBoundingClientRect().width);
-      rightCapWidth = Math.ceil(caps[1].getBoundingClientRect().width);
-    }
-    // Left inset (8) + left cap + center clearance (16) + right cap + right inset (8) = +32px.
-    const minWidth = leftCapWidth + rightCapWidth + 32;
-    const minHeight = 56;
-    if (boxWidth < minWidth || boxHeight < minHeight) {
-      comparison.setAttribute("data-compact-caps", "true");
-    } else {
-      comparison.removeAttribute("data-compact-caps");
-    }
-  };
-  const observe = () => {
-    syncCaps();
-    for (const image of images) {
-      if (!image.complete) image.addEventListener("load", syncCaps, { once: true });
-    }
-    if (typeof ResizeObserver === "function") {
-      observer = new ResizeObserver(syncCaps);
-      observer.observe(comparison);
-    }
-  };
   const cleanup = () => {
     endPointerDrag();
     endTouchDrag();
-    observer?.disconnect();
-    observer = undefined;
-    for (const image of images) image.removeEventListener("load", syncCaps);
   };
+  const captions = el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side))));
+  const [leftActions, rightActions] = sideActions;
+  const stage = el("div", "compare-stage",
+    captions,
+    ...(leftActions ? [leftActions] : []),
+    comparison,
+    ...(rightActions ? [rightActions] : []));
+  if (ratio) {
+    stage.style.setProperty("--photo-ratio", ratio);
+    stage.classList.toggle("portrait", ratio < 1);
+  }
   return {
-    nodes: [
-      el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side)))),
-      el("div", "compare-viewport", comparison),
-      el("p", "compare-help muted", t("sliderHelp"), proportion),
-    ],
-    observe,
+    nodes: [el("div", "compare-viewport", stage)],
     cleanup,
   };
 }

@@ -859,7 +859,7 @@ tr + tr td { border-top: 1px solid var(--al-separator); }
 .comment-form.compact .comment-footer { flex: none; padding: 6px; }
 .comment-form.compact .comment-hint { display: none; }
 
-/* Screenshots & Compare (opaque image wells, glass handle & overlay caps) */
+/* Screenshots & Compare (opaque image wells, dual-contrast slider handle) */
 .screenshots { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; row-gap: 10px; }
 .screenshots + .screenshots { margin-block-start: var(--al-space-4); }
 .screenshot-title, .capture-details { grid-column: 1 / -1; }
@@ -879,21 +879,27 @@ tr + tr td { border-top: 1px solid var(--al-separator); }
   text-decoration: underline;
   text-underline-offset: .2em;
 }
-.capture-actions { display: flex; justify-content: space-between; align-items: start; gap: var(--al-space-1); }
-.capture-actions > div { display: flex; flex-wrap: wrap; gap: 4px; }
-.capture-actions > div:last-child { justify-content: flex-end; }
-.capture-actions :is(.shot-open, .shot-copy, .shot-link) { min-width: 36px; min-height: 36px; width: 36px; height: 36px; }
-.compare-help {
+.capture-actions {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  flex-direction: column;
   align-items: center;
-  justify-self: center;
-  gap: var(--al-space-1) var(--al-space-3);
-  text-align: center;
-  font-size: var(--al-text-caption);
+  gap: var(--al-space-1);
 }
-.compare-help .mono { white-space: nowrap; }
+.capture-actions .shot-tools {
+  display: flex;
+  flex-direction: column;
+  gap: var(--al-space-1);
+}
+.capture-actions-row {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: start;
+  gap: var(--al-space-1);
+}
+.capture-actions-row > div { display: flex; flex-wrap: wrap; gap: 4px; }
+.capture-actions-row > div:last-child { justify-content: flex-end; }
+.capture-actions-row .shot-tools { flex-direction: row; }
+.capture-actions :is(.shot-open, .shot-copy, .shot-link) { min-width: 36px; min-height: 36px; width: 36px; height: 36px; }
 .capture-stills .thumb { width: 100%; align-self: start; }
 .capture-stills figure { width: 100%; min-width: 0; margin-inline: auto; }
 .capture-stills figure:has(.portrait) { max-width: 288px; }
@@ -966,20 +972,28 @@ html:has(.compare-dialog[open]),
 .grouped-dialog-body:has(.compare-dialog[open]) { overflow: hidden; overscroll-behavior: none; }
 .compare-dialog[open] { overflow: clip; }
 .compare-dialog > .capture-layout {
+  --compare-caption-h: 28px;
+  --compare-caption-gap: 6px;
+  --compare-action-w: 36px;
+  --compare-rail-gap: 32px;
+  --compare-rail-w: calc(var(--compare-action-w) + var(--compare-rail-gap));
   min-height: 0;
   min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  grid-template-rows: minmax(0, 1fr);
   gap: 6px var(--al-space-3);
 }
 .compare-dialog .capture-layout:has(> figure) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.compare-dialog .capture-layout.portrait { --frame-limit: 402px; }
 .compare-dialog :is(.capture-frame, .capture-layout > figure) {
   min-width: 0;
+  min-height: 0;
   display: grid;
-  grid-row: 1 / span 4;
-  grid-template-rows: subgrid;
+  grid-template-rows: minmax(0, 1fr);
+}
+.compare-dialog .capture-frame.capture-mismatched {
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 6px;
 }
 .compare-dialog figcaption {
   display: flex;
@@ -988,23 +1002,25 @@ html:has(.compare-dialog[open]),
   text-align: center;
   min-height: 28px;
 }
-.compare-dialog .capture-layout > figure > .shot-tools { grid-row: 4; justify-content: center; }
-.compare-dialog .capture-layout .shot-open:not(.icon-control) { min-height: 0; width: 100%; height: 100%; }
+.compare-dialog .capture-layout .shot-open:not(.icon-control) { display: block; min-height: 0; width: 100%; height: 100%; }
 .compare-dialog .capture-layout figure .shot { height: 100%; }
-.compare-dialog :is(.capture-actions, figure > .shot-tools) .icon-control { width: 36px; height: 36px; }
+.compare-dialog :is(.capture-actions, .compare-stage > .shot-tools) .icon-control { width: 36px; height: 36px; }
 @media screen and (max-width: 760px) and (orientation: portrait) and (min-height: 520px) {
   .compare-dialog .capture-layout:has(> figure) {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto minmax(0, 1fr) auto auto minmax(0, 1fr) auto auto;
+    grid-template-rows: auto minmax(0, 1fr) minmax(0, 1fr);
   }
   .compare-dialog .capture-trio .capture-jump { display: block; grid-row: 1; }
-  .compare-dialog .capture-layout > figure { grid-row: 2 / span 3; }
-  .compare-dialog .capture-layout > figure > .shot-tools { grid-row: 3; }
-  .compare-dialog .capture-layout:has(> figure) .capture-frame { grid-row: 5 / span 4; }
+  .compare-dialog .capture-layout > figure { grid-row: 2; }
+  .compare-dialog .capture-layout:has(> figure) .capture-frame { grid-row: 3; }
 }
 @media screen and (max-height: 420px) {
   .compare-dialog[open] { padding: var(--al-space-2); gap: 6px; }
-  .compare-dialog > .capture-layout { gap: var(--al-space-1) var(--al-space-2); }
+  .compare-dialog > .capture-layout {
+    --compare-caption-h: 24px;
+    --compare-caption-gap: 4px;
+    gap: var(--al-space-1) var(--al-space-2);
+  }
   .compare-dialog :is(figcaption, .compare-captions) { min-height: 24px; }
 }
 .compare-head { display: flex; align-items: center; justify-content: space-between; gap: var(--al-space-3); min-width: 0; }
@@ -1029,14 +1045,89 @@ html:has(.compare-dialog[open]),
   display: grid;
   place-items: center;
   container-type: size;
-  padding: 5px 24px;
-}
-.compare-dialog .compare-viewport > :is(.comparison, .thumb) {
+  min-width: 0;
   min-height: 0;
-  width: min(var(--frame-limit, 100cqw), 100cqw, calc(100cqh * var(--capture-ratio)));
-  aspect-ratio: var(--capture-ratio);
+  padding: 4px;
 }
-.compare-captions { display: flex; justify-content: space-between; align-items: center; gap: var(--al-space-2); min-height: 28px; }
+.compare-stage {
+  --photo-max-w: max(0px, calc(100cqw - 2 * var(--compare-rail-w)));
+  --photo-max-h: max(0px, calc(100cqh - var(--compare-caption-h) - var(--compare-caption-gap)));
+  --photo-w: min(
+    var(--frame-limit, var(--photo-max-w)),
+    var(--photo-max-w),
+    calc(var(--photo-max-h) * var(--photo-ratio, var(--capture-ratio)))
+  );
+  display: grid;
+  grid-template-columns: var(--compare-rail-w) var(--photo-w) var(--compare-rail-w);
+  grid-template-rows: var(--compare-caption-h) auto;
+  row-gap: var(--compare-caption-gap);
+  align-items: center;
+  justify-items: center;
+}
+.compare-stage.portrait { --frame-limit: 402px; }
+.compare-dialog .compare-stage > :is(.comparison, .thumb) {
+  grid-column: 2;
+  grid-row: 2;
+  min-height: 0;
+  width: 100%;
+  aspect-ratio: var(--photo-ratio, var(--capture-ratio));
+}
+.compare-captions {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: center;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--al-space-2);
+  min-width: 100%;
+  width: max-content;
+  max-width: 100cqw;
+  height: var(--compare-caption-h);
+  min-height: var(--compare-caption-h);
+}
+.compare-captions > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compare-stage > figcaption {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: center;
+  display: block;
+  min-width: 100%;
+  width: max-content;
+  max-width: 100cqw;
+  height: var(--compare-caption-h);
+  min-height: var(--compare-caption-h);
+  line-height: var(--compare-caption-h);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compare-stage > .capture-actions-left {
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: start;
+  align-self: start;
+}
+.compare-stage > .capture-actions-right {
+  grid-column: 3;
+  grid-row: 2;
+  justify-self: end;
+  align-self: start;
+}
+.compare-stage > .shot-tools {
+  grid-column: 3;
+  grid-row: 2;
+  flex-direction: column;
+  justify-self: start;
+  align-self: start;
+  margin-inline-start: var(--al-space-3);
+}
 .compare-mismatch {
   margin: 0;
   padding: var(--al-space-2) var(--al-space-3);
@@ -1073,7 +1164,7 @@ html:has(.compare-dialog[open]),
   height: 100%;
   object-fit: contain;
 }
-.compare-dialog .compare-viewport > .thumb { border: 0; outline: 1px solid var(--al-separator); }
+.compare-dialog .compare-stage > .thumb { border: 0; outline: 1px solid var(--al-separator); }
 .comparison {
   position: relative;
   border-radius: var(--al-radius-md);
@@ -1123,23 +1214,6 @@ html:has(.compare-dialog[open]),
 .comparison:focus-within .handle-knob {
   box-shadow: 0 0 0 3px var(--al-focus), 0 2px 10px rgba(0, 0, 0, .24);
 }
-.compare-cap {
-  position: absolute;
-  top: var(--al-space-2);
-  height: 22px;
-  padding: 0 10px;
-  display: inline-flex;
-  align-items: center;
-  border-radius: var(--al-radius-pill);
-  font: 500 var(--al-text-caption)/1 var(--al-font-sans);
-  color: var(--al-label);
-  white-space: nowrap;
-  width: max-content;
-  pointer-events: none;
-}
-.compare-cap-left { left: var(--al-space-2); }
-.compare-cap-right { right: var(--al-space-2); }
-.comparison[data-compact-caps="true"] .compare-cap { display: none; }
 .comparison input {
   position: absolute;
   inset: 0;
