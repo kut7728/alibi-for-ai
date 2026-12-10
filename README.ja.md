@@ -1,7 +1,8 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-dark.png">
-    <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-light.png" alt="Alibi for AI（alibai）のロゴ" width="240">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/lockup-light.svg" />
+    <img alt="alibai — Alibi for AI" src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/lockup-light.png" width="360" />
   </picture>
 </h1>
 
@@ -102,7 +103,7 @@ Node.js 22 以降と Git が必要です。
 
 ## エージェントスキルの設定
 
-インストールコマンドは、検出した Claude Code、Codex、Cursor、Antigravity にスキルをインストールします。`alibai skill install --agent codex` のようにエージェント（`claude`、`codex`、`cursor`、`antigravity`）を指定できます。`--project` を追加すると、現在の Git 作業ツリーにインストールします。設定後、エージェントに「alibai でテストして」と依頼してください。Claude Code では `/alibai` でも呼び出せます。
+インストールコマンドは、検出した Claude Code、Codex、Cursor、Antigravity にスキルをインストールします。`alibai skill install --agent codex` のようにエージェント（`claude`、`codex`、`cursor`、`antigravity`）を指定できます。`--project` を追加すると、現在の Git 作業ツリーにインストールします。設定後、エージェントに「alibai でテストして」と依頼してください。Claude Code では `/alibai` でも呼び出せます。同梱スキルは、変更内容に応じて変更前後の UI キャプチャ、Figma デザイン比較、ロジック・API 検証、複数ターゲットの撮影など必要な証拠を 1 つのケースにまとめて記録するようエージェントを案内します。
 
 手動で設定する場合は、`alibai skill path` で `SKILL.md` の場所を確認し、そのファイルが入っている `alibai` ディレクトリをエージェントのスキルディレクトリにコピーしてください。エージェントがスキルを自動検出できない場合は、[プロジェクトの指示にファイルパスを追加してください](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks)。
 

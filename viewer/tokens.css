@@ -11,6 +11,9 @@
   --al-ink: #14171D;        /* primary text */
   --al-ink-2: #4A5161;      /* secondary text */
   --al-ink-3: #7B8292;      /* captions, meta */
+  /* brand: 05 Proof warm coral */
+  --al-brand: #E0582E;
+  --al-brand-sub: #5A6172;
   /* accent: evidence tape */
   --al-tape: #F2C230;
   --al-tape-ink: #2B2200;   /* text on tape */
@@ -46,6 +49,7 @@
   :root:not([data-theme="light"]) {
     --al-paper: #0E1014; --al-surface: #161A21; --al-surface-2: #1E232C;
     --al-line: #2A313C; --al-ink: #E7E9EE; --al-ink-2: #A9B0BD; --al-ink-3: #747C8B;
+    --al-brand: #F2754B; --al-brand-sub: #A3AAB8;
     --al-tape: #E9B824; --al-tape-ink: #1C1600; --al-tape-text: #E9B824;
     --al-pass: #52C482; --al-pass-bg: #12301F; --al-fail: #F06A5E; --al-fail-bg: #3B1815;
     --al-skip: #9AA1AD; --al-skip-bg: #232831;
@@ -57,6 +61,7 @@
 :root[data-theme="dark"] {
   --al-paper: #0E1014; --al-surface: #161A21; --al-surface-2: #1E232C;
   --al-line: #2A313C; --al-ink: #E7E9EE; --al-ink-2: #A9B0BD; --al-ink-3: #747C8B;
+  --al-brand: #F2754B; --al-brand-sub: #A3AAB8;
   --al-tape: #E9B824; --al-tape-ink: #1C1600; --al-tape-text: #E9B824;
   --al-pass: #52C482; --al-pass-bg: #12301F; --al-fail: #F06A5E; --al-fail-bg: #3B1815;
   --al-skip: #9AA1AD; --al-skip-bg: #232831;
