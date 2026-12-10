@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Apply the finalized `05 Proof` brand logo and multi-format favicon set across the multilingual READMEs (`assets/brand/`), local viewer header and static asset server, standalone HTML export (inline SVG favicon data URI and report header lockup), and GitHub Pages demo.
 - Scope implicit open-run selection in recording commands (`step`, `capture`, `design`, `reference`, `check`, `run end`) to the exact same Git worktree so concurrent sibling worktrees never interfere with each other's active run.
 
 ## [0.9.0] - 2026-12-09
