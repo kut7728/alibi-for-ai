@@ -4254,7 +4254,7 @@ test("compare dialog removes overlay caps and help text, aligns captions with ac
       const dImg = designFigure.querySelector("img");
       const dThumb = designFigure.querySelector(".thumb");
       const dCap = designFigure.querySelector("figcaption");
-      const dTools = [...designFigure.querySelectorAll(".shot-tools :is(button, a)")].map((b) => b.getBoundingClientRect());
+      const dTools = [...designFigure.querySelectorAll(".capture-actions-still :is(button, a)")].map((b) => b.getBoundingClientRect());
       const imgR = dImg.getBoundingClientRect();
       const thumbR = dThumb.getBoundingClientRect();
       const capR = dCap.getBoundingClientRect();
@@ -4270,7 +4270,7 @@ test("compare dialog removes overlay caps and help text, aligns captions with ac
       };
     }
     const isVertical = (rects) => rects.length >= 2 && rects.every((r, i) => i === 0 || (r.top >= rects[i - 1].bottom - 0.5 && Math.abs(r.left - rects[0].left) <= 1));
-    const insideDialog = (rects) => rects.every((r) => r.width >= 35 && r.height >= 35 && r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5);
+    const insideDialog = (rects) => rects.every((r) => r.width >= 31 && r.height >= 31 && r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5);
     return {
       overlayCapsCount: dialog.querySelectorAll(".compare-cap").length,
       helpCount: dialog.querySelectorAll(".compare-help").length,
@@ -4395,7 +4395,7 @@ test("compare dialog removes overlay caps and help text, aligns captions with ac
   assert.equal(portraitTrio.design.captionAbovePhoto, true);
   assert.ok(portraitTrio.design.captionCenteredDelta <= 1.5, JSON.stringify(portraitTrio.design));
   assert.equal(portraitTrio.design.captionInsideDialog, true);
-  assert.equal(portraitTrio.design.toolsCount, 2);
+  assert.equal(portraitTrio.design.toolsCount, 3);
   assert.equal(portraitTrio.design.toolsBesidePhoto, true, JSON.stringify(portraitTrio.design));
   assert.equal(portraitTrio.design.toolsVertical, true, JSON.stringify(portraitTrio.design));
   assert.equal(portraitTrio.design.toolsClearOfBeforeBtns, true, JSON.stringify(portraitTrio.design));
@@ -4442,7 +4442,7 @@ test("compare dialog removes overlay caps and help text, aligns captions with ac
   assert.equal(desktopLandscape.allActionsInsideDialog, true);
   assert.equal(desktopLandscape.noOverflow, true);
   assert.ok(desktopLandscape.design.captionCenteredDelta <= 1.5, JSON.stringify(desktopLandscape.design));
-  assert.equal(desktopLandscape.design.toolsCount, 2);
+  assert.equal(desktopLandscape.design.toolsCount, 3);
   assert.equal(desktopLandscape.design.toolsBesidePhoto, true, JSON.stringify(desktopLandscape.design));
   assert.equal(desktopLandscape.design.toolsVertical, true, JSON.stringify(desktopLandscape.design));
   assert.equal(desktopLandscape.design.toolsClearOfBeforeBtns, true, JSON.stringify(desktopLandscape.design));
@@ -4636,7 +4636,7 @@ test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px kn
       knobUnclipped: knobRect.left >= dialogRect.left && knobRect.right <= dialogRect.right && knobRect.top >= dialogRect.top && knobRect.bottom <= dialogRect.bottom,
       sideButtonsUnclipped: sideBtns.length >= 4 && sideBtns.every((btn) => {
         const r = btn.getBoundingClientRect();
-        return r.width >= 35 && r.height >= 35 && r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5;
+        return r.width >= 31 && r.height >= 31 && r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5;
       }),
       noScrollOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
     };
@@ -4861,4 +4861,308 @@ test("compare slider initiates mouse and touch drag from outer half of 44px knob
   await checkAdjacentControls("1280x800");
 
   await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
+});
+
+test("compare dialog handles 320x480 stacked trio, 667x230/320x640 wrapped flush captions, 1280x800 design zoom button & figure AX name, and 375x640 vs 1120x720 mismatched vertical actions", {
+  skip: !chromium, timeout: 30000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${run.id}` });
+  await waitFor('document.querySelector(".exhibit:first-child .compare-toggle")');
+
+  await evaluate(`(() => {
+    const mkImg = (w, h, fill) => {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, w, h);
+      return c.toDataURL("image/png");
+    };
+    window.__revOrigUrl = screenshotUrl;
+    window.__revImgs = {
+      "screenshots/ios-design.png": mkImg(390, 844, "#eceae2"),
+      "screenshots/ios-before.png": mkImg(390, 844, "#f4f2ea"),
+      "screenshots/ios-after.png": mkImg(390, 844, "#e6f0ea"),
+      "screenshots/st-design.png": mkImg(375, 640, "#eceae2"),
+      "screenshots/st-before.png": mkImg(375, 640, "#f4f2ea"),
+      "screenshots/st-after.png": mkImg(375, 640, "#e6f0ea"),
+      "screenshots/st-land-before.png": mkImg(1120, 720, "#f4f2ea"),
+      "screenshots/st-land-after.png": mkImg(1120, 720, "#e6f0ea"),
+    };
+    screenshotUrl = (_runId, path) => window.__revImgs[path] ?? window.__revOrigUrl(_runId, path);
+  })()`);
+
+  // (1) 320x480 design-included iOS trio: stacks vertically with non-zero photos, clickable design zoom, and draggable slider.
+  await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 480, deviceScaleFactor: 1, mobile: true });
+  await evaluate(`(() => {
+    window.__g1 = renderScreenshots("rev1", {
+      action: "예약 상세 열기",
+      design: { image: "screenshots/ios-design.png" },
+      before: "screenshots/ios-before.png",
+      after: "screenshots/ios-after.png",
+    });
+    document.body.append(window.__g1);
+  })()`);
+  await waitFor('window.__g1.querySelector(".compare-toggle")');
+  await evaluate('window.__g1.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const mobile320 = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const layout = dialog.querySelector(".capture-layout");
+    const imgs = [...dialog.querySelectorAll("img")].map((img) => {
+      const r = img.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height) };
+    });
+    const designOpen = dialog.querySelector("figure .capture-actions-still .shot-open");
+    const openR = designOpen.getBoundingClientRect();
+    const layoutStyle = getComputedStyle(layout);
+    return {
+      imgs,
+      stackedSingleCol: layoutStyle.gridTemplateColumns.trim().split(/\\s+/).length === 1,
+      scrollable: layout.scrollHeight >= layout.clientHeight,
+      designOpenVisible: openR.width >= 35 && openR.height >= 35,
+    };
+  })()`);
+  assert.equal(mobile320.stackedSingleCol, true, JSON.stringify(mobile320));
+  assert.equal(mobile320.imgs.length, 3);
+  for (const dim of mobile320.imgs) {
+    assert.ok(dim.w >= 60 && dim.h >= 120, `expected non-zero visible photo at 320x480, got ${JSON.stringify(mobile320)}`);
+  }
+  assert.equal(mobile320.designOpenVisible, true);
+
+  // Scroll the comparison pane into view inside .capture-layout and drag the slider by mouse & touch.
+  const drag320 = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    stage.scrollIntoView({ block: "center" });
+    const sr = stage.getBoundingClientRect();
+    const kr = stage.querySelector(".handle-knob").getBoundingClientRect();
+    return {
+      kx: kr.left + kr.width / 2,
+      ky: kr.top + kr.height / 2,
+      to75: sr.left + sr.width * 0.75,
+      to25: sr.left + sr.width * 0.25,
+    };
+  })()`);
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: drag320.kx, y: drag320.ky, button: "left", buttons: 1, clickCount: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: drag320.to75, y: drag320.ky, button: "left", buttons: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: drag320.to75, y: drag320.ky, button: "left", clickCount: 1 });
+  const valAfterMouse = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(valAfterMouse - 75) <= 4, `320x480 mouse drag expected ~75, got ${valAfterMouse}`);
+
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: drag320.to75, y: drag320.ky }] });
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: drag320.to25, y: drag320.ky }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  const valAfterTouch = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(valAfterTouch - 25) <= 4, `320x480 touch drag expected ~25, got ${valAfterTouch}`);
+
+  // (2a) 667x230 Studio Times iOS trio in Korean: captions stay strictly flush to actual photo left/right edges without ellipsis or overflow.
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width < 90');
+  const shortKo = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    const sr = stage.getBoundingClientRect();
+    const capWrap = dialog.querySelector(".compare-captions");
+    const cw = capWrap.getBoundingClientRect();
+    const [lSpan, rSpan] = [...capWrap.querySelectorAll("span")];
+    const lr = lSpan.getBoundingClientRect();
+    const rr = rSpan.getBoundingClientRect();
+    const dCap = dialog.querySelector("figure figcaption");
+    const dThumb = dialog.querySelector("figure .thumb");
+    const dcr = dCap.getBoundingClientRect();
+    const dtr = dThumb.getBoundingClientRect();
+    return {
+      stageWidth: sr.width,
+      capWidth: cw.width,
+      leftDelta: Math.abs(lr.left - sr.left),
+      rightDelta: Math.abs(rr.right - sr.right),
+      widthDelta: Math.abs(cw.width - sr.width),
+      nonOverlapping: lr.right < rr.left,
+      noEllipsis: [lSpan, rSpan, dCap].every((el) => getComputedStyle(el).textOverflow !== "ellipsis" && el.scrollWidth <= el.clientWidth + 1),
+      designCapFlush: Math.abs(dcr.width - dtr.width) <= 1.5 && Math.abs((dcr.left + dcr.width / 2) - (dtr.left + dtr.width / 2)) <= 1.5,
+      noOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+    };
+  })()`);
+  assert.ok(shortKo.widthDelta <= 1.5, JSON.stringify(shortKo));
+  assert.ok(shortKo.leftDelta <= 1.5, JSON.stringify(shortKo));
+  assert.ok(shortKo.rightDelta <= 1.5, JSON.stringify(shortKo));
+  assert.equal(shortKo.nonOverlapping, true, JSON.stringify(shortKo));
+  assert.equal(shortKo.noEllipsis, true, JSON.stringify(shortKo));
+  assert.equal(shortKo.designCapFlush, true, JSON.stringify(shortKo));
+  assert.equal(shortKo.noOverflow, true, JSON.stringify(shortKo));
+
+  await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g1.remove();');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (2b) 320x640 Figma design vs current app in Korean: long captions wrap cleanly strictly inside actual photo bounds with zero ellipsis/clipping.
+  await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+  await evaluate(`(() => {
+    window.__g2 = renderScreenshots("rev2", {
+      action: "Figma design vs current",
+      design: { image: "screenshots/st-design.png", frameUrl: "https://www.figma.com/design/ReviewFigma123" },
+      after: "screenshots/st-after.png",
+    });
+    document.body.append(window.__g2);
+  })()`);
+  await waitFor('window.__g2.querySelector(".compare-toggle")');
+  await evaluate('window.__g2.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const wrapped320 = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    const sr = stage.getBoundingClientRect();
+    const capWrap = dialog.querySelector(".compare-captions");
+    const cw = capWrap.getBoundingClientRect();
+    const [lSpan, rSpan] = [...capWrap.querySelectorAll("span")];
+    const lr = lSpan.getBoundingClientRect();
+    const rr = rSpan.getBoundingClientRect();
+    return {
+      texts: [lSpan.textContent, rSpan.textContent],
+      widthDelta: Math.abs(cw.width - sr.width),
+      leftDelta: Math.abs(lr.left - sr.left),
+      rightDelta: Math.abs(rr.right - sr.right),
+      nonOverlapping: lr.right < rr.left,
+      wrappedUnclipped: [lSpan, rSpan].every((el) => {
+        const st = getComputedStyle(el);
+        return st.textOverflow !== "ellipsis" && st.overflow !== "hidden" && el.scrollWidth <= el.clientWidth + 1;
+      }),
+      captionsAbovePhoto: cw.bottom <= sr.top + 1,
+      photoVisible: sr.width >= 120 && sr.height >= 180,
+      noOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+    };
+  })()`);
+  assert.ok(wrapped320.widthDelta <= 1.5, JSON.stringify(wrapped320));
+  assert.ok(wrapped320.leftDelta <= 1.5, JSON.stringify(wrapped320));
+  assert.ok(wrapped320.rightDelta <= 1.5, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.nonOverlapping, true, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.wrappedUnclipped, true, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.captionsAbovePhoto, true, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.photoVisible, true, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.noOverflow, true, JSON.stringify(wrapped320));
+
+  await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g2.remove();');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (3) 1280x800 design-included trio (375x640 portrait design + 1120x720 landscape before/after + Figma link):
+  // design external vertical column includes zoom/expand + copy + link with aria-label/title, working zoom dialog, and figure AX name.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(() => {
+    window.__g3 = renderScreenshots("rev3", {
+      action: "Trio with link",
+      design: { image: "screenshots/st-design.png", frameUrl: "https://www.figma.com/design/ReviewTrio123" },
+      before: "screenshots/st-land-before.png",
+      after: "screenshots/st-land-after.png",
+    });
+    document.body.append(window.__g3);
+  })()`);
+  await waitFor('window.__g3.querySelector(".compare-toggle")');
+  await evaluate('window.__g3.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const designColumn = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const fig = dialog.querySelector(".capture-layout > figure");
+    const thumbR = fig.querySelector(".thumb").getBoundingClientRect();
+    const btns = [...fig.querySelectorAll(".capture-actions-still :is(button, a)")];
+    const rects = btns.map((b) => b.getBoundingClientRect());
+    const beforeLeft = dialog.querySelector(".capture-actions-left button").getBoundingClientRect().left;
+    return {
+      classes: btns.map((b) => [...b.classList].find((c) => c.startsWith("shot-"))),
+      labelsPresent: btns.every((b) => Boolean(b.getAttribute("aria-label") && b.title)),
+      besideRight: rects.every((r) => r.left >= thumbR.right + 4 && r.right < beforeLeft),
+      vertical: rects.every((r, i) => i === 0 || (r.top >= rects[i - 1].bottom - 0.5 && Math.abs(r.left - rects[0].left) <= 1)),
+      noNestedImgButton: fig.querySelector(".thumb button") === null,
+      labelledBy: fig.getAttribute("aria-labelledby"),
+      captionId: fig.querySelector("figcaption").id,
+    };
+  })()`);
+  assert.deepEqual(designColumn.classes, ["shot-open", "shot-copy", "shot-link"]);
+  assert.equal(designColumn.labelsPresent, true);
+  assert.equal(designColumn.besideRight, true, JSON.stringify(designColumn));
+  assert.equal(designColumn.vertical, true, JSON.stringify(designColumn));
+  assert.equal(designColumn.noNestedImgButton, true);
+  assert.ok(designColumn.labelledBy && designColumn.labelledBy === designColumn.captionId);
+
+  const { nodes: axNodes } = await send("Accessibility.getFullAXTree");
+  assert.ok(
+    axNodes.some(({ role, name }) => role?.value === "figure" && name?.value === "Figma 프레임 (직접 등록한 내보내기 이미지)"),
+    "expected accessible figure name from aria-labelledby",
+  );
+
+  await evaluate('const btn = document.querySelector(".compare-dialog[open] figure .capture-actions-still .shot-open"); btn.focus(); btn.click();');
+  await waitFor('document.querySelectorAll(".screenshot-dialog[open]").length === 2');
+  const zoomedAlt = await evaluate('document.querySelectorAll(".screenshot-dialog[open]")[1].querySelector("img").alt');
+  assert.match(zoomedAlt, /Figma 프레임/);
+  await evaluate('document.querySelectorAll(".screenshot-dialog[open]")[1].querySelector(".dialog-close").click()');
+  await waitFor('document.querySelectorAll(".screenshot-dialog").length === 1');
+  assert.equal(
+    await evaluate('document.activeElement === document.querySelector(".compare-dialog[open] figure .capture-actions-still .shot-open")'),
+    true,
+  );
+
+  await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g3.remove();');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (4) Mismatched 375x640 portrait vs 1120x720 landscape before/after:
+  // vertical side action columns beside each photo + captions attached directly above actual rendered img bounds.
+  await evaluate(`(() => {
+    window.__g4 = renderScreenshots("rev4", {
+      action: "Mismatch",
+      before: "screenshots/st-before.png",
+      after: "screenshots/st-land-after.png",
+    });
+    document.body.append(window.__g4);
+  })()`);
+  await waitFor('window.__g4.querySelector(".compare-toggle")');
+  await evaluate('window.__g4.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .compare-side-by-side")');
+
+  const mismatchAudit = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const dr = dialog.getBoundingClientRect();
+    const figs = [...dialog.querySelectorAll(".compare-side-by-side figure")];
+    const items = figs.map((fig, index) => {
+      const capR = fig.querySelector("figcaption").getBoundingClientRect();
+      const imgR = fig.querySelector("img").getBoundingClientRect();
+      const btns = [...fig.querySelectorAll(".capture-actions :is(button, a)")].map((b) => b.getBoundingClientRect());
+      return {
+        gapAboveImg: Math.round((imgR.top - capR.bottom) * 10) / 10,
+        captionCenterDelta: Math.abs((capR.left + capR.width / 2) - (imgR.left + imgR.width / 2)),
+        btnCount: btns.length,
+        vertical: btns.length >= 2 && btns.every((r, i) => i === 0 || (r.top >= btns[i - 1].bottom - 0.5 && Math.abs(r.left - btns[0].left) <= 1)),
+        outsideCorrectSide: index === 0
+          ? btns.every((r) => r.right <= imgR.left - 4 && r.left >= dr.left - 0.5)
+          : btns.every((r) => r.left >= imgR.right + 4 && r.right <= dr.right + 0.5),
+        alignedWithImgTop: Math.abs(btns[0].top - imgR.top) <= 2,
+      };
+    });
+    return {
+      hasBottomRow: dialog.querySelector(".capture-actions-row") !== null,
+      items,
+      noOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+    };
+  })()`);
+  assert.equal(mismatchAudit.hasBottomRow, false);
+  assert.equal(mismatchAudit.items.length, 2);
+  for (const item of mismatchAudit.items) {
+    assert.ok(item.gapAboveImg >= 2 && item.gapAboveImg <= 14, `expected caption attached directly above actual image, got ${JSON.stringify(item)}`);
+    assert.ok(item.captionCenterDelta <= 1.5, JSON.stringify(item));
+    assert.equal(item.btnCount, 2);
+    assert.equal(item.vertical, true, JSON.stringify(item));
+    assert.equal(item.outsideCorrectSide, true, JSON.stringify(item));
+    assert.equal(item.alignedWithImgTop, true, JSON.stringify(item));
+  }
+  assert.equal(mismatchAudit.noOverflow, true);
+
+  await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g4.remove(); screenshotUrl = window.__revOrigUrl;');
+  await waitFor('!document.querySelector(".compare-dialog")');
 });

@@ -1544,19 +1544,27 @@ function renderLiveScreenshots(runId, step, sides) {
     }
 
     function fixedStill(side) {
-      const figure = still(side);
+      const [label, path] = side;
       const image = pictures.get(side);
-      const caption = figure.querySelector("figcaption");
-      const thumb = figure.querySelector(".thumb");
-      const tools = thumb.querySelector(".shot-tools");
+      const thumb = el("div", "thumb");
+      const captionId = `compare-caption-${crypto.randomUUID()}`;
+      const caption = el("figcaption", "label", t(label));
+      caption.id = captionId;
       const stage = el("div", "compare-stage compare-stage-still", caption, thumb);
-      if (tools) stage.append(tools);
       if (image) {
+        thumb.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
+        thumb.append(image);
+        const actions = el("div", "capture-actions capture-actions-still",
+          ...screenshotActions(gallery, step.action, label, image, frameUrl(side), false));
+        stage.append(actions);
         stage.style.setProperty("--photo-ratio", image.naturalWidth / image.naturalHeight);
         stage.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
+      } else {
+        thumb.append(el("div", "missing", t(path ? "screenshotError" : "noScreenshot")));
       }
       const viewport = el("div", "compare-viewport", stage);
-      figure.replaceChildren(viewport);
+      const figure = el("figure", "", viewport);
+      figure.setAttribute("aria-labelledby", captionId);
       return figure;
     }
 
@@ -1595,7 +1603,6 @@ function renderLiveScreenshots(runId, step, sides) {
       let frame;
       let comparisonControl;
       if (mismatched) {
-        const actions = el("div", "capture-actions capture-actions-row", ...actionGroups.map((controls) => el("div", "", ...controls)));
         const notice = el("p", "compare-mismatch", t("dimensionMismatch", {
           before: `${leftImage.naturalWidth}×${leftImage.naturalHeight}`,
           after: `${rightImage.naturalWidth}×${rightImage.naturalHeight}`,
@@ -1604,11 +1611,27 @@ function renderLiveScreenshots(runId, step, sides) {
         const sideBySide = el("div", "compare-side-by-side", ...pair.map(([label], index) => {
           const image = images[index];
           image.classList.remove("after");
-          return el("figure", "",
-            el("figcaption", "label", t(label), el("span", "mono muted", `${image.naturalWidth}×${image.naturalHeight}`)),
-            el("div", "thumb", image));
+          const captionId = `compare-caption-${crypto.randomUUID()}`;
+          const caption = el("figcaption", "label",
+            el("span", "", t(label)),
+            el("span", "mono muted", `${image.naturalWidth}×${image.naturalHeight}`));
+          caption.id = captionId;
+          const thumb = el("div", "thumb", image);
+          thumb.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
+          const sideActions = el("div",
+            `capture-actions ${index === 0 ? "capture-actions-left" : "capture-actions-right"}`,
+            ...actionGroups[index]);
+          const stage = el("div",
+            `compare-stage compare-stage-mismatch ${index === 0 ? "compare-stage-mismatch-left" : "compare-stage-mismatch-right"}`,
+            caption,
+            ...(index === 0 ? [sideActions, thumb] : [thumb, sideActions]));
+          stage.style.setProperty("--photo-ratio", image.naturalWidth / image.naturalHeight);
+          const viewport = el("div", "compare-viewport", stage);
+          const figure = el("figure", "", viewport);
+          figure.setAttribute("aria-labelledby", captionId);
+          return figure;
         }));
-        frame = el("div", "capture-frame capture-mismatched", notice, sideBySide, actions);
+        frame = el("div", "capture-frame capture-mismatched", notice, sideBySide);
       } else {
         const sideActions = actionGroups.map((controls, index) =>
           el("div", `capture-actions ${index === 0 ? "capture-actions-left" : "capture-actions-right"}`, ...controls));
@@ -1625,7 +1648,9 @@ function renderLiveScreenshots(runId, step, sides) {
       }
       const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
       dialog.classList.add("compare-dialog");
+      let stopCaptionSync;
       dialog.addEventListener("close", () => {
+        stopCaptionSync?.();
         comparisonControl?.cleanup();
         if (slider) position = slider.value;
         for (const [image, mount] of mounts) mount.append(image);
@@ -1636,6 +1661,7 @@ function renderLiveScreenshots(runId, step, sides) {
       }, { once: true });
       enlarge.focus({ preventScroll: true });
       showScreenshotDialog(gallery, dialog, enlarge);
+      stopCaptionSync = syncCompareCaptions(layout);
     });
     gallery.append(el("div", "capture-footer", ...(note ? [note] : []), enlarge));
   });
@@ -1712,6 +1738,42 @@ function screenshotDialog(label, title, closeLabel, ...content) {
 function isBeforeAfter(labels) {
   return (labels[0] === "before" && labels[1] === "after") ||
     (labels[0] === "baseBuild" && labels[1] === "finalBuild");
+}
+
+function syncCompareCaptions(layout) {
+  const stages = [...layout.querySelectorAll(".compare-viewport")].map((viewport) => {
+    const stage = viewport.querySelector(".compare-stage");
+    const caption = stage?.querySelector(":scope > .compare-captions, :scope > figcaption");
+    return stage && caption ? { viewport, stage, caption } : null;
+  }).filter(Boolean);
+  if (!stages.length) return;
+  const shareAcrossTrio = layout.classList.contains("capture-trio") &&
+    !layout.querySelector(".capture-mismatched");
+  const sync = () => {
+    for (let pass = 0; pass < 3; pass++) {
+      let changed = false;
+      const heights = stages.map(({ viewport, caption }) => {
+        const capH = Math.ceil(caption.getBoundingClientRect().height);
+        const vpH = viewport.clientHeight;
+        const limit = vpH > 0 ? Math.max(20, Math.floor(vpH * 0.45)) : capH;
+        return Math.max(20, Math.min(capH, limit));
+      });
+      const shared = shareAcrossTrio ? Math.max(...heights) : null;
+      stages.forEach(({ stage }, index) => {
+        const next = `${shared ?? heights[index]}px`;
+        if (stage.style.getPropertyValue("--compare-caption-h") !== next) {
+          stage.style.setProperty("--compare-caption-h", next);
+          changed = true;
+        }
+      });
+      if (!changed) break;
+    }
+  };
+  sync();
+  if (typeof ResizeObserver !== "function") return;
+  const observer = new ResizeObserver(sync);
+  for (const { viewport } of stages) observer.observe(viewport);
+  return () => observer.disconnect();
 }
 
 function comparisonLabel(action, labels) {

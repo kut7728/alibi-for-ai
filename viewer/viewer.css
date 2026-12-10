@@ -890,15 +890,6 @@ tr + tr td { border-top: 1px solid var(--al-separator); }
   flex-direction: column;
   gap: var(--al-space-1);
 }
-.capture-actions-row {
-  flex-direction: row;
-  justify-content: space-between;
-  align-items: start;
-  gap: var(--al-space-1);
-}
-.capture-actions-row > div { display: flex; flex-wrap: wrap; gap: 4px; }
-.capture-actions-row > div:last-child { justify-content: flex-end; }
-.capture-actions-row .shot-tools { flex-direction: row; }
 .capture-actions :is(.shot-open, .shot-copy, .shot-link) { min-width: 36px; min-height: 36px; width: 36px; height: 36px; }
 .capture-stills .thumb { width: 100%; align-self: start; }
 .capture-stills figure { width: 100%; min-width: 0; margin-inline: auto; }
@@ -972,11 +963,12 @@ html:has(.compare-dialog[open]),
 .grouped-dialog-body:has(.compare-dialog[open]) { overflow: hidden; overscroll-behavior: none; }
 .compare-dialog[open] { overflow: clip; }
 .compare-dialog > .capture-layout {
-  --compare-caption-h: 28px;
+  --compare-caption-h: 24px;
   --compare-caption-gap: 6px;
   --compare-action-w: 36px;
   --compare-rail-gap: 32px;
   --compare-rail-w: calc(var(--compare-action-w) + var(--compare-rail-gap));
+  --compare-side-rail-w: calc(var(--compare-action-w) + var(--al-space-3));
   min-height: 0;
   min-width: 0;
   display: grid;
@@ -992,7 +984,7 @@ html:has(.compare-dialog[open]),
   grid-template-rows: minmax(0, 1fr);
 }
 .compare-dialog .capture-frame.capture-mismatched {
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
   gap: 6px;
 }
 .compare-dialog figcaption {
@@ -1000,12 +992,12 @@ html:has(.compare-dialog[open]),
   align-items: center;
   justify-content: center;
   text-align: center;
-  min-height: 28px;
+  min-height: 20px;
 }
 .compare-dialog .capture-layout .shot-open:not(.icon-control) { display: block; min-height: 0; width: 100%; height: 100%; }
 .compare-dialog .capture-layout figure .shot { height: 100%; }
-.compare-dialog :is(.capture-actions, .compare-stage > .shot-tools) .icon-control { width: 36px; height: 36px; }
-@media screen and (max-width: 760px) and (orientation: portrait) and (min-height: 520px) {
+.compare-dialog :is(.capture-actions, .compare-stage > .shot-tools) .icon-control { width: var(--compare-action-w); height: var(--compare-action-w); min-width: var(--compare-action-w); min-height: var(--compare-action-w); }
+@media screen and (max-width: 760px) and (orientation: portrait), screen and (max-width: 560px) {
   .compare-dialog .capture-layout:has(> figure) {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr) minmax(0, 1fr);
@@ -1013,15 +1005,38 @@ html:has(.compare-dialog[open]),
   .compare-dialog .capture-trio .capture-jump { display: block; grid-row: 1; }
   .compare-dialog .capture-layout > figure { grid-row: 2; }
   .compare-dialog .capture-layout:has(> figure) .capture-frame { grid-row: 3; }
+  .compare-dialog .compare-side-by-side {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+  }
+}
+@media screen and (max-width: 760px) and (orientation: portrait) and (max-height: 519px),
+       screen and (max-width: 560px) and (max-height: 519px) {
+  .compare-dialog .capture-layout:has(> figure) {
+    grid-template-rows: auto minmax(260px, 1fr) minmax(260px, 1fr);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .compare-dialog .compare-side-by-side {
+    grid-template-rows: repeat(2, minmax(220px, 1fr));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
 }
 @media screen and (max-height: 420px) {
   .compare-dialog[open] { padding: var(--al-space-2); gap: 6px; }
+  .compare-dialog .dialog-close { min-height: var(--al-control-h); }
   .compare-dialog > .capture-layout {
-    --compare-caption-h: 24px;
+    --compare-caption-h: 20px;
     --compare-caption-gap: 4px;
+    --compare-action-w: var(--al-control-h);
     gap: var(--al-space-1) var(--al-space-2);
   }
-  .compare-dialog :is(figcaption, .compare-captions) { min-height: 24px; }
+  .compare-dialog :is(.compare-captions, .compare-stage > figcaption) {
+    font-size: 0.6875rem;
+    line-height: 1.2;
+  }
+  .compare-captions { column-gap: var(--al-space-1); }
 }
 .compare-head { display: flex; align-items: center; justify-content: space-between; gap: var(--al-space-3); min-width: 0; }
 .compare-head h2 {
@@ -1059,7 +1074,7 @@ html:has(.compare-dialog[open]),
   );
   display: grid;
   grid-template-columns: var(--compare-rail-w) var(--photo-w) var(--compare-rail-w);
-  grid-template-rows: var(--compare-caption-h) auto;
+  grid-template-rows: minmax(var(--compare-caption-h), auto) auto;
   row-gap: var(--compare-caption-gap);
   align-items: center;
   justify-items: center;
@@ -1075,38 +1090,36 @@ html:has(.compare-dialog[open]),
 .compare-captions {
   grid-column: 2;
   grid-row: 1;
+  align-self: end;
   justify-self: center;
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  gap: var(--al-space-2);
-  min-width: 100%;
-  width: max-content;
-  max-width: 100cqw;
-  height: var(--compare-caption-h);
-  min-height: var(--compare-caption-h);
+  align-items: flex-end;
+  column-gap: var(--al-space-2);
+  width: 100%;
+  min-width: min(48px, 100cqw);
+  line-height: 1.25;
 }
 .compare-captions > span {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
 }
+.compare-captions > span:first-child { text-align: start; }
+.compare-captions > span:last-child { text-align: end; }
 .compare-stage > figcaption {
   grid-column: 2;
   grid-row: 1;
+  align-self: end;
   justify-self: center;
   display: block;
-  min-width: 100%;
-  width: max-content;
-  max-width: 100cqw;
-  height: var(--compare-caption-h);
-  min-height: var(--compare-caption-h);
-  line-height: var(--compare-caption-h);
+  width: 100%;
+  min-width: min(48px, 100cqw);
+  min-height: 0;
+  line-height: 1.25;
   text-align: center;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
 }
 .compare-stage > .capture-actions-left {
   grid-column: 1;
@@ -1120,6 +1133,7 @@ html:has(.compare-dialog[open]),
   justify-self: end;
   align-self: start;
 }
+.compare-stage > .capture-actions-still,
 .compare-stage > .shot-tools {
   grid-column: 3;
   grid-row: 2;
@@ -1127,6 +1141,31 @@ html:has(.compare-dialog[open]),
   justify-self: start;
   align-self: start;
   margin-inline-start: var(--al-space-3);
+}
+.compare-stage-mismatch {
+  --photo-max-w: max(0px, calc(100cqw - var(--compare-side-rail-w)));
+  --photo-w: min(
+    var(--photo-max-w),
+    calc(var(--photo-max-h) * var(--photo-ratio, var(--capture-ratio)))
+  );
+}
+.compare-stage-mismatch-left { grid-template-columns: var(--compare-side-rail-w) var(--photo-w); }
+.compare-stage-mismatch-right { grid-template-columns: var(--photo-w) var(--compare-side-rail-w); }
+.compare-stage-mismatch-left > .capture-actions-left {
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: start;
+  align-self: start;
+}
+.compare-dialog .compare-stage-mismatch-left > figcaption { grid-column: 2; }
+.compare-dialog .compare-stage-mismatch-left > .thumb { grid-column: 2; }
+.compare-dialog .compare-stage-mismatch-right > figcaption { grid-column: 1; }
+.compare-dialog .compare-stage-mismatch-right > .thumb { grid-column: 1; }
+.compare-dialog .compare-stage-mismatch-right > .capture-actions-right {
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: end;
+  align-self: start;
 }
 .compare-mismatch {
   margin: 0;
@@ -1139,25 +1178,25 @@ html:has(.compare-dialog[open]),
 .compare-side-by-side {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
   gap: var(--al-space-3);
+  min-width: 0;
   min-height: 0;
   height: 100%;
 }
 .compare-side-by-side figure {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  gap: 6px;
+  grid-template-rows: minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
 }
-.compare-side-by-side figcaption { gap: 6px; }
-.compare-side-by-side .thumb {
-  width: 100%;
-  height: 100%;
-  min-height: 0;
+.compare-side-by-side .compare-stage > figcaption {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
+  column-gap: 6px;
+  row-gap: 2px;
 }
 .compare-side-by-side .shot {
   width: 100%;
