@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { fstatSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -145,6 +145,7 @@ function summarizeProjects(runs: Run[], defaultProject?: ProjectMetadata) {
 export type StartViewerOptions = {
   port?: number;
   assetsDir?: string;
+  desktopSessionToken?: string;
 };
 
 function readSeaAsset(key: string): Buffer | undefined {
@@ -175,6 +176,8 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
   const store = new RunStore(dataDir);
   const readAsset = resolveAssetReader(options.assetsDir);
   const listenPort = options.port ?? 0;
+  const rawDesktopToken = (options.desktopSessionToken ?? process.env.ALIBAI_DESKTOP_SESSION_TOKEN ?? "").trim();
+  const desktopTokenBuffer = rawDesktopToken.length >= 32 ? Buffer.from(rawDesktopToken, "utf8") : null;
   let defaultProject: ProjectMetadata | undefined;
   if (root) {
     try {
@@ -228,6 +231,15 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
     const site = request.headers["sec-fetch-site"];
     if (path !== "/" && site && site !== "same-origin" && site !== "none") return text(403, "Forbidden.");
     const sameOrigin = !request.headers.origin || request.headers.origin === `http://${request.headers.host}`;
+    const hasStrictOrigin = typeof request.headers.origin === "string" &&
+      request.headers.origin === `http://${request.headers.host}`;
+    const hasValidDesktopToken = () => {
+      if (!desktopTokenBuffer) return false;
+      const provided = request.headers["x-alibai-desktop-token"];
+      if (typeof provided !== "string") return false;
+      const candidate = Buffer.from(provided.trim(), "utf8");
+      return candidate.length === desktopTokenBuffer.length && timingSafeEqual(candidate, desktopTokenBuffer);
+    };
     const acceptsJson = () => {
       if (!sameOrigin) {
         text(403, "Forbidden.");
@@ -241,16 +253,22 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
     };
     try {
       if (path === "/api/skills") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
+        if (!hasValidDesktopToken()) return text(403, "Forbidden.");
         if (request.method === "GET") return json(inspectSkills());
         response.setHeader("Allow", "GET");
         return text(405, "Method not allowed.");
       }
       if (path === "/api/skills/install") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
         if (request.method !== "POST") {
           response.setHeader("Allow", "POST");
           return text(405, "Method not allowed.");
         }
-        if (!acceptsJson()) return;
+        if (!hasValidDesktopToken() || !hasStrictOrigin) return text(403, "Forbidden.");
+        if (request.headers["content-type"]?.split(";", 1)[0].trim() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
         const body = await readJson(request);
         if ("status" in body) {
           request.resume();
