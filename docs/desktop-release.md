@@ -143,7 +143,7 @@ Tauri CLI v2 fails local unsigned `tauri build` runs when `bundle.createUpdaterA
 | --- | --- |
 | `push` of `desktop-v*` tag | **Fails fast** in `Check signing and updater secrets`, listing every missing secret / config item and linking to `docs/desktop-release.md`. No unsigned or broken release is published. |
 | Manual `workflow_dispatch` | Logs a clear summary of missing secrets, **skips signing, notarization, and release upload**, and runs an unsigned Universal macOS (`arm64` + `x86_64`) build + sidecar verification cleanly. |
-| Manual `workflow_dispatch` (with all secrets configured) | Runs a signed & notarized Universal dry-run build + full `codesign`/`lipo`/`spctl` verification **without** creating or publishing a GitHub Release. |
+| Manual `workflow_dispatch` (with all secrets configured) | Runs a signed & notarized Universal dry-run build + full `codesign`/`lipo`/`spctl` verification, uploads the verified Universal DMG as a 7-day GitHub Actions artifact (`alibai-desktop-macos-universal-dmg`), and finishes **without** creating or publishing a GitHub Release. |
 
 ---
 
@@ -152,7 +152,11 @@ Tauri CLI v2 fails local unsigned `tauri build` runs when `bundle.createUpdaterA
 Once all Secrets are registered and `plugins.updater.pubkey` is committed:
 
 1. Bump the desktop version in `desktop/src-tauri/tauri.conf.json` and `desktop/src-tauri/Cargo.toml` (for example `0.1.0` → `0.2.0`), commit, and merge.
-2. Optionally run a dry-run first via **Actions → Release Desktop (macOS) → Run workflow** (`workflow_dispatch`).
+2. Optionally run a dry-run first via **Actions → Release Desktop (macOS) → Run workflow** (`workflow_dispatch`). When all signing secrets are configured, the run uploads the verified Universal DMG as a 7-day GitHub Actions artifact (`alibai-desktop-macos-universal-dmg`) for local QA without publishing a release:
+
+```sh
+gh run download <run-id> -n alibai-desktop-macos-universal-dmg
+```
 3. Create and push the matching `desktop-v*` tag:
 
 ```sh

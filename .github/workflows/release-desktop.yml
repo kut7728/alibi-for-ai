@@ -328,6 +328,15 @@ jobs:
             codesign --verify --deep --strict "$sidecar_bin"
           fi
 
+      - name: Upload verified Universal DMG artifact (workflow_dispatch signed dry-run)
+        if: github.event_name == 'workflow_dispatch' && steps.secrets_check.outputs.signing_enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: alibai-desktop-macos-universal-dmg
+          path: desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/Alibai_${{ steps.secrets_check.outputs.app_version }}_universal.dmg
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Publish verified desktop GitHub Release (draft-upload-publish, make_latest=false)
         id: publish_release
         if: steps.secrets_check.outputs.publish_release == 'true'
