@@ -627,4 +627,29 @@ mod tests {
         assert_eq!(image.width(), 36);
         assert_eq!(image.height(), 36);
     }
+
+    #[test]
+    fn embedded_tray_icon_uses_pure_black_template_pixels() {
+        let image = Image::from_bytes(TRAY_ICON_PNG).expect("embedded tray PNG should decode");
+        let rgba = image.rgba();
+        assert_eq!(rgba.len(), (image.width() * image.height() * 4) as usize);
+
+        let mut visible_pixels = 0usize;
+        let mut transparent_pixels = 0usize;
+        for px in rgba.chunks_exact(4) {
+            let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+            if a == 0 {
+                transparent_pixels += 1;
+            } else {
+                visible_pixels += 1;
+                assert_eq!(
+                    (r, g, b),
+                    (0, 0, 0),
+                    "macOS template tray icon pixels must be pure black RGB (0,0,0) with alpha only"
+                );
+            }
+        }
+        assert!(visible_pixels > 0, "tray icon must contain visible pixels");
+        assert!(transparent_pixels > 0, "tray icon must have transparent background");
+    }
 }
