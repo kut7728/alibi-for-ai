@@ -879,12 +879,20 @@ tr + tr td { border-top: 1px solid var(--al-separator); }
   text-decoration: underline;
   text-underline-offset: .2em;
 }
-.capture-actions, .compare-help { display: flex; justify-content: space-between; align-items: start; gap: var(--al-space-2); }
-.capture-actions { gap: var(--al-space-1); }
+.capture-actions { display: flex; justify-content: space-between; align-items: start; gap: var(--al-space-1); }
 .capture-actions > div { display: flex; flex-wrap: wrap; gap: 4px; }
 .capture-actions > div:last-child { justify-content: flex-end; }
 .capture-actions :is(.shot-open, .shot-copy, .shot-link) { min-width: 36px; min-height: 36px; width: 36px; height: 36px; }
-.compare-help { font-size: var(--al-text-caption); }
+.compare-help {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  justify-self: center;
+  gap: var(--al-space-1) var(--al-space-3);
+  text-align: center;
+  font-size: var(--al-text-caption);
+}
 .compare-help .mono { white-space: nowrap; }
 .capture-stills .thumb { width: 100%; align-self: start; }
 .capture-stills figure { width: 100%; min-width: 0; margin-inline: auto; }
@@ -1021,7 +1029,7 @@ html:has(.compare-dialog[open]),
   display: grid;
   place-items: center;
   container-type: size;
-  padding: 5px 15px;
+  padding: 5px 24px;
 }
 .compare-dialog .compare-viewport > :is(.comparison, .thumb) {
   min-height: 0;
@@ -1069,7 +1077,7 @@ html:has(.compare-dialog[open]),
 .comparison {
   position: relative;
   border-radius: var(--al-radius-md);
-  overflow: hidden;
+  overflow: visible;
   outline: 1px solid var(--al-separator);
   background: var(--al-surface-2);
   user-select: none;
@@ -1085,27 +1093,34 @@ html:has(.compare-dialog[open]),
 .comparison .after { clip-path: inset(0 0 0 var(--position, 50%)); }
 .handle {
   position: absolute;
-  inset: 0 auto 0 clamp(1px, var(--position, 50%), 100% - 1px);
-  width: 2px;
-  margin-left: -1px;
-  background: var(--al-glass-border);
-  box-shadow: 0 0 6px rgba(0, 0, 0, .24);
+  inset: 0 auto 0 clamp(2px, var(--position, 50%), 100% - 2px);
+  width: 4px;
+  margin-left: -2px;
+  background: var(--al-c-white);
+  border-inline: 1px solid rgba(14, 14, 15, .72);
+  box-shadow: 0 0 8px rgba(0, 0, 0, .32);
   pointer-events: none;
 }
 .handle-knob {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
   transform: translate(-50%, -50%);
   border-radius: 50%;
+  background: var(--al-surface);
+  border: 2px solid var(--al-accent);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .24), 0 1px 2px rgba(0, 0, 0, .14);
   display: grid;
   place-items: center;
   color: var(--al-label);
   pointer-events: none;
 }
-.handle-knob svg { width: 16px; height: 16px; }
+.handle-knob svg { width: 18px; height: 18px; }
+.comparison:focus-within .handle-knob {
+  box-shadow: 0 0 0 3px var(--al-focus), 0 2px 10px rgba(0, 0, 0, .24);
+}
 .compare-cap {
   position: absolute;
   top: var(--al-space-2);
@@ -1130,6 +1145,8 @@ html:has(.compare-dialog[open]),
   appearance: none;
   width: 100%;
   height: 100%;
+  min-width: 44px;
+  min-height: 44px;
   margin: 0;
   opacity: 0;
   cursor: ew-resize;
@@ -1197,17 +1214,19 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .error .label { color: inherit; }
 .error.neutral { background: var(--al-surface-2); color: var(--al-label-2); }
 
-/* Dark mode button hover & danger contrast */
+/* Dark mode button hover, handle knob shadow & danger contrast */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) :is(.chip, .icon-control, .dialog-close, .run-cleanup-toggle, .evidence-button, .comment-submit):hover:not(:disabled) {
     filter: brightness(1.15);
   }
   :root:not([data-theme="light"]) .comment-submit.danger { color: var(--al-c-night-950); }
+  :root:not([data-theme="light"]) .handle-knob { box-shadow: 0 4px 14px rgba(0, 0, 0, .55), 0 1px 3px rgba(0, 0, 0, .35); }
 }
 :root[data-theme="dark"] :is(.chip, .icon-control, .dialog-close, .run-cleanup-toggle, .evidence-button, .comment-submit):hover:not(:disabled) {
   filter: brightness(1.15);
 }
 :root[data-theme="dark"] .comment-submit.danger { color: var(--al-c-night-950); }
+:root[data-theme="dark"] .handle-knob { box-shadow: 0 4px 14px rgba(0, 0, 0, .55), 0 1px 3px rgba(0, 0, 0, .35); }
 
 @media screen and (max-width: 760px) {
   :root { --viewer-gutter: 16px; }

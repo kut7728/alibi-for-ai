@@ -4304,3 +4304,185 @@ test("compare caps hide on narrow comparison stages and stay visible without ove
   await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
   await waitFor('!document.querySelector(".compare-dialog")');
 });
+
+test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px knob, centered under-image hint, and works with keyboard/pointer/touch across light & dark themes and bright/dark images", {
+  skip: !chromium, timeout: 25000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".exhibit:first-child .compare-toggle")');
+
+  const press = async (key, code, windowsVirtualKeyCode) => {
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key, code, windowsVirtualKeyCode });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
+  };
+
+  // Test across both Light & Dark themes and both bright (pure white) and dark (pure black) comparison images.
+  await evaluate(`(() => {
+    const makeSolid = (fill) => {
+      const c = document.createElement("canvas");
+      c.width = 640; c.height = 400;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, c.width, c.height);
+      return c.toDataURL("image/png");
+    };
+    window.__brightImg = makeSolid("#FFFFFF");
+    window.__darkImg = makeSolid("#000000");
+  })()`);
+
+  for (const [themeName, expectedKnobBg, expectedCoralBorder] of [
+    ["Light", "rgb(255, 255, 255)", "rgb(224, 88, 46)"],
+    ["Dark", "rgb(28, 28, 30)", "rgb(242, 117, 75)"],
+  ]) {
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: themeName.toLowerCase() }] });
+    await evaluate(`settings.showPopover(); settings.querySelector('[data-theme="${themeName}"]').click(); settings.hidePopover();`);
+
+    for (const imgVar of ["__brightImg", "__darkImg"]) {
+      await evaluate(`(() => {
+        window.__origScreenshotUrl = window.__origScreenshotUrl ?? screenshotUrl;
+        screenshotUrl = () => window[${JSON.stringify(imgVar)}];
+        window.__probeGallery = renderScreenshots("probe", {
+          action: "Solid contrast check",
+          before: "screenshots/a.png",
+          after: "screenshots/b.png",
+        });
+        document.body.append(window.__probeGallery);
+      })()`);
+      await waitFor('window.__probeGallery.querySelector(".compare-toggle")');
+      await evaluate('window.__probeGallery.querySelector(".compare-toggle").click()');
+      await waitFor('window.__probeGallery.querySelector(".compare-dialog[open] .handle-knob")');
+
+      const audit = await evaluate(`(() => {
+        const dialog = window.__probeGallery.querySelector(".compare-dialog[open]");
+        const stage = dialog.querySelector(".comparison");
+        const handle = stage.querySelector(".handle");
+        const knob = stage.querySelector(".handle-knob");
+        const svg = knob.querySelector("svg");
+        const slider = stage.querySelector("input[type=range]");
+        const help = dialog.querySelector(".compare-help");
+        const handleStyle = getComputedStyle(handle);
+        const knobStyle = getComputedStyle(knob);
+        const stageRect = stage.getBoundingClientRect();
+        const knobRect = knob.getBoundingClientRect();
+        const sliderRect = slider.getBoundingClientRect();
+        const helpRect = help.getBoundingClientRect();
+        const dialogRect = dialog.getBoundingClientRect();
+        const stageCenterX = stageRect.left + stageRect.width / 2;
+        const helpCenterX = helpRect.left + helpRect.width / 2;
+        return {
+          handleBg: handleStyle.backgroundColor,
+          handleBorderLeft: handleStyle.borderLeftColor,
+          handleBorderRight: handleStyle.borderRightColor,
+          handleShadow: handleStyle.boxShadow,
+          knobHasGlass: knob.classList.contains("glass"),
+          knobBackdrop: knobStyle.backdropFilter,
+          knobBg: knobStyle.backgroundColor,
+          knobBorderColor: knobStyle.borderTopColor,
+          knobBorderWidth: knobStyle.borderTopWidth,
+          knobRadius: knobStyle.borderTopLeftRadius,
+          knobSize: [Math.round(knobRect.width), Math.round(knobRect.height)],
+          sliderHitOk: sliderRect.width >= 44 && sliderRect.height >= 44,
+          hasArrowsSvg: Boolean(svg && svg.querySelector("path")?.getAttribute("d")?.includes("M")),
+          helpBelowStage: helpRect.top >= stageRect.bottom - 1 && helpRect.top - stageRect.bottom < 40,
+          helpCentered: Math.abs(helpCenterX - stageCenterX) <= 2,
+          helpInsideDialog: helpRect.left >= dialogRect.left && helpRect.right <= dialogRect.right && helpRect.bottom <= dialogRect.bottom,
+        };
+      })()`);
+
+      assert.equal(audit.handleBg, "rgb(255, 255, 255)");
+      assert.notEqual(audit.handleBorderLeft, "rgb(255, 255, 255)");
+      assert.equal(audit.handleBorderLeft, audit.handleBorderRight);
+      assert.notEqual(audit.handleShadow, "none");
+      assert.equal(audit.knobHasGlass, false);
+      assert.equal(audit.knobBackdrop, "none");
+      assert.equal(audit.knobBg, expectedKnobBg);
+      assert.equal(audit.knobBorderColor, expectedCoralBorder);
+      assert.equal(audit.knobBorderWidth, "2px");
+      assert.equal(audit.knobRadius, "50%");
+      assert.ok(audit.knobSize[0] >= 44 && audit.knobSize[1] >= 44, JSON.stringify(audit.knobSize));
+      assert.equal(audit.sliderHitOk, true);
+      assert.equal(audit.hasArrowsSvg, true);
+      assert.equal(audit.helpBelowStage, true, JSON.stringify(audit));
+      assert.equal(audit.helpCentered, true, JSON.stringify(audit));
+      assert.equal(audit.helpInsideDialog, true, JSON.stringify(audit));
+
+      // Verify keyboard (ArrowLeft/ArrowRight), pointer drag, and touch drag move split position cleanly.
+      if (themeName === "Light" && imgVar === "__brightImg") {
+        await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").focus()');
+        await press("ArrowRight", "ArrowRight", 39);
+        assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'), "51");
+        await press("ArrowLeft", "ArrowLeft", 37);
+        await press("ArrowLeft", "ArrowLeft", 37);
+        assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'), "49");
+
+        const pts = await evaluate(`(() => {
+          const r = window.__probeGallery.querySelector(".compare-dialog input[type=range]").getBoundingClientRect();
+          return { x1: r.left + r.width * 0.25, x2: r.left + r.width * 0.75, y: r.top + r.height / 2 };
+        })()`);
+        await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pts.x1, y: pts.y, button: "left", buttons: 1, clickCount: 1 });
+        await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pts.x2, y: pts.y, button: "left", buttons: 1 });
+        await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pts.x2, y: pts.y, button: "left", clickCount: 1 });
+        const afterPointer = Number(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'));
+        assert.ok(Math.abs(afterPointer - 75) <= 3, `expected ~75 after pointer drag, got ${afterPointer}`);
+
+        await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+        for (const [type, touchPoints] of [
+          ["touchStart", [{ x: pts.x2, y: pts.y }]],
+          ["touchMove", [{ x: pts.x1, y: pts.y }]],
+          ["touchEnd", []],
+        ]) {
+          await send("Input.dispatchTouchEvent", { type, touchPoints });
+        }
+        await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+        const afterTouch = Number(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'));
+        assert.ok(afterTouch < 40, `expected <40 after touch drag, got ${afterTouch}`);
+      }
+
+      await evaluate('window.__probeGallery.querySelector(".compare-dialog .dialog-close").click(); window.__probeGallery.remove();');
+    }
+  }
+
+  // Restore original screenshotUrl and check short 667x230 viewport with tall 375x667 image:
+  // compact caps hidden, outer Before/After readable, slider & under-image hint cleanly visible without clipping.
+  await evaluate('screenshotUrl = window.__origScreenshotUrl;');
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await evaluate('document.querySelector(".exhibit:first-child .compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison[data-compact-caps=true]")');
+  const shortAudit = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    const knob = stage.querySelector(".handle-knob");
+    const slider = stage.querySelector("input[type=range]");
+    const help = dialog.querySelector(".compare-help");
+    const [leftOuter, rightOuter] = [...dialog.querySelectorAll(".compare-captions span")];
+    const dialogRect = dialog.getBoundingClientRect();
+    const stageRect = stage.getBoundingClientRect();
+    const knobRect = knob.getBoundingClientRect();
+    const sliderRect = slider.getBoundingClientRect();
+    const helpRect = help.getBoundingClientRect();
+    const lRect = leftOuter.getBoundingClientRect();
+    const rRect = rightOuter.getBoundingClientRect();
+    return {
+      compact: stage.getAttribute("data-compact-caps"),
+      capsHidden: [...stage.querySelectorAll(".compare-cap")].every((c) => getComputedStyle(c).display === "none"),
+      outerReadable: lRect.width > 0 && rRect.width > 0 && lRect.right < rRect.left,
+      knobHitOk: knobRect.width >= 44 && knobRect.height >= 44 && sliderRect.width >= 44 && sliderRect.height >= 44,
+      knobUnclipped: knobRect.left >= dialogRect.left && knobRect.right <= dialogRect.right && knobRect.top >= dialogRect.top && knobRect.bottom <= dialogRect.bottom,
+      helpVisible: helpRect.width > 0 && helpRect.height > 0 && helpRect.top >= stageRect.bottom - 1 && helpRect.bottom <= dialogRect.bottom,
+      noScrollOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+    };
+  })()`);
+  assert.deepEqual(shortAudit, {
+    compact: "true",
+    capsHidden: true,
+    outerReadable: true,
+    knobHitOk: true,
+    knobUnclipped: true,
+    helpVisible: true,
+    noScrollOverflow: true,
+  });
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
+});

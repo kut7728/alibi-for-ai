@@ -1713,17 +1713,17 @@ function comparisonLabel(action, labels) {
 function comparisonContent(action, images, labels, position) {
   const label = comparisonLabel(action, labels);
   const knobSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  knobSvg.setAttribute("viewBox", "0 0 16 16");
+  knobSvg.setAttribute("viewBox", "0 0 18 18");
   knobSvg.setAttribute("fill", "none");
   knobSvg.setAttribute("aria-hidden", "true");
   const knobPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  knobPath.setAttribute("d", "M5.5 4.5 2.5 8l3 3.5M10.5 4.5l3 3.5-3 3.5");
+  knobPath.setAttribute("d", "M6.5 5 2.5 9l4 4M11.5 5l4 4-4 4");
   knobPath.setAttribute("stroke", "currentColor");
-  knobPath.setAttribute("stroke-width", "1.6");
+  knobPath.setAttribute("stroke-width", "2");
   knobPath.setAttribute("stroke-linecap", "round");
   knobPath.setAttribute("stroke-linejoin", "round");
   knobSvg.append(knobPath);
-  const knob = el("span", "handle-knob glass", knobSvg);
+  const knob = el("span", "handle-knob", knobSvg);
   const handle = el("span", "handle", knob);
   handle.setAttribute("aria-hidden", "true");
   const caps = labels.map((side, index) => {
