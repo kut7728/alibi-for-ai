@@ -6,6 +6,7 @@ fn main() {
             "print_report_html",
             "reveal_in_finder",
             "get_startup_state",
+            "mark_startup_shell_ready",
             "retry_sidecar_startup",
             "quit_desktop_app",
         ]),

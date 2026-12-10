@@ -19,8 +19,8 @@ use lifecycle::{
 use notifications::NotificationState;
 use sidecar::{resolve_assets_dir, resolve_sidecar_path, SidecarProcess, SidecarState};
 use startup::{
-    is_bundled_shell_url, resolve_ready_target, StartupCoordinator, StartupStatus,
-    STARTUP_STATE_EVENT,
+    is_bundled_shell_url, PendingViewerTransition, SidecarReadyOutcome, StartupCoordinator,
+    StartupStatus, SHELL_READY_FALLBACK_POLL, SHELL_READY_FALLBACK_TIMEOUT, STARTUP_STATE_EVENT,
 };
 use std::sync::Mutex;
 use std::time::Instant;
@@ -90,6 +90,18 @@ fn get_startup_state(window: WebviewWindow, app: AppHandle) -> Result<StartupSta
 }
 
 #[tauri::command]
+fn mark_startup_shell_ready(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    if !is_bundled_shell_url(window.url().ok().as_ref()) {
+        return Err("Shell readiness is only available to the bundled startup shell".to_owned());
+    }
+    eprintln!("[alibai-desktop] startup shell ready");
+    if let Some(transition) = app.state::<StartupCoordinator>().mark_shell_ready() {
+        schedule_viewer_transition(&app, transition);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn retry_sidecar_startup(window: WebviewWindow, app: AppHandle) -> Result<StartupStatus, String> {
     if !is_bundled_shell_url(window.url().ok().as_ref()) {
         return Err("Sidecar retry is only available to the bundled startup shell".to_owned());
@@ -112,6 +124,78 @@ fn emit_startup_status<R: Runtime>(app: &AppHandle<R>, status: &StartupStatus) {
     let _ = app.emit_to(MAIN_WINDOW_LABEL, STARTUP_STATE_EVENT, status);
 }
 
+fn schedule_viewer_transition<R: Runtime>(
+    app: &AppHandle<R>,
+    transition: PendingViewerTransition,
+) {
+    let nav_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(plan) = nav_app.state::<StartupCoordinator>().commit_ready_handoff(
+            transition.attempt,
+            &nav_app.state::<SidecarUrlState>(),
+            &nav_app.state::<DeepLinkState>(),
+            Instant::now(),
+        ) else {
+            if nav_app.state::<StartupCoordinator>().is_quitting() {
+                nav_app.state::<SidecarState>().shutdown();
+            }
+            return;
+        };
+
+        emit_startup_status(
+            &nav_app,
+            &StartupStatus::Ready {
+                attempt: transition.attempt,
+                url: plan.target_url.as_str().to_owned(),
+            },
+        );
+
+        if let Some(window) = nav_app.get_webview_window(MAIN_WINDOW_LABEL) {
+            match window.navigate(plan.target_url.clone()) {
+                Ok(()) => {
+                    eprintln!(
+                        "[alibai-desktop] navigated main window to {}",
+                        plan.target_url
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[alibai-desktop] failed to navigate main window to sidecar viewer: {err}"
+                    );
+                }
+            }
+        }
+        if plan.should_show_and_focus {
+            lifecycle::show_and_focus_main_window(&nav_app);
+        }
+        let _ = tray::refresh_recent_cases(&nav_app);
+    });
+}
+
+fn spawn_shell_ready_fallback<R: Runtime>(app: &AppHandle<R>) {
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + SHELL_READY_FALLBACK_TIMEOUT;
+        while Instant::now() < deadline {
+            if app_handle
+                .state::<StartupCoordinator>()
+                .is_transition_scheduled_or_quitting()
+            {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(SHELL_READY_FALLBACK_POLL));
+        }
+
+        if let Some(transition) = app_handle.state::<StartupCoordinator>().mark_shell_ready() {
+            eprintln!(
+                "[alibai-desktop] startup shell fallback timeout reached; transitioning to viewer"
+            );
+            schedule_viewer_transition(&app_handle, transition);
+        }
+    });
+}
+
 fn spawn_sidecar_async<R: Runtime>(app: &AppHandle<R>) {
     let Some(attempt) = app.state::<StartupCoordinator>().begin_attempt() else {
         return;
@@ -128,8 +212,12 @@ fn spawn_sidecar_async<R: Runtime>(app: &AppHandle<R>) {
         let result = (|| -> Result<(SidecarProcess, Url), String> {
             let sidecar_bin = resolve_sidecar_path()?;
             let assets_dir = resolve_assets_dir(resource_dir.as_deref());
-            let (sidecar, ready) =
-                SidecarProcess::spawn_cancellable(&sidecar_bin, assets_dir.as_deref(), port, &cancel)?;
+            let (sidecar, ready) = SidecarProcess::spawn_cancellable(
+                &sidecar_bin,
+                assets_dir.as_deref(),
+                port,
+                &cancel,
+            )?;
             let url = ready.parsed_url()?;
             Ok((sidecar, url))
         })();
@@ -140,53 +228,25 @@ fn spawn_sidecar_async<R: Runtime>(app: &AppHandle<R>) {
                 if !app_handle.state::<SidecarState>().install(sidecar) {
                     return;
                 }
-                if let Ok(mut guard) = app_handle.state::<SidecarUrlState>().0.lock() {
-                    *guard = Some(url.clone());
-                } else {
-                    app_handle.state::<SidecarState>().shutdown();
-                    return;
-                }
 
-                if !app_handle.state::<StartupCoordinator>().mark_ready(attempt, &url) {
-                    app_handle.state::<SidecarState>().shutdown();
-                    return;
-                }
-
-                eprintln!("[alibai-desktop] sidecar pid={pid} listening at {url}");
-
-                let pending = app_handle
-                    .state::<DeepLinkState>()
-                    .mark_ready_and_take_pending(Instant::now());
-                let (target_url, should_show) = resolve_ready_target(&url, pending);
-
-                emit_startup_status(
-                    &app_handle,
-                    &StartupStatus::Ready {
-                        url: target_url.as_str().to_owned(),
-                    },
-                );
-
-                let nav_app = app_handle.clone();
-                let _ = app_handle.run_on_main_thread(move || {
-                    if let Some(window) = nav_app.get_webview_window(MAIN_WINDOW_LABEL) {
-                        match window.navigate(target_url.clone()) {
-                            Ok(()) => {
-                                eprintln!(
-                                    "[alibai-desktop] navigated main window to {target_url}"
-                                );
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "[alibai-desktop] failed to navigate main window to sidecar viewer: {err}"
-                                );
-                            }
-                        }
+                match app_handle
+                    .state::<StartupCoordinator>()
+                    .record_sidecar_ready(attempt, url.clone())
+                {
+                    SidecarReadyOutcome::TransitionNow(transition) => {
+                        eprintln!("[alibai-desktop] sidecar pid={pid} listening at {url}");
+                        schedule_viewer_transition(&app_handle, transition);
                     }
-                    if should_show {
-                        lifecycle::show_and_focus_main_window(&nav_app);
+                    SidecarReadyOutcome::WaitForShell { .. } => {
+                        eprintln!(
+                            "[alibai-desktop] sidecar pid={pid} listening at {url} (waiting for startup shell)"
+                        );
+                        spawn_shell_ready_fallback(&app_handle);
                     }
-                    let _ = tray::refresh_recent_cases(&nav_app);
-                });
+                    SidecarReadyOutcome::Ignored => {
+                        app_handle.state::<SidecarState>().shutdown();
+                    }
+                }
             }
             Err(err) => {
                 if app_handle.state::<StartupCoordinator>().is_quitting() {
@@ -259,6 +319,7 @@ pub fn run() {
             get_autostart_enabled,
             set_autostart_enabled,
             get_startup_state,
+            mark_startup_shell_ready,
             retry_sidecar_startup,
             quit_desktop_app,
             export::print_report_html,
@@ -319,6 +380,13 @@ pub fn run() {
                         let _ = app_handle.save_window_state(lifecycle::window_state_flags());
                         api.prevent_close();
                         let _ = window_for_events.hide();
+                        // Release the shell-ready gate when the user hides the startup window
+                        // so macOS rAF pausing does not delay background viewer navigation.
+                        if let Some(transition) =
+                            app_handle.state::<StartupCoordinator>().mark_shell_ready()
+                        {
+                            schedule_viewer_transition(&app_handle, transition);
+                        }
                     }
                 }
                 WindowEvent::Focused(true) => {
@@ -376,8 +444,8 @@ pub fn run() {
         }
         RunEvent::Exit => {
             request_app_quit(app_handle);
-            app_handle.state::<RunsWatcherState>().shutdown();
             app_handle.state::<SidecarState>().shutdown();
+            app_handle.state::<RunsWatcherState>().shutdown();
         }
         _ => {}
     });

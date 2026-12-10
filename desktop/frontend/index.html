@@ -241,6 +241,12 @@
   </main>
   <script>
     (() => {
+      const STATUS_RANK = Object.freeze({
+        starting: 0,
+        failed: 1,
+        ready: 2,
+      });
+
       const shell = document.getElementById("shell");
       const statusText = document.getElementById("status-text");
       const errorDetail = document.getElementById("error-detail");
@@ -248,28 +254,83 @@
       const retryBtn = document.getElementById("retry-btn");
       const quitBtn = document.getElementById("quit-btn");
 
-      function applyState(state) {
-        if (!state || typeof state !== "object") return;
-        if (state.status === "failed") {
+      let currentState = null;
+
+      function normalizeState(raw) {
+        if (!raw || typeof raw !== "object") return null;
+        if (!Object.prototype.hasOwnProperty.call(STATUS_RANK, raw.status)) return null;
+        const attempt = typeof raw.attempt === "number" && Number.isFinite(raw.attempt) && raw.attempt >= 0
+          ? Math.floor(raw.attempt)
+          : null;
+        if (attempt === null) return null;
+        return {
+          status: raw.status,
+          attempt,
+          message: typeof raw.message === "string" ? raw.message : "",
+        };
+      }
+
+      function shouldApplyState(current, incoming) {
+        if (!incoming) return false;
+        if (!current) return true;
+        if (incoming.attempt < current.attempt) return false;
+        if (incoming.attempt > current.attempt) return true;
+        return STATUS_RANK[incoming.status] >= STATUS_RANK[current.status];
+      }
+
+      function applyState(raw) {
+        const next = normalizeState(raw);
+        if (!shouldApplyState(currentState, next)) return false;
+        currentState = next;
+
+        if (next.status === "failed") {
           shell.dataset.state = "failed";
           shell.setAttribute("aria-busy", "false");
           statusText.textContent = "Unable to start Alibai viewer";
-          errorDetail.textContent = typeof state.message === "string" && state.message.trim()
-            ? state.message
+          errorDetail.textContent = next.message.trim()
+            ? next.message
             : "The local Alibai viewer service failed to start.";
           errorDetail.hidden = false;
           actions.hidden = false;
           retryBtn.disabled = false;
-          return;
+          retryBtn.textContent = "Retry";
+          return true;
         }
-        shell.dataset.state = "starting";
+
+        shell.dataset.state = next.status;
         shell.setAttribute("aria-busy", "true");
-        statusText.textContent = state.status === "ready"
+        statusText.textContent = next.status === "ready"
           ? "Opening Alibai viewer…"
           : "Starting Alibai viewer…";
         errorDetail.hidden = true;
         errorDetail.textContent = "";
         actions.hidden = true;
+        retryBtn.disabled = false;
+        retryBtn.textContent = "Retry";
+        return true;
+      }
+
+      function waitForFirstPaint() {
+        return new Promise((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          const timer = setTimeout(done, 150);
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                clearTimeout(timer);
+                done();
+              });
+            });
+          } else {
+            clearTimeout(timer);
+            done();
+          }
+        });
       }
 
       const tauri = window.__TAURI__;
@@ -280,34 +341,61 @@
         ? tauri.event.listen.bind(tauri.event)
         : null;
 
-      retryBtn.addEventListener("click", () => {
-        if (!invoke) return;
+      retryBtn.addEventListener("click", async () => {
+        if (!invoke || retryBtn.disabled) return;
         retryBtn.disabled = true;
-        applyState({ status: "starting" });
-        invoke("retry_sidecar_startup")
-          .then(applyState)
-          .catch((err) => {
-            applyState({ status: "failed", message: String(err) });
-          });
+        retryBtn.textContent = "Retrying…";
+        try {
+          const next = await invoke("retry_sidecar_startup");
+          if (!applyState(next) && currentState && currentState.status === "failed") {
+            retryBtn.disabled = false;
+            retryBtn.textContent = "Retry";
+          }
+        } catch (err) {
+          const attempt = currentState ? currentState.attempt : 1;
+          applyState({ status: "failed", attempt, message: String(err) });
+        }
       });
 
       quitBtn.addEventListener("click", () => {
-        if (!invoke) return;
+        if (!invoke || quitBtn.disabled) return;
         quitBtn.disabled = true;
         invoke("quit_desktop_app").catch(() => {
           quitBtn.disabled = false;
         });
       });
 
-      if (listen) {
-        listen("alibai://startup-state", (event) => {
-          applyState(event && event.payload);
-        }).catch(() => {});
+      async function boot() {
+        // 1. Register event listener and strictly await subscription before pulling state
+        //    so no failure transition emitted during startup can slip between fetch and listen.
+        if (listen) {
+          try {
+            await listen("alibai://startup-state", (event) => {
+              applyState(event && event.payload);
+            });
+          } catch {}
+        }
+
+        // 2. Pull authoritative startup state after subscription is active.
+        if (invoke) {
+          try {
+            const initialState = await invoke("get_startup_state");
+            applyState(initialState);
+          } catch {}
+        }
+
+        // 3. Wait for at least one painted frame of the 05 Proof shell.
+        await waitForFirstPaint();
+
+        // 4. Signal Rust that the bundled shell has mounted & painted.
+        if (invoke) {
+          try {
+            await invoke("mark_startup_shell_ready");
+          } catch {}
+        }
       }
 
-      if (invoke) {
-        invoke("get_startup_state").then(applyState).catch(() => {});
-      }
+      boot();
     })();
   </script>
 </body>

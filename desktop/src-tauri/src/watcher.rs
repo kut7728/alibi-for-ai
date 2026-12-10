@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 pub const RUNS_CHANGED_EVENT: &str = "alibai://runs-changed";
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -624,6 +624,9 @@ pub fn start_runs_watcher<R: Runtime>(app: AppHandle<R>) -> Result<RunsWatcherHa
                 diff.removed.len(),
                 diff.notifications.len()
             );
+            if app.state::<crate::lifecycle::AppLifecycle>().is_quitting() {
+                return;
+            }
             let _ = tray::refresh_recent_cases(&app);
             let _ = app.emit(RUNS_CHANGED_EVENT, diff.to_payload());
             for notification in &diff.notifications {

@@ -6,6 +6,7 @@
   "windows": ["main"],
   "permissions": [
     "allow-get-startup-state",
+    "allow-mark-startup-shell-ready",
     "allow-retry-sidecar-startup",
     "allow-quit-desktop-app"
   ]
