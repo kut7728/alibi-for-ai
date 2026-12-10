@@ -22,11 +22,12 @@ export function pruneFilters(keep: string | undefined, olderThan: string | undef
 export async function prune(
   store: RunStore,
   { keep, age }: ReturnType<typeof pruneFilters>,
-  { dryRun, yes, json }: { dryRun: boolean; yes: boolean; json: boolean },
+  { dryRun, yes, json, commonDir }: { dryRun: boolean; yes: boolean; json: boolean; commonDir?: string },
 ) {
   const cutoff = age === undefined ? Infinity : Date.now() - age;
   const { runs, invalidRuns } = await store.list();
-  const candidates = runs.filter(({ run }) => run.verdict !== undefined)
+  const scoped = commonDir === undefined ? runs : runs.filter(({ run }) => run.project?.commonDir === commonDir);
+  const candidates = scoped.filter(({ run }) => run.verdict !== undefined)
     .map(({ run }) => ({ run, timestamp: run.endedAt ?? run.createdAt }))
     .sort((a, b) => b.timestamp.localeCompare(a.timestamp) || b.run.id.localeCompare(a.run.id))
     .slice(keep)

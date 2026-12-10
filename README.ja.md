@@ -1,7 +1,8 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-dark.png">
-    <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-light.png" alt="Alibi for AI（alibai）のロゴ" width="240">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/lockup-light.svg" />
+    <img alt="alibai — Alibi for AI" src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/lockup-light.png" width="360" />
   </picture>
 </h1>
 
@@ -98,11 +99,11 @@ Node.js 22 以降と Git が必要です。
 
 <a name="サンプルを試す"></a>
 
-既存の記録をグローバルインストールなしで開くには、記録のある Git 作業ツリーで `npx alibai open` を実行します。スクリーンショット付きの記録やローカルビルドについては、[カートのサンプル](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#try-the-cart-example)と[ソースからのインストール](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#install-from-source)を参照してください。
+グローバルインストールなしで記録を開くには、どのディレクトリからでも `npx alibai open` を実行できます（Git 作業ツリー内で実行するとそのリポジトリが最初に選ばれます）。スクリーンショット付きの記録やローカルビルドについては、[カートのサンプル](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#try-the-cart-example)と[ソースからのインストール](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#install-from-source)を参照してください。
 
 ## エージェントスキルの設定
 
-インストールコマンドは、検出した Claude Code、Codex、Cursor にスキルをインストールします。`alibai skill install --agent codex` でエージェントを指定できます。`--project` を追加すると、現在の Git 作業ツリーにインストールします。設定後、エージェントに「alibai でテストして」と依頼してください。Claude Code では `/alibai` でも呼び出せます。
+インストールコマンドは、検出した Claude Code、Codex、Cursor、Antigravity にスキルをインストールします。`alibai skill install --agent codex` のようにエージェント（`claude`、`codex`、`cursor`、`antigravity`）を指定できます。`--project` を追加すると、現在の Git 作業ツリーにインストールします。設定後、エージェントに「alibai でテストして」と依頼してください。Claude Code では `/alibai` でも呼び出せます。同梱スキルは、変更内容に応じて変更前後の UI キャプチャ、Figma デザイン比較、ロジック・API 検証、複数ターゲットの撮影など必要な証拠を 1 つのケースにまとめて記録するようエージェントを案内します。
 
 手動で設定する場合は、`alibai skill path` で `SKILL.md` の場所を確認し、そのファイルが入っている `alibai` ディレクトリをエージェントのスキルディレクトリにコピーしてください。エージェントがスキルを自動検出できない場合は、[プロジェクトの指示にファイルパスを追加してください](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks)。
 
@@ -140,7 +141,7 @@ Node.js 22 以降と Git が必要です。
 2. **共有する証拠を選びます。** 各証拠を個別にチェックするか、タイムラインの上にある**すべて選択**を使います。画面下部に固定されたツールバーで選択件数を確認したり、選択を解除したりできます。
 3. **レポートをエクスポートします。** **HTML レポート**で、ケースの概要、選んだスクリーンショット、ロジック検証、コメントが 1 つのファイルにまとまります。**PDF** を選ぶとブラウザーの印刷ダイアログが開き、**PDF として保存**できます。
 
-記録を共有するには、`.alibai/runs/<実行ID>/` から `run.json`、`screenshots/`、コメントがある場合は `comments.json` をコピーします。受け取った側は Git 作業ツリーの同じ場所に置いて `alibai open` で開けます。ライブデモに投稿したコメントは、ご利用のブラウザーに保存されます。
+記録は `~/.local/share/alibai/runs/<実行ID>/` に一元保存されるため（`XDG_DATA_HOME`、Windows では `%LOCALAPPDATA%\alibai\runs`、または絶対パスの `ALIBAI_DATA_DIR` に対応）、1 つの `alibai open` ビューアーで複数のリポジトリや Git ワークツリーの記録をプロジェクト別に切り替えられます。記録を共有するには、`<実行ID>/` ディレクトリ（`run.json`、`screenshots/`、コメントがある場合は `comments.json`）をコピーします。受け取った側は `alibai runs import --from <パス>` で取り込み、`alibai open` で開けます。既存の作業ツリー内にある `.alibai/runs/` も `alibai runs import` で元ファイルを変更せずに取り込めます。ライブデモに投稿したコメントは、ご利用のブラウザーに保存されます。
 
 <a name="テストの証拠を記録する"></a>
 
@@ -156,13 +157,14 @@ Node.js 22 以降と Git が必要です。
 | `alibai reference` | 参考画像を個別に記録します。 |
 | `alibai check` | ロジックの検証結果を記録します。 |
 | `alibai run end` | 判定と概要を保存します。 |
-| `alibai list` | 記録したケースを一覧表示します。 |
-| `alibai open` | ローカルビューアーを開きます。 |
-| `alibai prune` | 保持件数や経過期間を指定して、完了済みの記録の削除対象を確認または削除します。 |
+| `alibai list` | 記録したケースを一覧表示します（既定は現在のリポジトリ、`--all` で全プロジェクト）。 |
+| `alibai runs import` | 既存の `.alibai/runs/` や共有された実行ディレクトリを一元保存先に取り込みます。 |
+| `alibai open` | どのディレクトリからでもローカルビューアーを開きます。 |
+| `alibai prune` | 保持件数や経過期間で完了済みの記録を確認・削除します（`--all` で全プロジェクト）。 |
 
 ローカルビューアーでは、完了済みの記録を個別に削除したり、一覧から複数選んで削除したりできます。**設定**には記録の件数とローカルの使用容量が表示されます。`alibai prune --keep 25 --older-than 30d --dry-run` を実行すると、完了済みの最新25件を保持しつつ、30日より古い削除対象を確認できます。[ローカル記録の整理オプション](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)
 
 <a name="記録形式と-git-の比較基準"></a>
 <a name="開発とテスト"></a>
 
-使用例、オプション、開発環境の準備方法は [CLI リファレンス](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md)を参照してください。[バージョン 1 のスキーマ](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json)、Git スナップショット、ハッシュ、ロックについては、[記録形式](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md)で説明しています。バージョンごとの変更点は[変更履歴](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md)にあります。
+使用例、オプション、開発環境の準備方法は [CLI リファレンス](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md)を参照してください。[バージョン 1・2 のスキーマ](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json)、Git スナップショット、ハッシュ、ロックについては、[記録形式](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md)で説明しています。バージョンごとの変更点は[変更履歴](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md)にあります。

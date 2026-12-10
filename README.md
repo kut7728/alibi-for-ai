@@ -1,7 +1,8 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-dark.png">
-    <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/logo-light.png" alt="Alibi for AI (alibai) logo" width="240">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/lockup-light.svg" />
+    <img alt="alibai — Alibi for AI" src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/lockup-light.png" width="360" />
   </picture>
 </h1>
 
@@ -96,11 +97,11 @@ You’ll need Node.js 22 or later and Git.
 
 <a name="try-the-example"></a>
 
-To open an existing case without a global install, run `npx alibai open` in its Git working tree. For a case with screenshots or a local build, see the [cart example](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#try-the-cart-example) and [source installation](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#install-from-source).
+To open recorded cases without a global install, run `npx alibai open` from any directory (or inside a Git working tree to focus that repository first). For a case with screenshots or a local build, see the [cart example](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#try-the-cart-example) and [source installation](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#install-from-source).
 
 ## Set up the agent skill
 
-The installer sets up the skill for detected Claude Code, Codex, and Cursor installations. Use `alibai skill install --agent codex` to select an agent or add `--project` to install in the current Git work tree. Then ask your agent to “test this with alibai.” Claude Code also accepts `/alibai`.
+The installer sets up the skill for detected Claude Code, Codex, Cursor, and Antigravity installations. Use `alibai skill install --agent codex` to select an agent (`claude`, `codex`, `cursor`, or `antigravity`) or add `--project` to install in the current Git work tree. Then ask your agent to “test this with alibai.” Claude Code also accepts `/alibai`. The bundled skill guides the agent to choose the evidence that fits the change—before-and-after UI captures, Figma design comparisons, logic or API checks, and multi-target runs—within a single case.
 
 For manual setup, use `alibai skill path` to locate `SKILL.md` and copy its enclosing `alibai` directory to your agent’s skills directory. If discovery is unavailable, [reference the bundled file in your project instructions](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks).
 
@@ -138,7 +139,7 @@ For physical devices, split APKs, and web apps served by a local or hosted serve
 2. **Choose what to share.** Check individual exhibits or use **Select all** above the timeline. The sticky toolbar at the bottom shows the selection count and lets you clear it.
 3. **Export the report.** Choose **HTML report** to download a self-contained file with the case summary, selected screenshots, logic checks, and comments. Choose **PDF**, then **Save as PDF** in the browser’s print dialog.
 
-To share the case itself, copy its `run.json`, `screenshots/`, and any `comments.json` from `.alibai/runs/<run-id>/`. The recipient can place them in the same location in their Git working tree and run `alibai open`. Comments you write in the live demo stay in your browser.
+Runs are stored centrally in `~/.local/share/alibai/runs/<run-id>/` (following `XDG_DATA_HOME`, `%LOCALAPPDATA%\alibai\runs` on Windows, or an absolute `ALIBAI_DATA_DIR`), so one `alibai open` viewer can browse and switch across every repository and linked Git worktree. To share a case itself, copy its `<run-id>/` folder (`run.json`, `screenshots/`, and any `comments.json`); the recipient can import it with `alibai runs import --from <path>` and open it with `alibai open`. Existing per-worktree `.alibai/runs/` folders can be imported explicitly without touching the originals using `alibai runs import`. Comments you write in the live demo stay in your browser.
 
 <a name="record-test-evidence"></a>
 
@@ -154,13 +155,14 @@ To share the case itself, copy its `run.json`, `screenshots/`, and any `comments
 | `alibai reference` | Record a separate reference image. |
 | `alibai check` | Record a logic check. |
 | `alibai run end` | Save the verdict and summary. |
-| `alibai list` | List recorded cases. |
-| `alibai open` | Open the local viewer. |
-| `alibai prune` | Preview or delete completed records by age or retention count. |
+| `alibai list` | List recorded cases (current repo by default, `--all` for all projects). |
+| `alibai runs import` | Import legacy `.alibai/runs/` or a shared run directory into central storage. |
+| `alibai open` | Open the local viewer from any directory. |
+| `alibai prune` | Preview or delete completed records by age or retention count (`--all` for all projects). |
 
 In the local viewer, delete completed records individually or select several from the case list. **Settings** shows the record count and storage used locally. Use `alibai prune --keep 25 --older-than 30d --dry-run` to preview deleting records older than 30 days while protecting the 25 newest completed records. [Local cleanup options](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)
 
 <a name="evidence-format-and-git-baseline"></a>
 <a name="development-and-testing"></a>
 
-See the [CLI reference](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md) for examples, options, and development setup. See the [run format](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md) for the [version 1 schema](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json), Git snapshots, hashing, and locking. Changes by version are in the [changelog](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md).
+See the [CLI reference](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md) for examples, options, and development setup. See the [run format](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md) for the [run schema (versions 1 and 2)](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json), Git snapshots, hashing, and locking. Changes by version are in the [changelog](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md).

@@ -1,22 +1,47 @@
 import { constants, type BigIntStats, type Dirent } from "node:fs";
 import { createHash } from "node:crypto";
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { dirname, extname, join } from "node:path";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { hasCode, readOptionalFile, readOptionalJson, saveJson, withDirectoryLock } from "./files";
 import { assertRun, parseJson, runId, stepScreenshots, type Run } from "./report";
 import { imageDimensions, screenshotDimensions, type ImageDimensions, type ImageFile } from "./screenshot";
+
+export class DataDirError extends Error {}
+
+export function sharedDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = env.ALIBAI_DATA_DIR;
+  if (raw !== undefined) {
+    const override = raw.trim();
+    if (!override || !isAbsolute(override)) {
+      throw new DataDirError(`ALIBAI_DATA_DIR must be an absolute path (got "${raw}"). Set it to an absolute directory path or unset it.`);
+    }
+    return resolve(override);
+  }
+  if (process.platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim() || join(homedir(), "AppData", "Local");
+    return join(localAppData, "alibai");
+  }
+  const xdg = env.XDG_DATA_HOME?.trim();
+  const base = xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".local", "share");
+  return join(base, "alibai");
+}
+
+export function sharedRunsDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(sharedDataDir(env), "runs");
+}
 
 async function requireDirectory(path: string): Promise<void> {
   if (!(await lstat(path)).isDirectory()) throw new Error(`Expected a directory at ${path}.`);
 }
 
-async function createDirectory(path: string): Promise<void> {
+async function ensureDirectory(path: string): Promise<void> {
   try {
-    await mkdir(path, { mode: 0o700 });
+    await mkdir(path, { recursive: true, mode: 0o700 });
   } catch (error) {
     if (!hasCode(error, "EEXIST")) throw error;
-    await requireDirectory(path);
   }
+  await requireDirectory(path);
 }
 
 async function save(directory: string, run: Run): Promise<void> {
@@ -61,16 +86,20 @@ function isComment(value: unknown): value is ExhibitComment {
     (updatedAt === undefined || (typeof updatedAt === "string" && Number.isFinite(Date.parse(updatedAt))));
 }
 
-async function readComments(directory: string): Promise<Comments> {
-  const path = join(directory, "comments.json");
-  const comments = await readOptionalJson(path);
-  if (comments === undefined) return {};
+export function validateComments(comments: unknown, path: string): Comments {
   if (!comments || typeof comments !== "object" || Array.isArray(comments) ||
       !Object.entries(comments).every(([id, thread]) => id.length === 36 && runId.test(id) &&
         Array.isArray(thread) && thread.every(isComment))) {
     throw new Error(`Invalid comments in ${path}.`);
   }
   return comments as Comments;
+}
+
+async function readComments(directory: string): Promise<Comments> {
+  const path = join(directory, "comments.json");
+  const comments = await readOptionalJson(path);
+  if (comments === undefined) return {};
+  return validateComments(comments, path);
 }
 
 export class RunStore {
@@ -80,17 +109,22 @@ export class RunStore {
   private readonly commentCache = new Map<string, Cached<Comments>>();
   private listed: RunList = { runs: [], invalidRuns: [] };
 
-  constructor(root: string) {
-    this.home = join(root, ".alibai");
+  constructor(dataDir: string = sharedDataDir()) {
+    this.home = resolve(dataDir);
     this.runs = join(this.home, "runs");
   }
 
+  get dataDir(): string {
+    return this.home;
+  }
+
+  get runsDir(): string {
+    return this.runs;
+  }
+
   async start(run: Run): Promise<StoredRun> {
-    await createDirectory(this.home);
-    await writeFile(join(this.home, ".gitignore"), "*\n", { flag: "wx" }).catch((error: unknown) => {
-      if (!hasCode(error, "EEXIST")) throw error;
-    });
-    await createDirectory(this.runs);
+    await ensureDirectory(this.home);
+    await ensureDirectory(this.runs);
     const staging = await mkdtemp(join(this.runs, ".start-"));
     const directory = join(this.runs, run.id);
     try {

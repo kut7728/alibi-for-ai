@@ -15,7 +15,8 @@ for (const [adapter, device] of [["ios-simulator", "fc257afa-4635-43a5-ba76-02a3
   test(`${adapter} binds each acquisition to its installed build, foreground launch and exact target`, async (t) => {
     const final = await mkdtemp(join(tmpdir(), "alibai-mobile-test-"));
     const base = await mkdtemp(join(tmpdir(), "alibai-mobile-base-"));
-    t.after(() => Promise.all([final, base].map((path) => rm(path, { recursive: true, force: true }))));
+    const dataDir = await mkdtemp(join(tmpdir(), "alibai-mobile-data-"));
+    t.after(() => Promise.all([final, base, dataDir].map((path) => rm(path, { recursive: true, force: true }))));
     const git = (...args) => execFileSync("git", args, { cwd: final, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     const commit = (message) => git("-c", "user.email=test@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgsign=false", "commit", "-qm", message);
     git("init", "-b", "main");
@@ -25,7 +26,7 @@ for (const [adapter, device] of [["ios-simulator", "fc257afa-4635-43a5-ba76-02a3
     const sha = git("rev-parse", "HEAD");
     git("worktree", "add", "--detach", base, sha);
     await writeFile(join(final, "main.dart"), "final dirty worktree");
-    const store = new RunStore(final);
+    const store = new RunStore(dataDir);
     const id = randomUUID();
     const { path } = await store.start({ id, formatVersion: 1, title: "Mobile fixtures", createdAt: new Date().toISOString(),
       git: gitMetadata(final, sha), platform: "flutter", steps: [], checks: [] });

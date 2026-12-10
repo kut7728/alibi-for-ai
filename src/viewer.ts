@@ -5,9 +5,10 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import { basename, extname, join } from "node:path";
 import { isPresetChange } from "./device-state";
+import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
-import { RunStore, type CommentChange } from "./store";
-import { runId } from "./report";
+import { DataDirError, RunStore, sharedDataDir, type CommentChange } from "./store";
+import { runId, type ProjectMetadata, type Run } from "./report";
 
 const host = "127.0.0.1";
 const fonts = [
@@ -17,7 +18,12 @@ const fonts = [
 ];
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
+  ["/favicon.ico", ["favicon.ico", "image/x-icon"]],
   ["/favicon.svg", ["favicon.svg", "image/svg+xml"]],
+  ["/favicon-16x16.png", ["favicon-16x16.png", "image/png"]],
+  ["/favicon-32x32.png", ["favicon-32x32.png", "image/png"]],
+  ["/apple-touch-icon.png", ["apple-touch-icon.png", "image/png"]],
+  ["/symbol.svg", ["symbol.svg", "image/svg+xml"]],
   ["/tokens.css", ["tokens.css", "text/css; charset=utf-8"]],
   ["/viewer.css", ["viewer.css", "text/css; charset=utf-8"]],
   ["/grouped-view.js", ["grouped-view.js", "text/javascript; charset=utf-8"]],
@@ -77,10 +83,69 @@ function parseRunDeletion(value: unknown) {
   }
 }
 
-export async function startViewer(root: string) {
+type ProjectSummary = {
+  key: string;
+  name: string;
+  commonDir: string;
+  remote?: string;
+  count: number;
+};
+
+function summarizeProjects(runs: Run[], defaultProject?: ProjectMetadata) {
+  const byCommonDir = new Map<string, ProjectSummary>();
+  let unassignedCount = 0;
+  if (defaultProject) {
+    byCommonDir.set(defaultProject.commonDir, {
+      key: defaultProject.commonDir,
+      name: defaultProject.name,
+      commonDir: defaultProject.commonDir,
+      ...(defaultProject.remote ? { remote: defaultProject.remote } : {}),
+      count: 0,
+    });
+  }
+  for (const run of runs) {
+    if (!run.project) {
+      unassignedCount++;
+      continue;
+    }
+    const existing = byCommonDir.get(run.project.commonDir);
+    if (existing) {
+      existing.count++;
+      if (!existing.remote && run.project.remote) existing.remote = run.project.remote;
+    } else {
+      byCommonDir.set(run.project.commonDir, {
+        key: run.project.commonDir,
+        name: run.project.name,
+        commonDir: run.project.commonDir,
+        ...(run.project.remote ? { remote: run.project.remote } : {}),
+        count: 1,
+      });
+    }
+  }
+  const projects = [...byCommonDir.values()].sort((a, b) => {
+    if (defaultProject) {
+      if (a.commonDir === defaultProject.commonDir) return -1;
+      if (b.commonDir === defaultProject.commonDir) return 1;
+    }
+    return a.name.localeCompare(b.name) || a.commonDir.localeCompare(b.commonDir);
+  });
+  return { projects, unassignedCount };
+}
+
+export async function startViewer(root?: string) {
   sharedConfigDir();
-  const store = new RunStore(root);
-  const snapshots = new WeakMap<object, { body: string; etag: string }>();
+  const dataDir = sharedDataDir();
+  const store = new RunStore(dataDir);
+  let defaultProject: ProjectMetadata | undefined;
+  if (root) {
+    try {
+      const worktree = optionalGitRoot(root);
+      if (worktree) defaultProject = gitProject(worktree);
+    } catch {
+      // Non-Git directory or inaccessible repository: default to all projects.
+    }
+  }
+  const snapshots = new WeakMap<object, Map<string, { body: string; etag: string }>>();
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
@@ -93,12 +158,17 @@ export async function startViewer(root: string) {
     };
     const text = (status: number, message: string) => send(status, "text/plain; charset=utf-8", message);
     const json = (value: unknown, status = 200) => send(status, "application/json; charset=utf-8", JSON.stringify(value));
-    const snapshot = (key: object, value: () => object = () => key) => {
-      let cached = snapshots.get(key);
+    const snapshot = (key: object, value: () => object = () => key, variant = "") => {
+      let variants = snapshots.get(key);
+      if (!variants) {
+        variants = new Map();
+        snapshots.set(key, variants);
+      }
+      let cached = variants.get(variant);
       if (!cached) {
         const body = JSON.stringify(value());
         cached = { body, etag: `"${createHash("sha256").update(body).digest("hex")}"` };
-        snapshots.set(key, cached);
+        variants.set(variant, cached);
       }
       response.setHeader("ETag", cached.etag);
       if (request.headers["if-none-match"] === cached.etag) return response.writeHead(304).end();
@@ -109,7 +179,13 @@ export async function startViewer(root: string) {
         ![host, "localhost", "[::1]"].some((name) => request.headers.host === `${name}:${address.port}`)) {
       return text(403, "Forbidden. Open the 127.0.0.1 URL printed by alibai open.");
     }
-    const path = request.url?.split("?", 1)[0] ?? "";
+    let requestUrl: URL;
+    try {
+      requestUrl = new URL(request.url ?? "/", `http://${host}`);
+    } catch {
+      return text(400, "Invalid request URL.");
+    }
+    const path = requestUrl.pathname;
     const site = request.headers["sec-fetch-site"];
     if (path !== "/" && site && site !== "same-origin" && site !== "none") return text(403, "Forbidden.");
     const sameOrigin = !request.headers.origin || request.headers.origin === `http://${request.headers.host}`;
@@ -150,6 +226,7 @@ export async function startViewer(root: string) {
         return text(405, "Method not allowed.");
       }
       if (path.startsWith("/api/comments/")) {
+        sharedDataDir();
         const [, , , id, exhibit, ...rest] = path.split("/");
         if (!runId.test(id) || (exhibit !== undefined && !runId.test(exhibit)) || rest.length) {
           return text(400, "Invalid run or exhibit id.");
@@ -175,6 +252,7 @@ export async function startViewer(root: string) {
         return text(405, "Method not allowed.");
       }
       if (path === "/api/runs/delete") {
+        sharedDataDir();
         if (request.method !== "POST") {
           response.setHeader("Allow", "POST");
           return text(405, "Method not allowed.");
@@ -217,18 +295,38 @@ export async function startViewer(root: string) {
         return send(200, type, await readFile(join(__dirname, "..", "viewer", file)));
       }
       if (path === "/api/runs") {
+        sharedDataDir();
         const listed = await store.list();
         const { runs, invalidRuns } = listed;
-        return snapshot(listed, () => ({
-          project: basename(root), runs: runs.map(({ run }) => run), invalidRuns,
-        }));
+        const rawProject = requestUrl.searchParams.get("project");
+        const projectFilter = rawProject?.trim() ?? "";
+        return snapshot(listed, () => {
+          const allRuns = runs.map(({ run }) => run);
+          const { projects, unassignedCount } = summarizeProjects(allRuns, defaultProject);
+          const filtered = !projectFilter
+            ? allRuns
+            : projectFilter === "__unassigned__"
+              ? allRuns.filter((run) => !run.project)
+              : allRuns.filter((run) => run.project?.commonDir === projectFilter);
+          return {
+            project: defaultProject?.name ?? (root ? basename(root) : null),
+            defaultProject: defaultProject?.commonDir ?? null,
+            projects,
+            unassignedCount,
+            totalCount: allRuns.length,
+            runs: filtered,
+            invalidRuns,
+          };
+        }, projectFilter);
       }
       if (path === "/api/usage") {
+        sharedDataDir();
         if (!sameOrigin) return text(403, "Forbidden.");
         return json(await store.usage());
       }
       const screenshot = /^\/screenshots\/([0-9a-f-]+)\/([a-zA-Z0-9_-]+\.[a-zA-Z0-9]+)$/.exec(path);
       if (screenshot) {
+        sharedDataDir();
         const [, id, name] = screenshot;
         const type = imageTypes.get(extname(name).toLowerCase());
         const data = type && await store.screenshot(id, name);
@@ -236,7 +334,7 @@ export async function startViewer(root: string) {
       }
       return text(404, "Not found.");
     } catch (error) {
-      if (error instanceof ConfigDirError) return text(500, error.message);
+      if (error instanceof ConfigDirError || error instanceof DataDirError) return text(500, error.message);
       return text(500, "Could not load viewer data.");
     }
   });
@@ -247,7 +345,7 @@ export async function startViewer(root: string) {
   return { server, url: `http://${host}:${address.port}/` };
 }
 
-export async function openViewer(root: string, json: boolean, lang?: string): Promise<void> {
+export async function openViewer(root: string | undefined, json: boolean, lang?: string): Promise<void> {
   const viewer = await startViewer(root);
   const url = lang ? `${viewer.url}?lang=${encodeURIComponent(lang)}` : viewer.url;
   console.log(json ? JSON.stringify({ url }) : `Alibi viewer: ${url}\nPress Ctrl+C to stop.`);

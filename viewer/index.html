@@ -4,7 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Case files · alibai</title>
+  <link rel="icon" href="./favicon.ico" sizes="48x48">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="./favicon-16x16.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
   <link rel="stylesheet" href="./tokens.css">
   <link rel="stylesheet" href="./viewer.css">
   <script src="./messages.js" defer></script>
@@ -17,7 +21,24 @@
 <body>
   <header class="appbar">
     <div class="appbar-inner">
-      <a class="logo" href="#">alib<b>ai</b></a>
+      <a class="logo" href="#">
+        <svg class="logo-mark" viewBox="0 0 64 64" width="26" height="26" aria-hidden="true">
+          <defs>
+            <mask id="al-brand-ma" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+              <rect width="64" height="64" fill="#fff"/>
+              <polyline points="19.5,33.5 27.5,41.5 60,9" fill="none" stroke="#000" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+            </mask>
+            <clipPath id="al-brand-oa">
+              <path clip-rule="evenodd" d="M-10-10H74V74H-10ZM6 34a24 24 0 1 0 48 0a24 24 0 1 0-48 0Z"/>
+            </clipPath>
+          </defs>
+          <g transform="translate(-1.25 -1.25)">
+            <circle cx="30" cy="34" r="20" class="brand-accent-fill" mask="url(#al-brand-ma)"/>
+            <line x1="27.5" y1="41.5" x2="53" y2="16" class="brand-accent-stroke" stroke-width="7" stroke-linecap="round" clip-path="url(#al-brand-oa)"/>
+          </g>
+        </svg>
+        <span class="logo-wordmark">alibai</span>
+      </a>
       <nav class="app-tabs">
         <a href="#" id="case-files"></a>
         <a href="#targets/app" id="test-targets"><span id="target-tab-label"></span><span id="target-count" class="tab-count mono" hidden></span></a>

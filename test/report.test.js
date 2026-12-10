@@ -95,3 +95,99 @@ test("v1 capture schema accepts optional mobile flag on chromium-html and reject
   };
   assert.throws(() => assertRun(iosRun, "test"), /invalid run format/);
 });
+
+test("v2 requires project metadata, accepts optional remote, and v1 rejects project metadata", () => {
+  const base = {
+    id: randomUUID(),
+    title: "Centralized run",
+    createdAt: new Date().toISOString(),
+    git: { branch: "main", baseSha: null, headSha: "a".repeat(40), dirty: false },
+    platform: "web",
+    steps: [],
+    checks: [],
+  };
+  const project = {
+    name: "alibi-for-ai",
+    commonDir: "/tmp/alibi-for-ai/.git",
+    worktree: "/tmp/alibi-for-ai",
+  };
+  assert.doesNotThrow(() => assertRun({ ...base, formatVersion: 1 }, "v1"));
+  assert.doesNotThrow(() => assertRun({ ...base, formatVersion: 2, project }, "v2"));
+  assert.doesNotThrow(() => assertRun({
+    ...base,
+    formatVersion: 2,
+    project: { ...project, remote: "https://github.com/kut7728/alibi-for-ai.git" },
+  }, "v2-remote"));
+
+  for (const invalid of [
+    { ...base, formatVersion: 1, project },
+    { ...base, formatVersion: 2 },
+    { ...base, formatVersion: 3, project },
+    { ...base, formatVersion: 2, project: { ...project, name: "   " } },
+    { ...base, formatVersion: 2, project: { ...project, commonDir: "" } },
+    { ...base, formatVersion: 2, project: { ...project, worktree: undefined } },
+    { ...base, formatVersion: 2, project: { ...project, remote: "   " } },
+    { ...base, formatVersion: 2, project: { ...project, remote: 123 } },
+  ]) {
+    assert.throws(() => assertRun(invalid, "invalid"), /invalid run format/);
+  }
+});
+
+test("v2 schema is forward-compatible with unknown extra fields while keeping known fields strictly typed", () => {
+  const id = randomUUID();
+  const createdAt = new Date().toISOString();
+  const forwardRun = {
+    formatVersion: 2,
+    id,
+    title: "Forward-compatible v2",
+    createdAt,
+    platform: "web",
+    project: {
+      name: "alibi-for-ai",
+      commonDir: "/tmp/alibi-for-ai/.git",
+      worktree: "/tmp/alibi-for-ai",
+      futureProjectTag: "team-qa",
+    },
+    git: {
+      branch: "feat/links",
+      baseSha: "a".repeat(40),
+      headSha: "b".repeat(40),
+      dirty: false,
+      futureGitMeta: { prNumber: 99 },
+    },
+    links: [{ type: "github-pr", url: "https://github.com/kut7728/alibi-for-ai/pull/99" }],
+    related: [randomUUID()],
+    qaChecklist: { id: "qa-123", items: ["header", "footer"] },
+    steps: [{
+      id: randomUUID(),
+      order: 1,
+      action: "Open",
+      after: "screenshots/after.png",
+      note: "",
+      result: "pass",
+      futureStepField: true,
+    }],
+    checks: [{
+      id: randomUUID(),
+      target: "sum",
+      input: [1, 2],
+      before: 2,
+      after: 3,
+      result: "pass",
+      futureCheckField: "ok",
+    }],
+  };
+  assert.doesNotThrow(() => assertRun(forwardRun, "forward-v2"));
+
+  // Known fields remain strictly validated even when unknown fields are present.
+  for (const invalid of [
+    { ...forwardRun, title: 123 },
+    { ...forwardRun, platform: "desktop" },
+    { ...forwardRun, project: { ...forwardRun.project, name: 42 } },
+    { ...forwardRun, git: { ...forwardRun.git, dirty: "no" } },
+    { ...forwardRun, steps: [{ ...forwardRun.steps[0], order: "1" }] },
+    { ...forwardRun, checks: [{ ...forwardRun.checks[0], result: "unknown" }] },
+  ]) {
+    assert.throws(() => assertRun(invalid, "invalid-known-field"), /invalid run format/);
+  }
+});
