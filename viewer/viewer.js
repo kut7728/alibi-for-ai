@@ -1739,7 +1739,7 @@ function comparisonContent(action, images, labels, position) {
   slider.setAttribute("aria-label", label);
   const [before, after] = images;
   after.classList.add("after");
-  const comparison = el("div", "comparison", ...images, ...caps, handle, slider);
+  const comparison = el("div", "comparison", ...images, ...caps, slider, handle);
   const proportion = el("span", "mono");
   proportion.setAttribute("aria-hidden", "true");
   const update = () => {
@@ -1751,6 +1751,65 @@ function comparisonContent(action, images, labels, position) {
       left: t(labels[0]), right: t(labels[1]),
     }));
   };
+  let activePointerId = null;
+  let touchDragging = false;
+  const setPositionFromClientX = (clientX) => {
+    const rect = comparison.getBoundingClientRect();
+    if (!rect.width) return;
+    const next = Math.round(Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100)));
+    if (String(next) !== slider.value) {
+      slider.value = String(next);
+      update();
+    }
+  };
+  const onPointerMove = (event) => {
+    if (activePointerId !== event.pointerId) return;
+    setPositionFromClientX(event.clientX);
+  };
+  const endPointerDrag = (event) => {
+    if (activePointerId === null || (event && activePointerId !== event.pointerId)) return;
+    const pointerId = activePointerId;
+    activePointerId = null;
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", endPointerDrag);
+    window.removeEventListener("pointercancel", endPointerDrag);
+    try {
+      if (knob.hasPointerCapture?.(pointerId)) knob.releasePointerCapture(pointerId);
+    } catch {}
+  };
+  knob.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    activePointerId = event.pointerId;
+    try { knob.setPointerCapture?.(event.pointerId); } catch {}
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", endPointerDrag);
+    window.addEventListener("pointercancel", endPointerDrag);
+    slider.focus({ preventScroll: true });
+    setPositionFromClientX(event.clientX);
+  });
+  const onTouchMove = (event) => {
+    if (!touchDragging || !event.touches.length) return;
+    event.preventDefault();
+    setPositionFromClientX(event.touches[0].clientX);
+  };
+  const endTouchDrag = () => {
+    if (!touchDragging) return;
+    touchDragging = false;
+    window.removeEventListener("touchmove", onTouchMove);
+    window.removeEventListener("touchend", endTouchDrag);
+    window.removeEventListener("touchcancel", endTouchDrag);
+  };
+  knob.addEventListener("touchstart", (event) => {
+    if (activePointerId !== null || !event.touches.length) return;
+    event.preventDefault();
+    touchDragging = true;
+    window.addEventListener("touchmove", onTouchMove, { passive: false });
+    window.addEventListener("touchend", endTouchDrag);
+    window.addEventListener("touchcancel", endTouchDrag);
+    slider.focus({ preventScroll: true });
+    setPositionFromClientX(event.touches[0].clientX);
+  }, { passive: false });
   slider.addEventListener("input", update);
   update();
   let leftCapWidth = 0;
@@ -1786,6 +1845,8 @@ function comparisonContent(action, images, labels, position) {
     }
   };
   const cleanup = () => {
+    endPointerDrag();
+    endTouchDrag();
     observer?.disconnect();
     observer = undefined;
     for (const image of images) image.removeEventListener("load", syncCaps);

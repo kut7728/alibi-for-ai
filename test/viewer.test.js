@@ -4469,7 +4469,7 @@ test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px kn
       compact: stage.getAttribute("data-compact-caps"),
       capsHidden: [...stage.querySelectorAll(".compare-cap")].every((c) => getComputedStyle(c).display === "none"),
       outerReadable: lRect.width > 0 && rRect.width > 0 && lRect.right < rRect.left,
-      knobHitOk: knobRect.width >= 44 && knobRect.height >= 44 && sliderRect.width >= 44 && sliderRect.height >= 44,
+      knobHitOk: knobRect.width >= 44 && knobRect.height >= 44 && getComputedStyle(knob).pointerEvents === "auto" && Math.abs(sliderRect.width - stageRect.width) <= 1 && Math.abs(sliderRect.height - stageRect.height) <= 1,
       knobUnclipped: knobRect.left >= dialogRect.left && knobRect.right <= dialogRect.right && knobRect.top >= dialogRect.top && knobRect.bottom <= dialogRect.bottom,
       helpVisible: helpRect.width > 0 && helpRect.height > 0 && helpRect.top >= stageRect.bottom - 1 && helpRect.bottom <= dialogRect.bottom,
       noScrollOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
@@ -4484,5 +4484,212 @@ test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px kn
     helpVisible: true,
     noScrollOverflow: true,
   });
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
+});
+
+test("compare slider initiates mouse and touch drag from outer half of 44px knob at 0% and 100% without occluding adjacent controls", {
+  skip: !chromium, timeout: 25000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".exhibit:first-child .compare-toggle")');
+
+  const checkAdjacentControls = async (label) => {
+    for (const pos of [0, 50, 100]) {
+      await evaluate(`(() => {
+        const s = document.querySelector(".compare-dialog[open] .comparison input[type=range]");
+        s.value = "${pos}";
+        s.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      const hits = await evaluate(`(() => {
+        const dialog = document.querySelector(".compare-dialog[open]");
+        const stage = dialog.querySelector(".comparison");
+        const knob = stage.querySelector(".handle-knob");
+        const slider = stage.querySelector("input[type=range]");
+        const targets = [
+          ["close", dialog.querySelector(".dialog-close")],
+          ...[...dialog.querySelectorAll(".compare-captions span")].map((el, i) => ["caption-" + i, el]),
+          ["help", dialog.querySelector(".compare-help")],
+          ...[...dialog.querySelectorAll(".capture-actions button")].map((el, i) => ["action-" + i, el]),
+        ].filter(([, el]) => el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
+        return targets.map(([name, el]) => {
+          const r = el.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return {
+            name,
+            ok: Boolean(hit && (hit === el || el.contains(hit)) && hit !== knob && hit !== slider),
+            hitClass: hit ? hit.className : null,
+          };
+        });
+      })()`);
+      assert.ok(hits.length >= 4, `${label} pos=${pos}: expected adjacent controls, got ${JSON.stringify(hits)}`);
+      for (const item of hits) {
+        assert.equal(item.ok, true, `${label} pos=${pos}: control ${item.name} occluded by ${JSON.stringify(item)}`);
+      }
+    }
+  };
+
+  // 1) Short/narrow viewport (667x230): tall 375x667 image scales to ~38px wide so outer halves of 44px knob protrude outside image edges at 0% and 100%.
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await evaluate('document.querySelector(".exhibit:first-child .compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison[data-compact-caps=true]")');
+
+  const getGeometry = async (pos) => {
+    await evaluate(`(() => {
+      const s = document.querySelector(".compare-dialog[open] .comparison input[type=range]");
+      s.value = "${pos}";
+      s.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    return evaluate(`(() => {
+      const dialog = document.querySelector(".compare-dialog[open]");
+      const stage = dialog.querySelector(".comparison");
+      const knob = stage.querySelector(".handle-knob");
+      const after = stage.querySelector(".after");
+      const sr = stage.getBoundingClientRect();
+      const kr = knob.getBoundingClientRect();
+      const dr = dialog.getBoundingClientRect();
+      const outerLeftX = kr.left + 6;
+      const outerRightX = kr.right - 6;
+      const cy = kr.top + kr.height / 2;
+      return {
+        stage: { left: sr.left, right: sr.right, width: sr.width, height: sr.height },
+        knob: { left: kr.left, right: kr.right, width: kr.width, height: kr.height, cy },
+        dialog: { left: dr.left, right: dr.right },
+        outerLeftX,
+        outerRightX,
+        hitOuterLeft: document.elementFromPoint(outerLeftX, cy) === knob,
+        hitOuterRight: document.elementFromPoint(outerRightX, cy) === knob,
+        clipPath: getComputedStyle(after).clipPath,
+        positionVar: stage.style.getPropertyValue("--position"),
+      };
+    })()`);
+  };
+
+  // At 0%: verify full After image shown, outer left half protrudes outside stage & hits knob directly.
+  const g0 = await getGeometry(0);
+  assert.equal(g0.positionVar, "0%");
+  assert.match(g0.clipPath, /inset\(0px\s+0px\s+0px\s+0%\)|inset\(0px\)/);
+  assert.ok(g0.knob.left >= g0.dialog.left, `knob clipped on left: ${JSON.stringify(g0)}`);
+  assert.ok(g0.outerLeftX < g0.stage.left - 2, `outerLeftX should be outside image left edge: ${JSON.stringify(g0)}`);
+  assert.equal(g0.hitOuterLeft, true, `expected outer left half to hit .handle-knob: ${JSON.stringify(g0)}`);
+
+  // Mouse drag from outer left half (0%) inward to 50% and 75%.
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: g0.outerLeftX, y: g0.knob.cy, button: "left", buttons: 1, clickCount: 1 });
+  assert.equal(Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value')), 0);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: g0.stage.left + g0.stage.width * 0.5, y: g0.knob.cy, button: "left", buttons: 1 });
+  const m0Mid = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(m0Mid - 50) <= 3, `mouse drag from 0% outer half mid expected ~50, got ${m0Mid}`);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: g0.stage.left + g0.stage.width * 0.75, y: g0.knob.cy, button: "left", buttons: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: g0.stage.left + g0.stage.width * 0.75, y: g0.knob.cy, button: "left", clickCount: 1 });
+  const m0End = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(m0End - 75) <= 3, `mouse drag from 0% outer half end expected ~75, got ${m0End}`);
+
+  // Touch drag (CDP) from outer left half (0%) inward to 50% and 80%.
+  await getGeometry(0);
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: g0.outerLeftX, y: g0.knob.cy }] });
+  assert.equal(Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value')), 0);
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: g0.stage.left + g0.stage.width * 0.5, y: g0.knob.cy }] });
+  const t0Mid = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(t0Mid - 50) <= 3, `touch drag from 0% outer half mid expected ~50, got ${t0Mid}`);
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: g0.stage.left + g0.stage.width * 0.8, y: g0.knob.cy }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  const t0End = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(t0End - 80) <= 3, `touch drag from 0% outer half end expected ~80, got ${t0End}`);
+
+  // At 100%: verify full Before image shown, outer right half protrudes outside stage & hits knob directly.
+  const g100 = await getGeometry(100);
+  assert.equal(g100.positionVar, "100%");
+  assert.equal(g100.clipPath, "inset(0px 0px 0px 100%)");
+  assert.ok(g100.knob.right <= g100.dialog.right, `knob clipped on right: ${JSON.stringify(g100)}`);
+  assert.ok(g100.outerRightX > g100.stage.right + 2, `outerRightX should be outside image right edge: ${JSON.stringify(g100)}`);
+  assert.equal(g100.hitOuterRight, true, `expected outer right half to hit .handle-knob: ${JSON.stringify(g100)}`);
+
+  // Mouse drag from outer right half (100%) inward to 50% and 25%.
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: g100.outerRightX, y: g100.knob.cy, button: "left", buttons: 1, clickCount: 1 });
+  assert.equal(Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value')), 100);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: g100.stage.left + g100.stage.width * 0.5, y: g100.knob.cy, button: "left", buttons: 1 });
+  const m100Mid = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(m100Mid - 50) <= 3, `mouse drag from 100% outer half mid expected ~50, got ${m100Mid}`);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: g100.stage.left + g100.stage.width * 0.25, y: g100.knob.cy, button: "left", buttons: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: g100.stage.left + g100.stage.width * 0.25, y: g100.knob.cy, button: "left", clickCount: 1 });
+  const m100End = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(m100End - 25) <= 3, `mouse drag from 100% outer half end expected ~25, got ${m100End}`);
+
+  // Touch drag (CDP) from outer right half (100%) inward to 50% and 20%.
+  await getGeometry(100);
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: g100.outerRightX, y: g100.knob.cy }] });
+  assert.equal(Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value')), 100);
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: g100.stage.left + g100.stage.width * 0.5, y: g100.knob.cy }] });
+  const t100Mid = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(t100Mid - 50) <= 3, `touch drag from 100% outer half mid expected ~50, got ${t100Mid}`);
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: g100.stage.left + g100.stage.width * 0.2, y: g100.knob.cy }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  const t100End = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(t100End - 20) <= 3, `touch drag from 100% outer half end expected ~20, got ${t100End}`);
+
+  // Synthetic TouchEvent fallback also works cleanly on outer left half at 0%.
+  await getGeometry(0);
+  const synthTouchVal = await evaluate(`(() => {
+    const stage = document.querySelector(".compare-dialog[open] .comparison");
+    const knob = stage.querySelector(".handle-knob");
+    const sr = stage.getBoundingClientRect();
+    const kr = knob.getBoundingClientRect();
+    const mk = (x) => new Touch({ identifier: 7, target: knob, clientX: x, clientY: kr.top + kr.height / 2 });
+    const startTouch = mk(kr.left + 6);
+    const moveTouch = mk(sr.left + sr.width * 0.6);
+    knob.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, cancelable: true, touches: [startTouch], targetTouches: [startTouch], changedTouches: [startTouch] }));
+    knob.dispatchEvent(new TouchEvent("touchmove", { bubbles: true, cancelable: true, touches: [moveTouch], targetTouches: [moveTouch], changedTouches: [moveTouch] }));
+    knob.dispatchEvent(new TouchEvent("touchend", { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [moveTouch] }));
+    return Number(stage.querySelector("input[type=range]").value);
+  })()`);
+  assert.ok(Math.abs(synthTouchVal - 60) <= 3, `synthetic TouchEvent expected ~60, got ${synthTouchVal}`);
+
+  // Adjacent controls unoccluded at 667x230 across 0%, 50%, 100%.
+  await checkAdjacentControls("667x230");
+
+  // 2) Normal desktop viewport (1280x800): accurate image-space mapping (zero 22px offset drift) + unoccluded adjacent controls.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await waitFor('!document.querySelector(".compare-dialog[open] .comparison").hasAttribute("data-compact-caps")');
+
+  const d0 = await getGeometry(0);
+  assert.ok(d0.stage.width > 200, `expected wide desktop stage, got ${d0.stage.width}`);
+  assert.ok(d0.outerLeftX < d0.stage.left - 2 && d0.hitOuterLeft, `desktop outer left half should hit knob: ${JSON.stringify(d0)}`);
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: d0.outerLeftX, y: d0.knob.cy, button: "left", buttons: 1, clickCount: 1 });
+  for (const targetPct of [25, 50, 75]) {
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: d0.stage.left + d0.stage.width * (targetPct / 100), y: d0.knob.cy, button: "left", buttons: 1 });
+    const actual = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+    assert.ok(Math.abs(actual - targetPct) <= 2, `desktop drag from 0% outer half to ${targetPct}% drifted: got ${actual}`);
+  }
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: d0.stage.left + d0.stage.width * 0.75, y: d0.knob.cy, button: "left", clickCount: 1 });
+
+  const d100 = await getGeometry(100);
+  assert.ok(d100.outerRightX > d100.stage.right + 2 && d100.hitOuterRight, `desktop outer right half should hit knob: ${JSON.stringify(d100)}`);
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: d100.outerRightX, y: d100.knob.cy, button: "left", buttons: 1, clickCount: 1 });
+  for (const targetPct of [75, 50, 25]) {
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: d100.stage.left + d100.stage.width * (targetPct / 100), y: d100.knob.cy, button: "left", buttons: 1 });
+    const actual = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+    assert.ok(Math.abs(actual - targetPct) <= 2, `desktop drag from 100% outer half to ${targetPct}% drifted: got ${actual}`);
+  }
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: d100.stage.left + d100.stage.width * 0.25, y: d100.knob.cy, button: "left", clickCount: 1 });
+
+  // Clicking directly on image away from knob maps accurately with zero 22px drift.
+  await getGeometry(50);
+  for (const targetPct of [25, 75]) {
+    const clickX = d0.stage.left + d0.stage.width * (targetPct / 100);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: clickX, y: d0.stage.height * 0.2 + (await evaluate('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().top')), button: "left", buttons: 1, clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: clickX, y: d0.stage.height * 0.2 + (await evaluate('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().top')), button: "left", clickCount: 1 });
+    const actual = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+    assert.ok(Math.abs(actual - targetPct) <= 2, `desktop direct click at ${targetPct}% drifted: got ${actual}`);
+  }
+
+  // Adjacent controls unoccluded at 1280x800 across 0%, 50%, 100%.
+  await checkAdjacentControls("1280x800");
+
   await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
 });
