@@ -480,7 +480,7 @@ jobs:
             "${latest_json}"
           )
 
-          lookup_published_release_id() {
+          lookup_published_release() {
             local lookup_tag="$1"
             local out_file err_file rc raw_out raw_err parsed_result
             out_file="$(mktemp)"
@@ -492,7 +492,7 @@ jobs:
             raw_err="$(cat "$err_file")"
             parsed_result="$(
               python3 -c '
-          import json, re, sys
+          import json, re, sys, urllib.parse
 
           raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
           rc = int(sys.argv[2])
@@ -537,30 +537,50 @@ jobs:
               raise SystemExit(0)
 
           rid = data.get("id")
-          if isinstance(rid, int) and not isinstance(rid, bool) and rid > 0:
-              print(f"found:{rid}")
-          else:
+          if not (isinstance(rid, int) and not isinstance(rid, bool) and rid > 0):
               print("error:invalid_id")
+              raise SystemExit(0)
+
+          raw_upload = data.get("upload_url")
+          if not isinstance(raw_upload, str) or not raw_upload.strip():
+              print("error:invalid_upload_url")
+              raise SystemExit(0)
+
+          upload_base = re.sub(r"\{[^}]*\}\s*$", "", raw_upload.strip()).strip()
+          parsed_url = urllib.parse.urlsplit(upload_base)
+          if parsed_url.scheme != "https" or not parsed_url.netloc or "{" in upload_base or "}" in upload_base:
+              print("error:invalid_upload_url")
+              raise SystemExit(0)
+
+          print("found")
+          print(rid)
+          print(upload_base)
           ' "$out_file" "$rc"
             )"
             raw_out="$(cat "$out_file")"
             rm -f "$out_file" "$err_file"
 
-            case "$parsed_result" in
+            local status_line="" found_id="" found_upload_base=""
+            {
+              IFS= read -r status_line || true
+              IFS= read -r found_id || true
+              IFS= read -r found_upload_base || true
+            } <<< "$parsed_result"
+
+            case "$status_line" in
               not_found)
                 return 0
                 ;;
-              found:*)
-                local found_id="${parsed_result#found:}"
-                if [[ "$found_id" =~ ^[0-9]+$ ]]; then
-                  printf '%s\n' "$found_id"
+              found)
+                if [[ "$found_id" =~ ^[0-9]+$ && "$found_upload_base" == https://* ]]; then
+                  printf '%s\n%s\n' "$found_id" "$found_upload_base"
                   return 0
                 fi
-                echo "::error::Unexpected non-numeric GitHub Release ID returned for tag '${lookup_tag}': ${found_id}" >&2
+                echo "::error::Unexpected release lookup payload for tag '${lookup_tag}' (id='${found_id}', upload_url='${found_upload_base}')." >&2
                 return 1
                 ;;
               *)
-                echo "::error::Failed to look up GitHub Release for tag '${lookup_tag}' (${parsed_result}, exit=${rc})." >&2
+                echo "::error::Failed to look up GitHub Release for tag '${lookup_tag}' (${status_line:-unknown}, exit=${rc})." >&2
                 if [[ -n "$raw_err" ]]; then
                   echo "gh stderr: ${raw_err}" >&2
                 fi
@@ -572,11 +592,158 @@ jobs:
             esac
           }
 
+          list_release_assets() {
+            local target_release_id="$1"
+            local out_json="$2"
+            local page=1
+            local page_file err_file rc page_status count
+            printf '[]\n' > "$out_json"
+
+            while true; do
+              page_file="$(mktemp)"
+              err_file="$(mktemp)"
+              rc=0
+              gh api --include "repos/${GITHUB_REPOSITORY}/releases/${target_release_id}/assets?per_page=100&page=${page}" >"$page_file" 2>"$err_file" || rc=$?
+
+              page_status="$(
+                python3 -c '
+          import json, re, sys
+
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+          rc = int(sys.argv[2])
+          acc_path = sys.argv[3]
+
+          status_code = None
+          body = ""
+          rest = raw
+          while True:
+              m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find("\n\n")
+              if sep == -1:
+                  body = ""
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  r"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              body = after
+              break
+
+          if status_code != 200 or rc != 0:
+              print(f"error:http_{status_code}")
+              raise SystemExit(0)
+
+          try:
+              items = json.loads(body)
+          except Exception:
+              print("error:invalid_json")
+              raise SystemExit(0)
+
+          if not isinstance(items, list):
+              print("error:non_list_json")
+              raise SystemExit(0)
+
+          acc = json.load(open(acc_path, "r", encoding="utf-8"))
+          acc.extend(items)
+          with open(acc_path, "w", encoding="utf-8") as fh:
+              json.dump(acc, fh)
+          print(f"ok:{len(items)}")
+          ' "$page_file" "$rc" "$out_json"
+              )"
+
+              if [[ "$page_status" != ok:* ]]; then
+                echo "::error::Failed to list assets for release id=${target_release_id} page=${page} (${page_status}, exit=${rc})." >&2
+                if [[ -s "$err_file" ]]; then
+                  echo "gh stderr: $(cat "$err_file")" >&2
+                fi
+                if [[ -s "$page_file" ]]; then
+                  cat "$page_file" >&2
+                  echo "" >&2
+                fi
+                rm -f "$page_file" "$err_file"
+                return 1
+              fi
+
+              count="${page_status#ok:}"
+              rm -f "$page_file" "$err_file"
+              if [[ "$count" -lt 100 ]]; then
+                break
+              fi
+              page=$((page + 1))
+            done
+          }
+
+          delete_release_asset() {
+            local asset_id="$1"
+            local out_file err_file rc del_status
+            if [[ ! "$asset_id" =~ ^[0-9]+$ ]]; then
+              echo "::error::Refusing to delete non-numeric asset ID: '${asset_id}'." >&2
+              return 1
+            fi
+
+            out_file="$(mktemp)"
+            err_file="$(mktemp)"
+            rc=0
+            gh api --include -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >"$out_file" 2>"$err_file" || rc=$?
+
+            del_status="$(
+              python3 -c '
+          import re, sys
+
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+          rc = int(sys.argv[2])
+
+          status_code = None
+          rest = raw
+          while True:
+              m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find("\n\n")
+              if sep == -1:
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  r"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              break
+
+          if rc == 0 and status_code == 204:
+              print("ok")
+          else:
+              print(f"error:http_{status_code}")
+          ' "$out_file" "$rc"
+            )"
+
+            if [[ "$del_status" != "ok" ]]; then
+              echo "::error::Failed to delete existing release asset id=${asset_id} (expected HTTP 204, got ${del_status}, exit=${rc})." >&2
+              if [[ -s "$err_file" ]]; then
+                echo "gh stderr: $(cat "$err_file")" >&2
+              fi
+              if [[ -s "$out_file" ]]; then
+                cat "$out_file" >&2
+                echo "" >&2
+              fi
+              rm -f "$out_file" "$err_file"
+              return 1
+            fi
+            rm -f "$out_file" "$err_file"
+            echo "Deleted existing release asset id=${asset_id} (HTTP 204)."
+          }
+
           upload_release_asset() {
             local upload_base="$1"
             local file_path="$2"
             local target_id="$3"
-            local asset_name encoded_name content_type curl_cfg resp_file rc
+            local asset_name encoded_name content_type curl_cfg resp_file http_code rc verify_result query_sep uploaded_asset_id
             asset_name="$(basename "$file_path")"
             encoded_name="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$asset_name")"
             case "$asset_name" in
@@ -586,6 +753,11 @@ jobs:
               *) content_type="application/octet-stream" ;;
             esac
 
+            query_sep="?"
+            if [[ "$upload_base" == *\?* ]]; then
+              query_sep="&"
+            fi
+
             curl_cfg="$(mktemp)"
             resp_file="$(mktemp)"
             chmod 600 "$curl_cfg"
@@ -594,46 +766,129 @@ jobs:
             local curl_args=(
               --silent
               --show-error
-              --fail-with-body
               -X POST
               -K "$curl_cfg"
               -H "Accept: application/vnd.github+json"
               -H "X-GitHub-Api-Version: 2022-11-28"
               -H "Content-Type: ${content_type}"
               --data-binary "@${file_path}"
+              -o "$resp_file"
+              -w '%{http_code}'
             )
             if [[ -n "${SSL_CERT_FILE:-}" ]]; then
               curl_args+=(--cacert "${SSL_CERT_FILE}")
             fi
-            curl_args+=("${upload_base}?name=${encoded_name}")
+            curl_args+=("${upload_base}${query_sep}name=${encoded_name}")
 
             rc=0
-            curl "${curl_args[@]}" >"$resp_file" || rc=$?
+            http_code="$(curl "${curl_args[@]}")" || rc=$?
             rm -f "$curl_cfg"
-            if [[ "$rc" -ne 0 ]]; then
-              echo "::error::Failed to upload asset '${asset_name}' to release id=${target_id} (curl exit=${rc})." >&2
+
+            if [[ "$rc" -ne 0 || "$http_code" != "201" ]]; then
+              echo "::error::Failed to upload asset '${asset_name}' to release id=${target_id} (expected HTTP 201, got http_code=${http_code:-none}, curl_exit=${rc})." >&2
               if [[ -s "$resp_file" ]]; then
                 cat "$resp_file" >&2
                 echo "" >&2
               fi
               rm -f "$resp_file"
-              return "$rc"
+              return 1
             fi
+
+            verify_result="$(
+              python3 -c '
+          import json, sys
+
+          expected_name = sys.argv[1]
+          try:
+              data = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+          except Exception as exc:
+              print(f"error:invalid_json:{exc}")
+              raise SystemExit(0)
+
+          if not isinstance(data, dict):
+              print("error:non_object_json")
+              raise SystemExit(0)
+
+          rid = data.get("id")
+          if not (isinstance(rid, int) and not isinstance(rid, bool) and rid > 0):
+              print(f"error:invalid_asset_id:{rid!r}")
+              raise SystemExit(0)
+
+          state_val = data.get("state")
+          if state_val != "uploaded":
+              print(f"error:invalid_state:{state_val!r}")
+              raise SystemExit(0)
+
+          name_val = data.get("name")
+          if name_val != expected_name:
+              print(f"error:name_mismatch:{name_val!r}")
+              raise SystemExit(0)
+
+          print(f"ok:{rid}")
+          ' "$asset_name" "$resp_file"
+            )"
+
+            if [[ "$verify_result" != ok:* ]]; then
+              echo "::error::Asset upload response validation failed for '${asset_name}' on release id=${target_id} (${verify_result})." >&2
+              if [[ -s "$resp_file" ]]; then
+                cat "$resp_file" >&2
+                echo "" >&2
+              fi
+              rm -f "$resp_file"
+              return 1
+            fi
+
+            uploaded_asset_id="${verify_result#ok:}"
             rm -f "$resp_file"
-            echo "Uploaded verified asset ${asset_name} to draft release id=${target_id}."
+            echo "Uploaded verified asset ${asset_name} (asset_id=${uploaded_asset_id}) to release id=${target_id}."
           }
 
-          existing_published_id="$(lookup_published_release_id "$tag")"
+          existing_lookup="$(lookup_published_release "$tag")"
+          existing_published_id=""
+          existing_upload_base=""
+          if [[ -n "$existing_lookup" ]]; then
+            {
+              IFS= read -r existing_published_id || true
+              IFS= read -r existing_upload_base || true
+            } <<< "$existing_lookup"
+          fi
+
           if [[ -n "$existing_published_id" ]]; then
-            if [[ ! "$existing_published_id" =~ ^[0-9]+$ ]]; then
-              echo "::error::Invalid non-numeric published GitHub Release ID for ${tag}: '${existing_published_id}'."
+            if [[ ! "$existing_published_id" =~ ^[0-9]+$ || "$existing_upload_base" != https://* ]]; then
+              echo "::error::Invalid published GitHub Release metadata for ${tag} (id='${existing_published_id}', upload_url='${existing_upload_base}')."
               exit 1
             fi
             echo "existed_published=true" >> "$GITHUB_OUTPUT"
             echo "published_id=${existing_published_id}" >> "$GITHUB_OUTPUT"
-            echo "Reusing existing published GitHub Release id=${existing_published_id} for ${tag}; uploading verified assets and enforcing make_latest=false."
+            echo "Reusing existing published GitHub Release id=${existing_published_id} for ${tag}; replacing verified assets by release ID and enforcing make_latest=false."
 
-            gh release upload "$tag" "${release_assets[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+            existing_assets_json="$(mktemp)"
+            list_release_assets "$existing_published_id" "$existing_assets_json"
+
+            for asset_path in "${release_assets[@]}"; do
+              asset_name="$(basename "$asset_path")"
+              matching_ids="$(
+                python3 -c '
+          import json, sys
+          items = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          target = sys.argv[2]
+          for item in items:
+              if isinstance(item, dict) and item.get("name") == target:
+                  aid = item.get("id")
+                  if not (isinstance(aid, int) and not isinstance(aid, bool) and aid > 0):
+                      raise SystemExit(f"Invalid asset id for {target!r}: {aid!r}")
+                  print(aid)
+          ' "$existing_assets_json" "$asset_name"
+              )"
+              if [[ -n "$matching_ids" ]]; then
+                while IFS= read -r old_asset_id; do
+                  [[ -z "$old_asset_id" ]] && continue
+                  delete_release_asset "$old_asset_id"
+                done <<< "$matching_ids"
+              fi
+              upload_release_asset "$existing_upload_base" "$asset_path" "$existing_published_id"
+            done
+            rm -f "$existing_assets_json"
 
             gh api "repos/${GITHUB_REPOSITORY}/releases/${existing_published_id}" \
               -X PATCH \
@@ -644,7 +899,9 @@ jobs:
             echo "existed_published=false" >> "$GITHUB_OUTPUT"
 
             post_out="$(mktemp)"
-            gh api "repos/${GITHUB_REPOSITORY}/releases" \
+            post_err="$(mktemp)"
+            post_rc=0
+            gh api --include "repos/${GITHUB_REPOSITORY}/releases" \
               -X POST \
               -f tag_name="$tag" \
               -f target_commitish="${GITHUB_SHA}" \
@@ -653,39 +910,94 @@ jobs:
               -F draft=true \
               -F prerelease="$prerelease" \
               -F generate_release_notes=true \
-              -f make_latest="false" >"$post_out"
+              -f make_latest="false" >"$post_out" 2>"$post_err" || post_rc=$?
 
             parsed_draft="$(
               python3 -c '
-          import json, re, sys
-          data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-          repo = sys.argv[2]
+          import json, re, sys, urllib.parse
+
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+          rc = int(sys.argv[2])
+
+          status_code = None
+          body = ""
+          rest = raw
+          while True:
+              m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find("\n\n")
+              if sep == -1:
+                  body = ""
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  r"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              body = after
+              break
+
+          if rc != 0 or status_code != 201:
+              print(f"error:http_{status_code}")
+              raise SystemExit(0)
+
+          try:
+              data = json.loads(body)
+          except Exception:
+              print("error:invalid_json")
+              raise SystemExit(0)
+
           if not isinstance(data, dict):
-              raise SystemExit("POST /releases returned non-object JSON")
+              print("error:invalid_json")
+              raise SystemExit(0)
+
           rid = data.get("id")
           if not (isinstance(rid, int) and not isinstance(rid, bool) and rid > 0):
-              raise SystemExit(f"POST /releases returned invalid release id: {rid!r}")
-          raw_upload = str(data.get("upload_url") or "").strip()
-          upload_base = re.sub(r"\{.*$", "", raw_upload).strip()
-          if not upload_base:
-              upload_base = f"https://uploads.github.com/repos/{repo}/releases/{rid}/assets"
+              print("error:invalid_id")
+              raise SystemExit(0)
+
+          raw_upload = data.get("upload_url")
+          if not isinstance(raw_upload, str) or not raw_upload.strip():
+              print("error:missing_or_invalid_upload_url")
+              raise SystemExit(0)
+
+          upload_base = re.sub(r"\{[^}]*\}\s*$", "", raw_upload.strip()).strip()
+          parsed_url = urllib.parse.urlsplit(upload_base)
+          if parsed_url.scheme != "https" or not parsed_url.netloc or "{" in upload_base or "}" in upload_base:
+              print("error:invalid_upload_url")
+              raise SystemExit(0)
+
+          print("ok")
           print(rid)
           print(upload_base)
-          ' "$post_out" "${GITHUB_REPOSITORY}"
+          ' "$post_out" "$post_rc"
             )"
-            rm -f "$post_out"
 
+            post_status=""
             draft_id=""
             upload_base=""
             {
+              IFS= read -r post_status || true
               IFS= read -r draft_id || true
               IFS= read -r upload_base || true
             } <<< "$parsed_draft"
 
-            if [[ -z "$draft_id" || ! "$draft_id" =~ ^[0-9]+$ || -z "$upload_base" ]]; then
-              echo "::error::Could not extract valid numeric draft release ID and upload URL from POST /releases response for ${tag} (id='${draft_id}')."
+            if [[ "$post_status" != "ok" || -z "$draft_id" || ! "$draft_id" =~ ^[0-9]+$ || "$upload_base" != https://* ]]; then
+              echo "::error::Failed to create draft GitHub Release for ${tag} (${post_status:-unknown}, exit=${post_rc})." >&2
+              if [[ -s "$post_err" ]]; then
+                echo "gh stderr: $(cat "$post_err")" >&2
+              fi
+              if [[ -s "$post_out" ]]; then
+                cat "$post_out" >&2
+                echo "" >&2
+              fi
+              rm -f "$post_out" "$post_err"
               exit 1
             fi
+            rm -f "$post_out" "$post_err"
 
             # Record this run's exact draft_id BEFORE uploading assets so Step 19 cleans up ONLY this draft on failure.
             echo "draft_id=${draft_id}" >> "$GITHUB_OUTPUT"
@@ -708,10 +1020,11 @@ jobs:
         if: steps.secrets_check.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISHED_RELEASE_ID: ${{ steps.publish_release.outputs.published_id }}
         run: |
           set -euo pipefail
 
-          lookup_published_release_id() {
+          lookup_published_release() {
             local lookup_tag="$1"
             local out_file err_file rc raw_out raw_err parsed_result
             out_file="$(mktemp)"
@@ -723,7 +1036,7 @@ jobs:
             raw_err="$(cat "$err_file")"
             parsed_result="$(
               python3 -c '
-          import json, re, sys
+          import json, re, sys, urllib.parse
 
           raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
           rc = int(sys.argv[2])
@@ -768,30 +1081,50 @@ jobs:
               raise SystemExit(0)
 
           rid = data.get("id")
-          if isinstance(rid, int) and not isinstance(rid, bool) and rid > 0:
-              print(f"found:{rid}")
-          else:
+          if not (isinstance(rid, int) and not isinstance(rid, bool) and rid > 0):
               print("error:invalid_id")
+              raise SystemExit(0)
+
+          raw_upload = data.get("upload_url")
+          if not isinstance(raw_upload, str) or not raw_upload.strip():
+              print("error:invalid_upload_url")
+              raise SystemExit(0)
+
+          upload_base = re.sub(r"\{[^}]*\}\s*$", "", raw_upload.strip()).strip()
+          parsed_url = urllib.parse.urlsplit(upload_base)
+          if parsed_url.scheme != "https" or not parsed_url.netloc or "{" in upload_base or "}" in upload_base:
+              print("error:invalid_upload_url")
+              raise SystemExit(0)
+
+          print("found")
+          print(rid)
+          print(upload_base)
           ' "$out_file" "$rc"
             )"
             raw_out="$(cat "$out_file")"
             rm -f "$out_file" "$err_file"
 
-            case "$parsed_result" in
+            local status_line="" found_id="" found_upload_base=""
+            {
+              IFS= read -r status_line || true
+              IFS= read -r found_id || true
+              IFS= read -r found_upload_base || true
+            } <<< "$parsed_result"
+
+            case "$status_line" in
               not_found)
                 return 0
                 ;;
-              found:*)
-                local found_id="${parsed_result#found:}"
-                if [[ "$found_id" =~ ^[0-9]+$ ]]; then
-                  printf '%s\n' "$found_id"
+              found)
+                if [[ "$found_id" =~ ^[0-9]+$ && "$found_upload_base" == https://* ]]; then
+                  printf '%s\n%s\n' "$found_id" "$found_upload_base"
                   return 0
                 fi
-                echo "::error::Unexpected non-numeric GitHub Release ID returned for tag '${lookup_tag}': ${found_id}" >&2
+                echo "::error::Unexpected release lookup payload for tag '${lookup_tag}' (id='${found_id}', upload_url='${found_upload_base}')." >&2
                 return 1
                 ;;
               *)
-                echo "::error::Failed to look up GitHub Release for tag '${lookup_tag}' (${parsed_result}, exit=${rc})." >&2
+                echo "::error::Failed to look up GitHub Release for tag '${lookup_tag}' (${status_line:-unknown}, exit=${rc})." >&2
                 if [[ -n "$raw_err" ]]; then
                   echo "gh stderr: ${raw_err}" >&2
                 fi
@@ -803,16 +1136,345 @@ jobs:
             esac
           }
 
+          list_release_assets() {
+            local target_release_id="$1"
+            local out_json="$2"
+            local page=1
+            local page_file err_file rc page_status count
+            printf '[]\n' > "$out_json"
+
+            while true; do
+              page_file="$(mktemp)"
+              err_file="$(mktemp)"
+              rc=0
+              gh api --include "repos/${GITHUB_REPOSITORY}/releases/${target_release_id}/assets?per_page=100&page=${page}" >"$page_file" 2>"$err_file" || rc=$?
+
+              page_status="$(
+                python3 -c '
+          import json, re, sys
+
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+          rc = int(sys.argv[2])
+          acc_path = sys.argv[3]
+
+          status_code = None
+          body = ""
+          rest = raw
+          while True:
+              m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find("\n\n")
+              if sep == -1:
+                  body = ""
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  r"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              body = after
+              break
+
+          if status_code != 200 or rc != 0:
+              print(f"error:http_{status_code}")
+              raise SystemExit(0)
+
+          try:
+              items = json.loads(body)
+          except Exception:
+              print("error:invalid_json")
+              raise SystemExit(0)
+
+          if not isinstance(items, list):
+              print("error:non_list_json")
+              raise SystemExit(0)
+
+          acc = json.load(open(acc_path, "r", encoding="utf-8"))
+          acc.extend(items)
+          with open(acc_path, "w", encoding="utf-8") as fh:
+              json.dump(acc, fh)
+          print(f"ok:{len(items)}")
+          ' "$page_file" "$rc" "$out_json"
+              )"
+
+              if [[ "$page_status" != ok:* ]]; then
+                echo "::error::Failed to list assets for release id=${target_release_id} page=${page} (${page_status}, exit=${rc})." >&2
+                if [[ -s "$err_file" ]]; then
+                  echo "gh stderr: $(cat "$err_file")" >&2
+                fi
+                if [[ -s "$page_file" ]]; then
+                  cat "$page_file" >&2
+                  echo "" >&2
+                fi
+                rm -f "$page_file" "$err_file"
+                return 1
+              fi
+
+              count="${page_status#ok:}"
+              rm -f "$page_file" "$err_file"
+              if [[ "$count" -lt 100 ]]; then
+                break
+              fi
+              page=$((page + 1))
+            done
+          }
+
+          delete_release_asset() {
+            local asset_id="$1"
+            local out_file err_file rc del_status
+            if [[ ! "$asset_id" =~ ^[0-9]+$ ]]; then
+              echo "::error::Refusing to delete non-numeric asset ID: '${asset_id}'." >&2
+              return 1
+            fi
+
+            out_file="$(mktemp)"
+            err_file="$(mktemp)"
+            rc=0
+            gh api --include -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" >"$out_file" 2>"$err_file" || rc=$?
+
+            del_status="$(
+              python3 -c '
+          import re, sys
+
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+          rc = int(sys.argv[2])
+
+          status_code = None
+          rest = raw
+          while True:
+              m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find("\n\n")
+              if sep == -1:
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  r"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              break
+
+          if rc == 0 and status_code == 204:
+              print("ok")
+          else:
+              print(f"error:http_{status_code}")
+          ' "$out_file" "$rc"
+            )"
+
+            if [[ "$del_status" != "ok" ]]; then
+              echo "::error::Failed to delete existing release asset id=${asset_id} (expected HTTP 204, got ${del_status}, exit=${rc})." >&2
+              if [[ -s "$err_file" ]]; then
+                echo "gh stderr: $(cat "$err_file")" >&2
+              fi
+              if [[ -s "$out_file" ]]; then
+                cat "$out_file" >&2
+                echo "" >&2
+              fi
+              rm -f "$out_file" "$err_file"
+              return 1
+            fi
+            rm -f "$out_file" "$err_file"
+            echo "Deleted existing release asset id=${asset_id} (HTTP 204)."
+          }
+
+          upload_release_asset() {
+            local upload_base="$1"
+            local file_path="$2"
+            local target_id="$3"
+            local asset_name encoded_name content_type curl_cfg resp_file http_code rc verify_result query_sep uploaded_asset_id
+            asset_name="$(basename "$file_path")"
+            encoded_name="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$asset_name")"
+            case "$asset_name" in
+              *.json) content_type="application/json" ;;
+              *.tar.gz) content_type="application/gzip" ;;
+              *.sig) content_type="text/plain; charset=utf-8" ;;
+              *) content_type="application/octet-stream" ;;
+            esac
+
+            query_sep="?"
+            if [[ "$upload_base" == *\?* ]]; then
+              query_sep="&"
+            fi
+
+            curl_cfg="$(mktemp)"
+            resp_file="$(mktemp)"
+            chmod 600 "$curl_cfg"
+            printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" > "$curl_cfg"
+
+            local curl_args=(
+              --silent
+              --show-error
+              -X POST
+              -K "$curl_cfg"
+              -H "Accept: application/vnd.github+json"
+              -H "X-GitHub-Api-Version: 2022-11-28"
+              -H "Content-Type: ${content_type}"
+              --data-binary "@${file_path}"
+              -o "$resp_file"
+              -w '%{http_code}'
+            )
+            if [[ -n "${SSL_CERT_FILE:-}" ]]; then
+              curl_args+=(--cacert "${SSL_CERT_FILE}")
+            fi
+            curl_args+=("${upload_base}${query_sep}name=${encoded_name}")
+
+            rc=0
+            http_code="$(curl "${curl_args[@]}")" || rc=$?
+            rm -f "$curl_cfg"
+
+            if [[ "$rc" -ne 0 || "$http_code" != "201" ]]; then
+              echo "::error::Failed to upload asset '${asset_name}' to release id=${target_id} (expected HTTP 201, got http_code=${http_code:-none}, curl_exit=${rc})." >&2
+              if [[ -s "$resp_file" ]]; then
+                cat "$resp_file" >&2
+                echo "" >&2
+              fi
+              rm -f "$resp_file"
+              return 1
+            fi
+
+            verify_result="$(
+              python3 -c '
+          import json, sys
+
+          expected_name = sys.argv[1]
+          try:
+              data = json.load(open(sys.argv[2], "r", encoding="utf-8"))
+          except Exception as exc:
+              print(f"error:invalid_json:{exc}")
+              raise SystemExit(0)
+
+          if not isinstance(data, dict):
+              print("error:non_object_json")
+              raise SystemExit(0)
+
+          rid = data.get("id")
+          if not (isinstance(rid, int) and not isinstance(rid, bool) and rid > 0):
+              print(f"error:invalid_asset_id:{rid!r}")
+              raise SystemExit(0)
+
+          state_val = data.get("state")
+          if state_val != "uploaded":
+              print(f"error:invalid_state:{state_val!r}")
+              raise SystemExit(0)
+
+          name_val = data.get("name")
+          if name_val != expected_name:
+              print(f"error:name_mismatch:{name_val!r}")
+              raise SystemExit(0)
+
+          print(f"ok:{rid}")
+          ' "$asset_name" "$resp_file"
+            )"
+
+            if [[ "$verify_result" != ok:* ]]; then
+              echo "::error::Asset upload response validation failed for '${asset_name}' on release id=${target_id} (${verify_result})." >&2
+              if [[ -s "$resp_file" ]]; then
+                cat "$resp_file" >&2
+                echo "" >&2
+              fi
+              rm -f "$resp_file"
+              return 1
+            fi
+
+            uploaded_asset_id="${verify_result#ok:}"
+            rm -f "$resp_file"
+            echo "Uploaded verified asset ${asset_name} (asset_id=${uploaded_asset_id}) to release id=${target_id}."
+          }
+
+          if [[ -z "${PUBLISHED_RELEASE_ID:-}" || ! "${PUBLISHED_RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Missing or non-numeric PUBLISHED_RELEASE_ID from publish_release step (got: '${PUBLISHED_RELEASE_ID:-}')."
+            exit 1
+          fi
+
           updater_dir="$RUNNER_TEMP/updater"
           mkdir -p "$updater_dir"
-
-          gh release download "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --pattern "latest.json" \
-            --dir "$updater_dir" \
-            --clobber
-
           latest_json="${updater_dir}/latest.json"
+
+          src_assets_json="$(mktemp)"
+          list_release_assets "${PUBLISHED_RELEASE_ID}" "$src_assets_json"
+
+          source_asset_id="$(
+            python3 -c '
+          import json, sys
+          items = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          for item in items:
+              if isinstance(item, dict) and item.get("name") == "latest.json":
+                  aid = item.get("id")
+                  if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
+                      print(aid)
+                      raise SystemExit(0)
+          ' "$src_assets_json"
+          )"
+          rm -f "$src_assets_json"
+
+          if [[ -z "$source_asset_id" || ! "$source_asset_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not locate numeric latest.json asset ID on published release id=${PUBLISHED_RELEASE_ID}."
+            exit 1
+          fi
+
+          dl_raw="$(mktemp)"
+          dl_err="$(mktemp)"
+          dl_rc=0
+          gh api --include \
+            -H "Accept: application/octet-stream" \
+            "repos/${GITHUB_REPOSITORY}/releases/assets/${source_asset_id}" >"$dl_raw" 2>"$dl_err" || dl_rc=$?
+
+          dl_status="$(
+            python3 -c '
+          import re, sys
+
+          raw = open(sys.argv[1], "rb").read()
+          rc = int(sys.argv[2])
+          out_path = sys.argv[3]
+
+          norm = raw.replace(b"\r\n", b"\n")
+          status_code = None
+          body = b""
+          rest = norm
+          while True:
+              m = re.match(rb"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find(b"\n\n")
+              if sep == -1:
+                  body = b""
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  rb"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              body = after
+              break
+
+          if rc != 0 or status_code != 200:
+              print(f"error:http_{status_code}")
+              raise SystemExit(0)
+
+          with open(out_path, "wb") as fh:
+              fh.write(body)
+          print("ok")
+          ' "$dl_raw" "$dl_rc" "$latest_json"
+          )"
+
+          if [[ "$dl_status" != "ok" ]]; then
+            echo "::error::Failed to download latest.json asset id=${source_asset_id} from published release id=${PUBLISHED_RELEASE_ID} (${dl_status}, exit=${dl_rc})." >&2
+            if [[ -s "$dl_err" ]]; then
+              echo "gh stderr: $(cat "$dl_err")" >&2
+            fi
+            rm -f "$dl_raw" "$dl_err"
+            exit 1
+          fi
+          rm -f "$dl_raw" "$dl_err"
+
           test -s "$latest_json"
 
           node -e '
@@ -834,86 +1496,119 @@ jobs:
             console.log(`Validated latest.json for version ${data.version} with platforms: ${Object.keys(data.platforms).join(", ")}`);
           ' "$latest_json"
 
-          desktop_latest_id="$(lookup_published_release_id "desktop-latest")"
+          desktop_latest_lookup="$(lookup_published_release "desktop-latest")"
+          desktop_latest_id=""
+          desktop_latest_upload_base=""
+          if [[ -n "$desktop_latest_lookup" ]]; then
+            {
+              IFS= read -r desktop_latest_id || true
+              IFS= read -r desktop_latest_upload_base || true
+            } <<< "$desktop_latest_lookup"
+          fi
+
           if [[ -z "$desktop_latest_id" ]]; then
-            # Create via REST API draft -> upload -> PATCH instead of `gh release create`,
+            # Create via REST API draft -> verified 201 upload -> PATCH instead of `gh release create`,
             # because `gh release create` auto-DELETEs the release if the publish PATCH returns 502.
             post_out="$(mktemp)"
-            gh api "repos/${GITHUB_REPOSITORY}/releases" \
+            post_err="$(mktemp)"
+            post_rc=0
+            gh api --include "repos/${GITHUB_REPOSITORY}/releases" \
               -X POST \
               -f tag_name="desktop-latest" \
               -f target_commitish="${GITHUB_SHA}" \
               -f name="Alibai Desktop (Latest Updater Manifest)" \
               -f body='Rolling auto-updater manifest (`latest.json`) for Alibai Desktop. Download DMG installers from the versioned `desktop-v*` releases.' \
               -F draft=true \
-              -f make_latest="false" >"$post_out"
+              -f make_latest="false" >"$post_out" 2>"$post_err" || post_rc=$?
 
             parsed_mirror="$(
               python3 -c '
-          import json, re, sys
-          data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-          repo = sys.argv[2]
+          import json, re, sys, urllib.parse
+
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+          rc = int(sys.argv[2])
+
+          status_code = None
+          body = ""
+          rest = raw
+          while True:
+              m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find("\n\n")
+              if sep == -1:
+                  body = ""
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  r"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              body = after
+              break
+
+          if rc != 0 or status_code != 201:
+              print(f"error:http_{status_code}")
+              raise SystemExit(0)
+
+          try:
+              data = json.loads(body)
+          except Exception:
+              print("error:invalid_json")
+              raise SystemExit(0)
+
           if not isinstance(data, dict):
-              raise SystemExit("POST /releases returned non-object JSON for desktop-latest")
+              print("error:invalid_json")
+              raise SystemExit(0)
+
           rid = data.get("id")
           if not (isinstance(rid, int) and not isinstance(rid, bool) and rid > 0):
-              raise SystemExit(f"POST /releases returned invalid desktop-latest release id: {rid!r}")
-          raw_upload = str(data.get("upload_url") or "").strip()
-          upload_base = re.sub(r"\{.*$", "", raw_upload).strip()
-          if not upload_base:
-              upload_base = f"https://uploads.github.com/repos/{repo}/releases/{rid}/assets"
+              print("error:invalid_id")
+              raise SystemExit(0)
+
+          raw_upload = data.get("upload_url")
+          if not isinstance(raw_upload, str) or not raw_upload.strip():
+              print("error:missing_or_invalid_upload_url")
+              raise SystemExit(0)
+
+          upload_base = re.sub(r"\{[^}]*\}\s*$", "", raw_upload.strip()).strip()
+          parsed_url = urllib.parse.urlsplit(upload_base)
+          if parsed_url.scheme != "https" or not parsed_url.netloc or "{" in upload_base or "}" in upload_base:
+              print("error:invalid_upload_url")
+              raise SystemExit(0)
+
+          print("ok")
           print(rid)
           print(upload_base)
-          ' "$post_out" "${GITHUB_REPOSITORY}"
+          ' "$post_out" "$post_rc"
             )"
-            rm -f "$post_out"
 
+            post_status=""
             mirror_id=""
             mirror_upload_base=""
             {
+              IFS= read -r post_status || true
               IFS= read -r mirror_id || true
               IFS= read -r mirror_upload_base || true
             } <<< "$parsed_mirror"
 
-            if [[ -z "$mirror_id" || ! "$mirror_id" =~ ^[0-9]+$ || -z "$mirror_upload_base" ]]; then
-              echo "::error::Could not determine valid numeric GitHub Release ID for newly created desktop-latest draft (got: '${mirror_id}')."
-              exit 1
-            fi
-
-            curl_cfg="$(mktemp)"
-            resp_file="$(mktemp)"
-            chmod 600 "$curl_cfg"
-            printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" > "$curl_cfg"
-
-            curl_args=(
-              --silent
-              --show-error
-              --fail-with-body
-              -X POST
-              -K "$curl_cfg"
-              -H "Accept: application/vnd.github+json"
-              -H "X-GitHub-Api-Version: 2022-11-28"
-              -H "Content-Type: application/json"
-              --data-binary "@${latest_json}"
-            )
-            if [[ -n "${SSL_CERT_FILE:-}" ]]; then
-              curl_args+=(--cacert "${SSL_CERT_FILE}")
-            fi
-            curl_args+=("${mirror_upload_base}?name=latest.json")
-
-            upload_rc=0
-            curl "${curl_args[@]}" >"$resp_file" || upload_rc=$?
-            rm -f "$curl_cfg"
-            if [[ "$upload_rc" -ne 0 ]]; then
-              echo "::error::Failed to upload latest.json to desktop-latest draft id=${mirror_id} (curl exit=${upload_rc})." >&2
-              if [[ -s "$resp_file" ]]; then
-                cat "$resp_file" >&2
+            if [[ "$post_status" != "ok" || -z "$mirror_id" || ! "$mirror_id" =~ ^[0-9]+$ || "$mirror_upload_base" != https://* ]]; then
+              echo "::error::Failed to create desktop-latest draft GitHub Release (${post_status:-unknown}, exit=${post_rc})." >&2
+              if [[ -s "$post_err" ]]; then
+                echo "gh stderr: $(cat "$post_err")" >&2
+              fi
+              if [[ -s "$post_out" ]]; then
+                cat "$post_out" >&2
                 echo "" >&2
               fi
-              rm -f "$resp_file"
-              exit "$upload_rc"
+              rm -f "$post_out" "$post_err"
+              exit 1
             fi
-            rm -f "$resp_file"
+            rm -f "$post_out" "$post_err"
+
+            upload_release_asset "$mirror_upload_base" "$latest_json" "$mirror_id"
 
             gh api "repos/${GITHUB_REPOSITORY}/releases/${mirror_id}" \
               -X PATCH \
@@ -921,12 +1616,38 @@ jobs:
               -f make_latest="false" \
               --jq '"Mirrored latest.json to desktop-latest release id=\(.id) tag=\(.tag_name) draft=\(.draft) (make_latest=false)"'
           else
-            if [[ ! "$desktop_latest_id" =~ ^[0-9]+$ ]]; then
-              echo "::error::Invalid non-numeric GitHub Release ID for desktop-latest: '${desktop_latest_id}'."
+            if [[ ! "$desktop_latest_id" =~ ^[0-9]+$ || "$desktop_latest_upload_base" != https://* ]]; then
+              echo "::error::Invalid desktop-latest GitHub Release metadata (id='${desktop_latest_id}', upload_url='${desktop_latest_upload_base}')."
               exit 1
             fi
-            echo "Reusing existing desktop-latest release id=${desktop_latest_id}; uploading latest.json and enforcing make_latest=false."
-            gh release upload desktop-latest "$latest_json" --repo "${GITHUB_REPOSITORY}" --clobber
+            echo "Reusing existing desktop-latest release id=${desktop_latest_id}; replacing latest.json by release ID and enforcing make_latest=false."
+
+            mirror_assets_json="$(mktemp)"
+            list_release_assets "$desktop_latest_id" "$mirror_assets_json"
+
+            matching_mirror_ids="$(
+              python3 -c '
+          import json, sys
+          items = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          for item in items:
+              if isinstance(item, dict) and item.get("name") == "latest.json":
+                  aid = item.get("id")
+                  if not (isinstance(aid, int) and not isinstance(aid, bool) and aid > 0):
+                      raise SystemExit(f"Invalid asset id for latest.json: {aid!r}")
+                  print(aid)
+          ' "$mirror_assets_json"
+            )"
+            rm -f "$mirror_assets_json"
+
+            if [[ -n "$matching_mirror_ids" ]]; then
+              while IFS= read -r old_asset_id; do
+                [[ -z "$old_asset_id" ]] && continue
+                delete_release_asset "$old_asset_id"
+              done <<< "$matching_mirror_ids"
+            fi
+
+            upload_release_asset "$desktop_latest_upload_base" "$latest_json" "$desktop_latest_id"
+
             gh api "repos/${GITHUB_REPOSITORY}/releases/${desktop_latest_id}" \
               -X PATCH \
               -f make_latest="false" \
