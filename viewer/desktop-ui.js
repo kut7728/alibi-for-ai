@@ -173,6 +173,7 @@
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
       appVersion: "0.1.0",
+      desktopSessionToken: "",
       obStep: 1, // 1..5
       settingsTab: "cli", // 'cli' | 'agents' | 'devices' | 'updates'
 
@@ -182,6 +183,7 @@
       cliActionError: null,
       cliPermissionManualCmd: null,
       cliConfirmSwitch: false,
+      cliPendingAction: null, // null | { kind: 'install' | 'repair' | 'switch' }
 
       // Agents / Skills state
       skillsSnapshot: null,
@@ -198,7 +200,9 @@
       devicesError: null,
       obPresetMode: "new", // 'existing' | 'new'
       obSelectedExistingPreset: "",
+      obChosenPresetName: null,
       obPresetName: "",
+      obOverwriteConflictName: null,
       obSetDefault: true,
       obSelectedMobileIds: [],
       obSelectedWebWidths: [375, 1440],
@@ -206,16 +210,24 @@
       stDevicesMode: "list", // 'list' | 'edit'
       stEditingOriginalName: null, // null when creating new
       stEditName: "",
+      stOverwriteConflictName: null,
       stEditMobileIds: [],
+      stEditPreservedTargets: [],
+      stEditPreservedKeys: [],
       stEditWebWidths: [],
       stEditCustomWidth: "",
-      stEditSetDefault: false,
+      stEditAppDefault: false,
+      stEditWebDefault: false,
+      stEditInitialAppDefault: false,
+      stEditInitialWebDefault: false,
       stSelectedPresetName: "",
 
       // First review step (Step 5)
       promptVariant: "ui", // 'ui' | 'logic'
       copiedPrompt: false,
+      copyPromptFailed: false,
       baselineRunIds: new Set(),
+      inProgressRun: null,
       arrivedRun: null,
 
       // Updater state
@@ -224,14 +236,22 @@
 
     const t = (key, values) => host.t(key, values);
 
-    function showToast(text) {
+    function skillHeaders(extra = {}) {
+      const headers = { ...extra };
+      if (state.desktopSessionToken) {
+        headers["X-Alibai-Desktop-Token"] = state.desktopSessionToken;
+      }
+      return headers;
+    }
+
+    function showToast(text, tone = "pass") {
       if (!toastEl) {
         toastEl = node("div", "al-toast al-glass");
         toastEl.setAttribute("role", "status");
         toastEl.setAttribute("aria-live", "polite");
         document.body.append(toastEl);
       }
-      toastEl.replaceChildren(createIcon("check"), node("span", "", text));
+      toastEl.replaceChildren(createIcon(tone === "fail" ? "alert" : "check"), node("span", "", text));
       toastEl.classList.add("al-toast--show");
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {
@@ -240,14 +260,18 @@
     }
 
     async function copyToClipboard(text, toastLabel) {
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          await navigator.clipboard.writeText(text);
-        }
-      } catch {
-        // Fallback silently; toast confirms user intent in restricted contexts.
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        showToast(t("obCopyFailedToast"), "fail");
+        return false;
       }
-      showToast(toastLabel || t("obCopiedToast"));
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(toastLabel || t("obCopiedToast"), "pass");
+        return true;
+      } catch {
+        showToast(t("obCopyFailedToast"), "fail");
+        return false;
+      }
     }
 
     function applyReduceTransparency(enabled) {
@@ -262,6 +286,7 @@
         state.cliActionError = null;
         state.cliPermissionManualCmd = null;
         state.cliConfirmSwitch = false;
+        state.cliPendingAction = null;
       } catch (err) {
         state.cliActionError = String(err?.message ?? err);
       } finally {
@@ -271,26 +296,32 @@
     }
 
     async function runCliInstall(replaceExisting) {
+      const replacing = Boolean(replaceExisting);
+      state.cliPendingAction = { kind: replacing ? "switch" : "install" };
       state.cliBusy = true;
       state.cliActionError = null;
       state.cliPermissionManualCmd = null;
       render();
       try {
-        const res = await host.desktopInvoke("install_cli_command", { replaceExisting: Boolean(replaceExisting) });
+        const res = await host.desktopInvoke("install_cli_command", { replaceExisting: replacing });
         if (res?.status) state.cliStatus = res.status;
         if (res?.outcome === "installed" || res?.outcome === "already_installed") {
           state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
           showToast(t("obCliToastInstalled", { path: res.status?.linkPath || "/usr/local/bin/alibai" }));
         } else if (res?.outcome === "switched") {
           state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
           showToast(t("obCliToastSwitched"));
         } else if (res?.outcome === "repaired") {
           state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
           showToast(t("obCliToastRepaired"));
         } else if (res?.outcome === "permission_denied") {
           state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
         } else if (res?.outcome === "path_conflict") {
           state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
         } else if (res?.outcome === "failed" || res?.outcome === "sidecar_missing") {
           state.cliActionError = res.message || res.status?.error || "Failed to install CLI.";
         }
@@ -303,6 +334,7 @@
     }
 
     async function runCliRepair() {
+      state.cliPendingAction = { kind: "repair" };
       state.cliBusy = true;
       state.cliActionError = null;
       state.cliPermissionManualCmd = null;
@@ -311,6 +343,7 @@
         const res = await host.desktopInvoke("repair_cli_command");
         if (res?.status) state.cliStatus = res.status;
         if (res?.outcome === "repaired" || res?.outcome === "installed") {
+          state.cliPendingAction = null;
           showToast(t("obCliToastRepaired"));
         } else if (res?.outcome === "permission_denied") {
           state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
@@ -325,18 +358,33 @@
       }
     }
 
+    async function retryPendingCliAction() {
+      const pending = state.cliPendingAction;
+      if (pending?.kind === "repair") {
+        await runCliRepair();
+      } else if (pending?.kind === "switch") {
+        await runCliInstall(true);
+      } else {
+        await runCliInstall(false);
+      }
+    }
+
     async function loadSkills(preserveSelection = false) {
       state.skillsBusy = true;
       render();
       try {
-        const res = await fetch("./api/skills", { cache: "no-store" });
+        const res = await fetch("./api/skills", { cache: "no-store", headers: skillHeaders() });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const snap = await res.json();
         state.skillsSnapshot = snap;
         if (!preserveSelection) {
           state.skillsSelected = new Set(
             snap.agents
-              .filter((a) => (state.mode === "settings" ? a.status === "outdated" : a.detected && a.status !== "custom"))
+              .filter((a) => (
+                state.mode === "settings"
+                  ? a.status === "outdated"
+                  : a.detected && a.status !== "custom" && a.status !== "error"
+              ))
               .map((a) => a.id),
           );
         }
@@ -356,7 +404,7 @@
       try {
         const res = await fetch("./api/skills/install", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: skillHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ agents: unique, force: Boolean(forceOverride ?? state.skillsForceOverwrite) }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -399,6 +447,29 @@
       return data?.defaultPresets?.[screen] ?? data?.defaultPreset ?? null;
     }
 
+    function defaultBadgeLabel(data, name) {
+      const isAppDef = defaultForScreen(data, "app") === name;
+      const isWebDef = defaultForScreen(data, "web") === name;
+      if (isAppDef && isWebDef) return t("stDevicesDefaultBoth");
+      if (isAppDef) return t("stDevicesDefaultApp");
+      if (isWebDef) return t("stDevicesDefaultWeb");
+      return null;
+    }
+
+    function targetKey(target) {
+      return target.id || `${target.platform}:${target.formFactor}:${target.device}:${target.os}`;
+    }
+
+    function sanitizePresetTarget(d) {
+      return {
+        ...(d.id ? { id: d.id } : {}),
+        platform: d.platform,
+        formFactor: d.formFactor,
+        device: d.device,
+        os: d.os,
+      };
+    }
+
     async function loadDevices(resetDraft = false) {
       state.devicesBusy = true;
       state.devicesError = null;
@@ -410,6 +481,7 @@
         state.deviceData = data;
         const names = Object.keys(data?.presets ?? {});
         if (resetDraft) {
+          state.obOverwriteConflictName = null;
           if (names.length > 0) {
             state.obPresetMode = "existing";
             const defName = defaultForScreen(data, "app") || defaultForScreen(data, "web") || names[0];
@@ -456,7 +528,9 @@
             revision: refreshed.revision,
           };
         }
-        throw new Error("Preset config changed or name conflict.");
+        const err = new Error("Preset config changed or name conflict.");
+        err.status = 409;
+        throw err;
       }
       if (!res.ok) {
         throw new Error((await res.text()) || `HTTP ${res.status}`);
@@ -472,23 +546,49 @@
       return state.deviceData;
     }
 
-    function buildPresetPayload(mobileIds, webWidths) {
+    function buildPresetPayload(mobileIds, webWidths, preservedTargets = [], preservedKeys = []) {
       const byId = new Map(mobileTargetsFromData().map((d) => [d.id, d]));
-      const targets = mobileIds
+      const discovered = mobileIds
         .map((id) => byId.get(id))
         .filter(Boolean)
-        .map((d) => ({
-          id: d.id,
-          platform: d.platform,
-          formFactor: d.formFactor,
-          device: d.device,
-          os: d.os,
-        }));
+        .map(sanitizePresetTarget);
+      const keptKeys = new Set(preservedKeys);
+      const preserved = preservedTargets
+        .filter((target) => keptKeys.has(targetKey(target)))
+        .map(sanitizePresetTarget);
+      const targets = [...discovered, ...preserved];
       const widths = [...new Set(webWidths.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
       return {
         targets,
         ...(widths.length ? { web: { widths } } : {}),
       };
+    }
+
+    async function applyEditedPlatformDefaults(name, wantApp, wantWeb, initApp, initWeb) {
+      if (wantApp === initApp && wantWeb === initWeb) return;
+      const legacyDefault = state.deviceData?.defaultPreset;
+      if (legacyDefault === name && (!wantApp || !wantWeb)) {
+        const otherApp = state.deviceData?.defaultPresets?.app;
+        const otherWeb = state.deviceData?.defaultPresets?.web;
+        await sendDeviceChange({ action: "set-default", name: null });
+        if (wantApp) {
+          await sendDeviceChange({ action: "set-default", name, screen: "app" });
+        } else if (otherApp && otherApp !== name) {
+          await sendDeviceChange({ action: "set-default", name: otherApp, screen: "app" });
+        }
+        if (wantWeb) {
+          await sendDeviceChange({ action: "set-default", name, screen: "web" });
+        } else if (otherWeb && otherWeb !== name) {
+          await sendDeviceChange({ action: "set-default", name: otherWeb, screen: "web" });
+        }
+        return;
+      }
+      if (wantApp !== initApp) {
+        await sendDeviceChange({ action: "set-default", name: wantApp ? name : null, screen: "app" });
+      }
+      if (wantWeb !== initWeb) {
+        await sendDeviceChange({ action: "set-default", name: wantWeb ? name : null, screen: "web" });
+      }
     }
 
     async function loadUpdaterStatus() {
@@ -538,6 +638,14 @@
       render();
     }
 
+    function isCompletedRun(run) {
+      if (!run || typeof run !== "object") return false;
+      const endedAt = typeof run.endedAt === "string" && run.endedAt.trim().length > 0;
+      const finishedAt = typeof run.finishedAt === "string" && run.finishedAt.trim().length > 0;
+      const hasVerdict = run.verdict === "pass" || run.verdict === "fail" || run.verdict === "info";
+      return (endedAt || finishedAt) && hasVerdict;
+    }
+
     function stopFirstRunWatcher() {
       if (firstRunPollTimer) {
         clearInterval(firstRunPollTimer);
@@ -552,10 +660,18 @@
         if (!res.ok) return;
         const data = await res.json();
         const runs = Array.isArray(data?.runs) ? data.runs : [];
-        const newest = runs.find((run) => !state.baselineRunIds.has(run.id));
-        if (newest) {
-          state.arrivedRun = newest;
+        const newRuns = runs.filter((run) => !state.baselineRunIds.has(run.id));
+        const completed = newRuns.find(isCompletedRun);
+        if (completed) {
+          state.arrivedRun = completed;
+          state.inProgressRun = null;
           stopFirstRunWatcher();
+          render();
+          return;
+        }
+        const pending = newRuns[0] || null;
+        if ((pending?.id ?? null) !== (state.inProgressRun?.id ?? null)) {
+          state.inProgressRun = pending;
           render();
         }
       } catch {
@@ -567,6 +683,7 @@
       stopFirstRunWatcher();
       const existing = host.getRuns() ?? [];
       state.baselineRunIds = new Set(existing.map((r) => r.id));
+      state.inProgressRun = null;
       state.arrivedRun = null;
       firstRunPollTimer = setInterval(() => {
         void checkForArrivedRun();
@@ -576,6 +693,11 @@
     async function goObStep(step) {
       const target = Math.max(1, Math.min(5, step));
       state.obStep = target;
+      if (target !== 2) state.cliPendingAction = null;
+      if (target === 5) {
+        state.copiedPrompt = false;
+        state.copyPromptFailed = false;
+      }
       stopFirstRunWatcher();
       render();
       if (target === 2) {
@@ -613,6 +735,9 @@
       state.mode = "onboarding";
       state.obStep = 1;
       state.copiedPrompt = false;
+      state.copyPromptFailed = false;
+      state.obChosenPresetName = null;
+      state.inProgressRun = null;
       state.arrivedRun = null;
       render();
     }
@@ -706,22 +831,45 @@
       const parts = [];
 
       if (hasPerm) {
+        const permActions = [];
+        if (inSettings) {
+          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
+          retryBtn.type = "button";
+          retryBtn.disabled = state.cliBusy;
+          retryBtn.addEventListener("click", () => void retryPendingCliAction());
+          permActions.push(retryBtn);
+        }
         parts.push(buildBanner(
           "fail",
           "alert",
           t("obCliPermTitle"),
           t("obCliPermDesc", { path: cli?.linkPath || "/usr/local/bin/alibai" }),
+          permActions,
         ));
         parts.push(buildCodeCard(state.cliPermissionManualCmd));
       } else if (hasFail) {
+        const failActions = [];
+        if (inSettings) {
+          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
+          retryBtn.type = "button";
+          retryBtn.disabled = state.cliBusy;
+          retryBtn.addEventListener("click", () => void retryPendingCliAction());
+          failActions.push(retryBtn);
+        }
         parts.push(buildBanner(
           "fail",
           "alert",
           t("obCliFailTitle"),
           t("obCliFailDesc"),
+          failActions,
         ));
-      } else if (status === "installed_bundled" && !inSettings) {
-        parts.push(buildBanner("pass", "check", t("obCliInstalledTitle"), t("obCliInstalledDesc")));
+      } else if (status === "installed_bundled") {
+        if (!inSettings) {
+          parts.push(buildBanner("pass", "check", t("obCliInstalledTitle"), t("obCliInstalledDesc")));
+        }
+        if (cli?.shadowedPath) {
+          parts.push(buildBanner("info", "info", null, t("obCliShadowedNote", { path: cli.shadowedPath })));
+        }
       } else if (status === "broken_symlink") {
         const actions = [];
         if (inSettings) {
@@ -994,7 +1142,7 @@
           const retryBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obRetry"));
           retryBtn.type = "button";
           retryBtn.disabled = state.cliBusy;
-          retryBtn.addEventListener("click", () => void runCliInstall(false));
+          retryBtn.addEventListener("click", () => void retryPendingCliAction());
           footerRight.append(retryBtn);
         } else if (status === "broken_symlink") {
           const repairBtn = node("button", "al-btn al-btn--prominent", createIcon("link"), t("obCliRepairCta"));
@@ -1084,7 +1232,7 @@
             const checked = state.skillsSelected.has(agent.id);
             const rowErr = failedMap.get(agent.id) || agent.error;
             let badge;
-            if (rowErr) badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
+            if (rowErr || agent.status === "error") badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
             else if (agent.status === "up_to_date") badge = buildBadge("pass", "check", t("obAgentsStatusInstalled"));
             else if (agent.status === "outdated") badge = buildBadge("accent", null, t("obAgentsStatusOutdated"));
             else if (agent.status === "custom") badge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
@@ -1241,28 +1389,71 @@
           existingTabBtn.type = "button";
           existingTabBtn.setAttribute("role", "tab");
           existingTabBtn.setAttribute("aria-selected", String(isExistingTab));
-          existingTabBtn.addEventListener("click", () => { state.obPresetMode = "existing"; render(); });
+          existingTabBtn.addEventListener("click", () => {
+            state.obPresetMode = "existing";
+            state.obOverwriteConflictName = null;
+            render();
+          });
 
           const newTabBtn = node("button", "", t("obDevicesTabNew"));
           newTabBtn.type = "button";
           newTabBtn.setAttribute("role", "tab");
           newTabBtn.setAttribute("aria-selected", String(!isExistingTab));
-          newTabBtn.addEventListener("click", () => { state.obPresetMode = "new"; render(); });
+          newTabBtn.addEventListener("click", () => {
+            state.obPresetMode = "new";
+            state.obOverwriteConflictName = null;
+            render();
+          });
 
           const seg = node("div", "al-seg", existingTabBtn, newTabBtn);
           seg.setAttribute("role", "tablist");
           body.append(seg);
         }
 
+        const saveOnboardingPreset = async (allowOverwrite) => {
+          const presetName = (state.obPresetName || "").trim() || t("obDevicesDefaultPresetName");
+          if (!allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+            state.obOverwriteConflictName = presetName;
+            state.devicesError = null;
+            render();
+            return;
+          }
+          state.devicesBusy = true;
+          state.devicesError = null;
+          render();
+          try {
+            const preset = buildPresetPayload(state.obSelectedMobileIds, state.obSelectedWebWidths);
+            await sendDeviceChange({
+              action: "save",
+              name: presetName,
+              preset,
+              setDefault: state.obSetDefault,
+              createOnly: !allowOverwrite,
+            });
+            state.obOverwriteConflictName = null;
+            state.obChosenPresetName = presetName;
+            showToast(t("obDevicesToastSaved", { name: presetName }));
+            state.devicesBusy = false;
+            await goObStep(5);
+          } catch (err) {
+            if (err?.status === 409 && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+              state.obOverwriteConflictName = presetName;
+              state.devicesError = null;
+            } else {
+              state.devicesError = String(err?.message ?? err);
+            }
+            state.devicesBusy = false;
+            render();
+          }
+        };
+
         if (isExistingTab) {
           const config = state.deviceData;
-          const defApp = defaultForScreen(config, "app");
-          const defWeb = defaultForScreen(config, "web");
           const listGroup = node("div", "al-group");
           for (const name of names) {
             const preset = config.presets[name];
             const selected = state.obSelectedExistingPreset === name;
-            const isDef = name === defApp || name === defWeb;
+            const defLabel = defaultBadgeLabel(config, name);
             const summaryParts = [];
             if (preset.targets?.length) {
               summaryParts.push(preset.targets.map((d) => `${d.device} · ${d.os}`).join(", "));
@@ -1278,7 +1469,7 @@
             radio.addEventListener("change", () => { state.obSelectedExistingPreset = name; render(); });
 
             const titleEl = node("div", "al-row__title", name);
-            if (isDef) titleEl.append(buildBadge("accent", null, t("stDevicesDefaultBoth")));
+            if (defLabel) titleEl.append(buildBadge("accent", null, defLabel));
 
             listGroup.append(
               node("label", `al-row al-row--selectable${selected ? " al-row--selected" : ""}`,
@@ -1296,6 +1487,19 @@
             buildSharedPresetNotice(),
           );
         } else {
+          if (state.obOverwriteConflictName) {
+            const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
+            overwriteBtn.type = "button";
+            overwriteBtn.disabled = state.devicesBusy;
+            overwriteBtn.addEventListener("click", () => void saveOnboardingPreset(true));
+            body.append(buildBanner(
+              "fail",
+              "alert",
+              null,
+              t("obDevicesNameConflict", { name: state.obOverwriteConflictName }),
+              [overwriteBtn],
+            ));
+          }
           if (mobiles.length === 0) {
             body.append(
               node("div", "al-group",
@@ -1404,7 +1608,13 @@
           nameInput.id = "al-ob-preset-name";
           nameInput.type = "text";
           nameInput.value = state.obPresetName;
-          nameInput.addEventListener("input", () => { state.obPresetName = nameInput.value; });
+          nameInput.addEventListener("input", () => {
+            state.obPresetName = nameInput.value;
+            if (state.obOverwriteConflictName) {
+              state.obOverwriteConflictName = null;
+              render();
+            }
+          });
 
           const nameLabel = node("label", "al-row__title", t("obDevicesPresetNameLabel"));
           nameLabel.htmlFor = "al-ob-preset-name";
@@ -1435,41 +1645,26 @@
         backBtn.addEventListener("click", () => void goObStep(3));
         const laterBtn = node("button", "al-btn al-btn--quiet", t("obDevicesLater"));
         laterBtn.type = "button";
-        laterBtn.addEventListener("click", () => void goObStep(5));
+        laterBtn.addEventListener("click", () => {
+          state.obChosenPresetName = null;
+          void goObStep(5);
+        });
         footerLeft.append(backBtn, laterBtn);
 
         if (isExistingTab) {
           const contBtn = node("button", "al-btn al-btn--prominent", t("obDevicesContinueExisting"));
           contBtn.type = "button";
-          contBtn.addEventListener("click", () => void goObStep(5));
+          contBtn.addEventListener("click", () => {
+            state.obChosenPresetName = state.obSelectedExistingPreset || null;
+            void goObStep(5);
+          });
           footerRight.append(contBtn);
         } else {
           const totalSelected = state.obSelectedMobileIds.length + state.obSelectedWebWidths.length;
           const saveBtn = node("button", "al-btn al-btn--prominent", t("obDevicesSaveContinue"));
           saveBtn.type = "button";
           saveBtn.disabled = state.devicesBusy || totalSelected === 0;
-          saveBtn.addEventListener("click", async () => {
-            const presetName = (state.obPresetName || "").trim() || t("obDevicesDefaultPresetName");
-            state.devicesBusy = true;
-            state.devicesError = null;
-            render();
-            try {
-              const preset = buildPresetPayload(state.obSelectedMobileIds, state.obSelectedWebWidths);
-              await sendDeviceChange({
-                action: "save",
-                name: presetName,
-                preset,
-                setDefault: state.obSetDefault,
-              });
-              showToast(t("obDevicesToastSaved", { name: presetName }));
-              state.devicesBusy = false;
-              await goObStep(5);
-            } catch (err) {
-              state.devicesError = String(err?.message ?? err);
-              state.devicesBusy = false;
-              render();
-            }
-          });
+          saveBtn.addEventListener("click", () => void saveOnboardingPreset(false));
           footerRight.append(saveBtn);
         }
       }
@@ -1477,7 +1672,13 @@
       // ── Step 5: First Review Prompt & Live Arrival ──
       else if (state.obStep === 5) {
         const arrived = state.arrivedRun;
-        const promptText = state.promptVariant === "ui" ? t("obFirstPromptUi") : t("obFirstPromptLogic");
+        const inProgress = state.inProgressRun;
+        const chosenPreset = state.obChosenPresetName;
+        const promptText = chosenPreset
+          ? (state.promptVariant === "ui"
+              ? t("obFirstPromptUiWithPreset", { preset: chosenPreset })
+              : t("obFirstPromptLogicWithPreset", { preset: chosenPreset }))
+          : (state.promptVariant === "ui" ? t("obFirstPromptUi") : t("obFirstPromptLogic"));
 
         body.append(
           node("div", "step-head",
@@ -1491,13 +1692,23 @@
         uiTab.type = "button";
         uiTab.setAttribute("role", "tab");
         uiTab.setAttribute("aria-selected", String(state.promptVariant === "ui"));
-        uiTab.addEventListener("click", () => { state.promptVariant = "ui"; state.copiedPrompt = false; render(); });
+        uiTab.addEventListener("click", () => {
+          state.promptVariant = "ui";
+          state.copiedPrompt = false;
+          state.copyPromptFailed = false;
+          render();
+        });
 
         const logicTab = node("button", "", t("obFirstTabLogic"));
         logicTab.type = "button";
         logicTab.setAttribute("role", "tab");
         logicTab.setAttribute("aria-selected", String(state.promptVariant === "logic"));
-        logicTab.addEventListener("click", () => { state.promptVariant = "logic"; state.copiedPrompt = false; render(); });
+        logicTab.addEventListener("click", () => {
+          state.promptVariant = "logic";
+          state.copiedPrompt = false;
+          state.copyPromptFailed = false;
+          render();
+        });
 
         const seg = node("div", "al-seg", uiTab, logicTab);
         seg.setAttribute("role", "tablist");
@@ -1507,21 +1718,27 @@
           state.copiedPrompt ? t("obCopied") : t("obFirstCopyPrompt"),
         );
         copyBtn.type = "button";
-        copyBtn.addEventListener("click", () => {
-          state.copiedPrompt = true;
-          void copyToClipboard(promptText);
+        copyBtn.addEventListener("click", async () => {
+          const ok = await copyToClipboard(promptText);
+          state.copiedPrompt = ok;
+          state.copyPromptFailed = !ok;
           render();
         });
 
         body.append(
           node("div", "al-prompt-card",
             node("div", "al-prompt-bar", seg, copyBtn),
+            chosenPreset ? node("div", "al-inline-actions", node("span", "al-tag", t("obFirstSelectedPresetTag", { preset: chosenPreset }))) : null,
             node("p", "al-prompt-quote", promptText),
           ),
         );
 
+        if (state.copyPromptFailed) {
+          body.append(buildBanner("fail", "alert", null, t("obCopyFailedHint")));
+        }
+
         const step1State = state.copiedPrompt || arrived ? "done" : "active";
-        const step2State = arrived ? "done" : (state.copiedPrompt ? "active" : "");
+        const step2State = arrived ? "done" : (state.copiedPrompt || inProgress ? "active" : "");
         const step3State = arrived ? "done" : "";
 
         body.append(
@@ -1565,6 +1782,17 @@
               node("div", "",
                 node("p", "al-run-arrival-title", arrived.title || arrived.id),
                 meta,
+              ),
+            ),
+          );
+        } else if (inProgress) {
+          body.append(
+            node("div", "al-group",
+              node("div", "al-row",
+                node("div", "al-row__main",
+                  node("div", "al-row__title", node("span", "al-pulse-dot"), t("obFirstInProgressTitle", { title: inProgress.title || inProgress.id })),
+                  node("div", "al-row__sub", t("obFirstInProgressDesc")),
+                ),
               ),
             ),
           );
@@ -1717,16 +1945,18 @@
         checkBtn.addEventListener("click", () => void loadCliStatus());
 
         const status = cli?.status ?? "not_installed";
+        const hasPermOrFail = Boolean(state.cliPermissionManualCmd) || Boolean(state.cliActionError) || status === "sidecar_missing";
         const primaryLabel = status === "broken_symlink"
           ? t("obCliRepairCta")
           : status === "not_installed"
             ? t("obCliInstallCta")
             : t("stCliReinstallCta");
-        const primaryAction = node("button", `al-btn${status === "not_installed" ? " al-btn--prominent" : ""}`, primaryLabel);
+        const primaryAction = node("button", `al-btn${status === "not_installed" && !hasPermOrFail ? " al-btn--prominent" : ""}`, primaryLabel);
         primaryAction.type = "button";
         primaryAction.disabled = state.cliBusy;
         primaryAction.addEventListener("click", () => {
-          if (status === "broken_symlink") void runCliRepair();
+          if (hasPermOrFail && state.cliPendingAction) void retryPendingCliAction();
+          else if (status === "broken_symlink") void runCliRepair();
           else if (status === "not_installed") void runCliInstall(false);
           else if (status === "installed_bundled") void runCliInstall(true);
           else {
@@ -1868,7 +2098,7 @@
             const checked = state.skillsSelected.has(agent.id);
             const rowErr = failedMap.get(agent.id) || agent.error;
             let badge;
-            if (rowErr) badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
+            if (rowErr || agent.status === "error") badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
             else if (agent.status === "up_to_date") badge = buildBadge("pass", "check", `${t("obAgentsStatusInstalled")} · ${formatVersion(agent.installedVersion || bundledVer)}`);
             else if (agent.status === "outdated") badge = buildBadge("accent", null, agent.installedVersion ? `${t("obAgentsStatusOutdated")} · ${formatVersion(agent.installedVersion)}` : t("obAgentsStatusOutdated"));
             else if (agent.status === "custom") badge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
@@ -1960,21 +2190,37 @@
         const openEditor = (existingName) => {
           state.stDevicesMode = "edit";
           state.devicesError = null;
+          state.stOverwriteConflictName = null;
           if (existingName && state.deviceData?.presets?.[existingName]) {
             const p = state.deviceData.presets[existingName];
+            const discoveredIds = new Set(mobiles.map((d) => d.id));
+            const savedTargets = Array.isArray(p.targets) ? p.targets : [];
             state.stEditingOriginalName = existingName;
             state.stEditName = existingName;
-            state.stEditMobileIds = (p.targets ?? []).map((x) => x.id).filter(Boolean);
+            state.stEditMobileIds = savedTargets
+              .filter((x) => x.id && discoveredIds.has(x.id))
+              .map((x) => x.id);
+            state.stEditPreservedTargets = savedTargets.filter((x) => !x.id || !discoveredIds.has(x.id));
+            state.stEditPreservedKeys = state.stEditPreservedTargets.map(targetKey);
             state.stEditWebWidths = [...(p.web?.widths ?? [])];
             const defApp = defaultForScreen(state.deviceData, "app");
             const defWeb = defaultForScreen(state.deviceData, "web");
-            state.stEditSetDefault = defApp === existingName || defWeb === existingName;
+            state.stEditAppDefault = defApp === existingName;
+            state.stEditWebDefault = defWeb === existingName;
+            state.stEditInitialAppDefault = state.stEditAppDefault;
+            state.stEditInitialWebDefault = state.stEditWebDefault;
           } else {
             state.stEditingOriginalName = null;
             state.stEditName = "";
             state.stEditMobileIds = mobiles.filter((d) => d.booted).slice(0, 2).map((d) => d.id);
+            state.stEditPreservedTargets = [];
+            state.stEditPreservedKeys = [];
             state.stEditWebWidths = [375, 1440];
-            state.stEditSetDefault = names.length === 0;
+            const autoDef = names.length === 0;
+            state.stEditAppDefault = autoDef;
+            state.stEditWebDefault = autoDef;
+            state.stEditInitialAppDefault = false;
+            state.stEditInitialWebDefault = false;
           }
           state.stEditCustomWidth = "";
           render();
@@ -1992,21 +2238,103 @@
         }
 
         if (state.stDevicesMode === "edit") {
+          const saveSettingsPreset = async (allowOverwrite) => {
+            const nextName = (state.stEditName || "").trim() || t("obDevicesDefaultPresetName");
+            const isNew = state.stEditingOriginalName === null;
+            if (isNew && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, nextName)) {
+              state.stOverwriteConflictName = nextName;
+              state.devicesError = null;
+              render();
+              return;
+            }
+            state.devicesBusy = true;
+            state.devicesError = null;
+            render();
+            try {
+              if (state.stEditingOriginalName && state.stEditingOriginalName !== nextName) {
+                await sendDeviceChange({
+                  action: "rename",
+                  name: state.stEditingOriginalName,
+                  newName: nextName,
+                });
+              }
+              await sendDeviceChange({
+                action: "save",
+                name: nextName,
+                preset: buildPresetPayload(
+                  state.stEditMobileIds,
+                  state.stEditWebWidths,
+                  state.stEditPreservedTargets,
+                  state.stEditPreservedKeys,
+                ),
+                createOnly: isNew && !allowOverwrite,
+              });
+              await applyEditedPlatformDefaults(
+                nextName,
+                state.stEditAppDefault,
+                state.stEditWebDefault,
+                state.stEditInitialAppDefault,
+                state.stEditInitialWebDefault,
+              );
+              state.stOverwriteConflictName = null;
+              state.stDevicesMode = "list";
+              state.stSelectedPresetName = nextName;
+              showToast(t("obDevicesToastSaved", { name: nextName }));
+            } catch (err) {
+              if (err?.status === 409 && isNew && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, nextName)) {
+                state.stOverwriteConflictName = nextName;
+                state.devicesError = null;
+              } else {
+                state.devicesError = String(err?.message ?? err);
+              }
+            } finally {
+              state.devicesBusy = false;
+              render();
+            }
+          };
+
+          if (state.stOverwriteConflictName) {
+            const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
+            overwriteBtn.type = "button";
+            overwriteBtn.disabled = state.devicesBusy;
+            overwriteBtn.addEventListener("click", () => void saveSettingsPreset(true));
+            paneBody.append(buildBanner(
+              "fail",
+              "alert",
+              null,
+              t("obDevicesNameConflict", { name: state.stOverwriteConflictName }),
+              [overwriteBtn],
+            ));
+          }
+
           const nameInput = node("input", "al-input al-input--name");
           nameInput.id = "al-st-preset-name";
           nameInput.type = "text";
           nameInput.value = state.stEditName;
           nameInput.placeholder = t("obDevicesDefaultPresetName");
-          nameInput.addEventListener("input", () => { state.stEditName = nameInput.value; });
+          nameInput.addEventListener("input", () => {
+            state.stEditName = nameInput.value;
+            if (state.stOverwriteConflictName) {
+              state.stOverwriteConflictName = null;
+              render();
+            }
+          });
           const nameLabel = node("label", "al-row__title", t("obDevicesPresetNameLabel"));
           nameLabel.htmlFor = "al-st-preset-name";
 
-          const defSwitch = node("button", "al-switch");
-          defSwitch.type = "button";
-          defSwitch.setAttribute("role", "switch");
-          defSwitch.setAttribute("aria-checked", String(state.stEditSetDefault));
-          defSwitch.setAttribute("aria-label", t("obDevicesSetDefaultLabel"));
-          defSwitch.addEventListener("click", () => { state.stEditSetDefault = !state.stEditSetDefault; render(); });
+          const appDefSwitch = node("button", "al-switch");
+          appDefSwitch.type = "button";
+          appDefSwitch.setAttribute("role", "switch");
+          appDefSwitch.setAttribute("aria-checked", String(state.stEditAppDefault));
+          appDefSwitch.setAttribute("aria-label", t("stDevicesDefaultAppLabel"));
+          appDefSwitch.addEventListener("click", () => { state.stEditAppDefault = !state.stEditAppDefault; render(); });
+
+          const webDefSwitch = node("button", "al-switch");
+          webDefSwitch.type = "button";
+          webDefSwitch.setAttribute("role", "switch");
+          webDefSwitch.setAttribute("aria-checked", String(state.stEditWebDefault));
+          webDefSwitch.setAttribute("aria-label", t("stDevicesDefaultWebLabel"));
+          webDefSwitch.addEventListener("click", () => { state.stEditWebDefault = !state.stEditWebDefault; render(); });
 
           const editGroup = node("div", "al-group",
             node("div", "al-row",
@@ -2014,12 +2342,16 @@
               node("div", "al-row__end", nameInput),
             ),
             node("div", "al-row",
-              node("div", "al-row__main", node("div", "al-row__title", t("obDevicesSetDefaultLabel"))),
-              node("div", "al-row__end", defSwitch),
+              node("div", "al-row__main", node("div", "al-row__title", t("stDevicesDefaultAppLabel"))),
+              node("div", "al-row__end", appDefSwitch),
+            ),
+            node("div", "al-row",
+              node("div", "al-row__main", node("div", "al-row__title", t("stDevicesDefaultWebLabel"))),
+              node("div", "al-row__end", webDefSwitch),
             ),
           );
 
-          if (mobiles.length > 0) {
+          if (mobiles.length > 0 || state.stEditPreservedTargets.length > 0) {
             const mChips = node("div", "al-chip-wrap al-chip-wrap--bordered");
             for (const dev of mobiles) {
               const activeChip = state.stEditMobileIds.includes(dev.id);
@@ -2032,6 +2364,22 @@
               chip.addEventListener("click", () => {
                 if (activeChip) state.stEditMobileIds = state.stEditMobileIds.filter((x) => x !== dev.id);
                 else state.stEditMobileIds = [...state.stEditMobileIds, dev.id];
+                render();
+              });
+              mChips.append(chip);
+            }
+            for (const saved of state.stEditPreservedTargets) {
+              const key = targetKey(saved);
+              const activeChip = state.stEditPreservedKeys.includes(key);
+              const chip = node("button", `al-tag al-tag--btn${activeChip ? " al-tag--selected" : ""}`,
+                activeChip ? createIcon("check") : null,
+                `${saved.device} · ${saved.os} (${t("stDevicesOfflineBadge")})`,
+              );
+              chip.type = "button";
+              chip.setAttribute("aria-pressed", String(activeChip));
+              chip.addEventListener("click", () => {
+                if (activeChip) state.stEditPreservedKeys = state.stEditPreservedKeys.filter((x) => x !== key);
+                else state.stEditPreservedKeys = [...state.stEditPreservedKeys, key];
                 render();
               });
               mChips.append(chip);
@@ -2095,40 +2443,17 @@
 
           const cancelBtn = node("button", "al-btn", t("stDevicesCancel"));
           cancelBtn.type = "button";
-          cancelBtn.addEventListener("click", () => { state.stDevicesMode = "list"; render(); });
+          cancelBtn.addEventListener("click", () => {
+            state.stOverwriteConflictName = null;
+            state.stDevicesMode = "list";
+            render();
+          });
 
+          const totalEditTargets = state.stEditMobileIds.length + state.stEditPreservedKeys.length + state.stEditWebWidths.length;
           const saveBtn = node("button", "al-btn al-btn--prominent", t("stDevicesSaveChanges"));
           saveBtn.type = "button";
-          saveBtn.disabled = state.devicesBusy || (state.stEditMobileIds.length + state.stEditWebWidths.length === 0);
-          saveBtn.addEventListener("click", async () => {
-            const nextName = (state.stEditName || "").trim() || t("obDevicesDefaultPresetName");
-            state.devicesBusy = true;
-            state.devicesError = null;
-            render();
-            try {
-              if (state.stEditingOriginalName && state.stEditingOriginalName !== nextName) {
-                await sendDeviceChange({
-                  action: "rename",
-                  name: state.stEditingOriginalName,
-                  newName: nextName,
-                });
-              }
-              await sendDeviceChange({
-                action: "save",
-                name: nextName,
-                preset: buildPresetPayload(state.stEditMobileIds, state.stEditWebWidths),
-                setDefault: state.stEditSetDefault,
-              });
-              state.stDevicesMode = "list";
-              state.stSelectedPresetName = nextName;
-              showToast(t("obDevicesToastSaved", { name: nextName }));
-            } catch (err) {
-              state.devicesError = String(err?.message ?? err);
-            } finally {
-              state.devicesBusy = false;
-              render();
-            }
-          });
+          saveBtn.disabled = state.devicesBusy || totalEditTargets === 0;
+          saveBtn.addEventListener("click", () => void saveSettingsPreset(false));
 
           paneBody.append(editGroup, node("div", "al-actions-end", cancelBtn, saveBtn), buildSharedPresetNotice());
         } else if (state.devicesBusy && !state.deviceData) {
@@ -2155,20 +2480,14 @@
           );
         } else {
           const config = state.deviceData;
-          const defApp = defaultForScreen(config, "app");
-          const defWeb = defaultForScreen(config, "web");
           const group = node("div", "al-group");
           for (const name of names) {
             const p = config.presets[name];
-            const isAppDef = defApp === name;
-            const isWebDef = defWeb === name;
-            const isDef = isAppDef || isWebDef;
-            const defLabel = isAppDef && isWebDef
-              ? t("stDevicesDefaultBoth")
-              : isAppDef ? t("stDevicesDefaultApp") : t("stDevicesDefaultWeb");
+            const defLabel = defaultBadgeLabel(config, name);
+            const isDef = Boolean(defLabel);
 
             const titleEl = node("div", "al-row__title", name);
-            if (isDef) titleEl.append(buildBadge("accent", null, defLabel));
+            if (defLabel) titleEl.append(buildBadge("accent", null, defLabel));
 
             const devSummary = p.targets?.length
               ? p.targets.map((d) => `${d.device} · ${d.os}`).join(" · ")
@@ -2461,6 +2780,7 @@
 
       active = true;
       state.appVersion = desktopState.appVersion || "0.1.0";
+      state.desktopSessionToken = typeof desktopState.desktopSessionToken === "string" ? desktopState.desktopSessionToken : "";
       applyReduceTransparency(Boolean(desktopState.reduceTransparency));
 
       // Intercept gear button in desktop mode to open the 2-column Settings window directly.
