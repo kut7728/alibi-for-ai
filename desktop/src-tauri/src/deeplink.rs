@@ -56,6 +56,7 @@ impl DeepLinkState {
         Some(action)
     }
 
+    #[cfg(test)]
     pub fn peek_pending(&self) -> Option<DeepLinkAction> {
         self.inner
             .lock()

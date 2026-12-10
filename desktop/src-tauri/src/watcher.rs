@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 pub const RUNS_CHANGED_EVENT: &str = "alibai://runs-changed";
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -607,6 +607,30 @@ impl RunsWatcherState {
     }
 }
 
+/// Dispatches a watcher UI update asynchronously onto the main thread so the watcher
+/// thread never blocks waiting for a main-thread response (avoiding deadlocks when
+/// `RunEvent::Exit` calls `RunsWatcherHandle::shutdown()` / `join()` on the main thread).
+/// Re-checks `is_quitting` inside the main-thread closure before running `update_ui`.
+fn dispatch_ui_refresh_nonblocking<FQuitting, FSchedule, FUpdate>(
+    is_quitting: FQuitting,
+    schedule_on_main_thread: FSchedule,
+    update_ui: FUpdate,
+) where
+    FQuitting: Fn() -> bool + Send + 'static,
+    FSchedule: FnOnce(Box<dyn FnOnce() + Send>),
+    FUpdate: FnOnce() + Send + 'static,
+{
+    if is_quitting() {
+        return;
+    }
+    schedule_on_main_thread(Box::new(move || {
+        if is_quitting() {
+            return;
+        }
+        update_ui();
+    }));
+}
+
 pub fn start_runs_watcher<R: Runtime>(app: AppHandle<R>) -> Result<RunsWatcherHandle, String> {
     let Some(runs_dir) = resolve_runs_dir() else {
         return Err("Unable to resolve central runs directory".to_string());
@@ -624,11 +648,24 @@ pub fn start_runs_watcher<R: Runtime>(app: AppHandle<R>) -> Result<RunsWatcherHa
                 diff.removed.len(),
                 diff.notifications.len()
             );
-            let _ = tray::refresh_recent_cases(&app);
-            let _ = app.emit(RUNS_CHANGED_EVENT, diff.to_payload());
-            for notification in &diff.notifications {
-                notifications::dispatch_run_notification(&app, notification);
-            }
+            let payload = diff.to_payload();
+            let run_notifications = diff.notifications;
+            let app_for_check = app.clone();
+            let app_for_schedule = app.clone();
+            let app_for_update = app.clone();
+            dispatch_ui_refresh_nonblocking(
+                move || app_for_check.state::<crate::lifecycle::AppLifecycle>().is_quitting(),
+                move |task| {
+                    let _ = app_for_schedule.run_on_main_thread(task);
+                },
+                move || {
+                    let _ = tray::refresh_recent_cases(&app_for_update);
+                    let _ = app_for_update.emit(RUNS_CHANGED_EVENT, payload);
+                    for notification in &run_notifications {
+                        notifications::dispatch_run_notification(&app_for_update, notification);
+                    }
+                },
+            );
         },
     )
 }
@@ -932,6 +969,107 @@ mod tests {
         assert_eq!(second.notifications[0].verdict, Verdict::Pass);
 
         handle.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_join_completes_promptly_without_deadlock_when_ui_refresh_overlaps_quit() {
+        use crate::lifecycle::AppLifecycle;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = make_temp_dir("quit-overlap");
+        let runs_dir = root.join("alibai").join("runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        let lifecycle = Arc::new(AppLifecycle::new());
+        let main_thread_queue: Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let (scheduled_tx, scheduled_rx) = mpsc::channel::<()>();
+
+        let lifecycle_for_cb = Arc::clone(&lifecycle);
+        let queue_for_cb = Arc::clone(&main_thread_queue);
+        let refresh_for_cb = Arc::clone(&refresh_count);
+
+        let mut handle = RunsWatcherHandle::start_with_callback(
+            runs_dir.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            move |_diff| {
+                let lifecycle_check = Arc::clone(&lifecycle_for_cb);
+                let queue = Arc::clone(&queue_for_cb);
+                let refreshes = Arc::clone(&refresh_for_cb);
+                let tx = scheduled_tx.clone();
+                dispatch_ui_refresh_nonblocking(
+                    move || lifecycle_check.is_quitting(),
+                    move |task| {
+                        queue.lock().unwrap().push(task);
+                        let _ = tx.send(());
+                    },
+                    move || {
+                        refreshes.fetch_add(1, Ordering::SeqCst);
+                    },
+                );
+            },
+        )
+        .expect("watcher should start");
+
+        thread::sleep(Duration::from_millis(120));
+
+        // Trigger a real filesystem change so the watcher callback runs and enqueues
+        // a main-thread UI refresh while the simulated main thread is NOT draining its queue.
+        let run_id = "55555555-5555-4555-8555-000000000001";
+        let run_json = format!(
+            r#"{{"formatVersion":2,"id":"{run_id}","title":"Quit overlap run","createdAt":"2026-06-04T10:00:00.000Z","project":{{"name":"quit-app","commonDir":"/tmp/q/.git","worktree":"/tmp/q"}}}}"#
+        );
+        write_run_json(&runs_dir, run_id, &run_json);
+
+        scheduled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watcher should enqueue non-blocking main-thread UI update");
+
+        // Simulate RunEvent::Exit on the main thread: mark quitting and join the watcher
+        // thread BEFORE draining `main_thread_queue`. If the watcher thread had blocked
+        // waiting on a synchronous main-thread response, this `shutdown()` would deadlock.
+        lifecycle.request_quit();
+        let started = Instant::now();
+        handle.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "watcher shutdown/join should finish promptly without deadlocking, took {:?}",
+            started.elapsed()
+        );
+
+        // Drain the queued main-thread closures after Quit: inner is_quitting() check must
+        // skip executing the tray/UI refresh.
+        let pending: Vec<_> = main_thread_queue.lock().unwrap().drain(..).collect();
+        assert!(
+            !pending.is_empty(),
+            "at least one main-thread UI closure should have been queued"
+        );
+        for task in pending {
+            task();
+        }
+        assert_eq!(
+            refresh_count.load(Ordering::SeqCst),
+            0,
+            "queued UI refresh must skip execution once quitting is set"
+        );
+
+        // Confirm the non-quitting path still executes normally.
+        let active_lifecycle = Arc::new(AppLifecycle::new());
+        let active_refreshes = Arc::new(AtomicUsize::new(0));
+        let active_check = Arc::clone(&active_lifecycle);
+        let active_counter = Arc::clone(&active_refreshes);
+        dispatch_ui_refresh_nonblocking(
+            move || active_check.is_quitting(),
+            |task| task(),
+            move || {
+                active_counter.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(active_refreshes.load(Ordering::SeqCst), 1);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
