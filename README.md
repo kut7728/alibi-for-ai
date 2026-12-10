@@ -72,7 +72,20 @@ Real example: a design refresh of an iOS app, with 7 screens in light and dark m
 
 ## Quick start
 
-You’ll need Node.js 22 or later and Git.
+### macOS Desktop App (recommended on macOS)
+
+Download the latest signed macOS app from [GitHub Releases](https://github.com/kut7728/alibi-for-ai/releases), move `Alibai.app` into `/Applications`, and launch it. First-run onboarding guides you through:
+
+1. **Linking the bundled `alibai` CLI** (automatically synced with app updates; detects existing npm CLI installs without overwriting them).
+2. **Installing the bundled agent skill** for Claude Code, Codex, Cursor, and Antigravity.
+3. **Choosing shared test device presets** stored in `~/.config/alibai/config.json` across every repository and worktree.
+4. **Running your first review** with a copyable agent prompt and live result arrival.
+
+You can reopen settings anytime with `⌘,` or from the menubar tray (**Settings…**).
+
+### Cross-platform CLI (Node.js / npm)
+
+On Linux, Windows, CI, or if you prefer npm on macOS, you’ll need Node.js 22 or later and Git.
 
 1. **Install the CLI and the agent skill.**
 
