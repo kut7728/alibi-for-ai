@@ -60,15 +60,26 @@ function resolveSidecarBin(explicitBin) {
   );
 }
 
+const proofViewerAssets = [
+  ["/symbol.svg", "symbol.svg", "image/svg+xml"],
+  ["/favicon.svg", "favicon.svg", "image/svg+xml"],
+  ["/favicon.ico", "favicon.ico", "image/x-icon"],
+  ["/favicon-16x16.png", "favicon-16x16.png", "image/png"],
+  ["/favicon-32x32.png", "favicon-32x32.png", "image/png"],
+  ["/apple-touch-icon.png", "apple-touch-icon.png", "image/png"],
+];
+
 function resolveAssetsDir(explicitAssets) {
   const dir = resolve(explicitAssets || join(tauriDir, "resources"));
-  if (
-    !existsSync(join(dir, "viewer", "index.html")) ||
-    !existsSync(join(dir, "browser", "grouped-evidence.js")) ||
-    !existsSync(join(dir, "skills", "alibai", "SKILL.md"))
-  ) {
+  const missing = [
+    join("viewer", "index.html"),
+    ...proofViewerAssets.map(([, file]) => join("viewer", file)),
+    join("browser", "grouped-evidence.js"),
+    join("skills", "alibai", "SKILL.md"),
+  ].filter((rel) => !existsSync(join(dir, rel)));
+  if (missing.length > 0) {
     throw new Error(
-      `Staged viewer/browser/skill assets not found under ${dir}. Run ./desktop/scripts/build-sidecar.sh first.`,
+      `Staged viewer/browser/skill assets missing under ${dir}: ${missing.join(", ")}. Run ./desktop/scripts/build-sidecar.sh first.`,
     );
   }
   return dir;
@@ -332,7 +343,6 @@ async function main() {
       ["/tokens.css", /text\/css/],
       ["/grouped-evidence.js", /text\/javascript/],
       ["/device-state.js", /text\/javascript/],
-      ["/favicon.svg", /image\/svg\+xml/],
       ["/fonts/IBMPlexSans-Regular-Latin1.woff2", /font\/woff2/],
     ];
     for (const [route, expectedType] of staticChecks) {
@@ -341,6 +351,21 @@ async function main() {
       assert.match(res.headers.get("content-type") ?? "", expectedType, `Unexpected content-type for ${route}`);
       const bytes = Buffer.from(await res.arrayBuffer());
       assert.ok(bytes.length > 0, `Expected non-empty body for ${route}`);
+    }
+
+    // 2b. Official 05 Proof viewer brand assets (exact MIME type & byte match)
+    for (const [route, file, expectedType] of proofViewerAssets) {
+      const res = await fetch(`${baseUrl}${route}`);
+      assert.equal(res.status, 200, `Expected 200 for ${route}`);
+      assert.equal(res.headers.get("content-type"), expectedType, `Unexpected content-type for ${route}`);
+      const servedBytes = Buffer.from(await res.arrayBuffer());
+      const sourceBytes = await readFile(join(repoRoot, "viewer", file));
+      assert.ok(servedBytes.length > 0, `Expected non-empty body for ${route}`);
+      assert.equal(
+        Buffer.compare(servedBytes, sourceBytes),
+        0,
+        `Served bytes for ${route} did not match viewer/${file}`,
+      );
     }
 
     // 3. GET /api/runs + ETag conditional 304
