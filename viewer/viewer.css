@@ -1116,10 +1116,13 @@ html:has(.compare-dialog[open]),
   border-radius: var(--al-radius-pill);
   font: 500 var(--al-text-caption)/1 var(--al-font-sans);
   color: var(--al-label);
+  white-space: nowrap;
+  width: max-content;
   pointer-events: none;
 }
 .compare-cap-left { left: var(--al-space-2); }
 .compare-cap-right { right: var(--al-space-2); }
+.comparison[data-compact-caps="true"] .compare-cap { display: none; }
 .comparison input {
   position: absolute;
   inset: 50% auto auto 50%;

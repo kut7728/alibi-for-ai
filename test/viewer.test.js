@@ -4228,3 +4228,79 @@ test("design system v0.3 enforces cream segmented control in light/dark, SVG sta
     assert.doesNotMatch(detailAudit.detailText, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
   }
 });
+
+test("compare caps hide on narrow comparison stages and stay visible without overlap on normal stages", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+
+  const inspectCompare = () => evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    const stageRect = stage.getBoundingClientRect();
+    const dialogRect = dialog.getBoundingClientRect();
+    const [leftCap, rightCap] = [...stage.querySelectorAll(".compare-cap")];
+    const [leftOuter, rightOuter] = [...dialog.querySelectorAll(".compare-captions span")];
+    const leftCapRect = leftCap.getBoundingClientRect();
+    const rightCapRect = rightCap.getBoundingClientRect();
+    const leftOuterRect = leftOuter.getBoundingClientRect();
+    const rightOuterRect = rightOuter.getBoundingClientRect();
+    return {
+      compactAttr: stage.getAttribute("data-compact-caps"),
+      stageWidth: stageRect.width,
+      stageHeight: stageRect.height,
+      capsDisplay: [getComputedStyle(leftCap).display, getComputedStyle(rightCap).display],
+      capsNonOverlapping: leftCapRect.right < rightCapRect.left,
+      capsInsideStage:
+        leftCapRect.width > 0 && rightCapRect.width > 0 &&
+        leftCapRect.left >= stageRect.left && rightCapRect.right <= stageRect.right &&
+        leftCapRect.top >= stageRect.top && leftCapRect.bottom <= stageRect.bottom &&
+        rightCapRect.top >= stageRect.top && rightCapRect.bottom <= stageRect.bottom,
+      outerTexts: [leftOuter.textContent, rightOuter.textContent],
+      outerVisible: leftOuterRect.width > 0 && leftOuterRect.height > 0 && rightOuterRect.width > 0 && rightOuterRect.height > 0,
+      outerNonOverlapping: leftOuterRect.right < rightOuterRect.left,
+      outerInsideDialog:
+        leftOuterRect.left >= dialogRect.left && rightOuterRect.right <= dialogRect.right &&
+        leftOuterRect.top >= dialogRect.top && rightOuterRect.bottom <= dialogRect.bottom,
+    };
+  })()`);
+
+  // (a) Open directly in short/narrow 667x230 viewport with tall 375x667 portrait comparison image.
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".exhibit:first-child .compare-toggle")');
+  await evaluate('document.querySelector(".exhibit:first-child .compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison[data-compact-caps=true]")');
+
+  const narrow = await inspectCompare();
+  assert.equal(narrow.compactAttr, "true");
+  assert.ok(narrow.stageWidth > 0 && narrow.stageWidth < 100, `expected narrow stage, got ${narrow.stageWidth}`);
+  assert.ok(narrow.stageHeight > 0, `expected non-collapsed stage height, got ${narrow.stageHeight}`);
+  assert.deepEqual(narrow.capsDisplay, ["none", "none"]);
+  assert.deepEqual(narrow.outerTexts, ["Before", "After"]);
+  assert.equal(narrow.outerVisible, true);
+  assert.equal(narrow.outerNonOverlapping, true);
+  assert.equal(narrow.outerInsideDialog, true);
+
+  // (b) Resize dynamically to normal desktop 1280x800: caps reappear cleanly inside .comparison without overlap.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await waitFor('!document.querySelector(".compare-dialog[open] .comparison").hasAttribute("data-compact-caps")');
+
+  const wide = await inspectCompare();
+  assert.equal(wide.compactAttr, null);
+  assert.ok(wide.stageWidth > 200, `expected wide stage, got ${wide.stageWidth}`);
+  assert.deepEqual(wide.capsDisplay, ["flex", "flex"]);
+  assert.equal(wide.capsNonOverlapping, true);
+  assert.equal(wide.capsInsideStage, true);
+  assert.deepEqual(wide.outerTexts, ["Before", "After"]);
+  assert.equal(wide.outerVisible, true);
+  assert.equal(wide.outerNonOverlapping, true);
+  assert.equal(wide.outerInsideDialog, true);
+
+  // Resize back to narrow 667x230 to confirm ResizeObserver hides caps again, then close cleanly.
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getAttribute("data-compact-caps") === "true"');
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
+  await waitFor('!document.querySelector(".compare-dialog")');
+});

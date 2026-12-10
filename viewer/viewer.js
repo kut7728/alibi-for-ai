@@ -1585,6 +1585,7 @@ function renderLiveScreenshots(runId, step, sides) {
         return el("div", "", ...screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false));
       }));
       let frame;
+      let comparisonControl;
       if (mismatched) {
         const notice = el("p", "compare-mismatch", t("dimensionMismatch", {
           before: `${leftImage.naturalWidth}×${leftImage.naturalHeight}`,
@@ -1600,7 +1601,8 @@ function renderLiveScreenshots(runId, step, sides) {
         }));
         frame = el("div", "capture-frame capture-mismatched", notice, sideBySide, actions);
       } else {
-        frame = el("div", "capture-frame", ...comparisonContent(step.action, images, pair.map(([label]) => label), position), actions);
+        comparisonControl = comparisonContent(step.action, images, pair.map(([label]) => label), position);
+        frame = el("div", "capture-frame", ...comparisonControl.nodes, actions);
       }
       const layout = el("div", "capture-layout", ...groups.flatMap(({ sides }) => sides === pair ? [frame] : sides.map(fixedStill)));
       const width = Math.max(...images.map((image) => image.naturalWidth));
@@ -1615,6 +1617,7 @@ function renderLiveScreenshots(runId, step, sides) {
       const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
       dialog.classList.add("compare-dialog");
       dialog.addEventListener("close", () => {
+        comparisonControl?.cleanup();
         if (slider) position = slider.value;
         for (const [image, mount] of mounts) mount.append(image);
         stills.style.minHeight = "";
@@ -1624,6 +1627,7 @@ function renderLiveScreenshots(runId, step, sides) {
       }, { once: true });
       enlarge.focus({ preventScroll: true });
       showScreenshotDialog(gallery, dialog, enlarge);
+      comparisonControl?.observe();
     });
     gallery.append(el("div", "capture-footer", ...(note ? [note] : []), enlarge));
   });
@@ -1749,11 +1753,52 @@ function comparisonContent(action, images, labels, position) {
   };
   slider.addEventListener("input", update);
   update();
-  return [
-    el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side)))),
-    el("div", "compare-viewport", comparison),
-    el("p", "compare-help muted", t("sliderHelp"), proportion),
-  ];
+  let leftCapWidth = 0;
+  let rightCapWidth = 0;
+  let observer;
+  const syncCaps = () => {
+    const boxWidth = comparison.clientWidth;
+    const boxHeight = comparison.clientHeight;
+    if (!boxWidth || !boxHeight) return;
+    if (!leftCapWidth || !rightCapWidth) {
+      const wasCompact = comparison.hasAttribute("data-compact-caps");
+      if (wasCompact) comparison.removeAttribute("data-compact-caps");
+      leftCapWidth = Math.ceil(caps[0].getBoundingClientRect().width);
+      rightCapWidth = Math.ceil(caps[1].getBoundingClientRect().width);
+    }
+    // Left inset (8) + left cap + center clearance (16) + right cap + right inset (8) = +32px.
+    const minWidth = leftCapWidth + rightCapWidth + 32;
+    const minHeight = 56;
+    if (boxWidth < minWidth || boxHeight < minHeight) {
+      comparison.setAttribute("data-compact-caps", "true");
+    } else {
+      comparison.removeAttribute("data-compact-caps");
+    }
+  };
+  const observe = () => {
+    syncCaps();
+    for (const image of images) {
+      if (!image.complete) image.addEventListener("load", syncCaps, { once: true });
+    }
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(syncCaps);
+      observer.observe(comparison);
+    }
+  };
+  const cleanup = () => {
+    observer?.disconnect();
+    observer = undefined;
+    for (const image of images) image.removeEventListener("load", syncCaps);
+  };
+  return {
+    nodes: [
+      el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side)))),
+      el("div", "compare-viewport", comparison),
+      el("p", "compare-help muted", t("sliderHelp"), proportion),
+    ],
+    observe,
+    cleanup,
+  };
 }
 
 function renderCheck(check) {
