@@ -10,22 +10,7 @@ const { startViewer } = require("../dist/viewer");
 const { RunStore } = require("../dist/store");
 
 const REAL_HOME = process.env.HOME;
-
-function findChromium() {
-  if (process.env.ALIBAI_TEST_CHROMIUM) return process.env.ALIBAI_TEST_CHROMIUM;
-  for (const candidate of [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-  ]) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
-const chromium = findChromium();
+const chromium = process.env.ALIBAI_TEST_CHROMIUM;
 
 async function isolatedFixture(t, { agents = ["claude", "codex"], seedPresets = null, seedRun = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "alibai-desktop-e2e-"));
@@ -119,6 +104,8 @@ async function connectChromium(t, root, onEvent) {
   let buffer = "";
   let sessionId;
   const pending = new Map();
+  browser.stdio[3].on("error", () => {});
+  browser.stdio[4].on("error", () => {});
   browser.stdio[4].setEncoding("utf8").on("data", (data) => {
     const packets = (buffer + data).split("\0");
     buffer = packets.pop();
