@@ -130,12 +130,14 @@ Tauri CLI v2 fails local unsigned `tauri build` runs when `bundle.createUpdaterA
 
 1. `desktop/scripts/build-sidecar.sh --universal` compiles both `alibai-sidecar-aarch64-apple-darwin` (`--target=bun-darwin-arm64`) and `alibai-sidecar-x86_64-apple-darwin` (`--target=bun-darwin-x64`), combines them with `lipo -create` into `desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin`, and signs the resulting binaries (after `lipo -create`). When `APPLE_SIGNING_IDENTITY` is set, each binary is signed with `--options runtime --timestamp --entitlements desktop/src-tauri/Entitlements.plist` using an isolated temporary keychain that is deleted before `tauri-action` runs (preventing duplicate-certificate ambiguity).
 2. `tauri-apps/tauri-action` bundles `alibai-sidecar-universal-apple-darwin` as `Alibai.app/Contents/MacOS/alibai-sidecar`, signs all nested executables and `Alibai.app` inside-out with the same `APPLE_SIGNING_IDENTITY` + Hardened Runtime + `Entitlements.plist`, and notarizes + staples `Alibai.app`.
-3. The post-build verification step fails the workflow before any GitHub Release is created or modified (blocking `desktop-v*` asset upload/publication and `desktop-latest` mirroring, and leaving any pre-existing published release untouched) unless ALL checks pass:
+3. For all signed builds (both `desktop-v*` tag releases and signed `workflow_dispatch` dry-runs), `release-desktop.yml` then submits `Alibai_<version>_universal.dmg` to Apple's notary service (`xcrun notarytool submit --wait --output-format json`), requires `"status": "Accepted"` (printing `xcrun notarytool log` on failure), and staples + validates the ticket in place (`xcrun stapler staple` / `xcrun stapler validate`).
+4. The post-build verification step fails the workflow before any artifact upload or GitHub Release creation/modification (blocking `desktop-v*` asset upload/publication and `desktop-latest` mirroring, and leaving any pre-existing published release untouched) unless ALL checks pass:
    - `codesign --verify --deep --strict --verbose=2 Alibai.app`
    - `codesign -dvv --entitlements -` confirms `Alibai.app` and `Alibai.app/Contents/MacOS/alibai-sidecar` share the exact same `Authority` and `TeamIdentifier == $APPLE_TEAM_ID`
    - Sidecar entitlements include both `com.apple.security.cs.allow-jit` and `com.apple.security.cs.allow-unsigned-executable-memory`
    - `lipo -info` confirms both `alibai-desktop` and `alibai-sidecar` contain `arm64` and `x86_64`
    - `spctl -a -vvv -t exec Alibai.app` passes Gatekeeper / notarization verification
+   - `xcrun stapler validate` and `spctl -a -vvv -t open --context context:primary-signature` pass on `Alibai_<version>_universal.dmg`
 
 ### Behavior When Secrets Are Missing
 
@@ -143,7 +145,7 @@ Tauri CLI v2 fails local unsigned `tauri build` runs when `bundle.createUpdaterA
 | --- | --- |
 | `push` of `desktop-v*` tag | **Fails fast** in `Check signing and updater secrets`, listing every missing secret / config item and linking to `docs/desktop-release.md`. No unsigned or broken release is published. |
 | Manual `workflow_dispatch` | Logs a clear summary of missing secrets, **skips signing, notarization, and release upload**, and runs an unsigned Universal macOS (`arm64` + `x86_64`) build + sidecar verification cleanly. |
-| Manual `workflow_dispatch` (with all secrets configured) | Runs a signed & notarized Universal dry-run build + full `codesign`/`lipo`/`spctl` verification, uploads the verified Universal DMG as a 7-day GitHub Actions artifact (`alibai-desktop-macos-universal-dmg`), and finishes **without** creating or publishing a GitHub Release. |
+| Manual `workflow_dispatch` (with all secrets configured) | Runs a signed & notarized Universal dry-run build (including DMG notarization and stapling) + full `codesign`/`lipo`/`stapler`/`spctl` verification, uploads the verified Universal DMG as a 7-day GitHub Actions artifact (`alibai-desktop-macos-universal-dmg`), and finishes **without** creating or publishing a GitHub Release. |
 
 ---
 

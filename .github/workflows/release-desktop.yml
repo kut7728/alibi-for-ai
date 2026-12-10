@@ -241,6 +241,80 @@ jobs:
           projectPath: desktop
           args: --target universal-apple-darwin --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
+      - name: Notarize and staple Universal macOS DMG (signed mode)
+        if: steps.secrets_check.outputs.signing_enabled == 'true'
+        env:
+          APP_VERSION: ${{ steps.secrets_check.outputs.app_version }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          dmg_path="desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/Alibai_${APP_VERSION}_universal.dmg"
+          if ! test -s "$dmg_path"; then
+            echo "::error::Universal DMG not found or empty: ${dmg_path}"
+            exit 1
+          fi
+
+          notary_out="$RUNNER_TEMP/dmg-notary-result.json"
+          rm -f "$notary_out"
+
+          echo "==> Submitting Universal DMG to Apple Notary service: ${dmg_path}"
+          submit_exit=0
+          xcrun notarytool submit "$dmg_path" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait \
+            --output-format json > "$notary_out" || submit_exit=$?
+
+          notary_status=""
+          submission_id=""
+          notary_message=""
+          if [[ -s "$notary_out" ]]; then
+            parsed="$(
+              node -e '
+                const fs = require("node:fs");
+                try {
+                  const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                  const sanitize = (v) => String(v ?? "").replace(/[\r\n]+/g, " ").trim();
+                  process.stdout.write(`${sanitize(data.status)}\n${sanitize(data.id)}\n${sanitize(data.message)}\n`);
+                } catch (err) {
+                  console.error(`Failed to parse notarytool JSON output: ${err.message}`);
+                  process.exit(1);
+                }
+              ' "$notary_out"
+            )" || parsed=""
+            {
+              IFS= read -r notary_status || true
+              IFS= read -r submission_id || true
+              IFS= read -r notary_message || true
+            } <<< "$parsed"
+          fi
+          rm -f "$notary_out"
+
+          echo "DMG notarization result: status=${notary_status:-<empty>} id=${submission_id:-<empty>} exit=${submit_exit}"
+          if [[ -n "$notary_message" ]]; then
+            echo "DMG notarization message: ${notary_message}"
+          fi
+
+          if [[ "$submit_exit" -ne 0 || "$notary_status" != "Accepted" ]]; then
+            if [[ -n "$submission_id" ]]; then
+              echo "==> Fetching Apple notary log for submission ${submission_id}"
+              xcrun notarytool log "$submission_id" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" || true
+            fi
+            echo "::error::Universal DMG notarization failed (status='${notary_status:-unknown}', id='${submission_id:-none}', exit=${submit_exit})."
+            exit 1
+          fi
+
+          echo "==> Stapling and validating notarization ticket on Universal DMG"
+          xcrun stapler staple "$dmg_path"
+          xcrun stapler validate "$dmg_path"
+
       - name: Build Universal macOS app bundle (workflow_dispatch unsigned dry-run)
         if: steps.secrets_check.outputs.publish_release != 'true' && steps.secrets_check.outputs.signing_enabled != 'true'
         working-directory: desktop
@@ -319,10 +393,16 @@ jobs:
             echo "==> Checking Gatekeeper / Notarization acceptance (spctl)"
             spctl -a -vvv -t exec "$app_path"
 
+            dmg_path="${bundle_dir}/dmg/Alibai_${APP_VERSION}_universal.dmg"
+
             echo "==> Checking DMG and signed updater artifacts"
-            test -s "${bundle_dir}/dmg/Alibai_${APP_VERSION}_universal.dmg"
+            test -s "$dmg_path"
             test -s "${bundle_dir}/macos/Alibai.app.tar.gz"
             test -s "${bundle_dir}/macos/Alibai.app.tar.gz.sig"
+
+            echo "==> Checking Universal DMG staple and Gatekeeper acceptance (stapler + spctl)"
+            xcrun stapler validate "$dmg_path"
+            spctl -a -vvv -t open --context context:primary-signature "$dmg_path"
           else
             echo "==> Unsigned dry-run: verifying ad-hoc sidecar signature"
             codesign --verify --deep --strict "$sidecar_bin"
