@@ -482,70 +482,145 @@ jobs:
 
           lookup_published_release_id() {
             local lookup_tag="$1"
-            local out_file err_file rc raw_out raw_err status_check
+            local out_file err_file rc raw_out raw_err parsed_result
             out_file="$(mktemp)"
             err_file="$(mktemp)"
 
             rc=0
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${lookup_tag}" --jq '.id' >"$out_file" 2>"$err_file" || rc=$?
+            gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${lookup_tag}" >"$out_file" 2>"$err_file" || rc=$?
 
-            raw_out="$(cat "$out_file")"
-            raw_out="${raw_out%$'\r'}"
             raw_err="$(cat "$err_file")"
-            rm -f "$out_file" "$err_file"
-
-            if [[ "$rc" -eq 0 ]]; then
-              if [[ "$raw_out" =~ ^[0-9]+$ ]]; then
-                printf '%s\n' "$raw_out"
-                return 0
-              fi
-              echo "::error::Unexpected non-numeric GitHub Release ID returned for tag '${lookup_tag}': ${raw_out}" >&2
-              return 1
-            fi
-
-            status_check="$(
+            parsed_result="$(
               python3 -c '
           import json, re, sys
 
-          out_text = sys.argv[1].strip()
-          err_text = sys.argv[2].strip()
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+          rc = int(sys.argv[2])
 
-          json_status = None
-          if out_text:
-              try:
-                  parsed = json.loads(out_text)
-                  if isinstance(parsed, dict) and parsed.get("status") is not None:
-                      json_status = str(parsed.get("status")).strip()
-              except Exception:
-                  pass
+          status_code = None
+          body = ""
+          rest = raw
+          while True:
+              m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find("\n\n")
+              if sep == -1:
+                  body = ""
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  r"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              body = after
+              break
 
-          err_codes = re.findall(r"\bHTTP\s+(\d{3})\b", err_text)
-          err_has_404 = "404" in err_codes
-          err_has_non_404 = any(code != "404" for code in err_codes)
-
-          if json_status is not None and json_status != "404":
-              print("error")
-          elif err_has_non_404:
-              print("error")
-          elif json_status == "404" or err_has_404:
+          if status_code == 404:
               print("not_found")
+              raise SystemExit(0)
+
+          if status_code != 200 or rc != 0:
+              print(f"error:{status_code}")
+              raise SystemExit(0)
+
+          try:
+              data = json.loads(body)
+          except Exception:
+              print("error:invalid_json")
+              raise SystemExit(0)
+
+          if not isinstance(data, dict):
+              print("error:invalid_json")
+              raise SystemExit(0)
+
+          rid = data.get("id")
+          if isinstance(rid, int) and not isinstance(rid, bool) and rid > 0:
+              print(f"found:{rid}")
           else:
-              print("error")
-          ' "$raw_out" "$raw_err"
+              print("error:invalid_id")
+          ' "$out_file" "$rc"
             )"
+            raw_out="$(cat "$out_file")"
+            rm -f "$out_file" "$err_file"
 
-            if [[ "$status_check" == "not_found" ]]; then
-              return 0
-            fi
+            case "$parsed_result" in
+              not_found)
+                return 0
+                ;;
+              found:*)
+                local found_id="${parsed_result#found:}"
+                if [[ "$found_id" =~ ^[0-9]+$ ]]; then
+                  printf '%s\n' "$found_id"
+                  return 0
+                fi
+                echo "::error::Unexpected non-numeric GitHub Release ID returned for tag '${lookup_tag}': ${found_id}" >&2
+                return 1
+                ;;
+              *)
+                echo "::error::Failed to look up GitHub Release for tag '${lookup_tag}' (${parsed_result}, exit=${rc})." >&2
+                if [[ -n "$raw_err" ]]; then
+                  echo "gh stderr: ${raw_err}" >&2
+                fi
+                if [[ -n "$raw_out" ]]; then
+                  echo "gh response: ${raw_out}" >&2
+                fi
+                return 1
+                ;;
+            esac
+          }
 
-            echo "::error::Failed to look up GitHub Release for tag '${lookup_tag}' (exit=${rc})." >&2
-            if [[ -n "$raw_err" ]]; then
-              echo "gh stderr: ${raw_err}" >&2
+          upload_release_asset() {
+            local upload_base="$1"
+            local file_path="$2"
+            local target_id="$3"
+            local asset_name encoded_name content_type curl_cfg resp_file rc
+            asset_name="$(basename "$file_path")"
+            encoded_name="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$asset_name")"
+            case "$asset_name" in
+              *.json) content_type="application/json" ;;
+              *.tar.gz) content_type="application/gzip" ;;
+              *.sig) content_type="text/plain; charset=utf-8" ;;
+              *) content_type="application/octet-stream" ;;
+            esac
+
+            curl_cfg="$(mktemp)"
+            resp_file="$(mktemp)"
+            chmod 600 "$curl_cfg"
+            printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" > "$curl_cfg"
+
+            local curl_args=(
+              --silent
+              --show-error
+              --fail-with-body
+              -X POST
+              -K "$curl_cfg"
+              -H "Accept: application/vnd.github+json"
+              -H "X-GitHub-Api-Version: 2022-11-28"
+              -H "Content-Type: ${content_type}"
+              --data-binary "@${file_path}"
+            )
+            if [[ -n "${SSL_CERT_FILE:-}" ]]; then
+              curl_args+=(--cacert "${SSL_CERT_FILE}")
             fi
-            if [[ -n "$raw_out" ]]; then
-              echo "gh stdout: ${raw_out}" >&2
+            curl_args+=("${upload_base}?name=${encoded_name}")
+
+            rc=0
+            curl "${curl_args[@]}" >"$resp_file" || rc=$?
+            rm -f "$curl_cfg"
+            if [[ "$rc" -ne 0 ]]; then
+              echo "::error::Failed to upload asset '${asset_name}' to release id=${target_id} (curl exit=${rc})." >&2
+              if [[ -s "$resp_file" ]]; then
+                cat "$resp_file" >&2
+                echo "" >&2
+              fi
+              rm -f "$resp_file"
+              return "$rc"
             fi
-            return 1
+            rm -f "$resp_file"
+            echo "Uploaded verified asset ${asset_name} to draft release id=${target_id}."
           }
 
           existing_published_id="$(lookup_published_release_id "$tag")"
@@ -556,7 +631,6 @@ jobs:
             fi
             echo "existed_published=true" >> "$GITHUB_OUTPUT"
             echo "published_id=${existing_published_id}" >> "$GITHUB_OUTPUT"
-            echo "draft_id=" >> "$GITHUB_OUTPUT"
             echo "Reusing existing published GitHub Release id=${existing_published_id} for ${tag}; uploading verified assets and enforcing make_latest=false."
 
             gh release upload "$tag" "${release_assets[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
@@ -569,116 +643,65 @@ jobs:
           else
             echo "existed_published=false" >> "$GITHUB_OUTPUT"
 
-            stale_draft_ids="$(
-              gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-                | python3 -c '
-          import json, sys
-          tag = sys.argv[1]
-          pages = json.load(sys.stdin)
-          if not isinstance(pages, list):
-              raise SystemExit("Unexpected non-list response when listing releases")
-          releases = []
-          for page in pages:
-              if isinstance(page, list):
-                  releases.extend(page)
-              elif isinstance(page, dict):
-                  releases.append(page)
-          ids = [
-              str(r["id"])
-              for r in releases
-              if isinstance(r, dict)
-              and r.get("tag_name") == tag
-              and r.get("draft") is True
-              and isinstance(r.get("id"), int)
-              and not isinstance(r.get("id"), bool)
-          ]
-          print("\n".join(ids))
-          ' "$tag"
+            post_out="$(mktemp)"
+            gh api "repos/${GITHUB_REPOSITORY}/releases" \
+              -X POST \
+              -f tag_name="$tag" \
+              -f target_commitish="${GITHUB_SHA}" \
+              -f name="Alibai Desktop v${version}" \
+              -f body="Alibai Desktop v${version}" \
+              -F draft=true \
+              -F prerelease="$prerelease" \
+              -F generate_release_notes=true \
+              -f make_latest="false" >"$post_out"
+
+            parsed_draft="$(
+              python3 -c '
+          import json, re, sys
+          data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          repo = sys.argv[2]
+          if not isinstance(data, dict):
+              raise SystemExit("POST /releases returned non-object JSON")
+          rid = data.get("id")
+          if not (isinstance(rid, int) and not isinstance(rid, bool) and rid > 0):
+              raise SystemExit(f"POST /releases returned invalid release id: {rid!r}")
+          raw_upload = str(data.get("upload_url") or "").strip()
+          upload_base = re.sub(r"\{.*$", "", raw_upload).strip()
+          if not upload_base:
+              upload_base = f"https://uploads.github.com/repos/{repo}/releases/{rid}/assets"
+          print(rid)
+          print(upload_base)
+          ' "$post_out" "${GITHUB_REPOSITORY}"
             )"
-            if [[ -n "$stale_draft_ids" ]]; then
-              while IFS= read -r stale_id; do
-                [[ -z "$stale_id" ]] && continue
-                if [[ ! "$stale_id" =~ ^[0-9]+$ ]]; then
-                  echo "::error::Unexpected non-numeric stale draft release ID for ${tag}: '${stale_id}'."
-                  exit 1
-                fi
-                gh api "repos/${GITHUB_REPOSITORY}/releases/${stale_id}" -X DELETE
-                echo "Removed stale draft GitHub Release id=${stale_id} for ${tag} before uploading verified assets."
-              done <<< "$stale_draft_ids"
-            fi
+            rm -f "$post_out"
 
-            # Pass assets directly to `gh release create --draft` so `gh` uploads via the draft's
-            # returned `upload_url` (by release ID) instead of calling `gh release upload <tag>`,
-            # which can fail with `release not found` on unpublished drafts.
-            create_args=(
-              "$tag"
-              "${release_assets[@]}"
-              --repo "${GITHUB_REPOSITORY}"
-              --draft
-              --verify-tag
-              --title "Alibai Desktop v${version}"
-              --generate-notes
-            )
-            if [[ "$prerelease" == "true" ]]; then
-              create_args+=(--prerelease)
-            fi
+            draft_id=""
+            upload_base=""
+            {
+              IFS= read -r draft_id || true
+              IFS= read -r upload_base || true
+            } <<< "$parsed_draft"
 
-            created_url="$(gh release create "${create_args[@]}")"
-            echo "Created draft GitHub Release for ${tag} (${created_url}) with verified assets."
-
-            release_id=""
-            for attempt in 1 2 3; do
-              release_id="$(
-                gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-                  | python3 -c '
-          import json, sys
-          tag = sys.argv[1]
-          created_url = sys.argv[2].strip()
-          pages = json.load(sys.stdin)
-          if not isinstance(pages, list):
-              raise SystemExit("Unexpected non-list response when listing releases")
-          releases = []
-          for page in pages:
-              if isinstance(page, list):
-                  releases.extend(page)
-              elif isinstance(page, dict):
-                  releases.append(page)
-          drafts = [
-              r for r in releases
-              if isinstance(r, dict)
-              and r.get("draft") is True
-              and r.get("tag_name") == tag
-              and isinstance(r.get("id"), int)
-              and not isinstance(r.get("id"), bool)
-          ]
-          exact = [r for r in drafts if str(r.get("html_url", "")).strip() == created_url]
-          selected = exact[0] if exact else (drafts[0] if drafts else None)
-          if selected is not None:
-              print(selected["id"])
-          ' "$tag" "$created_url"
-              )"
-              if [[ -n "$release_id" ]]; then
-                break
-              fi
-              if [[ "$attempt" -lt 3 ]]; then
-                sleep 2
-              fi
-            done
-
-            if [[ -z "$release_id" || ! "$release_id" =~ ^[0-9]+$ ]]; then
-              echo "::error::Could not determine valid numeric draft GitHub Release ID for ${tag} (got: '${release_id}')."
+            if [[ -z "$draft_id" || ! "$draft_id" =~ ^[0-9]+$ || -z "$upload_base" ]]; then
+              echo "::error::Could not extract valid numeric draft release ID and upload URL from POST /releases response for ${tag} (id='${draft_id}')."
               exit 1
             fi
 
-            echo "draft_id=${release_id}" >> "$GITHUB_OUTPUT"
+            # Record this run's exact draft_id BEFORE uploading assets so Step 19 cleans up ONLY this draft on failure.
+            echo "draft_id=${draft_id}" >> "$GITHUB_OUTPUT"
+            echo "Created draft GitHub Release id=${draft_id} for ${tag}; uploading verified assets directly by release ID."
 
-            gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" \
+            for asset_path in "${release_assets[@]}"; do
+              upload_release_asset "$upload_base" "$asset_path" "$draft_id"
+            done
+
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" \
               -X PATCH \
               -F draft=false \
               -f make_latest="false" \
               --jq '"Published GitHub Release id=\(.id) tag=\(.tag_name) draft=\(.draft) prerelease=\(.prerelease) url=\(.html_url) (make_latest=false)"'
 
-            echo "published_id=${release_id}" >> "$GITHUB_OUTPUT"
+            echo "published_id=${draft_id}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Mirror latest.json to rolling desktop-latest release (make_latest=false)
@@ -690,70 +713,94 @@ jobs:
 
           lookup_published_release_id() {
             local lookup_tag="$1"
-            local out_file err_file rc raw_out raw_err status_check
+            local out_file err_file rc raw_out raw_err parsed_result
             out_file="$(mktemp)"
             err_file="$(mktemp)"
 
             rc=0
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${lookup_tag}" --jq '.id' >"$out_file" 2>"$err_file" || rc=$?
+            gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${lookup_tag}" >"$out_file" 2>"$err_file" || rc=$?
 
-            raw_out="$(cat "$out_file")"
-            raw_out="${raw_out%$'\r'}"
             raw_err="$(cat "$err_file")"
-            rm -f "$out_file" "$err_file"
-
-            if [[ "$rc" -eq 0 ]]; then
-              if [[ "$raw_out" =~ ^[0-9]+$ ]]; then
-                printf '%s\n' "$raw_out"
-                return 0
-              fi
-              echo "::error::Unexpected non-numeric GitHub Release ID returned for tag '${lookup_tag}': ${raw_out}" >&2
-              return 1
-            fi
-
-            status_check="$(
+            parsed_result="$(
               python3 -c '
           import json, re, sys
 
-          out_text = sys.argv[1].strip()
-          err_text = sys.argv[2].strip()
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+          rc = int(sys.argv[2])
 
-          json_status = None
-          if out_text:
-              try:
-                  parsed = json.loads(out_text)
-                  if isinstance(parsed, dict) and parsed.get("status") is not None:
-                      json_status = str(parsed.get("status")).strip()
-              except Exception:
-                  pass
+          status_code = None
+          body = ""
+          rest = raw
+          while True:
+              m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find("\n\n")
+              if sep == -1:
+                  body = ""
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  r"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              body = after
+              break
 
-          err_codes = re.findall(r"\bHTTP\s+(\d{3})\b", err_text)
-          err_has_404 = "404" in err_codes
-          err_has_non_404 = any(code != "404" for code in err_codes)
-
-          if json_status is not None and json_status != "404":
-              print("error")
-          elif err_has_non_404:
-              print("error")
-          elif json_status == "404" or err_has_404:
+          if status_code == 404:
               print("not_found")
+              raise SystemExit(0)
+
+          if status_code != 200 or rc != 0:
+              print(f"error:{status_code}")
+              raise SystemExit(0)
+
+          try:
+              data = json.loads(body)
+          except Exception:
+              print("error:invalid_json")
+              raise SystemExit(0)
+
+          if not isinstance(data, dict):
+              print("error:invalid_json")
+              raise SystemExit(0)
+
+          rid = data.get("id")
+          if isinstance(rid, int) and not isinstance(rid, bool) and rid > 0:
+              print(f"found:{rid}")
           else:
-              print("error")
-          ' "$raw_out" "$raw_err"
+              print("error:invalid_id")
+          ' "$out_file" "$rc"
             )"
+            raw_out="$(cat "$out_file")"
+            rm -f "$out_file" "$err_file"
 
-            if [[ "$status_check" == "not_found" ]]; then
-              return 0
-            fi
-
-            echo "::error::Failed to look up GitHub Release for tag '${lookup_tag}' (exit=${rc})." >&2
-            if [[ -n "$raw_err" ]]; then
-              echo "gh stderr: ${raw_err}" >&2
-            fi
-            if [[ -n "$raw_out" ]]; then
-              echo "gh stdout: ${raw_out}" >&2
-            fi
-            return 1
+            case "$parsed_result" in
+              not_found)
+                return 0
+                ;;
+              found:*)
+                local found_id="${parsed_result#found:}"
+                if [[ "$found_id" =~ ^[0-9]+$ ]]; then
+                  printf '%s\n' "$found_id"
+                  return 0
+                fi
+                echo "::error::Unexpected non-numeric GitHub Release ID returned for tag '${lookup_tag}': ${found_id}" >&2
+                return 1
+                ;;
+              *)
+                echo "::error::Failed to look up GitHub Release for tag '${lookup_tag}' (${parsed_result}, exit=${rc})." >&2
+                if [[ -n "$raw_err" ]]; then
+                  echo "gh stderr: ${raw_err}" >&2
+                fi
+                if [[ -n "$raw_out" ]]; then
+                  echo "gh response: ${raw_out}" >&2
+                fi
+                return 1
+                ;;
+            esac
           }
 
           updater_dir="$RUNNER_TEMP/updater"
@@ -789,30 +836,90 @@ jobs:
 
           desktop_latest_id="$(lookup_published_release_id "desktop-latest")"
           if [[ -z "$desktop_latest_id" ]]; then
-            created_latest_url="$(
-              gh release create desktop-latest "$latest_json" \
-                --repo "${GITHUB_REPOSITORY}" \
-                --target "${GITHUB_SHA}" \
-                --title "Alibai Desktop (Latest Updater Manifest)" \
-                --notes "Rolling auto-updater manifest (\`latest.json\`) for Alibai Desktop. Download DMG installers from the versioned \`desktop-v*\` releases." \
-                --latest=false
+            # Create via REST API draft -> upload -> PATCH instead of `gh release create`,
+            # because `gh release create` auto-DELETEs the release if the publish PATCH returns 502.
+            post_out="$(mktemp)"
+            gh api "repos/${GITHUB_REPOSITORY}/releases" \
+              -X POST \
+              -f tag_name="desktop-latest" \
+              -f target_commitish="${GITHUB_SHA}" \
+              -f name="Alibai Desktop (Latest Updater Manifest)" \
+              -f body='Rolling auto-updater manifest (`latest.json`) for Alibai Desktop. Download DMG installers from the versioned `desktop-v*` releases.' \
+              -F draft=true \
+              -f make_latest="false" >"$post_out"
+
+            parsed_mirror="$(
+              python3 -c '
+          import json, re, sys
+          data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          repo = sys.argv[2]
+          if not isinstance(data, dict):
+              raise SystemExit("POST /releases returned non-object JSON for desktop-latest")
+          rid = data.get("id")
+          if not (isinstance(rid, int) and not isinstance(rid, bool) and rid > 0):
+              raise SystemExit(f"POST /releases returned invalid desktop-latest release id: {rid!r}")
+          raw_upload = str(data.get("upload_url") or "").strip()
+          upload_base = re.sub(r"\{.*$", "", raw_upload).strip()
+          if not upload_base:
+              upload_base = f"https://uploads.github.com/repos/{repo}/releases/{rid}/assets"
+          print(rid)
+          print(upload_base)
+          ' "$post_out" "${GITHUB_REPOSITORY}"
             )"
-            echo "Created desktop-latest release (${created_latest_url}) with latest.json."
+            rm -f "$post_out"
 
-            for attempt in 1 2 3; do
-              desktop_latest_id="$(lookup_published_release_id "desktop-latest")"
-              if [[ -n "$desktop_latest_id" ]]; then
-                break
-              fi
-              if [[ "$attempt" -lt 3 ]]; then
-                sleep 2
-              fi
-            done
+            mirror_id=""
+            mirror_upload_base=""
+            {
+              IFS= read -r mirror_id || true
+              IFS= read -r mirror_upload_base || true
+            } <<< "$parsed_mirror"
 
-            if [[ -z "$desktop_latest_id" || ! "$desktop_latest_id" =~ ^[0-9]+$ ]]; then
-              echo "::error::Could not determine valid numeric GitHub Release ID for newly created desktop-latest release (got: '${desktop_latest_id}')."
+            if [[ -z "$mirror_id" || ! "$mirror_id" =~ ^[0-9]+$ || -z "$mirror_upload_base" ]]; then
+              echo "::error::Could not determine valid numeric GitHub Release ID for newly created desktop-latest draft (got: '${mirror_id}')."
               exit 1
             fi
+
+            curl_cfg="$(mktemp)"
+            resp_file="$(mktemp)"
+            chmod 600 "$curl_cfg"
+            printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" > "$curl_cfg"
+
+            curl_args=(
+              --silent
+              --show-error
+              --fail-with-body
+              -X POST
+              -K "$curl_cfg"
+              -H "Accept: application/vnd.github+json"
+              -H "X-GitHub-Api-Version: 2022-11-28"
+              -H "Content-Type: application/json"
+              --data-binary "@${latest_json}"
+            )
+            if [[ -n "${SSL_CERT_FILE:-}" ]]; then
+              curl_args+=(--cacert "${SSL_CERT_FILE}")
+            fi
+            curl_args+=("${mirror_upload_base}?name=latest.json")
+
+            upload_rc=0
+            curl "${curl_args[@]}" >"$resp_file" || upload_rc=$?
+            rm -f "$curl_cfg"
+            if [[ "$upload_rc" -ne 0 ]]; then
+              echo "::error::Failed to upload latest.json to desktop-latest draft id=${mirror_id} (curl exit=${upload_rc})." >&2
+              if [[ -s "$resp_file" ]]; then
+                cat "$resp_file" >&2
+                echo "" >&2
+              fi
+              rm -f "$resp_file"
+              exit "$upload_rc"
+            fi
+            rm -f "$resp_file"
+
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${mirror_id}" \
+              -X PATCH \
+              -F draft=false \
+              -f make_latest="false" \
+              --jq '"Mirrored latest.json to desktop-latest release id=\(.id) tag=\(.tag_name) draft=\(.draft) (make_latest=false)"'
           else
             if [[ ! "$desktop_latest_id" =~ ^[0-9]+$ ]]; then
               echo "::error::Invalid non-numeric GitHub Release ID for desktop-latest: '${desktop_latest_id}'."
@@ -820,12 +927,11 @@ jobs:
             fi
             echo "Reusing existing desktop-latest release id=${desktop_latest_id}; uploading latest.json and enforcing make_latest=false."
             gh release upload desktop-latest "$latest_json" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${desktop_latest_id}" \
+              -X PATCH \
+              -f make_latest="false" \
+              --jq '"Mirrored latest.json to desktop-latest release id=\(.id) tag=\(.tag_name) draft=\(.draft) (make_latest=false)"'
           fi
-
-          gh api "repos/${GITHUB_REPOSITORY}/releases/${desktop_latest_id}" \
-            -X PATCH \
-            -f make_latest="false" \
-            --jq '"Mirrored latest.json to desktop-latest release id=\(.id) tag=\(.tag_name) draft=\(.draft) (make_latest=false)"'
 
       - name: Clean up draft release on failure
         if: failure() && startsWith(github.ref, 'refs/tags/desktop-v')
@@ -856,168 +962,107 @@ jobs:
             exit 0
           fi
 
-          published_skip_id=""
-          if [[ "${EXISTING_PUBLISHED_ID:-}" =~ ^[0-9]+$ ]]; then
-            published_skip_id="${EXISTING_PUBLISHED_ID}"
+          if [[ -z "${DRAFT_ID:-}" ]]; then
+            echo "No draft_id recorded for this run of ${tag}; nothing to delete (other releases and git tag preserved)."
+            exit 0
           fi
 
-          deleted_ids=()
+          if [[ ! "${DRAFT_ID}" =~ ^[0-9]+$ ]]; then
+            echo "Ignoring non-numeric DRAFT_ID='${DRAFT_ID}' for ${tag}; nothing deleted."
+            exit 0
+          fi
 
-          delete_draft_if_verified() {
-            local candidate_id="$1"
-            local out_file err_file rc raw_out raw_err inspect_result
+          if [[ "${EXISTING_PUBLISHED_ID:-}" =~ ^[0-9]+$ && "${DRAFT_ID}" == "${EXISTING_PUBLISHED_ID}" ]]; then
+            echo "Release id=${DRAFT_ID} is recorded as published for ${tag}; preserving it."
+            exit 0
+          fi
 
-            if [[ ! "$candidate_id" =~ ^[0-9]+$ ]]; then
-              echo "Skipping non-numeric draft release ID: '${candidate_id}'."
-              return 0
-            fi
+          out_file="$(mktemp)"
+          err_file="$(mktemp)"
+          rc=0
+          gh api --include "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" >"$out_file" 2>"$err_file" || rc=$?
 
-            if [[ -n "$published_skip_id" && "$candidate_id" == "$published_skip_id" ]]; then
-              echo "Skipping published GitHub Release id=${candidate_id} for ${tag}; preserving it."
-              return 0
-            fi
-
-            out_file="$(mktemp)"
-            err_file="$(mktemp)"
-            rc=0
-            gh api "repos/${GITHUB_REPOSITORY}/releases/${candidate_id}" >"$out_file" 2>"$err_file" || rc=$?
-            raw_out="$(cat "$out_file")"
-            raw_out="${raw_out%$'\r'}"
-            raw_err="$(cat "$err_file")"
-            rm -f "$out_file" "$err_file"
-
-            if [[ "$rc" -ne 0 ]]; then
-              inspect_result="$(
-                python3 -c '
+          raw_err="$(cat "$err_file")"
+          inspect_result="$(
+            python3 -c '
           import json, re, sys
 
-          out_text = sys.argv[1].strip()
-          err_text = sys.argv[2].strip()
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+          rc = int(sys.argv[2])
 
-          json_status = None
-          if out_text:
-              try:
-                  parsed = json.loads(out_text)
-                  if isinstance(parsed, dict) and parsed.get("status") is not None:
-                      json_status = str(parsed.get("status")).strip()
-              except Exception:
-                  pass
+          status_code = None
+          body = ""
+          rest = raw
+          while True:
+              m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:[ \t][^\n]*)?\n", rest)
+              if not m:
+                  break
+              status_code = int(m.group(1))
+              sep = rest.find("\n\n")
+              if sep == -1:
+                  body = ""
+                  break
+              after = rest[sep + 2:]
+              if status_code in (100, 101, 102, 103, 301, 302, 303, 307, 308) and re.match(
+                  r"^HTTP/\d+(?:\.\d+)?\s+\d{3}(?:[ \t][^\n]*)?\n", after
+              ):
+                  rest = after
+                  continue
+              body = after
+              break
 
-          err_codes = re.findall(r"\bHTTP\s+(\d{3})\b", err_text)
-          err_has_404 = "404" in err_codes
-          err_has_non_404 = any(code != "404" for code in err_codes)
-
-          if json_status is not None and json_status != "404":
-              print("error")
-          elif err_has_non_404:
-              print("error")
-          elif json_status == "404" or err_has_404:
+          if status_code == 404:
               print("not_found")
+              raise SystemExit(0)
+
+          if status_code != 200 or rc != 0:
+              print(f"error:{status_code}")
+              raise SystemExit(0)
+
+          try:
+              data = json.loads(body)
+          except Exception:
+              print("error:invalid_json")
+              raise SystemExit(0)
+
+          if not isinstance(data, dict):
+              print("error:invalid_json")
+              raise SystemExit(0)
+
+          draft_val = data.get("draft")
+          if draft_val is True:
+              print("draft")
+          elif draft_val is False:
+              print("published")
           else:
-              print("error")
-          ' "$raw_out" "$raw_err"
-              )"
-              if [[ "$inspect_result" == "not_found" ]]; then
-                echo "Draft GitHub Release id=${candidate_id} no longer exists; nothing to delete."
-                return 0
-              fi
-              echo "::error::Failed to inspect GitHub Release id=${candidate_id} before cleanup (exit=${rc})." >&2
+              print("error:invalid_draft_field")
+          ' "$out_file" "$rc"
+          )"
+          raw_out="$(cat "$out_file")"
+          rm -f "$out_file" "$err_file"
+
+          case "$inspect_result" in
+            not_found)
+              echo "Draft GitHub Release id=${DRAFT_ID} no longer exists (HTTP 404); nothing to delete."
+              exit 0
+              ;;
+            published)
+              echo "GitHub Release id=${DRAFT_ID} is already published (draft=false); preserving it."
+              exit 0
+              ;;
+            draft)
+              gh api "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" -X DELETE
+              echo "Deleted incomplete draft GitHub Release id=${DRAFT_ID} for ${tag} (git tag preserved)."
+              exit 0
+              ;;
+            *)
+              echo "::error::Failed to inspect GitHub Release id=${DRAFT_ID} before cleanup (${inspect_result}, exit=${rc})." >&2
               if [[ -n "$raw_err" ]]; then
                 echo "gh stderr: ${raw_err}" >&2
               fi
               if [[ -n "$raw_out" ]]; then
-                echo "gh stdout: ${raw_out}" >&2
+                echo "gh response: ${raw_out}" >&2
               fi
-              return 1
-            fi
-
-            inspect_result="$(
-              python3 -c '
-          import json, sys
-          tag = sys.argv[1]
-          data = json.loads(sys.argv[2])
-          if not isinstance(data, dict):
-              print("invalid")
-          elif data.get("draft") is True and data.get("tag_name") == tag:
-              print("draft")
-          elif data.get("draft") is False:
-              print("published")
-          else:
-              print("mismatch")
-          ' "$tag" "$raw_out"
-            )"
-
-            if [[ "$inspect_result" != "draft" ]]; then
-              echo "Skipping GitHub Release id=${candidate_id} (state=${inspect_result}); preserving it."
-              return 0
-            fi
-
-            gh api "repos/${GITHUB_REPOSITORY}/releases/${candidate_id}" -X DELETE
-            deleted_ids+=("$candidate_id")
-            echo "Deleted incomplete draft GitHub Release id=${candidate_id} for ${tag} (git tag preserved)."
-          }
-
-          if [[ -n "${DRAFT_ID:-}" ]]; then
-            if [[ "${DRAFT_ID}" =~ ^[0-9]+$ ]]; then
-              delete_draft_if_verified "${DRAFT_ID}"
-            else
-              echo "Ignoring non-numeric DRAFT_ID='${DRAFT_ID}' from publish step."
-            fi
-          fi
-
-          draft_ids="$(
-            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-              | python3 -c '
-          import json, sys
-          tag = sys.argv[1]
-          skip_id = sys.argv[2]
-          pages = json.load(sys.stdin)
-          if not isinstance(pages, list):
-              raise SystemExit("Unexpected non-list response when listing releases")
-          releases = []
-          for page in pages:
-              if isinstance(page, list):
-                  releases.extend(page)
-              elif isinstance(page, dict):
-                  releases.append(page)
-          ids = []
-          for r in releases:
-              if not isinstance(r, dict):
-                  continue
-              rid = r.get("id")
-              if isinstance(rid, int) and not isinstance(rid, bool):
-                  rid_str = str(rid)
-                  if r.get("tag_name") == tag and r.get("draft") is True and rid_str != skip_id:
-                      ids.append(rid_str)
-          print("\n".join(ids))
-          ' "$tag" "$published_skip_id"
-          )"
-
-          if [[ -n "$draft_ids" ]]; then
-            while IFS= read -r release_id; do
-              [[ -z "$release_id" ]] && continue
-              if [[ ! "$release_id" =~ ^[0-9]+$ ]]; then
-                echo "Skipping non-numeric draft release ID from listing: '${release_id}'."
-                continue
-              fi
-              already_deleted="false"
-              if [[ ${#deleted_ids[@]} -gt 0 ]]; then
-                for d in "${deleted_ids[@]}"; do
-                  if [[ "$d" == "$release_id" ]]; then
-                    already_deleted="true"
-                    break
-                  fi
-                done
-              fi
-              if [[ "$already_deleted" == "true" ]]; then
-                continue
-              fi
-              gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -X DELETE
-              deleted_ids+=("$release_id")
-              echo "Deleted incomplete draft GitHub Release id=${release_id} for ${tag} (git tag preserved)."
-            done <<< "$draft_ids"
-          fi
-
-          if [[ ${#deleted_ids[@]} -eq 0 ]]; then
-            echo "No draft GitHub Release found for ${tag}; nothing to delete (git tag preserved)."
-          fi
+              exit 1
+              ;;
+          esac
