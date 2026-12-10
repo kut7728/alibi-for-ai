@@ -11,6 +11,16 @@
     "core:event:allow-unlisten",
     "allow-get-autostart-enabled",
     "allow-set-autostart-enabled",
+    "allow-get-desktop-state",
+    "allow-set-onboarding-state",
+    "allow-get-cli-status",
+    "allow-install-cli-command",
+    "allow-repair-cli-command",
+    "allow-get-updater-status",
+    "allow-check-for-updates",
+    "allow-install-available-update",
+    "allow-set-auto-check-updates",
+    "allow-get-reduce-transparency",
     "allow-print-report-html",
     "allow-reveal-in-finder"
   ]

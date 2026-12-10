@@ -1,5 +1,6 @@
 mod cli_install;
 mod deeplink;
+mod desktop_prefs;
 mod export;
 mod lifecycle;
 mod notifications;
@@ -9,14 +10,16 @@ mod tray;
 mod updater;
 mod watcher;
 
+use cli_install::{CliActionResult, CliStatus};
 use deeplink::DeepLinkState;
+use desktop_prefs::{load_desktop_prefs, save_desktop_prefs};
 use export::ExportState;
-
 use lifecycle::{
     AppLifecycle, CloseAction, ReopenAction, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
     MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
 use notifications::NotificationState;
+use serde::Serialize;
 use sidecar::{resolve_assets_dir, resolve_sidecar_path, SidecarProcess, SidecarState};
 use startup::{
     is_bundled_shell_url, PendingViewerTransition, SidecarReadyOutcome, StartupCoordinator,
@@ -32,12 +35,46 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_window_state::{AppHandleExt as WindowStateAppExt, WindowExt as WindowStateExt};
 use tray::TrayMenuState;
+use updater::UpdaterStatusSnapshot;
 use url::Url;
 use watcher::RunsWatcherState;
 
 pub const AUTOSTART_CHANGED_EVENT: &str = "alibai://autostart-changed";
+pub const OPEN_SETTINGS_EVENT: &str = "alibai://open-settings";
+pub const ACCESSIBILITY_CHANGED_EVENT: &str = "alibai://accessibility-changed";
+
+const APP_MENU_SETTINGS: &str = "app-settings";
+const APP_MENU_QUIT: &str = "app-quit";
 
 pub(crate) struct SidecarUrlState(pub Mutex<Option<Url>>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSettingsPayload {
+    pub tab: String,
+    pub check_updates: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingSettingsIntent(pub Mutex<Option<OpenSettingsPayload>>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessibilityPayload {
+    pub reduce_transparency: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopStateSnapshot {
+    pub app_version: String,
+    pub onboarding_completed: bool,
+    pub onboarding_skipped: bool,
+    pub should_show_onboarding: bool,
+    pub auto_check_updates: bool,
+    pub reduce_transparency: bool,
+    pub pending_settings: Option<OpenSettingsPayload>,
+}
 
 pub(crate) fn request_app_quit<R: Runtime>(app: &AppHandle<R>) {
     app.state::<AppLifecycle>().request_quit();
@@ -69,6 +106,72 @@ pub(crate) fn set_autostart_state<R: Runtime>(
     Ok(actual)
 }
 
+pub(crate) fn open_settings_tab<R: Runtime>(app: &AppHandle<R>, tab: &str, check_updates: bool) {
+    let valid_tab = match tab {
+        "cli" | "agents" | "devices" | "updates" => tab,
+        _ => "cli",
+    };
+    let payload = OpenSettingsPayload {
+        tab: valid_tab.to_owned(),
+        check_updates,
+    };
+
+    if let Ok(mut guard) = app.state::<PendingSettingsIntent>().0.lock() {
+        *guard = Some(payload.clone());
+    }
+
+    lifecycle::show_and_focus_main_window(app);
+    let _ = app.emit_to(MAIN_WINDOW_LABEL, OPEN_SETTINGS_EVENT, payload);
+
+    if check_updates {
+        let _ = updater::check_for_updates_via_ipc(app);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_reduce_transparency() -> bool {
+    use objc2_app_kit::NSWorkspace;
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn macos_reduce_transparency() -> bool {
+    false
+}
+
+fn is_local_viewer_url(current: Option<&Url>, sidecar_url: Option<&Url>) -> bool {
+    let Some(url) = current else {
+        return false;
+    };
+    if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
+        return false;
+    }
+    if let Some(expected) = sidecar_url {
+        return url.port_or_known_default() == expected.port_or_known_default();
+    }
+    url.port().is_some()
+}
+
+fn require_local_viewer_origin<R: Runtime>(
+    window: &WebviewWindow<R>,
+    app: &AppHandle<R>,
+) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return Err("Desktop settings commands are only allowed from the main window".to_owned());
+    }
+    let current = window.url().ok();
+    let expected = app
+        .state::<SidecarUrlState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if !is_local_viewer_url(current.as_ref(), expected.as_ref()) {
+        return Err("Desktop settings commands are restricted to the local viewer origin".to_owned());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
     app.autolaunch()
@@ -79,6 +182,124 @@ fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
 #[tauri::command]
 fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
     set_autostart_state(&app, enabled)
+}
+
+#[tauri::command]
+fn get_desktop_state(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<DesktopStateSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let prefs = load_desktop_prefs();
+    let pending_settings = app
+        .state::<PendingSettingsIntent>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    Ok(DesktopStateSnapshot {
+        app_version: app.package_info().version.to_string(),
+        onboarding_completed: prefs.onboarding_completed,
+        onboarding_skipped: prefs.onboarding_skipped,
+        should_show_onboarding: prefs.should_show_onboarding(),
+        auto_check_updates: prefs.auto_check_updates,
+        reduce_transparency: macos_reduce_transparency(),
+        pending_settings,
+    })
+}
+
+#[tauri::command]
+fn set_onboarding_state(
+    window: WebviewWindow,
+    app: AppHandle,
+    completed: bool,
+    skipped: bool,
+) -> Result<DesktopStateSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let mut prefs = load_desktop_prefs();
+    prefs.onboarding_completed = completed;
+    prefs.onboarding_skipped = skipped;
+    save_desktop_prefs(&prefs)?;
+    Ok(DesktopStateSnapshot {
+        app_version: app.package_info().version.to_string(),
+        onboarding_completed: prefs.onboarding_completed,
+        onboarding_skipped: prefs.onboarding_skipped,
+        should_show_onboarding: prefs.should_show_onboarding(),
+        auto_check_updates: prefs.auto_check_updates,
+        reduce_transparency: macos_reduce_transparency(),
+        pending_settings: None,
+    })
+}
+
+#[tauri::command]
+fn get_cli_status(window: WebviewWindow, app: AppHandle) -> Result<CliStatus, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let status = cli_install::inspect_current_cli_status(true);
+    let _ = tray::refresh_recent_cases(&app);
+    Ok(status)
+}
+
+#[tauri::command]
+fn install_cli_command(
+    window: WebviewWindow,
+    app: AppHandle,
+    replace_existing: bool,
+) -> Result<CliActionResult, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let result = cli_install::install_current_cli(replace_existing, false);
+    let _ = tray::refresh_recent_cases(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+fn repair_cli_command(window: WebviewWindow, app: AppHandle) -> Result<CliActionResult, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let result = cli_install::install_current_cli(false, true);
+    let _ = tray::refresh_recent_cases(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+fn get_updater_status(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<UpdaterStatusSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    Ok(updater::current_updater_snapshot(&app))
+}
+
+#[tauri::command]
+fn check_for_updates(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<UpdaterStatusSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    Ok(updater::check_for_updates_via_ipc(&app))
+}
+
+#[tauri::command]
+fn install_available_update(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<UpdaterStatusSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    updater::install_available_update_via_ipc(&app)
+}
+
+#[tauri::command]
+fn set_auto_check_updates(
+    window: WebviewWindow,
+    app: AppHandle,
+    enabled: bool,
+) -> Result<UpdaterStatusSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    updater::set_auto_check_updates(&app, enabled)
+}
+
+#[tauri::command]
+fn get_reduce_transparency(window: WebviewWindow, app: AppHandle) -> Result<bool, String> {
+    require_local_viewer_origin(&window, &app)?;
+    Ok(macos_reduce_transparency())
 }
 
 #[tauri::command]
@@ -117,6 +338,68 @@ fn quit_desktop_app(window: WebviewWindow, app: AppHandle) -> Result<(), String>
     }
     request_app_quit(&app);
     app.exit(0);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn setup_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+
+    let settings_item = MenuItemBuilder::with_id(APP_MENU_SETTINGS, "Settings...")
+        .accelerator("CmdOrCtrl+,")
+        .build(app)?;
+    let quit_item = MenuItemBuilder::with_id(APP_MENU_QUIT, "Quit Alibai")
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)?;
+
+    let app_submenu = SubmenuBuilder::new(app, "Alibai")
+        .item(&PredefinedMenuItem::about(app, None, None)?)
+        .separator()
+        .item(&settings_item)
+        .separator()
+        .item(&PredefinedMenuItem::hide(app, None)?)
+        .item(&PredefinedMenuItem::hide_others(app, None)?)
+        .item(&PredefinedMenuItem::show_all(app, None)?)
+        .separator()
+        .item(&quit_item)
+        .build()?;
+
+    let edit_submenu = SubmenuBuilder::new(app, "Edit")
+        .item(&PredefinedMenuItem::undo(app, None)?)
+        .item(&PredefinedMenuItem::redo(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, None)?)
+        .item(&PredefinedMenuItem::copy(app, None)?)
+        .item(&PredefinedMenuItem::paste(app, None)?)
+        .item(&PredefinedMenuItem::select_all(app, None)?)
+        .build()?;
+
+    let window_submenu = SubmenuBuilder::new(app, "Window")
+        .item(&PredefinedMenuItem::minimize(app, None)?)
+        .item(&PredefinedMenuItem::close_window(app, None)?)
+        .build()?;
+
+    let menu = MenuBuilder::new(app)
+        .item(&app_submenu)
+        .item(&edit_submenu)
+        .item(&window_submenu)
+        .build()?;
+
+    app.set_menu(menu)?;
+    app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+        APP_MENU_SETTINGS => open_settings_tab(app_handle, "cli", false),
+        APP_MENU_QUIT => {
+            request_app_quit(app_handle);
+            app_handle.exit(0);
+        }
+        _ => {}
+    });
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn setup_app_menu<R: Runtime>(_app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
@@ -307,6 +590,7 @@ pub fn run() {
     let app = builder
         .manage(SidecarState::default())
         .manage(SidecarUrlState(Mutex::new(None)))
+        .manage(PendingSettingsIntent::default())
         .manage(StartupCoordinator::new())
         .manage(AppLifecycle::new())
         .manage(TrayMenuState::default())
@@ -318,6 +602,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_autostart_enabled,
             set_autostart_enabled,
+            get_desktop_state,
+            set_onboarding_state,
+            get_cli_status,
+            install_cli_command,
+            repair_cli_command,
+            get_updater_status,
+            check_for_updates,
+            install_available_update,
+            set_auto_check_updates,
+            get_reduce_transparency,
             get_startup_state,
             mark_startup_shell_ready,
             retry_sidecar_startup,
@@ -328,6 +622,8 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Regular);
+
+            setup_app_menu(app.handle())?;
 
             #[cfg(desktop)]
             {
@@ -391,6 +687,13 @@ pub fn run() {
                 }
                 WindowEvent::Focused(true) => {
                     let _ = tray::refresh_recent_cases(&app_handle);
+                    let _ = app_handle.emit_to(
+                        MAIN_WINDOW_LABEL,
+                        ACCESSIBILITY_CHANGED_EVENT,
+                        AccessibilityPayload {
+                            reduce_transparency: macos_reduce_transparency(),
+                        },
+                    );
                 }
                 _ => {}
             });
@@ -449,4 +752,35 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn restricts_desktop_commands_to_exact_sidecar_loopback_origin() {
+        let expected = Url::parse("http://127.0.0.1:43123/").unwrap();
+        assert!(is_local_viewer_url(
+            Some(&Url::parse("http://127.0.0.1:43123/?lang=ko#case/1").unwrap()),
+            Some(&expected)
+        ));
+        assert!(!is_local_viewer_url(
+            Some(&Url::parse("http://127.0.0.1:43124/").unwrap()),
+            Some(&expected)
+        ));
+        assert!(!is_local_viewer_url(
+            Some(&Url::parse("https://127.0.0.1:43123/").unwrap()),
+            Some(&expected)
+        ));
+        assert!(!is_local_viewer_url(
+            Some(&Url::parse("http://example.com:43123/").unwrap()),
+            Some(&expected)
+        ));
+        assert!(!is_local_viewer_url(
+            Some(&Url::parse("tauri://localhost/index.html").unwrap()),
+            Some(&expected)
+        ));
+        assert!(!is_local_viewer_url(None, Some(&expected)));
+    }
 }
