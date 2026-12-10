@@ -31,6 +31,14 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   const html = await readFile(join(output, "index.html"), "utf8");
   assert.match(html, /data-runs-url="\.\/runs\.json"/);
   assert.match(html, /<script src="\.\/evidence.js" defer>/);
+  assert.match(html, /<link rel="icon" href="\.\/favicon\.ico" sizes="48x48">/);
+  assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="\.\/favicon\.svg">/);
+  assert.match(html, /<link rel="icon" type="image\/png" sizes="32x32" href="\.\/favicon-32x32\.png">/);
+  assert.match(html, /<link rel="icon" type="image\/png" sizes="16x16" href="\.\/favicon-16x16\.png">/);
+  assert.match(html, /<link rel="apple-touch-icon" sizes="180x180" href="\.\/apple-touch-icon\.png">/);
+  for (const brandAsset of ["favicon.ico", "favicon.svg", "favicon-16x16.png", "favicon-32x32.png", "apple-touch-icon.png", "symbol.svg"]) {
+    assert.deepEqual(await readFile(join(output, brandAsset)), await readFile(join(root, "viewer", brandAsset)), brandAsset);
+  }
   const data = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
   const runs = [run, ios, booking, routes, shipping, capture, mobileIos, mobileAndroid];
   const comments = Object.fromEntries(runs.map(({ id }, i) => [id, require(`../examples/${exampleNames[i]}/comments.json`)]));
@@ -95,7 +103,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
     .filter((entry) => entry.isFile())
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));
   assert.deepEqual(outputFiles.filter((name) => name.startsWith("screenshots")).sort(), expected.sort());
-  assert.equal(outputFiles.length, 21 + expected.length);
+  assert.equal(outputFiles.length, 26 + expected.length);
 
   const sidecar = join(root, "examples/workshop-booking/comments.json");
   await writeFile(sidecar, JSON.stringify({ unknown: [] }));

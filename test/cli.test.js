@@ -852,6 +852,17 @@ test("npm package includes the bundled skill and CLI", () => {
   const paths = pack.files.map(({ path }) => path);
   assert.ok(paths.includes("skills/alibai/SKILL.md"));
   assert.ok(paths.includes("dist/cli.js"));
+  for (const asset of [
+    "viewer/favicon.ico",
+    "viewer/favicon.svg",
+    "viewer/favicon-16x16.png",
+    "viewer/favicon-32x32.png",
+    "viewer/apple-touch-icon.png",
+    "viewer/symbol.svg",
+  ]) {
+    assert.ok(paths.includes(asset), `expected ${asset} in npm pack`);
+  }
+  assert.equal(paths.some((file) => file.startsWith("assets/")), false);
 });
 
 test("CLI records evidence from a subdirectory and completes the run", (t) => {

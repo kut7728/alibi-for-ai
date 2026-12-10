@@ -123,15 +123,32 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
   assert.match(response.headers.get("content-security-policy"), /img-src 'self'/);
   const html = await response.text();
   assert.match(html, /<main id="app"/);
+  assert.match(html, /<link rel="icon" href="\.\/favicon\.ico" sizes="48x48">/);
   assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="\.\/favicon\.svg">/);
+  assert.match(html, /<link rel="icon" type="image\/png" sizes="32x32" href="\.\/favicon-32x32\.png">/);
+  assert.match(html, /<link rel="icon" type="image\/png" sizes="16x16" href="\.\/favicon-16x16\.png">/);
+  assert.match(html, /<link rel="apple-touch-icon" sizes="180x180" href="\.\/apple-touch-icon\.png">/);
+  assert.match(html, /<a class="logo" href="#">\s*<svg class="logo-mark"/);
   for (const asset of ["tokens.css", "viewer.css", "viewer.js", "messages.js", "evidence.js", "devices.js", "targets.js", "grouped-view.js", "device-state.js", "grouped-evidence.js"]) {
     assert.equal((await fetch(url + asset)).status, 200);
   }
-  const icon = await fetch(url + "favicon.svg");
-  assert.equal(icon.status, 200);
-  assert.equal(icon.headers.get("content-type"), "image/svg+xml");
-  assert.equal(await icon.text(), await readFile(join(viewer, "favicon.svg"), "utf8"));
-  assert.equal((await fetch(url + "other.svg")).status, 404);
+  for (const [file, contentType] of [
+    ["favicon.ico", "image/x-icon"],
+    ["favicon.svg", "image/svg+xml"],
+    ["favicon-16x16.png", "image/png"],
+    ["favicon-32x32.png", "image/png"],
+    ["apple-touch-icon.png", "image/png"],
+    ["symbol.svg", "image/svg+xml"],
+  ]) {
+    const asset = await fetch(url + file);
+    assert.equal(asset.status, 200, file);
+    assert.equal(asset.headers.get("content-type"), contentType, file);
+    assert.equal(asset.headers.get("x-content-type-options"), "nosniff", file);
+    assert.deepEqual(Buffer.from(await asset.arrayBuffer()), await readFile(join(viewer, file)), file);
+  }
+  for (const rejected of ["other.svg", "other.png", "other.ico", "%2e%2e%2fassets%2fbrand%2fsymbol.svg", "favicon.ico/%2e%2e/package.json", "favicon.ico/extra"]) {
+    assert.equal((await fetch(url + rejected)).status, 404, rejected);
+  }
   const fonts = ["Sans-Regular", "Sans-SemiBold", "SansCondensed-Bold", "Mono-Regular", "Mono-SemiBold", "Mono-Bold"];
   for (const font of fonts) {
     const asset = await fetch(url + `fonts/IBMPlex${font}-Latin1.woff2`);
@@ -559,7 +576,7 @@ async function probeViewports(t, probe, viewports, locales, site) {
 }
 
 async function serveSite(t, directory) {
-  const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript",
+  const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".ico": "image/x-icon", ".svg": "image/svg+xml",
     ".css": "text/css", ".json": "application/json", ".png": "image/png", ".webp": "image/webp", ".woff2": "font/woff2" };
   const server = createServer(async (request, response) => {
     const pathname = new URL(request.url, "http://127.0.0.1").pathname;
@@ -1792,7 +1809,10 @@ test("static viewer persists comment edits and exports only selected evidence", 
         reported[1].querySelector(".comment-body").textContent === "Keep the calculated total." &&
         !report.querySelector(".comment-menu, .comment-form"),
       dateCount: report.querySelectorAll(".comment time[datetime]").length,
-      noExternalAssets: !report.querySelector("link, script") && sources.every((src, i) => src === expected[i]) &&
+      noExternalAssets: !report.querySelector('link:not([rel="icon"][href^="data:image/svg+xml;charset=utf-8,"]), script') &&
+        Boolean(report.querySelector('link[rel="icon"][type="image/svg+xml"][href^="data:image/svg+xml;charset=utf-8,"]')) &&
+        Boolean(report.querySelector("header.report-brand svg.report-brand-logo")) &&
+        sources.every((src, i) => src === expected[i]) &&
         sources.length === 2 && report.querySelector("style").textContent.includes("url(\"data:font/woff2;"),
       language: report.documentElement.lang,
       metadata: [...report.querySelectorAll(".meta code")].map((item) => item.textContent),
@@ -2305,7 +2325,9 @@ test("grouped report exports selected steps and checks in a light, printable tab
       values: dataCells.slice(2).map((cell) => [...cell.querySelectorAll(".grouped-report-values code")].map(({ textContent }) => textContent)),
       comments: [...report.querySelectorAll(".comment-body")].map(({ textContent }) => textContent),
       inlineImages: report.images.length === 4 && [...report.images].every(({ src }) => src.startsWith("data:image/webp;")),
-      noExternalAssets: !report.querySelector("link, script"),
+      noExternalAssets: !report.querySelector('link:not([rel="icon"][href^="data:image/svg+xml;charset=utf-8,"]), script') &&
+        Boolean(report.querySelector('link[rel="icon"][type="image/svg+xml"][href^="data:image/svg+xml;charset=utf-8,"]')) &&
+        Boolean(report.querySelector("header.report-brand svg.report-brand-logo")),
       narrowLayout,
       splits: [...wideReport.querySelectorAll(".grouped-report table")].map((table) =>
         [...table.querySelectorAll("thead .exhibit-target")].map(({ textContent }) => textContent)),
@@ -2739,6 +2761,48 @@ test("export styles guard print media and image orientation detection handles PN
   assert.equal(isPortraitImage(new Uint8Array(landscapeWebp)), false);
 });
 
+test("official 05 Proof brand assets align across viewer, standalone export, and READMEs", async () => {
+  const repoRoot = join(__dirname, "..");
+  const faviconSvg = (await readFile(join(viewer, "favicon.svg"), "utf8")).trim();
+  const lockupLight = await readFile(join(repoRoot, "assets/brand/lockup-light.svg"), "utf8");
+  const evidenceSource = await readFile(join(viewer, "evidence.js"), "utf8");
+  const { inlineFavicon, reportBrandSvg } = runInNewContext(evidenceSource + "\n({ inlineFavicon, reportBrandSvg })", {
+    fetch: async (path) => {
+      assert.equal(path, "./favicon.svg");
+      return { ok: true, status: 200, text: async () => faviconSvg };
+    },
+  });
+  const dataUri = await inlineFavicon();
+  assert.ok(dataUri.startsWith("data:image/svg+xml;charset=utf-8,"));
+  assert.equal(decodeURIComponent(dataUri.slice("data:image/svg+xml;charset=utf-8,".length)), faviconSvg);
+  assert.match(reportBrandSvg, /class="report-brand-logo"/);
+  assert.match(reportBrandSvg, /aria-label="alibai — Alibi for AI"/);
+  const wordmarkPaths = [...lockupLight.matchAll(/<path d="([^"]+)" fill="(?:#14171D|#5A6172)"\/>/g)].map(([, d]) => d);
+  assert.equal(wordmarkPaths.length, 2);
+  for (const pathData of wordmarkPaths) assert.ok(reportBrandSvg.includes(pathData));
+
+  const tokens = await readFile(join(viewer, "tokens.css"), "utf8");
+  assert.match(tokens, /--al-brand:\s*#E0582E;/);
+  assert.match(tokens, /--al-brand:\s*#F2754B;/);
+  const indexHtml = await readFile(join(viewer, "index.html"), "utf8");
+  assert.doesNotMatch(indexHtml, /<a class="logo"[^>]*>alib<b>ai<\/b><\/a>/);
+  assert.match(indexHtml, /<svg class="logo-mark" viewBox="0 0 64 64"/);
+
+  for (const file of [
+    "symbol.svg", "symbol-light.svg", "symbol-dark.svg", "mono.svg",
+    "lockup-light.svg", "lockup-dark.svg", "lockup-light.png", "lockup-dark.png",
+  ]) {
+    assert.ok((await stat(join(repoRoot, "assets/brand", file))).size > 0, file);
+  }
+  const baseUrl = "https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/assets/brand/";
+  for (const readme of ["README.md", "README.ko.md", "README.ja.md"]) {
+    const content = await readFile(join(repoRoot, readme), "utf8");
+    assert.ok(content.includes(`media="(prefers-color-scheme: dark)" srcset="${baseUrl}lockup-dark.svg"`), readme);
+    assert.ok(content.includes(`media="(prefers-color-scheme: light)" srcset="${baseUrl}lockup-light.svg"`), readme);
+    assert.ok(content.includes(`alt="alibai — Alibi for AI" src="${baseUrl}lockup-light.png" width="360"`), readme);
+  }
+});
+
 test("timeline HTML and PDF exports match viewer styling, keep captures on one row, and default toggles closed", {
   skip: !chromium, timeout: 25000,
 }, async (t) => {
@@ -2791,6 +2855,8 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
   assert.doesNotMatch(exportedHtml, /class="screenshot-title"/);
   assert.match(exportedHtml, /data-theme="dark"/);
   assert.match(exportedHtml, /class="thumb portrait"/);
+  assert.match(exportedHtml, /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml;charset=utf-8,/);
+  assert.match(exportedHtml, /<header class="report-brand"><svg[^>]*class="report-brand-logo"/);
 
   await writeFile(join(root, "timeline-export.html"), exportedHtml, "utf8");
   const exportedSite = await serveSite(t, root);
