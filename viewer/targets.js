@@ -21,7 +21,7 @@ function targetButton(label, className, action, focusKey) {
 }
 
 function targetSegment(label, options, selected, select) {
-  const group = el("div", "target-segment");
+  const group = el("div", "target-segment seg glass");
   group.setAttribute("role", "group");
   group.setAttribute("aria-label", label);
   for (const [value, text] of options) {
@@ -239,7 +239,7 @@ async function writeTargetPreset(change) {
 }
 
 function targetPopover(trigger, outlet, content, options = {}) {
-  const popover = el("div", "target-popover", content);
+  const popover = el("div", "target-popover glass", content);
   popover.setAttribute("popover", "auto");
   popover.setAttribute("role", "dialog");
   popover.setAttribute("aria-label", options.label ?? content.querySelector("h2")?.textContent ?? t("preset"));
@@ -664,7 +664,7 @@ function renderTargets() {
   save.disabled = targetScanning || (selected !== null && !dirty);
   const notice = presetConflict ? el("p", "export-status", t(targetError)) : null;
   if (notice) notice.setAttribute("role", "alert");
-  page.append(el("div", "target-summary-bar", summary, el("div", "target-actions", revert, save), ...(notice ? [notice] : [])), outlet);
+  page.append(el("div", "target-summary-bar glass", summary, el("div", "target-actions", revert, save), ...(notice ? [notice] : [])), outlet);
   return { page, title };
 }
 

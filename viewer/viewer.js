@@ -64,7 +64,7 @@ let activeComments;
 const selections = new Map();
 const exhibitGroups = { width: "screenWidth", device: "deviceLabel", os: "osLabel" };
 
-const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational" };
+const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", skip: "skip" };
 const t = (key, values) => translate(locale, key, values);
 const sameData = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -89,10 +89,37 @@ function heading(text) {
   return node;
 }
 
+const badgeIconPaths = {
+  pass: "M3.5 6.2 5.2 7.9 8.6 4.2",
+  fail: "M4.1 4.1 7.9 7.9M7.9 4.1 4.1 7.9",
+  skip: "M3.8 6h4.4",
+};
+
+function badgeIcon(result) {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 12 12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+  const circle = document.createElementNS(namespace, "circle");
+  circle.setAttribute("cx", "6");
+  circle.setAttribute("cy", "6");
+  circle.setAttribute("r", "5");
+  circle.setAttribute("fill", "currentColor");
+  circle.setAttribute("fill-opacity", "0.16");
+  const path = document.createElementNS(namespace, "path");
+  path.setAttribute("d", badgeIconPaths[result] ?? badgeIconPaths.skip);
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.6");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.append(circle, path);
+  return svg;
+}
+
 function badge(result, key) {
-  const node = el("span", `badge ${result}`, t(key));
-  if (key === "holdsVerdict" || key === "brokenVerdict") node.lang = "en";
-  return node;
+  const tone = result === "pass" || result === "fail" || result === "skip" ? result : `${result} skip`;
+  return el("span", `badge ${tone}`, badgeIcon(result), t(key));
 }
 
 function link(text, href, className) {
@@ -711,6 +738,9 @@ function showList() {
   }
   const status = el("p", "empty");
   status.setAttribute("role", "status");
+  const verdictSegment = el("div", "seg glass");
+  verdictSegment.setAttribute("role", "group");
+  verdictSegment.setAttribute("aria-label", t("verdict"));
   const buttons = Object.entries({ all: "all", fail: "broken", pass: "holds" }).map(([key, label]) => {
     const button = el("button", "chip");
     button.type = "button";
@@ -718,10 +748,10 @@ function showList() {
       filter = key;
       updateRows();
     });
-    controls.append(button);
+    verdictSegment.append(button);
     return { key, label, button };
   });
-  controls.append(search);
+  controls.append(verdictSegment, search);
 
   function updateSelection() {
     const eligible = visibleRuns().filter(({ verdict }) => verdict);
@@ -1039,7 +1069,7 @@ function showCase(run, params = new URLSearchParams()) {
       !sameData(run.steps, latest.steps) || !sameData(run.checks, latest.checks);
     if (run.verdict !== latest.verdict) {
       announcement.textContent = t(verdicts[latest.verdict] ?? "inProgress");
-      announcement.lang = ["pass", "fail"].includes(latest.verdict) ? "en" : locale;
+      announcement.lang = locale;
     }
     run = latest;
     if (exhibitsChanged) exhibits = timeline(run);
@@ -1153,7 +1183,7 @@ function showEvidence(evidence, run, exhibits, state) {
   const pdf = el("button", "evidence-button report-pdf", "PDF");
   const exportStatus = el("p", "export-status");
   exportStatus.setAttribute("role", "status");
-  const remote = el("div", "export-remote",
+  const remote = el("div", "export-remote glass",
     el("div", "remote-selection", count, clear), el("div", "report-actions", pdf, html), exportStatus);
   remote.setAttribute("role", "group");
   remote.setAttribute("aria-label", t("reportActions"));
@@ -1678,8 +1708,25 @@ function comparisonLabel(action, labels) {
 
 function comparisonContent(action, images, labels, position) {
   const label = comparisonLabel(action, labels);
-  const handle = el("span", "handle");
+  const knobSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  knobSvg.setAttribute("viewBox", "0 0 16 16");
+  knobSvg.setAttribute("fill", "none");
+  knobSvg.setAttribute("aria-hidden", "true");
+  const knobPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  knobPath.setAttribute("d", "M5.5 4.5 2.5 8l3 3.5M10.5 4.5l3 3.5-3 3.5");
+  knobPath.setAttribute("stroke", "currentColor");
+  knobPath.setAttribute("stroke-width", "1.6");
+  knobPath.setAttribute("stroke-linecap", "round");
+  knobPath.setAttribute("stroke-linejoin", "round");
+  knobSvg.append(knobPath);
+  const knob = el("span", "handle-knob glass", knobSvg);
+  const handle = el("span", "handle", knob);
   handle.setAttribute("aria-hidden", "true");
+  const caps = labels.map((side, index) => {
+    const cap = el("span", `compare-cap ${index === 0 ? "compare-cap-left" : "compare-cap-right"} glass`, t(side));
+    cap.setAttribute("aria-hidden", "true");
+    return cap;
+  });
   const slider = el("input", "");
   slider.type = "range";
   slider.min = "0";
@@ -1688,7 +1735,7 @@ function comparisonContent(action, images, labels, position) {
   slider.setAttribute("aria-label", label);
   const [before, after] = images;
   after.classList.add("after");
-  const comparison = el("div", "comparison", ...images, handle, slider);
+  const comparison = el("div", "comparison", ...images, ...caps, handle, slider);
   const proportion = el("span", "mono");
   proportion.setAttribute("aria-hidden", "true");
   const update = () => {

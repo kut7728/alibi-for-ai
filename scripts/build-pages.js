@@ -15,9 +15,6 @@ const examples = [
 const assets = [
   "index.html", "favicon.ico", "favicon.svg", "favicon-16x16.png", "favicon-32x32.png", "apple-touch-icon.png", "symbol.svg",
   "tokens.css", "viewer.css", "messages.js", "evidence.js", "devices.js", "targets.js", "grouped-view.js", "viewer.js",
-  "fonts/OFL.txt",
-  ...["Sans-Regular", "Sans-SemiBold", "SansCondensed-Bold", "Mono-Regular", "Mono-SemiBold", "Mono-Bold"]
-    .map((font) => `fonts/IBMPlex${font}-Latin1.woff2`),
 ];
 
 function assertDemoComments(comments, run, source) {

@@ -14,11 +14,6 @@ import { DataDirError, RunStore, sharedDataDir, type CommentChange } from "./sto
 import { runId, type ProjectMetadata, type Run } from "./report";
 
 const host = "127.0.0.1";
-const fonts = [
-  "IBMPlexSans-Regular-Latin1.woff2", "IBMPlexSans-SemiBold-Latin1.woff2",
-  "IBMPlexSansCondensed-Bold-Latin1.woff2",
-  "IBMPlexMono-Regular-Latin1.woff2", "IBMPlexMono-SemiBold-Latin1.woff2", "IBMPlexMono-Bold-Latin1.woff2",
-];
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/favicon.ico", ["favicon.ico", "image/x-icon"]],
@@ -35,7 +30,6 @@ const assets = new Map([
   ["/evidence.js", ["evidence.js", "text/javascript; charset=utf-8"]],
   ["/devices.js", ["devices.js", "text/javascript; charset=utf-8"]],
   ["/targets.js", ["targets.js", "text/javascript; charset=utf-8"]],
-  ...fonts.map((file): [string, string[]] => [`/fonts/${file}`, [`fonts/${file}`, "font/woff2"]]),
 ]);
 const imageTypes = new Map([
   [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".webp", "image/webp"],

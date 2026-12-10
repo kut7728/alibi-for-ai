@@ -149,12 +149,9 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
   for (const rejected of ["other.svg", "other.png", "other.ico", "%2e%2e%2fassets%2fbrand%2fsymbol.svg", "favicon.ico/%2e%2e/package.json", "favicon.ico/extra"]) {
     assert.equal((await fetch(url + rejected)).status, 404, rejected);
   }
-  const fonts = ["Sans-Regular", "Sans-SemiBold", "SansCondensed-Bold", "Mono-Regular", "Mono-SemiBold", "Mono-Bold"];
-  for (const font of fonts) {
-    const asset = await fetch(url + `fonts/IBMPlex${font}-Latin1.woff2`);
-    assert.equal(asset.status, 200);
-    assert.equal(asset.headers.get("content-type"), "font/woff2");
-    assert.equal(Buffer.from(await asset.arrayBuffer()).subarray(0, 4).toString(), "wOF2");
+  const removedFonts = ["Sans-Regular", "Sans-SemiBold", "SansCondensed-Bold", "Mono-Regular", "Mono-SemiBold", "Mono-Bold"];
+  for (const font of removedFonts) {
+    assert.equal((await fetch(url + `fonts/IBMPlex${font}-Latin1.woff2`)).status, 404);
   }
   assert.equal((await fetch(url + "fonts/OFL.txt")).status, 404);
   const list = await (await fetch(url + "api/runs")).json();
@@ -472,13 +469,14 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(list, /1 invalid run skipped/);
   assert.match(list, /&lt;img src=x onerror=alert\(1\)&gt; Basket/);
   assert.doesNotMatch(list, /<img\b/);
-  assert.match(list, /Alibi broken/);
+  assert.match(list, /class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span>/);
+  assert.doesNotMatch(list, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
   const detail = await dump(`?lang=en#case/${sample.id}`, "detail-profile");
   const [, caseHeader] = detail.match(/<section class="summary"><header class="case-header">(.*?)<\/header><h1/s) ?? [];
   assert.ok(caseHeader, "Expected the header band above the case title");
   assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
   assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg/);
-  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div>$/);
+  assert.match(caseHeader, /<div class="counts"><span class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Evidence<\/span><\/div><\/div>$/);
   assert.match(detail, /<\/h1><p class="case-targets">.*?375px · 1440px.*?<\/p><p class="note">[^<]+<\/p><details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<p class="note">The basket count increases and the confirmation appears\.<\/p>/);
@@ -519,8 +517,10 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(ja, /aria-label="事件記録に戻る"/);
   assert.match(ja, /証拠のタイムライン/);
   assert.match(ja, /期待値が設定されていません/);
+  assert.match(ko, /class="badge fail"><svg[^>]*>.*?<\/svg>실패<\/span>/);
+  assert.match(ja, /class="badge fail"><svg[^>]*>.*?<\/svg>失敗<\/span>/);
   for (const localized of [ko, ja]) {
-    assert.match(localized, /lang="en">Alibi broken/);
+    assert.doesNotMatch(localized, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
     assert.match(localized, /ASSERT_EQ_FAILED/);
     assert.match(localized, new RegExp('title="' + sample.createdAt + '"'));
   }
@@ -536,7 +536,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   await writeFile(join(runs, dirty.id, "run.json"), JSON.stringify(dirty));
   const changedCase = (locale) => dump(`?lang=${locale}#case/${dirty.id}`, `${locale}-dirty-profile`);
   const [changed, changedKo, changedJa] = await Promise.all(["en", "ko", "ja"].map(changedCase));
-  assert.match(changed, /<div class="count"><b>0<\/b><span>Exhibits<\/span><\/div><\/div><\/header>/);
+  assert.match(changed, /<div class="count"><b>0<\/b><span>Evidence<\/span><\/div><\/div><\/header>/);
   assert.match(changed, /<dt>Started<\/dt><dd><details><summary title="a{64}">Uncommitted changes \(2 files, hash a{12}\)<\/summary>/);
   assert.match(changed, /<dt>Ended<\/dt><dd><details><summary>Uncommitted changes \(1 file, hash unavailable\)<\/summary>/);
   assert.match(changed, /<ul><li><code>src\/cart\.js<\/code><\/li><li><code>&lt;img src=x onerror=alert\(1\)&gt;<\/code><\/li><\/ul>/);
@@ -1581,7 +1581,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     initial: ["substituted", "ok", "substituted", "ok", "ok"],
     matches: [["substituted", "demo-iphone-se"], ["ok", "web:412"]],
     defaults: ["Small phones", "Small phones"],
-    labels: ["All · Exhibits 6 · 2 failed", "375px · Exhibits 2 · 1 failed", "1440px · Exhibits 1"],
+    labels: ["All · Evidence 6 · 2 failed", "375px · Evidence 2 · 1 failed", "1440px · Evidence 1"],
     header: "375px",
     used: "Screen width 375px · 1440px · Preset Small phones",
     webGroupControl: false,
@@ -1813,7 +1813,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
         Boolean(report.querySelector('link[rel="icon"][type="image/svg+xml"][href^="data:image/svg+xml;charset=utf-8,"]')) &&
         Boolean(report.querySelector("header.report-brand svg.report-brand-logo")) &&
         sources.every((src, i) => src === expected[i]) &&
-        sources.length === 2 && report.querySelector("style").textContent.includes("url(\"data:font/woff2;"),
+        sources.length === 2 && !/IBM Plex|data:font\/woff2/i.test(report.querySelector("style").textContent),
       language: report.documentElement.lang,
       metadata: [...report.querySelectorAll(".meta code")].map((item) => item.textContent),
     }, "*");
@@ -2340,7 +2340,7 @@ test("grouped report exports selected steps and checks in a light, printable tab
     theme: "light", paper: true, rowBreak: true,
     headers: [["col", "Action"], ["col", "375px"], ["col", "1440px"]],
     rows: [["row", "Apply the SAVE10 coupon"], ["row", "applyCoupon(code, total)"]],
-    results: ["Fail", "Pass", "Fail", "Pass"], values: [["17.99", "18"], ["17.99", "17.99"]],
+    results: ["Failed", "Passed", "Failed", "Passed"], values: [["17.99", "18"], ["17.99", "17.99"]],
     comments: [sampleComments[sample.steps[2].id][0].text, "Phone total differs.", sampleComments[sample.steps[5].id][0].text,
       sampleComments[sample.checks[1].id][0].text, "Desktop expectation holds."],
     inlineImages: true, noExternalAssets: true, narrowLayout: ["table-header-group", "table-row"],
@@ -2744,7 +2744,7 @@ test("screenshot copy feedback stays visible and an available image can still op
 test("export styles guard print media and image orientation detection handles PNG and WebP", async () => {
   const css = await readFile(join(viewer, "viewer.css"), "utf8");
   assert.doesNotMatch(css, /@media\s*\(max-width:\s*(?:760|640|480)px\)\s*\{/);
-  assert.match(css, /@media print\s*\{[\s\S]*?:root,\s*body\s*\{[\s\S]*?background:\s*var\(--al-paper\);[\s\S]*?print-color-adjust:\s*exact;[\s\S]*?-webkit-print-color-adjust:\s*exact;/);
+  assert.match(css, /@media print\s*\{[\s\S]*?:root,\s*body\s*\{[\s\S]*?background:\s*var\(--al-bg\);[\s\S]*?print-color-adjust:\s*exact;[\s\S]*?-webkit-print-color-adjust:\s*exact;/);
   assert.match(css, /\.case-report\s+\.summary\s*\{[^}]*grid-row:\s*auto/);
   assert.match(css, /\.screenshot-pair\.capture-trio\s*\{\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
   assert.doesNotMatch(css, /\.capture-stills\.screenshot-pair\s*\{/);
@@ -2782,8 +2782,11 @@ test("official 05 Proof brand assets align across viewer, standalone export, and
   for (const pathData of wordmarkPaths) assert.ok(reportBrandSvg.includes(pathData));
 
   const tokens = await readFile(join(viewer, "tokens.css"), "utf8");
-  assert.match(tokens, /--al-brand:\s*#E0582E;/);
-  assert.match(tokens, /--al-brand:\s*#F2754B;/);
+  assert.match(tokens, /--al-c-coral-500:\s*#E0582E;/);
+  assert.match(tokens, /--al-c-coral-300:\s*#F2754B;/);
+  assert.match(tokens, /--al-c-cream:\s*#FFF0D6;/);
+  assert.doesNotMatch(tokens, /--al-(?:paper|ink|line|tape|diff|shadow(?![\w-])|brand)\b/);
+  assert.doesNotMatch(tokens, /IBM Plex|fonts\.googleapis/i);
   const indexHtml = await readFile(join(viewer, "index.html"), "utf8");
   assert.doesNotMatch(indexHtml, /<a class="logo"[^>]*>alib<b>ai<\/b><\/a>/);
   assert.match(indexHtml, /<svg class="logo-mark" viewBox="0 0 64 64"/);
@@ -3483,7 +3486,7 @@ test("viewer renders project selector, branch/worktree stack, disambiguated dupl
   assert.equal(initialState.triggerCount, "2");
   assert.deepEqual(initialState.headingOrder, ["h1", "project", "cleanup"]);
   assert.equal(initialState.branchTh, "Branch / Worktree");
-  assert.deepEqual(initialState.chips, ["All 2", "Broken 1", "Holds 1"]);
+  assert.deepEqual(initialState.chips, ["All 2", "Failed 1", "Passed 1"]);
   assert.deepEqual(initialState.rows, [
     { title: "Linked checkout case", branch: "feat/worktree-ui", worktree: "app-feat-wt" },
     { title: "Main checkout case", branch: "main", worktree: "app" },
@@ -3518,7 +3521,7 @@ test("viewer renders project selector, branch/worktree stack, disambiguated dupl
     })),
   }))()`);
   assert.equal(allState.triggerName, "All projects");
-  assert.deepEqual(allState.chips, ["All 4", "Broken 2", "Holds 2"]);
+  assert.deepEqual(allState.chips, ["All 4", "Failed 2", "Passed 2"]);
   const byTitle = Object.fromEntries(allState.rows.map((r) => [r.title, r]));
   assert.equal(byTitle["Linked checkout case"].worktree, "app · app-feat-wt");
   assert.equal(byTitle["Main checkout case"].worktree, "app");
@@ -3779,12 +3782,12 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
   await reloaded;
   await waitFor('window.__mockSubscribedEvents?.includes("alibai://runs-changed") && document.querySelectorAll("tbody tr").length >= 3');
 
-  // Select project "app-alpha", set search query "Checkout", and activate "Holds" filter chip.
+  // Select project "app-alpha", set search query "Checkout", and activate "Passed" filter chip.
   await evaluate('document.querySelector(".project-selector").click()');
   await waitFor('document.querySelector(".project-menu")');
   await evaluate(`[...document.querySelectorAll(".project-menu .preset-option")].find((btn) => btn.textContent.includes("app-alpha")).click()`);
   await evaluate('(() => { const input = document.querySelector(".search"); input.value = "Checkout"; input.dispatchEvent(new Event("input")); })()');
-  await evaluate('[...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Holds")).click()');
+  await evaluate('[...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Passed")).click()');
   await waitFor('document.querySelectorAll("tbody tr").length === 1');
 
   // Add a new passing run to app-alpha and emit alibai://runs-changed immediately.
@@ -3804,7 +3807,7 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
     titles: [...document.querySelectorAll("tbody tr .case-title a")].map((a) => a.textContent),
     project: document.querySelector(".project-selector-name").textContent,
     search: document.querySelector(".search").value,
-    holdsPressed: [...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Holds")).getAttribute("aria-pressed"),
+    holdsPressed: [...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Passed")).getAttribute("aria-pressed"),
   })`);
   assert.deepEqual(listState, {
     titles: ["Checkout live watch", "Checkout baseline"],
@@ -3843,7 +3846,7 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
     dialogOpen: Boolean(document.querySelector("dialog.screenshot-dialog[open]")),
   })`);
   assert.deepEqual(detailState, {
-    verdict: "Alibi holds",
+    verdict: "Passed",
     exhibits: 2,
     draft: "Unsaved draft must survive live refresh",
     dialogOpen: true,
@@ -4128,4 +4131,100 @@ test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and sta
   assert.deepEqual(await evaluate("window.__mockSubscribedEvents"), []);
 
   await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+});
+
+test("design system v0.3 enforces cream segmented control in light/dark, SVG status badges, glass control layer, and zero IBM Plex", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=en` });
+  await waitFor('document.querySelector(".filters .seg button[aria-pressed=true]")');
+
+  for (const [themeName, expectedSegFg, expectedBg, expectedSurface] of [
+    ["Light", "rgb(29, 29, 31)", "rgb(245, 245, 247)", "rgb(255, 255, 255)"],
+    ["Dark", "rgb(14, 14, 15)", "rgb(14, 14, 15)", "rgb(28, 28, 30)"],
+  ]) {
+    await evaluate(`settings.showPopover(); settings.querySelector('[data-theme="${themeName}"]').click();`);
+    const listAudit = await evaluate(`(() => {
+      const activeFilter = document.querySelector('.filters .seg button[aria-pressed="true"]');
+      const activeTheme = document.querySelector('.settings-options button[data-theme][aria-pressed="true"]');
+      const bodyStyle = getComputedStyle(document.body);
+      const tableBox = getComputedStyle(document.querySelector(".table-box"));
+      const appbar = getComputedStyle(document.querySelector(".appbar"));
+      const settingsStyle = getComputedStyle(document.querySelector(".settings"));
+      return {
+        theme: document.documentElement.dataset.theme,
+        bodyBg: bodyStyle.backgroundColor,
+        bodyFont: bodyStyle.fontFamily,
+        tableSurfaceBg: tableBox.backgroundColor,
+        tableBackdrop: tableBox.backdropFilter,
+        appbarBackdrop: appbar.backdropFilter,
+        settingsBackdrop: settingsStyle.backdropFilter,
+        filterActiveBg: getComputedStyle(activeFilter).backgroundColor,
+        filterActiveFg: getComputedStyle(activeFilter).color,
+        settingsActiveBg: getComputedStyle(activeTheme).backgroundColor,
+        settingsActiveFg: getComputedStyle(activeTheme).color,
+        listText: document.body.textContent,
+      };
+    })()`);
+    assert.equal(listAudit.theme, themeName.toLowerCase());
+    assert.equal(listAudit.bodyBg, expectedBg);
+    assert.doesNotMatch(listAudit.bodyFont, /IBM Plex/i);
+    assert.equal(listAudit.tableSurfaceBg, expectedSurface);
+    assert.equal(listAudit.tableBackdrop, "none");
+    assert.match(listAudit.appbarBackdrop, /blur\(/);
+    assert.match(listAudit.settingsBackdrop, /blur\(/);
+    assert.equal(listAudit.filterActiveBg, "rgb(255, 240, 214)");
+    assert.equal(listAudit.filterActiveFg, expectedSegFg);
+    assert.equal(listAudit.settingsActiveBg, "rgb(255, 240, 214)");
+    assert.equal(listAudit.settingsActiveFg, expectedSegFg);
+    assert.doesNotMatch(listAudit.listText, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
+    await evaluate("settings.hidePopover()");
+  }
+
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".target-segment button[aria-pressed=true]") && document.querySelector(".badge.pass svg")');
+
+  for (const [themeName, expectedSegFg] of [["Light", "rgb(29, 29, 31)"], ["Dark", "rgb(14, 14, 15)"]]) {
+    await evaluate(`settings.showPopover(); settings.querySelector('[data-theme="${themeName}"]').click(); settings.hidePopover();`);
+    const detailAudit = await evaluate(`(() => {
+      const segActive = document.querySelector('.target-segment button[aria-pressed="true"]');
+      const passBadge = document.querySelector(".badge.pass");
+      const failBadge = document.querySelector(".badge.fail");
+      const skipBadge = document.querySelector(".badge.skip");
+      const summary = getComputedStyle(document.querySelector(".summary"));
+      const exhibit = getComputedStyle(document.querySelector(".exhibit"));
+      const labelStyle = getComputedStyle(document.querySelector(".label"));
+      return {
+        segBg: getComputedStyle(segActive).backgroundColor,
+        segFg: getComputedStyle(segActive).color,
+        passHasSvg: Boolean(passBadge?.querySelector("svg")),
+        passText: passBadge?.textContent,
+        failHasSvg: Boolean(failBadge?.querySelector("svg")),
+        failText: failBadge?.textContent,
+        skipHasSvg: Boolean(skipBadge?.querySelector("svg")),
+        skipText: skipBadge?.textContent,
+        summaryBackdrop: summary.backdropFilter,
+        exhibitBackdrop: exhibit.backdropFilter,
+        labelTransform: labelStyle.textTransform,
+        tagTexts: [...document.querySelectorAll(".exhibit-head .tag")].slice(0, 3).map((n) => n.textContent),
+        detailText: document.body.textContent,
+      };
+    })()`);
+    assert.equal(detailAudit.segBg, "rgb(255, 240, 214)");
+    assert.equal(detailAudit.segFg, expectedSegFg);
+    assert.equal(detailAudit.passHasSvg, true);
+    assert.equal(detailAudit.passText, "Passed");
+    assert.equal(detailAudit.failHasSvg, true);
+    assert.equal(detailAudit.failText, "Failed");
+    assert.equal(detailAudit.skipHasSvg, true);
+    assert.equal(detailAudit.skipText, "Info");
+    assert.equal(detailAudit.summaryBackdrop, "none");
+    assert.equal(detailAudit.exhibitBackdrop, "none");
+    assert.equal(detailAudit.labelTransform, "none");
+    assert.deepEqual(detailAudit.tagTexts, ["#A", "#B", "#C"]);
+    assert.doesNotMatch(detailAudit.detailText, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
+  }
 });
