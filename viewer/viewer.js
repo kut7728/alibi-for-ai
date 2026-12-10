@@ -219,6 +219,7 @@ function applyTheme() {
   for (const button of themeButtons) {
     button.setAttribute("aria-pressed", String(button.dataset.theme === theme));
   }
+  window.AlibaiDesktopUI?.syncExternal?.();
 }
 
 settings.addEventListener("beforetoggle", ({ newState }) => {
@@ -237,6 +238,7 @@ function renderDesktopSettings() {
     settingsAutostartError.hidden = !autostartFailed;
     settingsAutostartError.textContent = autostartFailed ? t("autostartError") : "";
   }
+  window.AlibaiDesktopUI?.syncExternal?.();
 }
 
 async function refreshAutostart() {
@@ -356,6 +358,7 @@ function applyLocale() {
   }
   for (const button of themeButtons) button.textContent = t(button.dataset.theme.toLowerCase());
   if (demoFiles) files = localizeDemoFiles(demoFiles);
+  window.AlibaiDesktopUI?.syncExternal?.();
   render();
 }
 
@@ -2182,6 +2185,56 @@ if (desktopListen) {
   desktopListen("alibai://download-finished", (event) => {
     showDownloadToast(event?.payload ?? {});
   }).catch(() => {});
+}
+
+if (desktopInvoke && window.AlibaiDesktopUI) {
+  void window.AlibaiDesktopUI.init({
+    t,
+    getLocale: () => locale,
+    setLocale: (next) => {
+      if (!Object.hasOwn(messages, next)) return;
+      locale = next;
+      savePreference("alibai-lang", locale);
+      applyLocale();
+      if (!onTargets()) render();
+    },
+    getTheme: () => theme,
+    setTheme: (next) => {
+      theme = next;
+      savePreference("alibai-theme", theme);
+      applyTheme();
+    },
+    getAutostart: () => autostartEnabled,
+    toggleAutostart: async () => {
+      if (autostartPending) return;
+      const request = ++autostartRequest;
+      autostartPending = true;
+      autostartFailed = false;
+      renderDesktopSettings();
+      try {
+        const actual = await desktopInvoke("set_autostart_enabled", { enabled: !autostartEnabled });
+        if (request === autostartRequest) {
+          autostartEnabled = Boolean(actual);
+          autostartFailed = false;
+        }
+      } catch {
+        if (request === autostartRequest) autostartFailed = true;
+      } finally {
+        if (request === autostartRequest) {
+          autostartPending = false;
+          renderDesktopSettings();
+        }
+      }
+    },
+    openRun: (runId) => {
+      location.hash = `#case/${runId}`;
+    },
+    getRuns: () => files?.runs ?? [],
+    refreshRuns: () => refreshRunsNow(),
+    desktopInvoke,
+    desktopListen,
+    isDemo: Boolean(demoRunsUrl),
+  });
 }
 
 window.addEventListener("hashchange", () => render(true));

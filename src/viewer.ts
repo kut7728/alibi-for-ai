@@ -12,6 +12,7 @@ import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
 import { DataDirError, RunStore, sharedDataDir, type CommentChange } from "./store";
 import { runId, type ProjectMetadata, type Run } from "./report";
+import { inspectSkills, installSkillsForAgents, isSkillAgent, type SkillAgent } from "./skill";
 
 const host = "127.0.0.1";
 const assets = new Map([
@@ -24,8 +25,10 @@ const assets = new Map([
   ["/symbol.svg", ["symbol.svg", "image/svg+xml"]],
   ["/tokens.css", ["tokens.css", "text/css; charset=utf-8"]],
   ["/viewer.css", ["viewer.css", "text/css; charset=utf-8"]],
+  ["/desktop-ui.css", ["desktop-ui.css", "text/css; charset=utf-8"]],
   ["/grouped-view.js", ["grouped-view.js", "text/javascript; charset=utf-8"]],
   ["/viewer.js", ["viewer.js", "text/javascript; charset=utf-8"]],
+  ["/desktop-ui.js", ["desktop-ui.js", "text/javascript; charset=utf-8"]],
   ["/messages.js", ["messages.js", "text/javascript; charset=utf-8"]],
   ["/evidence.js", ["evidence.js", "text/javascript; charset=utf-8"]],
   ["/devices.js", ["devices.js", "text/javascript; charset=utf-8"]],
@@ -68,6 +71,16 @@ function isConfirmedRun(value: unknown): value is { id: string; comments: number
   if (!value || typeof value !== "object" || Object.keys(value).length !== 2) return false;
   const { id, comments } = value as { id?: unknown; comments?: number };
   return isRunId(id) && typeof comments === "number" && Number.isSafeInteger(comments) && comments >= 0;
+}
+
+function parseSkillInstall(value: unknown): { agents: SkillAgent[]; force: boolean } | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const record = value as Record<string, unknown>;
+  if (!Object.keys(record).every((key) => key === "agents" || key === "force")) return;
+  if (!Array.isArray(record.agents) || record.agents.length === 0) return;
+  if (!record.agents.every(isSkillAgent)) return;
+  if (record.force !== undefined && typeof record.force !== "boolean") return;
+  return { agents: [...new Set(record.agents)], force: Boolean(record.force) };
 }
 
 function parseRunDeletion(value: unknown) {
@@ -227,6 +240,26 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
       return true;
     };
     try {
+      if (path === "/api/skills") {
+        if (request.method === "GET") return json(inspectSkills());
+        response.setHeader("Allow", "GET");
+        return text(405, "Method not allowed.");
+      }
+      if (path === "/api/skills/install") {
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        if (!acceptsJson()) return;
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid skill install request.");
+        }
+        const parsed = parseSkillInstall(body.value);
+        if (!parsed) return text(400, "Invalid skill install request.");
+        return json(installSkillsForAgents(parsed.agents, parsed.force));
+      }
       if (path === "/api/devices") {
         if (request.method === "GET") return json(await loadDeviceState(root));
         if (request.method === "PUT") {
