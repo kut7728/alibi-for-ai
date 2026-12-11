@@ -1432,3 +1432,294 @@ test("regression #5 rescan-while-editing: preserves detected mobile target when 
   assert.equal(saved.defaultPresets.app, "AppOnly");
   assert.equal(saved.defaultPresets.web, "WebOnly");
 });
+
+test("edge-case #1: platform-qualified target keys preserve iOS and Android targets sharing the exact same id across rescan and save", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const iosTarget = {
+    id: "shared-device-id",
+    platform: "ios",
+    formFactor: "large-phone",
+    device: "iPhone 16 Pro",
+    os: "iOS 18.2",
+  };
+  const androidTarget = {
+    id: "shared-device-id",
+    platform: "android",
+    formFactor: "large-phone",
+    device: "Pixel 9",
+    os: "Android 15",
+  };
+  const { root, configDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedPresets: {
+      presets: {
+        DualPlatform: {
+          targets: [iosTarget, androidTarget],
+          web: { widths: [375] },
+        },
+        WebOnly: {
+          targets: [],
+          web: { widths: [1440] },
+        },
+      },
+      defaultPresets: {
+        app: "DualPlatform",
+        web: "WebOnly",
+      },
+    },
+  });
+
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__androidVisible = true;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const urlStr = typeof input === "string" ? input : input.url;
+          const method = (init?.method || "GET").toUpperCase();
+          const res = await origFetch(input, init);
+          if (method === "GET" && urlStr.includes("/api/devices")) {
+            const data = await res.json();
+            data.targets = [
+              {
+                id: "shared-device-id",
+                platform: "ios",
+                formFactor: "large-phone",
+                kind: "simulator",
+                device: "iPhone 16 Pro",
+                os: "iOS 18.2",
+                booted: true,
+                available: true,
+              },
+              ...(window.__androidVisible ? [{
+                id: "shared-device-id",
+                platform: "android",
+                formFactor: "large-phone",
+                kind: "avd",
+                device: "Pixel 9",
+                os: "Android 15",
+                booted: true,
+                available: true,
+              }] : []),
+            ];
+            return new Response(JSON.stringify(data), {
+              status: res.status,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return res;
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.1.0",
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  onboardingCompleted: true,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: false,
+                  autoCheckUpdates: true,
+                  reduceTransparency: false,
+                  pendingSettings: { tab: "devices", checkUpdates: false },
+                };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "idle", currentVersion: "0.1.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  await waitFor('document.querySelector(".al-settings-pane-body")?.textContent.includes("DualPlatform")');
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-row")).find((r) => r.textContent.includes("DualPlatform")).querySelectorAll("button").forEach((b) => { if (b.textContent === "편집") b.click(); })');
+  await waitFor('Boolean(document.getElementById("al-st-preset-name"))');
+  await waitFor('!Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn--prominent")).find((b) => b.textContent.includes("변경 저장"))?.disabled');
+
+  const bodyBeforeRescan = await evaluate('document.querySelector(".al-settings-pane-body").textContent');
+  assert.match(bodyBeforeRescan, /iPhone 16 Pro · iOS 18\.2/);
+  assert.match(bodyBeforeRescan, /Pixel 9 · Android 15/);
+
+  // Hide Android device and rescan -> Pixel 9 becomes offline while iPhone 16 Pro remains online!
+  await evaluate('window.__androidVisible = false');
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-actions .al-btn")).find((b) => b.textContent.includes("이 Mac 기기 다시 검색")).click()');
+  await waitFor('document.querySelector(".al-settings-pane-body")?.textContent.includes("Pixel 9 · Android 15 (연결 안 됨)")');
+
+  // Click Save without touching checkboxes -> BOTH iOS and Android targets + App/Web defaults preserved!
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn--prominent")).find((b) => b.textContent.includes("변경 저장")).click()');
+  await waitFor('!document.getElementById("al-st-preset-name") && document.querySelector(".al-settings-pane-body").textContent.includes("DualPlatform")');
+
+  const saved = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(saved.presets.DualPlatform.targets, [iosTarget, androidTarget]);
+  assert.deepEqual(saved.presets.DualPlatform.web.widths, [375]);
+  assert.equal(saved.defaultPresets.app, "DualPlatform");
+  assert.equal(saved.defaultPresets.web, "WebOnly");
+});
+
+test("edge-case #2 & #3: Step 5 excludes only already-completed runs, detects runs started during Step 2 on finish, and ignores stale delayed Step 5 baseline fetches", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, dataDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true, // Pre-existing ALREADY-COMPLETED run must remain excluded!
+  });
+
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        const listeners = new Map();
+        window.__delayNextRunsFetch = false;
+        window.__releaseDelayedRunsFetch = null;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const urlStr = typeof input === "string" ? input : input.url;
+          if (window.__delayNextRunsFetch && urlStr.includes("/api/runs")) {
+            window.__delayNextRunsFetch = false;
+            await new Promise((resolve) => { window.__releaseDelayedRunsFetch = resolve; });
+          }
+          return origFetch(input, init);
+        };
+        window.__emitEvent = (name, payload) => {
+          for (const cb of listeners.get(name) ?? []) cb({ payload });
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.1.0",
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  onboardingCompleted: false,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: true,
+                  autoCheckUpdates: true,
+                  reduceTransparency: false,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "set_onboarding_state") return { ok: true };
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "idle", currentVersion: "0.1.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: {
+            listen: async (name, cb) => {
+              const list = listeners.get(name) ?? [];
+              list.push(cb);
+              listeners.set(name, list);
+              return () => {};
+            },
+          },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Step 1 -> Step 2
+  await waitFor('document.querySelector(".welcome-title")');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".ob-steps")');
+
+  // Edge case #3: Delay Step 5 /api/runs fetch -> click Step 5 -> immediately click Step 3 while fetch is in flight -> resolve delayed fetch -> MUST stay on Step 3!
+  await evaluate('window.__delayNextRunsFetch = true');
+  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
+  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
+  await evaluate('document.querySelectorAll(".ob-step-dot")[2].click()');
+  await waitFor('document.querySelector(".step-title")?.textContent === "사용 중인 AI 에이전트에 스킬을 설치하세요"');
+  await evaluate('window.__releaseDelayedRunsFetch()');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 3);
+  assert.equal(
+    await evaluate('document.querySelector(".step-title")?.textContent'),
+    "사용 중인 AI 에이전트에 스킬을 설치하세요",
+  );
+
+  // Edge case #2: Start an UNFINISHED run while still before Step 5 (e.g. during Step 2/3)
+  const store = new RunStore(dataDir);
+  const earlyRunId = randomUUID();
+  await store.start({
+    formatVersion: 2,
+    id: earlyRunId,
+    title: "2단계에서 시작된 진행 중 검수",
+    platform: "web",
+    createdAt: new Date().toISOString(),
+    git: { baseSha: "a".repeat(40), branch: "feat/early-run", headSha: "b".repeat(40), dirty: false },
+    project: { name: "demo", commonDir: join(root, "demo/.git"), worktree: join(root, "demo") },
+    steps: [],
+    checks: [],
+  });
+
+  // Re-enter Step 5 cleanly: pre-existing completed run MUST be excluded, early unfinished run shows in-progress (NOT arrived yet)!
+  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
+  await waitFor('document.querySelector(".ob-body")?.textContent.includes("검수 기록 진행 중: 2단계에서 시작된 진행 중 검수")');
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-run-arrival-card"))'), false);
+  assert.equal(await evaluate('document.querySelector(".ob-footer").textContent.includes("검수 결과 열기")'), false);
+
+  // Finish the early run with verdict + summary (NO endedAt) -> MUST transition to arrival card & "검수 결과 열기"!
+  await store.mutate(earlyRunId, async (run) => {
+    run.verdict = "pass";
+    run.summary = "Early run completed without endedAt.";
+  });
+  await evaluate('window.__emitEvent("alibai://runs-changed", { added: [], modified: ["' + earlyRunId + '"], removed: [] })');
+  await waitFor('Boolean(document.querySelector(".al-run-arrival-card"))');
+  assert.equal(await evaluate('document.querySelector(".al-run-arrival-title")?.textContent'), "2단계에서 시작된 진행 중 검수");
+  assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
+
+  // Re-enter Step 5 fresh (via Step 4 -> Step 5): earlyRunId is now already completed (excluded), and a brand-new run started after Step 5 arrives cleanly!
+  await evaluate('document.querySelectorAll(".ob-step-dot")[3].click()');
+  await waitFor('document.querySelector(".step-title")?.textContent === "자주 검수할 기기와 웹 폭을 골라 두세요"');
+  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
+  await waitFor('document.querySelector(".ob-body")?.textContent.includes("새 검수 결과를 기다리는 중")');
+
+  const freshRunId = randomUUID();
+  await store.start({
+    formatVersion: 2,
+    id: freshRunId,
+    title: "5단계 이후 시작된 새 검수",
+    platform: "web",
+    createdAt: new Date().toISOString(),
+    git: { baseSha: "a".repeat(40), branch: "feat/fresh-run", headSha: "c".repeat(40), dirty: false },
+    project: { name: "demo", commonDir: join(root, "demo/.git"), worktree: join(root, "demo") },
+    steps: [],
+    checks: [],
+  });
+  await store.mutate(freshRunId, async (run) => {
+    run.verdict = "pass";
+    run.summary = "Fresh post-Step-5 run completed.";
+  });
+  await evaluate('window.__emitEvent("alibai://runs-changed", { added: ["' + freshRunId + '"], modified: [], removed: [] })');
+  await waitFor('document.querySelector(".al-run-arrival-title")?.textContent === "5단계 이후 시작된 새 검수"');
+  assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
+});

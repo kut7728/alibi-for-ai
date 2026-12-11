@@ -175,6 +175,7 @@
       appVersion: "0.1.0",
       desktopSessionToken: "",
       obStep: 1, // 1..5
+      obStepNavToken: 0,
       settingsTab: "cli", // 'cli' | 'agents' | 'devices' | 'updates'
 
       // CLI state
@@ -225,7 +226,9 @@
       promptVariant: "ui", // 'ui' | 'logic'
       copiedPrompt: false,
       copyPromptFailed: false,
-      baselineRunIds: new Set(),
+      step5BaselineReady: false,
+      step5PendingCheck: false,
+      baselineCompletedRunIds: new Set(),
       inProgressRun: null,
       arrivedRun: null,
 
@@ -456,7 +459,9 @@
     }
 
     function targetKey(target) {
-      return target.id || `${target.platform}:${target.formFactor}:${target.device}:${target.os}`;
+      return target.id
+        ? `${target.platform}:id:${target.id}`
+        : `${target.platform}:${target.formFactor}:${target.device}:${target.os}`;
     }
 
     function sanitizePresetTarget(d) {
@@ -491,8 +496,8 @@
             state.stSelectedPresetName = "";
           }
           const mobiles = mobileTargetsFromData();
-          const booted = mobiles.filter((d) => d.booted).map((d) => d.id);
-          state.obSelectedMobileIds = booted.length ? booted.slice(0, 2) : mobiles.slice(0, 1).map((d) => d.id);
+          const booted = mobiles.filter((d) => d.booted).map(targetKey);
+          state.obSelectedMobileIds = booted.length ? booted.slice(0, 2) : mobiles.slice(0, 1).map(targetKey);
           state.obSelectedWebWidths = [375, 1440];
           state.obPresetName = t("obDevicesDefaultPresetName");
           state.obSetDefault = true;
@@ -545,10 +550,10 @@
       return state.deviceData;
     }
 
-    function buildPresetPayload(mobileIds, webWidths) {
-      const byId = new Map(mobileTargetsFromData().map((d) => [d.id, d]));
-      const targets = mobileIds
-        .map((id) => byId.get(id))
+    function buildPresetPayload(mobileKeys, webWidths) {
+      const byKey = new Map(mobileTargetsFromData().map((d) => [targetKey(d), d]));
+      const targets = mobileKeys
+        .map((key) => byKey.get(key))
         .filter(Boolean)
         .map(sanitizePresetTarget);
       const widths = [...new Set(webWidths.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
@@ -666,13 +671,19 @@
 
     async function checkForArrivedRun() {
       if (state.mode !== "onboarding" || state.obStep !== 5 || state.arrivedRun) return;
+      if (!state.step5BaselineReady) {
+        state.step5PendingCheck = true;
+        return;
+      }
+      const token = state.obStepNavToken;
       try {
         const res = await fetch("./api/runs", { cache: "no-store" });
         if (!res.ok) return;
         const data = await res.json();
+        if (token !== state.obStepNavToken || state.mode !== "onboarding" || state.obStep !== 5 || state.arrivedRun) return;
         const runs = Array.isArray(data?.runs) ? data.runs : [];
-        const newRuns = runs.filter((run) => !state.baselineRunIds.has(run.id));
-        const completed = newRuns.find(isCompletedRun);
+        const candidateRuns = runs.filter((run) => !state.baselineCompletedRunIds.has(run.id));
+        const completed = candidateRuns.find(isCompletedRun);
         if (completed) {
           state.arrivedRun = completed;
           state.inProgressRun = null;
@@ -680,7 +691,7 @@
           render();
           return;
         }
-        const pending = newRuns[0] || null;
+        const pending = candidateRuns.find((run) => !isCompletedRun(run)) || null;
         if ((pending?.id ?? null) !== (state.inProgressRun?.id ?? null)) {
           state.inProgressRun = pending;
           render();
@@ -690,39 +701,55 @@
       }
     }
 
-    async function startFirstRunWatcher() {
+    async function startFirstRunWatcher(token) {
       stopFirstRunWatcher();
-      const baseline = new Set((host.getRuns() ?? []).map((r) => r.id));
+      state.step5BaselineReady = false;
+      const baselineCompleted = new Set(
+        (host.getRuns() ?? []).filter(isCompletedRun).map((r) => r.id),
+      );
+      let initialPending = (host.getRuns() ?? []).find((r) => !isCompletedRun(r)) || null;
       try {
         const res = await fetch("./api/runs", { cache: "no-store" });
         if (res.ok) {
           const data = await res.json();
-          for (const run of Array.isArray(data?.runs) ? data.runs : []) {
-            if (run?.id) baseline.add(run.id);
+          if (token !== state.obStepNavToken || state.mode !== "onboarding" || state.obStep !== 5) return;
+          const runs = Array.isArray(data?.runs) ? data.runs : [];
+          for (const run of runs) {
+            if (run?.id && isCompletedRun(run)) baselineCompleted.add(run.id);
           }
+          initialPending = runs.find((run) => run?.id && !isCompletedRun(run)) || null;
         }
       } catch {
         // Fall back to host.getRuns() snapshot.
       }
-      state.baselineRunIds = baseline;
-      state.inProgressRun = null;
+      if (token !== state.obStepNavToken || state.mode !== "onboarding" || state.obStep !== 5) return;
+      state.baselineCompletedRunIds = baselineCompleted;
+      state.inProgressRun = initialPending;
       state.arrivedRun = null;
+      state.step5BaselineReady = true;
+      const shouldRecheck = state.step5PendingCheck;
+      state.step5PendingCheck = false;
       firstRunPollTimer = setInterval(() => {
         void checkForArrivedRun();
       }, 1500);
+      render();
+      if (shouldRecheck) {
+        void checkForArrivedRun();
+      }
     }
 
     async function goObStep(step) {
       const target = Math.max(1, Math.min(5, step));
+      const token = ++state.obStepNavToken;
       stopFirstRunWatcher();
+      state.step5BaselineReady = false;
+      state.step5PendingCheck = false;
       if (target !== 2) state.cliPendingAction = null;
       if (target === 5) {
         state.copiedPrompt = false;
         state.copyPromptFailed = false;
-        await startFirstRunWatcher();
-        state.obStep = 5;
-        render();
-        return;
+        state.inProgressRun = null;
+        state.arrivedRun = null;
       }
       state.obStep = target;
       render();
@@ -733,11 +760,15 @@
         await loadSkills(false);
       } else if (target === 4) {
         await loadDevices(true);
+      } else if (target === 5) {
+        await startFirstRunWatcher(token);
       }
     }
 
     async function finishOnboarding({ completed, skipped, openRunId = null }) {
+      state.obStepNavToken++;
       stopFirstRunWatcher();
+      state.step5BaselineReady = false;
       try {
         await host.desktopInvoke("set_onboarding_state", {
           completed: Boolean(completed),
@@ -755,6 +786,9 @@
     }
 
     async function openOnboarding() {
+      state.obStepNavToken++;
+      stopFirstRunWatcher();
+      state.step5BaselineReady = false;
       state.mode = "onboarding";
       state.obStep = 1;
       state.copiedPrompt = false;
@@ -766,7 +800,9 @@
     }
 
     async function openSettings(tab = "cli", triggerCheck = false) {
+      state.obStepNavToken++;
       stopFirstRunWatcher();
+      state.step5BaselineReady = false;
       state.mode = "settings";
       state.settingsTab = ["cli", "agents", "devices", "updates"].includes(tab) ? tab : "cli";
       state.skillsShowAddDrawer = false;
@@ -785,6 +821,9 @@
 
     function closeOverlay() {
       if (state.mode === "settings") {
+        state.obStepNavToken++;
+        stopFirstRunWatcher();
+        state.step5BaselineReady = false;
         state.mode = null;
         render();
       }
@@ -1538,13 +1577,14 @@
           } else {
             const grid = node("div", "al-device-grid");
             for (const dev of mobiles) {
-              const checked = state.obSelectedMobileIds.includes(dev.id);
+              const key = targetKey(dev);
+              const checked = state.obSelectedMobileIds.includes(key);
               const cb = node("input", "al-check");
               cb.type = "checkbox";
               cb.checked = checked;
               cb.addEventListener("change", () => {
-                if (cb.checked) state.obSelectedMobileIds = [...state.obSelectedMobileIds, dev.id];
-                else state.obSelectedMobileIds = state.obSelectedMobileIds.filter((x) => x !== dev.id);
+                if (cb.checked) state.obSelectedMobileIds = [...state.obSelectedMobileIds, key];
+                else state.obSelectedMobileIds = state.obSelectedMobileIds.filter((x) => x !== key);
                 render();
               });
               grid.append(
