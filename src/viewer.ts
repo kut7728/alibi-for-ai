@@ -256,12 +256,13 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
       const candidate = Buffer.from(provided.trim(), "utf8");
       return candidate.length === desktopTokenBuffer.length && timingSafeEqual(candidate, desktopTokenBuffer);
     };
+    const contentType = () => request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
     const acceptsJson = () => {
       if (!sameOrigin) {
         text(403, "Forbidden.");
         return false;
       }
-      if (request.headers["content-type"]?.split(";", 1)[0].trim() !== "application/json") {
+      if (contentType() !== "application/json") {
         text(415, "Expected application/json.");
         return false;
       }
@@ -345,12 +346,17 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
         return text(405, "Method not allowed.");
       }
       if (path === "/api/runs/delete") {
-        sharedDataDir();
         if (request.method !== "POST") {
           response.setHeader("Allow", "POST");
           return text(405, "Method not allowed.");
         }
-        if (!acceptsJson()) return;
+        if (!hasStrictOrigin || (site !== undefined && site !== "same-origin")) {
+          return text(403, "Forbidden.");
+        }
+        if (contentType() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        sharedDataDir();
         const body = await readJson(request);
         if ("status" in body) {
           request.resume();
