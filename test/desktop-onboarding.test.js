@@ -2306,3 +2306,232 @@ test("unified landscape 4:3 card geometry: identical card & CTA bounds across St
   assert.equal(smallMetrics[3].stageScrollable, true, "dense Step 4 at 640x480 should scroll inside .ob-stage without clipping footer");
   assert.deepEqual(consoleErrors, []);
 });
+
+test("re-review ctx_0d324eec8c00: Step 3 preserves failed detected & manual-undetected agents and retry UI across Step 5 jump + re-entry without leaking across sessions", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude", "codex"],
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") consoleErrors.push(JSON.stringify(params));
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__recheck = {
+          holdInstall: false,
+          releaseInstall: null,
+          failAgents: [],
+          installRequests: [],
+          skillsGetCount: 0,
+        };
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const urlStr = typeof input === "string" ? input : input.url;
+          const method = (init?.method || "GET").toUpperCase();
+          if (method === "GET" && urlStr.includes("/api/skills")) {
+            window.__recheck.skillsGetCount++;
+            return origFetch(input, init);
+          }
+          if (method === "POST" && urlStr.includes("/api/skills/install")) {
+            const body = JSON.parse(init?.body || "{}");
+            window.__recheck.installRequests.push(body.agents || []);
+            if (window.__recheck.holdInstall) {
+              window.__recheck.holdInstall = false;
+              await new Promise((resolve) => { window.__recheck.releaseInstall = resolve; });
+            }
+            const failSet = new Set(window.__recheck.failAgents || []);
+            const requested = Array.isArray(body.agents) ? body.agents : [];
+            const toFail = requested.filter((id) => failSet.has(id));
+            const toInstall = requested.filter((id) => !failSet.has(id));
+            let res;
+            if (toInstall.length > 0) {
+              res = await origFetch(input, {
+                ...init,
+                body: JSON.stringify({ ...body, agents: toInstall }),
+              });
+            } else {
+              res = await origFetch("./api/skills", { cache: "no-store", headers: init?.headers });
+            }
+            const json = await res.json();
+            const snapshot = json.snapshot || json;
+            const installed = toInstall.length > 0 ? (json.installed || []) : [];
+            const failed = [
+              ...(toInstall.length > 0 ? (json.failed || []) : []),
+              ...toFail.map((id) => ({ agent: id, error: "Simulated write error for " + id })),
+            ];
+            return new Response(JSON.stringify({ installed, failed, snapshot }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.1.0",
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  onboardingCompleted: false,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: true,
+                  autoCheckUpdates: true,
+                  reduceTransparency: false,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "set_onboarding_state") return { ok: true };
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "idle", currentVersion: "0.1.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Go Step 1 -> Step 2 -> Step 3
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+
+  // Case A: ALL detected agents (claude + codex) fail while user jumps Step 3 -> Step 5!
+  await evaluate('window.__recheck.failAgents = ["claude", "codex"]; window.__recheck.holdInstall = true; window.__recheck.installRequests = [];');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('typeof window.__recheck.releaseInstall === "function"');
+  await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+
+  // Resolve failed install while user is on Step 5 -> MUST remain on Step 5!
+  await evaluate('window.__recheck.releaseInstall(); window.__recheck.releaseInstall = null;');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 5);
+
+  // Return to Step 3 -> re-entry GET /api/skills MUST NOT wipe selection or errors!
+  const beforeReentryGets = await evaluate('window.__recheck.skillsGetCount');
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor(`window.__recheck.skillsGetCount > ${beforeReentryGets} && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled`);
+  const caseAState = await evaluate(`(() => ({
+    bannerTitle: document.querySelector(".al-banner--fail .al-banner__title")?.textContent,
+    claudeChecked: document.querySelector('input[data-agent-id="claude"]')?.checked,
+    codexChecked: document.querySelector('input[data-agent-id="codex"]')?.checked,
+    claudeRetry: Boolean(document.querySelector('[data-retry-agent="claude"]')),
+    codexRetry: Boolean(document.querySelector('[data-retry-agent="codex"]')),
+    errors: [...document.querySelectorAll(".ob-card .al-row__error")].map((el) => el.textContent),
+  }))()`);
+  assert.equal(caseAState.bannerTitle, "0개 설치됨 · 2개 실패");
+  assert.equal(caseAState.claudeChecked, true);
+  assert.equal(caseAState.codexChecked, true);
+  assert.equal(caseAState.claudeRetry, true);
+  assert.equal(caseAState.codexRetry, true);
+  assert.ok(caseAState.errors.some((e) => e.includes("Simulated write error for claude")));
+  assert.ok(caseAState.errors.some((e) => e.includes("Simulated write error for codex")));
+
+  // Retry ONLY claude -> claude succeeds, codex failure MUST still be preserved!
+  await evaluate('window.__recheck.failAgents = ["codex"]; window.__recheck.installRequests = [];');
+  await evaluate('document.querySelector(\'[data-retry-agent="claude"]\').click()');
+  await waitFor('document.querySelector(".al-banner--fail .al-banner__title")?.textContent === "1개 설치됨 · 1개 실패" && !document.querySelector(\'[data-retry-agent="claude"]\')');
+  assert.deepEqual(await evaluate('window.__recheck.installRequests'), [["claude"]]);
+  assert.equal(await evaluate('Boolean(document.querySelector(\'[data-retry-agent="codex"]\'))'), true);
+  assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="codex"]\')?.checked'), true);
+
+  // Retry ONLY codex (via bulk retry button) -> sends ONLY ["codex"] and succeeds!
+  await evaluate('window.__recheck.failAgents = []; window.__recheck.installRequests = [];');
+  await evaluate('document.querySelector(".al-banner--fail .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "선택한 에이전트에 alibai 스킬을 설치했습니다"');
+  assert.deepEqual(await evaluate('window.__recheck.installRequests'), [["codex"]]);
+
+  // Case B: Undetected manually-selected agent ONLY (cursor) fails while jumping Step 3 -> Step 5!
+  await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').click()');
+  await evaluate('window.__recheck.failAgents = ["cursor"]; window.__recheck.holdInstall = true; window.__recheck.installRequests = [];');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('typeof window.__recheck.releaseInstall === "function"');
+  await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+
+  // Resolve failed undetected-agent install while on Step 5 -> stay on Step 5!
+  await evaluate('window.__recheck.releaseInstall(); window.__recheck.releaseInstall = null;');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 5);
+
+  // Return to Step 3 -> re-entry detection MUST preserve undetected cursor selection, error, and per-agent retry!
+  const beforeUndetectedGets = await evaluate('window.__recheck.skillsGetCount');
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor(`window.__recheck.skillsGetCount > ${beforeUndetectedGets} && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled`);
+  const caseBState = await evaluate(`(() => ({
+    cursorChecked: document.querySelector('input[data-agent-id="cursor"]')?.checked,
+    cursorRetry: Boolean(document.querySelector('[data-retry-agent="cursor"]')),
+    claudeRetry: Boolean(document.querySelector('[data-retry-agent="claude"]')),
+    errors: [...document.querySelectorAll(".ob-card .al-row__error")].map((el) => el.textContent),
+  }))()`);
+  assert.equal(caseBState.cursorChecked, true);
+  assert.equal(caseBState.cursorRetry, true);
+  assert.equal(caseBState.claudeRetry, false);
+  assert.ok(caseBState.errors.some((e) => e.includes("Simulated write error for cursor")));
+
+  // Retry ONLY cursor -> sends ONLY ["cursor"] and succeeds!
+  await evaluate('window.__recheck.failAgents = []; window.__recheck.installRequests = [];');
+  await evaluate('document.querySelector(\'[data-retry-agent="cursor"]\').click()');
+  await waitFor('!document.querySelector(".al-banner--fail") && !document.querySelector(\'[data-retry-agent="cursor"]\')');
+  assert.deepEqual(await evaluate('window.__recheck.installRequests'), [["cursor"]]);
+
+  // Case C: Staying on Step 3 when selecting undetected antigravity and clicking Next -> advances normally to Step 4!
+  await evaluate('(() => { const cb = document.querySelector(\'input[data-agent-id="antigravity"]\'); if (cb && !cb.checked) cb.click(); })()');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")?.textContent === "테스트 기기"');
+
+  // Case D: Closing & starting a NEW onboarding session while an old install fails MUST NOT leak old failure into the new session!
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  // Trigger a failing install via a forced reinstall on cursor by toggling back or mocking a direct failure on a new request
+  // Use a fresh un-installed agent check? All 4 are installed now; verify fresh session isolation by triggering a held failed install from Step 3 via custom retry or fresh fixture?
+  // Better: force a held failure via openOnboarding while an install is in-flight! Let's re-select antigravity after removing its skill dir cleanly:
+  await rm(join(root, "home", ".gemini", "config", "skills", "alibai"), { recursive: true, force: true });
+  await evaluate('document.querySelector("[data-step-jump=\\"2\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('(() => { const cb = document.querySelector(\'input[data-agent-id="antigravity"]\'); if (cb && !cb.checked) cb.click(); })()');
+  await evaluate('window.__recheck.failAgents = ["antigravity"]; window.__recheck.holdInstall = true;');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('typeof window.__recheck.releaseInstall === "function"');
+  // End onboarding (Step 1 -> skip) and open a brand-new onboarding session
+  await evaluate('document.querySelector("[data-step-jump=\\"1\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"skip\\"]").click()');
+  await waitFor('!document.querySelector(".al-desktop-overlay")');
+  await evaluate('void window.AlibaiDesktopUI.openOnboarding()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  // Now resolve the previous session's failing install -> MUST NOT leak into the new session!
+  await evaluate('window.__recheck.releaseInstall(); window.__recheck.releaseInstall = null;');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-banner--fail"))'), false);
+  assert.equal(await evaluate('Boolean(document.querySelector(\'[data-retry-agent="antigravity"]\'))'), false);
+  assert.equal(await evaluate('document.querySelectorAll(".ob-card .al-row__error").length'), 0);
+  assert.deepEqual(consoleErrors, []);
+});

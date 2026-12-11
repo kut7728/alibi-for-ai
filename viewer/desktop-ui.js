@@ -206,6 +206,7 @@
       desktopSessionToken: "",
       obStep: 1, // 1..5
       obNavToken: 0,
+      obSessionSeq: 0,
       obFinishing: false,
       obFinishError: null,
       settingsTab: "cli", // 'cli' | 'agents' | 'devices' | 'updates'
@@ -438,6 +439,7 @@
     async function loadSkills(preserveSelection = false) {
       const seq = ++skillsLoadSeq;
       const navToken = state.obNavToken;
+      const sessionSeq = state.obSessionSeq;
       const startMode = state.mode;
       state.skillsBusy = true;
       render();
@@ -445,11 +447,15 @@
         const res = await fetch("./api/skills", { cache: "no-store", headers: skillHeaders() });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const snap = await res.json();
-        if (seq !== skillsLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+        if (
+          seq !== skillsLoadSeq ||
+          (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken || state.obSessionSeq !== sessionSeq))
+        ) {
           return;
         }
         state.skillsSnapshot = snap;
-        if (!preserveSelection) {
+        const hasPendingFailures = state.mode === "onboarding" && (state.skillsLastResult?.failed?.length ?? 0) > 0;
+        if (!preserveSelection && !hasPendingFailures) {
           state.skillsSelected = new Set(
             snap.agents
               .filter((a) => (
@@ -459,11 +465,18 @@
               ))
               .map((a) => a.id),
           );
+        } else if (hasPendingFailures) {
+          for (const item of state.skillsLastResult.failed) {
+            state.skillsSelected.add(item.agent);
+          }
         }
       } catch {
         // Keep previous snapshot if unavailable.
       } finally {
-        if (seq === skillsLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+        if (
+          seq === skillsLoadSeq &&
+          (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken && state.obSessionSeq === sessionSeq))
+        ) {
           state.skillsBusy = false;
           render();
         }
@@ -475,13 +488,46 @@
       if (!unique.length) return { ok: true, stale: false, installed: [], failed: [] };
       const seq = ++skillsInstallSeq;
       const navToken = state.obNavToken;
+      const sessionSeq = state.obSessionSeq;
       const startMode = state.mode;
       const startStep = state.obStep;
-      const isStale = () => (
-        seq !== skillsInstallSeq ||
-        state.mode !== startMode ||
-        (startMode === "onboarding" && (state.obNavToken !== navToken || state.obStep !== startStep))
+      const isSameSession = () => (
+        seq === skillsInstallSeq &&
+        state.mode === startMode &&
+        (startMode !== "onboarding" || state.obSessionSeq === sessionSeq)
       );
+      const isSameStep = () => (
+        isSameSession() &&
+        (startMode !== "onboarding" || (state.obNavToken === navToken && state.obStep === startStep))
+      );
+      const applyInstallOutcome = (installed, failed, snapshot) => {
+        if (snapshot) state.skillsSnapshot = snapshot;
+        const prevInstalled = state.skillsLastResult?.installed ?? [];
+        const prevFailed = state.skillsLastResult?.failed ?? [];
+        const retriedSet = new Set(unique);
+        const remainingFailed = prevFailed.filter((f) => !retriedSet.has(f.agent));
+        const mergedFailed = [...remainingFailed, ...failed];
+        const failedIds = new Set(mergedFailed.map((f) => f.agent));
+        const mergedInstalled = [...new Set([
+          ...prevInstalled.filter((id) => !failedIds.has(id)),
+          ...installed.filter((id) => !failedIds.has(id)),
+        ])];
+        state.skillsLastResult = { installed: mergedInstalled, failed: mergedFailed };
+        if (mergedFailed.length > 0) {
+          state.skillsSelected = new Set(mergedFailed.map((f) => f.agent));
+          const agents = state.skillsSnapshot?.agents ?? [];
+          if (!agents.some((a) => a.detected)) {
+            state.skillsManualPick = true;
+          }
+        } else {
+          state.skillsSelected = new Set();
+          state.skillsForceOverwrite = false;
+          if (isSameStep() && installed.length > 0) {
+            showToast(t("obAgentsToastInstalled", { count: installed.length }));
+          }
+        }
+        return { installed: mergedInstalled, failed: mergedFailed };
+      };
       state.skillsBusy = true;
       render();
       let installed = [];
@@ -494,28 +540,18 @@
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (data.snapshot && seq === skillsInstallSeq) state.skillsSnapshot = data.snapshot;
         installed = Array.isArray(data.installed) ? data.installed : [];
         failed = Array.isArray(data.failed) ? data.failed : [];
-        if (isStale()) return { ok: failed.length === 0, stale: true, installed, failed };
-        state.skillsLastResult = { installed, failed };
-        if (failed.length > 0) {
-          state.skillsSelected = new Set(failed.map((f) => f.agent));
-        } else {
-          state.skillsSelected = new Set();
-          state.skillsForceOverwrite = false;
-          if (installed.length > 0) {
-            showToast(t("obAgentsToastInstalled", { count: installed.length }));
-          }
-        }
-        return { ok: failed.length === 0, stale: false, installed, failed };
+        if (!isSameSession()) return { ok: failed.length === 0, stale: true, installed, failed };
+        const merged = applyInstallOutcome(installed, failed, data.snapshot);
+        return { ok: merged.failed.length === 0, stale: !isSameStep(), installed: merged.installed, failed: merged.failed };
       } catch (err) {
         failed = unique.map((id) => ({ agent: id, error: String(err?.message ?? err) }));
-        if (isStale()) return { ok: false, stale: true, installed: [], failed };
-        state.skillsLastResult = { installed: [], failed };
-        return { ok: false, stale: false, installed: [], failed };
+        if (!isSameSession()) return { ok: false, stale: true, installed: [], failed };
+        const merged = applyInstallOutcome([], failed, null);
+        return { ok: false, stale: !isSameStep(), installed: merged.installed, failed: merged.failed };
       } finally {
-        if (!isStale()) {
+        if (isSameStep() || (isSameSession() && startMode === "onboarding" && state.obStep === 3)) {
           state.skillsBusy = false;
           render();
         }
@@ -781,8 +817,11 @@
       if (target === 2) {
         await loadCliStatus();
       } else if (target === 3) {
-        state.skillsLastResult = null;
-        await loadSkills(false);
+        const hasPendingFailures = (state.skillsLastResult?.failed?.length ?? 0) > 0;
+        if (!hasPendingFailures) {
+          state.skillsLastResult = null;
+        }
+        await loadSkills(hasPendingFailures);
       } else if (target === 4) {
         await loadDevices(true);
       }
@@ -810,7 +849,12 @@
         return;
       }
       if (state.mode !== "onboarding" || state.obNavToken !== navToken) return;
+      state.obSessionSeq++;
       state.obNavToken++;
+      state.skillsLastResult = null;
+      state.skillsSelected = new Set();
+      state.skillsManualPick = false;
+      state.skillsForceOverwrite = false;
       resetOnboardingTransientState();
       state.mode = null;
       render();
@@ -818,6 +862,7 @@
     }
 
     async function openOnboarding() {
+      state.obSessionSeq++;
       state.obNavToken++;
       resetOnboardingTransientState();
       state.mode = "onboarding";
@@ -828,14 +873,20 @@
       state.obValidationError = null;
       state.obOverwriteConflictName = null;
       state.skillsLastResult = null;
+      state.skillsSelected = new Set();
+      state.skillsManualPick = false;
+      state.skillsForceOverwrite = false;
       render();
     }
 
     async function openSettings(tab = "cli", triggerCheck = false) {
+      state.obSessionSeq++;
       state.obNavToken++;
       resetOnboardingTransientState();
       state.mode = "settings";
       state.settingsTab = ["cli", "agents", "devices", "updates"].includes(tab) ? tab : "cli";
+      state.skillsLastResult = null;
+      state.skillsManualPick = false;
       state.skillsShowAddDrawer = false;
       state.stDevicesMode = "list";
       render();
@@ -852,6 +903,7 @@
 
     function closeOverlay() {
       if (state.mode === "settings") {
+        state.obSessionSeq++;
         state.obNavToken++;
         resetOnboardingTransientState();
         state.mode = null;
@@ -1537,7 +1589,8 @@
             return node("div", "ob-row ob-row--selectable", label, end);
           };
 
-          const primaryList = state.skillsManualPick && detected.length === 0 ? agents : detected;
+          const showAllInPrimary = state.skillsManualPick && detected.length === 0;
+          const primaryList = showAllInPrimary ? agents : detected;
           const checkedPrimaryCount = primaryList.filter((a) => state.skillsSelected.has(a.id)).length;
           const allPrimaryChecked = primaryList.length > 0 && checkedPrimaryCount === primaryList.length;
 
@@ -1570,14 +1623,14 @@
           );
           content.append(rows);
 
-          if (!state.skillsManualPick && undetected.length > 0) {
+          if (!showAllInPrimary && undetected.length > 0) {
             content.append(
               node("p", "ob-section-label", t("obAgentsUndetectedGroup")),
               node("div", "ob-rows", ...undetected.map(renderAgentRow)),
             );
           }
 
-          const hasSelectedCustom = agents.some((a) => state.skillsSelected.has(a.id) && a.status === "custom");
+          const hasSelectedCustom = agents.some((a) => (state.skillsSelected.has(a.id) || failedMap.has(a.id)) && a.status === "custom");
           if (hasSelectedCustom) {
             const forceCheck = node("input", "al-check");
             forceCheck.type = "checkbox";
