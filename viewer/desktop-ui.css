@@ -820,7 +820,7 @@ main.ob-stage,
   flex-direction: column;
   margin: 6px 0 4px 2px;
   padding: 2px 0 2px 12px;
-  border-left: 1px solid var(--al-separator);
+  border-left: 1px solid transparent;
 }
 
 .ob-agents-list .ob-agent-row:last-child {
@@ -1059,7 +1059,7 @@ label.ob-agent-row__name {
   column-gap: 18px;
   margin: 4px 0 6px 2px;
   padding: 4px 0 4px 12px;
-  border-left: 1px solid var(--al-separator);
+  border-left: 1px solid transparent;
 }
 
 .ob-agents-more[hidden] {
