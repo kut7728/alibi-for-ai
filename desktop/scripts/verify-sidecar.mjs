@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readdirSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -222,14 +222,22 @@ async function verifySymlinkedCli(sidecarBin, { tempRoot, samplePath, sample, pk
       serveStderr += chunk;
     });
     const ready = JSON.parse(await readLine(serveChild.stdout));
-    const [rootRes, browserRes, runsRes] = await Promise.all([
+    const [rootRes, browserRes, runsRes, plainSkillsGet, plainSkillsPost] = await Promise.all([
       fetch(`${ready.url}/`),
       fetch(`${ready.url}/grouped-evidence.js`),
       fetch(`${ready.url}/api/runs`),
+      fetch(`${ready.url}/api/skills`),
+      fetch(`${ready.url}/api/skills/install`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: ready.url },
+        body: JSON.stringify({ agents: ["claude"] }),
+      }),
     ]);
     assert.equal(rootRes.status, 200);
     assert.equal(browserRes.status, 200);
     assert.equal(runsRes.status, 200);
+    assert.equal(plainSkillsGet.status, 404, "Plain CLI serve must not expose /api/skills");
+    assert.equal(plainSkillsPost.status, 404, "Plain CLI serve must not expose /api/skills/install");
     const runsBody = await runsRes.json();
     assert.equal(runsBody.totalCount, 2);
 
@@ -300,6 +308,7 @@ async function main() {
   const exhibitId = sample.steps[0].id;
 
   const tempRoot = await mkdtemp(join(tmpdir(), "alibai-sidecar-test-"));
+  const homeDir = join(tempRoot, "home");
   const dataDir = join(tempRoot, "data");
   const configDir = join(tempRoot, "config");
   const runDir = join(dataDir, "runs", sample.id);
@@ -307,16 +316,20 @@ async function main() {
   let child;
   let stderr = "";
   try {
+    await mkdir(join(homeDir, ".claude"), { recursive: true });
     await mkdir(configDir, { recursive: true });
     await cp(samplePath, runDir, { recursive: true });
 
+    const desktopSessionToken = randomBytes(32).toString("hex");
     child = spawn(sidecarBin, ["serve", "--port", "0", "--no-browser", "--json"], {
       cwd: tempRoot,
       env: {
         ...process.env,
+        HOME: homeDir,
         ALIBAI_ASSETS_DIR: assetsDir,
         ALIBAI_DATA_DIR: dataDir,
         ALIBAI_CONFIG_DIR: configDir,
+        ALIBAI_DESKTOP_SESSION_TOKEN: desktopSessionToken,
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -340,7 +353,9 @@ async function main() {
     // 2. Staged static viewer & browser assets (loaded via ALIBAI_ASSETS_DIR)
     const staticChecks = [
       ["/viewer.js", /text\/javascript/],
+      ["/desktop-ui.js", /text\/javascript/],
       ["/viewer.css", /text\/css/],
+      ["/desktop-ui.css", /text\/css/],
       ["/tokens.css", /text\/css/],
       ["/grouped-evidence.js", /text\/javascript/],
       ["/device-state.js", /text\/javascript/],
@@ -396,6 +411,63 @@ async function main() {
     const usageBody = await usageRes.json();
     assert.equal(usageBody.records, 1);
     assert.ok(usageBody.bytes > 0);
+
+    // 5b. GET /api/skills & POST /api/skills/install (isolated temp HOME, desktop token + Origin guarded)
+    assert.equal((await fetch(`${baseUrl}/api/skills`)).status, 403);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/skills`, { headers: { "X-Alibai-Desktop-Token": "0".repeat(64) } })).status,
+      403,
+    );
+    const skillsRes = await fetch(`${baseUrl}/api/skills`, {
+      headers: { "X-Alibai-Desktop-Token": desktopSessionToken },
+    });
+    assert.equal(skillsRes.status, 200);
+    const skillsBody = await skillsRes.json();
+    assert.equal(skillsBody.bundledVersion, pkg.version);
+    const claudeBefore = skillsBody.agents.find((a) => a.id === "claude");
+    assert.equal(claudeBefore?.detected, true);
+    assert.equal(claudeBefore?.status, "not_installed");
+
+    assert.equal(
+      (await fetch(`${baseUrl}/api/skills/install`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Alibai-Desktop-Token": desktopSessionToken },
+        body: JSON.stringify({ agents: ["claude"] }),
+      })).status,
+      403,
+      "Missing Origin header must be rejected on POST /api/skills/install",
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/skills/install`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://evil.example",
+          "X-Alibai-Desktop-Token": desktopSessionToken,
+        },
+        body: JSON.stringify({ agents: ["claude"] }),
+      })).status,
+      403,
+      "Cross-origin Origin header must be rejected on POST /api/skills/install",
+    );
+
+    const skillInstallRes = await fetch(`${baseUrl}/api/skills/install`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: baseUrl,
+        "X-Alibai-Desktop-Token": desktopSessionToken,
+      },
+      body: JSON.stringify({ agents: ["claude"] }),
+    });
+    assert.equal(skillInstallRes.status, 200);
+    const skillInstallBody = await skillInstallRes.json();
+    assert.equal(skillInstallBody.installed.length, 1);
+    assert.equal(skillInstallBody.failed.length, 0);
+    assert.equal(
+      skillInstallBody.snapshot.agents.find((a) => a.id === "claude")?.status,
+      "up_to_date",
+    );
 
     // 6. GET & POST /api/comments/:runId (add, verify persistence, edit, delete)
     const initialCommentsRes = await fetch(`${baseUrl}/api/comments/${sample.id}`);

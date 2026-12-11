@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::webview::{DownloadEvent, PageLoadEvent};
-use tauri::{AppHandle, Emitter, Manager, Runtime, Webview, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Runtime, Webview, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use url::Url;
 
 pub const DOWNLOAD_FINISHED_EVENT: &str = "alibai://download-finished";
@@ -473,8 +473,38 @@ mod fallback_print {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn validate_guarded_print_entry(
+    window_label: &str,
+    current_url: Option<&Url>,
+    sidecar_url: Option<&Url>,
+    html: &str,
+) -> Result<(), String> {
+    crate::validate_local_viewer_origin(window_label, current_url, sidecar_url)?;
+    validate_print_html(html)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_guarded_reveal_entry(
+    window_label: &str,
+    current_url: Option<&Url>,
+    sidecar_url: Option<&Url>,
+    path: &str,
+) -> Result<(), String> {
+    crate::validate_local_viewer_origin(window_label, current_url, sidecar_url)?;
+    if path.trim().is_empty() {
+        return Err("Download path is empty.".to_owned());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn print_report_html(app: AppHandle, html: String) -> Result<(), String> {
+pub async fn print_report_html(
+    window: WebviewWindow,
+    app: AppHandle,
+    html: String,
+) -> Result<(), String> {
+    crate::require_local_viewer_origin(&window, &app)?;
     validate_print_html(&html)?;
 
     let state = app.state::<ExportState>();
@@ -573,9 +603,12 @@ pub async fn print_report_html(app: AppHandle, html: String) -> Result<(), Strin
 
 #[tauri::command]
 pub fn reveal_in_finder(
+    window: WebviewWindow,
+    app: AppHandle,
     state: tauri::State<'_, ExportState>,
     path: String,
 ) -> Result<(), String> {
+    crate::require_local_viewer_origin(&window, &app)?;
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("Download path is empty.".to_owned());

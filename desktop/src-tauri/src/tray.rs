@@ -1,5 +1,6 @@
+use crate::cli_install::{inspect_current_cli_status, CliStatusKind};
 use crate::lifecycle;
-use crate::{autostart_is_enabled, request_app_quit, set_autostart_state};
+use crate::{autostart_is_enabled, open_settings_tab, request_app_quit, set_autostart_state};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ pub const MENU_RECENT_HEADER: &str = "recent-header";
 pub const MENU_RECENT_EMPTY: &str = "recent-empty";
 pub const MENU_RECENT_PREFIX: &str = "recent-case:";
 pub const MENU_OPEN_ALIBAI: &str = "open-alibai";
+pub const MENU_SETTINGS: &str = "open-settings";
 pub const MENU_LAUNCH_AT_LOGIN: &str = "launch-at-login";
 pub const MENU_INSTALL_CLI: &str = "install-cli";
 pub const MENU_CHECK_FOR_UPDATES: &str = "check-for-updates";
@@ -59,6 +61,19 @@ pub struct RecentCase {
 pub struct TrayMenuSnapshot {
     pub cases: Vec<RecentCase>,
     pub launch_at_login: bool,
+    pub cli_status: CliStatusKind,
+}
+
+fn cli_menu_label(status: CliStatusKind) -> &'static str {
+    match status {
+        CliStatusKind::InstalledBundled => "CLI: Connected",
+        CliStatusKind::BrokenSymlink => "Repair 'alibai' Command...",
+        CliStatusKind::ExistingNpm => "CLI: Using npm (Switch in Settings...)",
+        CliStatusKind::ExistingOther => "CLI: Custom Binary (Settings...)",
+        CliStatusKind::NotInstalled | CliStatusKind::SidecarMissing => {
+            "Install 'alibai' Command..."
+        }
+    }
 }
 
 #[derive(Default)]
@@ -310,11 +325,13 @@ fn build_menu<R: Runtime>(
     }
 
     let open_item = MenuItemBuilder::with_id(MENU_OPEN_ALIBAI, "Open Alibai").build(app)?;
+    let settings_item = MenuItemBuilder::with_id(MENU_SETTINGS, "Settings...").build(app)?;
     let autostart_item = CheckMenuItemBuilder::with_id(MENU_LAUNCH_AT_LOGIN, "Launch at Login")
         .checked(snapshot.launch_at_login)
         .build(app)?;
     let install_cli_item =
-        MenuItemBuilder::with_id(MENU_INSTALL_CLI, "Install 'alibai' Command...").build(app)?;
+        MenuItemBuilder::with_id(MENU_INSTALL_CLI, cli_menu_label(snapshot.cli_status))
+            .build(app)?;
     let check_updates_item =
         MenuItemBuilder::with_id(MENU_CHECK_FOR_UPDATES, "Check for Updates...").build(app)?;
     let quit_item = MenuItemBuilder::with_id(MENU_QUIT_ALIBAI, "Quit Alibai").build(app)?;
@@ -322,6 +339,7 @@ fn build_menu<R: Runtime>(
     builder
         .separator()
         .item(&open_item)
+        .item(&settings_item)
         .item(&autostart_item)
         .item(&install_cli_item)
         .item(&check_updates_item)
@@ -334,6 +352,7 @@ pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let snapshot = TrayMenuSnapshot {
         cases: load_recent_cases(),
         launch_at_login: autostart_is_enabled(app),
+        cli_status: inspect_current_cli_status(false).status,
     };
     let menu = build_menu(app, &snapshot)?;
 
@@ -387,6 +406,7 @@ fn refresh_tray_menu<R: Runtime>(
     let snapshot = TrayMenuSnapshot {
         cases: load_recent_cases(),
         launch_at_login: autostart_override.unwrap_or_else(|| autostart_is_enabled(app)),
+        cli_status: inspect_current_cli_status(false).status,
     };
 
     if let Ok(guard) = app.state::<TrayMenuState>().0.lock() {
@@ -415,6 +435,11 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
         return;
     }
 
+    if menu_id == MENU_SETTINGS {
+        open_settings_tab(app, "cli", false);
+        return;
+    }
+
     if menu_id == MENU_LAUNCH_AT_LOGIN {
         let next = !autostart_is_enabled(app);
         match set_autostart_state(app, next) {
@@ -428,12 +453,12 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
     }
 
     if menu_id == MENU_INSTALL_CLI {
-        crate::cli_install::install_cli_command_with_dialog(app);
+        open_settings_tab(app, "cli", false);
         return;
     }
 
     if menu_id == MENU_CHECK_FOR_UPDATES {
-        crate::updater::check_for_updates_interactive(app);
+        open_settings_tab(app, "updates", true);
         return;
     }
 

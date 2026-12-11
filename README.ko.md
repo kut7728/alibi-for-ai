@@ -74,7 +74,20 @@
 
 ## 빠른 시작
 
-Node.js 22 이상과 Git이 필요합니다.
+### macOS 데스크톱 앱 (macOS 권장)
+
+[GitHub Releases](https://github.com/kut7728/alibi-for-ai/releases)에서 최신 macOS 앱을 내려받아 `Alibai.app`을 `/Applications`로 옮긴 뒤 실행하세요. 첫 실행 온보딩이 다음 단계를 차례대로 안내합니다.
+
+1. **앱 포함 `alibai` CLI 연결** (앱 업데이트 시 자동 동기화, 기존 npm CLI는 임의로 덮어쓰지 않고 안전하게 안내).
+2. **에이전트 스킬 설치** (Claude Code, Codex, Cursor, Antigravity 자동 감지 및 선택 설치).
+3. **이 Mac의 공통 테스트 기기 프리셋 저장** (`~/.config/alibai/config.json`에 저장되어 모든 저장소·워크트리에서 공유).
+4. **첫 검수 요청 및 실시간 결과 확인** (복사 가능한 예문 제공, 결과 도착 시 바로 열기).
+
+설정은 언제든 `⌘,` 단축키나 메뉴바 트레이의 **Settings…**에서 다시 열 수 있습니다.
+
+### 크로스 플랫폼 CLI (Node.js / npm)
+
+Linux, Windows, CI 환경이거나 macOS에서 npm CLI를 직접 쓰려는 경우 Node.js 22 이상과 Git이 필요합니다.
 
 1. **CLI와 에이전트 스킬을 설치합니다.**
 

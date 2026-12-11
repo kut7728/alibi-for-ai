@@ -14,7 +14,7 @@ const examples = [
 ];
 const assets = [
   "index.html", "favicon.ico", "favicon.svg", "favicon-16x16.png", "favicon-32x32.png", "apple-touch-icon.png", "symbol.svg",
-  "tokens.css", "viewer.css", "messages.js", "evidence.js", "devices.js", "targets.js", "grouped-view.js", "viewer.js",
+  "tokens.css", "viewer.css", "desktop-ui.css", "messages.js", "evidence.js", "devices.js", "targets.js", "grouped-view.js", "viewer.js", "desktop-ui.js",
 ];
 
 function assertDemoComments(comments, run, source) {

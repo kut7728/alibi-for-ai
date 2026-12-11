@@ -8,6 +8,7 @@ const { basename, dirname, join } = require("node:path");
 const { test } = require("node:test");
 const { promisify } = require("node:util");
 const { buildDeepLinkUrl, detectDesktopApp, resolveDesktopAppForOpen } = require("../dist/desktop-app");
+const { hashSkillDirectory } = require("../dist/skill");
 const { openViewer } = require("../dist/viewer");
 
 const cli = join(__dirname, "../dist/cli.js");
@@ -55,10 +56,30 @@ function fail(cwd, args, message, env = process.env) {
 }
 
 function skillHome(t) {
-  const home = mkdtempSync(join(tmpdir(), "alibai-home-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const root = mkdtempSync(join(tmpdir(), "alibai-home-"));
+  const home = join(root, "home");
+  const configDir = join(root, "config", "alibai");
+  mkdirSync(home);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home, USERPROFILE: home, ALIBAI_CONFIG_DIR: configDir };
+  delete env.XDG_CONFIG_HOME;
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: home, env, encoding: "utf8" });
+  const seedOfficialSkill = (target, content = "---\nname: alibai\n---\nOld skill", extraFiles = {}) => {
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, "SKILL.md"), content);
+    for (const [name, body] of Object.entries(extraFiles)) {
+      writeFileSync(join(target, name), body);
+    }
+    mkdirSync(configDir, { recursive: true });
+    const manifestPath = join(configDir, "skill-manifest.json");
+    const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : { entries: {} };
+    manifest.entries[target] = {
+      hash: hashSkillDirectory(target),
+      version: "0.9.4",
+      updatedAt: new Date().toISOString(),
+    };
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+  };
   const inject = (fault, ...args) => {
     const hook = join(home, "skill-fault.cjs");
     writeFileSync(hook, `(${fault.toString()})();`);
@@ -70,7 +91,7 @@ function skillHome(t) {
     assert.equal(child.status, 0, child.stderr);
     return { installed: JSON.parse(child.stdout).installed, notice: child.stderr };
   };
-  return { home, env, run, inject, install };
+  return { home, configDir, env, run, inject, install, seedOfficialSkill };
 }
 
 function skillFailure(child, agent, path, message) {
@@ -593,17 +614,19 @@ test("CLI installs project skills into the Git root and deduplicates Codex, Curs
   fail(home, ["skill", "install", "--project"], /Run alibai from a Git working tree/, env);
 });
 
-test("CLI updates owned skills and requires force to replace a foreign directory", (t) => {
-  const { home, install, run } = skillHome(t);
+test("CLI updates owned skills and requires force to replace user-modified or foreign directories", (t) => {
+  const { home, configDir, install, run, seedOfficialSkill } = skillHome(t);
   const directory = join(home, ".agents", "skills");
   const target = join(directory, "alibai");
   const file = join(target, "SKILL.md");
   const sibling = join(directory, "another-skill");
-  mkdirSync(target, { recursive: true });
-  mkdirSync(sibling);
+  mkdirSync(sibling, { recursive: true });
   writeFileSync(join(sibling, "SKILL.md"), "Keep this skill");
-  writeFileSync(join(target, "stale.txt"), "Remove this old Alibai file");
-  writeFileSync(file, "\uFEFF---\r\nname: 'alibai' # old version\r\n---\r\nOld skill");
+  seedOfficialSkill(
+    target,
+    "\uFEFF---\r\nname: 'alibai' # old version\r\n---\r\nOld skill",
+    { "stale.txt": "Remove this old Alibai file" },
+  );
 
   const entry = { agent: "codex", path: target, status: "replaced" };
   assert.deepEqual(install().installed, [entry]);
@@ -613,6 +636,14 @@ test("CLI updates owned skills and requires force to replace a foreign directory
   assert.equal(upToDate.status, 0, upToDate.stderr);
   assert.equal(upToDate.stdout.trim(), `codex\t${target}\tup to date`);
 
+  // User-modified copy that keeps `name: alibai` MUST be preserved unless `--force` is passed!
+  const userEdited = `${readFileSync(file, "utf8")}\n## Team local checklist\nKeep my local note.\n`;
+  writeFileSync(file, userEdited);
+  skillFailure(run("skill", "install", "--agent", "codex", "--json"), "codex", target, /Refusing to replace.*--force/);
+  assert.equal(readFileSync(file, "utf8"), userEdited);
+  assert.deepEqual(install("--agent", "codex", "--force").installed, [entry]);
+  assert.deepEqual(readFileSync(file), bundled);
+
   const foreign = "---\nname: other\nmetadata:\n  name: alibai\n---\nForeign skill";
   writeFileSync(file, foreign);
   skillFailure(run("skill", "install", "--json"), "codex", target, /Refusing to replace.*--force/);
@@ -621,6 +652,57 @@ test("CLI updates owned skills and requires force to replace a foreign directory
   assert.deepEqual(readFileSync(file), bundled);
   assert.equal(readFileSync(join(sibling, "SKILL.md"), "utf8"), "Keep this skill");
   assert.deepEqual(readdirSync(directory).sort(), ["alibai", "another-skill"]);
+  const manifest = JSON.parse(readFileSync(join(configDir, "skill-manifest.json"), "utf8"));
+  assert.equal(manifest.entries[target].hash, hashSkillDirectory(target));
+});
+
+test("CLI clean first install creates skill-manifest.json and preserves user-added notes keeping name: alibai", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "alibai-skill-provenance-"));
+  const home = join(root, "home");
+  mkdirSync(home, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  delete env.ALIBAI_CONFIG_DIR;
+  delete env.XDG_CONFIG_HOME;
+
+  // Clean first install without pre-existing ~/.config/alibai creates skill-manifest.json.
+  const first = spawnSync(process.execPath, [cli, "skill", "install", "--agent", "claude", "--json"], {
+    cwd: home, env, encoding: "utf8",
+  });
+  assert.equal(first.status, 0, first.stderr);
+  const claudeTarget = join(home, ".claude", "skills", "alibai");
+  assert.deepEqual(JSON.parse(first.stdout).installed, [
+    { agent: "claude", path: claudeTarget, status: "installed" },
+  ]);
+
+  const defaultConfigDir = process.platform === "win32"
+    ? join(env.APPDATA?.trim() || join(home, "AppData", "Roaming"), "alibai")
+    : join(home, ".config", "alibai");
+  const manifestPath = join(defaultConfigDir, "skill-manifest.json");
+  assert.equal(existsSync(manifestPath), true, "Clean first CLI install must create skill-manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.entries[claudeTarget]?.hash, hashSkillDirectory(claudeTarget));
+
+  // Appending user notes while keeping `name: alibai` must NOT be overwritten without --force.
+  const skillFile = join(claudeTarget, "SKILL.md");
+  const modified = `${readFileSync(skillFile, "utf8")}\n<!-- user custom note -->\n`;
+  writeFileSync(skillFile, modified, "utf8");
+  const second = spawnSync(process.execPath, [cli, "skill", "install", "--agent", "claude", "--json"], {
+    cwd: home, env, encoding: "utf8",
+  });
+  skillFailure(second, "claude", claudeTarget, /Refusing to replace.*--force/);
+  assert.equal(readFileSync(skillFile, "utf8"), modified);
+
+  // Explicit --force overwrites cleanly and refreshes the manifest hash.
+  const forced = spawnSync(process.execPath, [cli, "skill", "install", "--agent", "claude", "--force", "--json"], {
+    cwd: home, env, encoding: "utf8",
+  });
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.deepEqual(JSON.parse(forced.stdout).installed, [
+    { agent: "claude", path: claudeTarget, status: "replaced" },
+  ]);
+  assert.doesNotMatch(readFileSync(skillFile, "utf8"), /user custom note/);
+  assert.equal(JSON.parse(readFileSync(manifestPath, "utf8")).entries[claudeTarget]?.hash, hashSkillDirectory(claudeTarget));
 });
 
 test("CLI keeps skill installs inside the chosen directory when paths are symlinked", { skip: process.platform === "win32" }, (t) => {
@@ -659,11 +741,10 @@ test("CLI keeps skill installs inside the chosen directory when paths are symlin
 });
 
 test("CLI reports a successful replacement even when its old backup cannot be cleaned up", (t) => {
-  const { home, inject, run } = skillHome(t);
+  const { home, inject, run, seedOfficialSkill } = skillHome(t);
   const directory = join(home, ".agents", "skills");
   const path = join(directory, "alibai");
-  mkdirSync(path, { recursive: true });
-  writeFileSync(join(path, "SKILL.md"), "---\nname: alibai\n---\nOld skill");
+  seedOfficialSkill(path, "---\nname: alibai\n---\nOld skill");
   const blockCleanup = () => {
     const fs = require("node:fs");
     const { join } = require("node:path");
@@ -733,11 +814,10 @@ test("CLI restores the previous skill after a failed promotion in the same run",
 });
 
 test("CLI leaves the target alone if its directory changes while staging the skill", (t) => {
-  const { home, inject } = skillHome(t);
+  const { home, inject, seedOfficialSkill } = skillHome(t);
   const directory = join(home, ".agents", "skills");
   const path = join(directory, "alibai");
-  mkdirSync(path, { recursive: true });
-  writeFileSync(join(path, "SKILL.md"), "---\nname: alibai\n---\nOld skill");
+  seedOfficialSkill(path, "---\nname: alibai\n---\nOld skill");
   const child = inject(() => {
     const fs = require("node:fs");
     const { dirname, join } = require("node:path");
@@ -756,12 +836,11 @@ test("CLI leaves the target alone if its directory changes while staging the ski
 });
 
 test("CLI warns about staging and backups from earlier runs and leaves their files in place", (t) => {
-  const { home, inject, run } = skillHome(t);
+  const { home, inject, run, seedOfficialSkill } = skillHome(t);
   const directory = join(home, ".agents", "skills");
   const path = join(directory, "alibai");
   const old = "---\nname: alibai\n---\nOld skill";
-  mkdirSync(path, { recursive: true });
-  writeFileSync(join(path, "SKILL.md"), old);
+  seedOfficialSkill(path, old);
   const interrupted = inject(() => {
     const fs = require("node:fs");
     const { basename } = require("node:path");

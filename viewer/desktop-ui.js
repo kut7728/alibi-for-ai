@@ -1,0 +1,2962 @@
+"use strict";
+
+(() => {
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const STANDARD_WIDTHS = [375, 768, 1280, 1440];
+  const DEFAULT_MANUAL_CLI_CMD =
+    "sudo mkdir -p '/usr/local/bin' && sudo ln -s '/Applications/Alibai.app/Contents/MacOS/alibai-sidecar' '/usr/local/bin/alibai'";
+
+  function node(tag, className, ...children) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      el.append(child);
+    }
+    return el;
+  }
+
+  function svgEl(tag, attrs = {}, ...children) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      el.setAttribute(k, String(v));
+    }
+    for (const child of children) {
+      if (child) el.append(child);
+    }
+    return el;
+  }
+
+  function createAppIcon(size = 84) {
+    const uid = `al-proof-${size}-${Math.random().toString(36).slice(2, 7)}`;
+    const defs = svgEl("defs", {},
+      svgEl("linearGradient", { id: `${uid}-bg`, x1: 512, y1: 100, x2: 512, y2: 924, gradientUnits: "userSpaceOnUse" },
+        svgEl("stop", { offset: "0%", "stop-color": "#FFFFFF" }),
+        svgEl("stop", { offset: "100%", "stop-color": "#F2F2F5" }),
+      ),
+      svgEl("linearGradient", { id: `${uid}-rim`, x1: 512, y1: 101, x2: 512, y2: 923, gradientUnits: "userSpaceOnUse" },
+        svgEl("stop", { offset: "0%", "stop-color": "#000000", "stop-opacity": "0.06" }),
+        svgEl("stop", { offset: "100%", "stop-color": "#000000", "stop-opacity": "0.14" }),
+      ),
+      svgEl("mask", { id: `${uid}-ma`, maskUnits: "userSpaceOnUse", x: 0, y: 0, width: 64, height: 64 },
+        svgEl("rect", { width: 64, height: 64, fill: "#fff" }),
+        svgEl("polyline", {
+          points: "19.5,33.5 27.5,41.5 60,9",
+          fill: "none",
+          stroke: "#000",
+          "stroke-width": 7,
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        }),
+      ),
+      svgEl("clipPath", { id: `${uid}-oa` },
+        svgEl("path", {
+          "clip-rule": "evenodd",
+          d: "M-10-10H74V74H-10ZM6 34a24 24 0 1 0 48 0a24 24 0 1 0-48 0Z",
+        }),
+      ),
+    );
+
+    const squircle = svgEl("path", {
+      d: "M 396.64 100.00 L 627.36 100.00 C 747.80 100.00 783.11 100.00 822.77 120.21 C 857.66 137.98 886.02 166.34 903.79 201.23 C 924.00 240.89 924.00 276.20 924.00 396.64 L 924.00 627.36 C 924.00 747.80 924.00 783.11 903.79 822.77 C 886.02 857.66 857.66 886.02 822.77 903.79 C 783.11 924.00 747.80 924.00 627.36 924.00 L 396.64 924.00 C 276.20 924.00 240.89 924.00 201.23 903.79 C 166.34 886.02 137.98 857.66 120.21 822.77 C 100.00 783.11 100.00 747.80 100.00 627.36 L 100.00 396.64 C 100.00 276.20 100.00 240.89 120.21 201.23 C 137.98 166.34 166.34 137.98 201.23 120.21 C 240.89 100.00 276.20 100.00 396.64 100.00 Z",
+      fill: `url(#${uid}-bg)`,
+      stroke: `url(#${uid}-rim)`,
+      "stroke-width": 10,
+    });
+
+    const mark = svgEl("g", { transform: "translate(512 512) scale(11.2) translate(-33.25 -33.25)" },
+      svgEl("circle", { cx: 30, cy: 34, r: 20, fill: "#E0582E", mask: `url(#${uid}-ma)` }),
+      svgEl("line", {
+        x1: 27.5, y1: 41.5, x2: 53, y2: 16,
+        stroke: "#E0582E", "stroke-width": 7, "stroke-linecap": "round",
+        "clip-path": `url(#${uid}-oa)`,
+      }),
+    );
+
+    return svgEl("svg", {
+      viewBox: "0 0 1024 1024",
+      width: size,
+      height: size,
+      "aria-hidden": "true",
+    }, defs, squircle, mark);
+  }
+
+  function createIcon(name) {
+    const base = {
+      width: 16, height: 16, viewBox: "0 0 16 16", fill: "none",
+      stroke: "currentColor", "stroke-width": "1.5",
+      "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
+    };
+    if (name === "terminal") {
+      return svgEl("svg", base,
+        svgEl("rect", { x: 1.75, y: 2.75, width: 12.5, height: 10.5, rx: 2.25 }),
+        svgEl("path", { d: "M4.75 6.25L7 8.25L4.75 10.25" }),
+        svgEl("path", { d: "M8.5 10.25H11.25" }),
+      );
+    }
+    if (name === "sparkles") {
+      return svgEl("svg", base,
+        svgEl("path", { d: "M8 2.25L9.4 6.1L13.25 7.5L9.4 8.9L8 12.75L6.6 8.9L2.75 7.5L6.6 6.1L8 2.25Z" }),
+      );
+    }
+    if (name === "devices") {
+      return svgEl("svg", base,
+        svgEl("rect", { x: 2, y: 2.75, width: 8.5, height: 10.5, rx: 1.75 }),
+        svgEl("rect", { x: 9.5, y: 5.75, width: 4.5, height: 7.5, rx: 1.25, fill: "var(--al-bg)" }),
+      );
+    }
+    if (name === "update") {
+      return svgEl("svg", base,
+        svgEl("path", { d: "M13 8A5 5 0 1 1 11.4 4.35" }),
+        svgEl("path", { d: "M13 2.5V5.5H10" }),
+      );
+    }
+    if (name === "check") {
+      return svgEl("svg", { ...base, width: 14, height: 14, "stroke-width": 2 },
+        svgEl("path", { d: "M3.25 8.5L6.5 11.75L12.75 4.5" }),
+      );
+    }
+    if (name === "alert") {
+      return svgEl("svg", { ...base, width: 15, height: 15, "stroke-width": 1.6 },
+        svgEl("circle", { cx: 8, cy: 8, r: 6 }),
+        svgEl("path", { d: "M8 5V8.5" }),
+        svgEl("circle", { cx: 8, cy: 11.2, r: 0.6, fill: "currentColor", stroke: "none" }),
+      );
+    }
+    if (name === "info") {
+      return svgEl("svg", { ...base, width: 15, height: 15, "stroke-width": 1.6 },
+        svgEl("circle", { cx: 8, cy: 8, r: 6 }),
+        svgEl("path", { d: "M8 7.25V11" }),
+        svgEl("circle", { cx: 8, cy: 4.9, r: 0.6, fill: "currentColor", stroke: "none" }),
+      );
+    }
+    if (name === "copy") {
+      return svgEl("svg", { ...base, width: 14, height: 14 },
+        svgEl("rect", { x: 5.25, y: 5.25, width: 8.25, height: 8.25, rx: 1.75 }),
+        svgEl("path", { d: "M10.75 5.25V3.5C10.75 2.8 10.2 2.25 9.5 2.25H3.5C2.8 2.25 2.25 2.8 2.25 3.5V9.5C2.25 10.2 2.8 10.75 3.5 10.75H5.25" }),
+      );
+    }
+    if (name === "refresh") {
+      return svgEl("svg", { ...base, width: 14, height: 14, "stroke-width": 1.6 },
+        svgEl("path", { d: "M13 8A5 5 0 1 1 11.4 4.35" }),
+        svgEl("path", { d: "M13 2.5V5.5H10" }),
+      );
+    }
+    if (name === "plus") {
+      return svgEl("svg", { ...base, width: 14, height: 14, "stroke-width": 1.75 },
+        svgEl("path", { d: "M8 3.25V12.75M3.25 8H12.75" }),
+      );
+    }
+    if (name === "link") {
+      return svgEl("svg", { ...base, width: 15, height: 15 },
+        svgEl("path", { d: "M6.5 9.5L9.5 6.5" }),
+        svgEl("path", { d: "M7.25 4.75L8.75 3.25a2.65 2.65 0 0 1 3.75 3.75L11 8.5" }),
+        svgEl("path", { d: "M8.75 11.25L7.25 12.75a2.65 2.65 0 0 1-3.75-3.75L5 7.5" }),
+      );
+    }
+    return svgEl("svg", base);
+  }
+
+  function formatVersion(version) {
+    if (!version) return "";
+    return version.startsWith("v") ? version : `v${version}`;
+  }
+
+  function createController() {
+    let host = null;
+    let active = false;
+    let overlayEl = null;
+    let toastEl = null;
+    let toastTimer = null;
+    let firstRunPollTimer = null;
+
+    const state = {
+      mode: null, // null | 'onboarding' | 'settings'
+      appVersion: "0.1.0",
+      desktopSessionToken: "",
+      obStep: 1, // 1..5
+      obStepNavToken: 0,
+      obStep5Loading: false,
+      settingsTab: "cli", // 'cli' | 'agents' | 'devices' | 'updates'
+
+      // CLI state
+      cliStatus: null,
+      cliBusy: false,
+      cliActionError: null,
+      cliPermissionManualCmd: null,
+      cliConfirmSwitch: false,
+      cliPendingAction: null, // null | { kind: 'install' | 'repair' | 'switch' }
+
+      // Agents / Skills state
+      skillsSnapshot: null,
+      skillsBusy: false,
+      skillsSelected: new Set(),
+      skillsManualPick: false,
+      skillsForceOverwrite: false,
+      skillsLastResult: null, // { installed: [], failed: [] }
+      skillsShowAddDrawer: false,
+
+      // Shared Device Presets state
+      deviceData: null,
+      devicesBusy: false,
+      devicesError: null,
+      obPresetMode: "new", // 'existing' | 'new'
+      obSelectedExistingPreset: "",
+      obChosenPresetName: null,
+      obPresetName: "",
+      obOverwriteConflictName: null,
+      obSetDefault: true,
+      obSelectedMobileIds: [],
+      obSelectedWebWidths: [375, 1440],
+      obCustomWidth: "",
+      stDevicesMode: "list", // 'list' | 'edit'
+      stEditingOriginalName: null, // null when creating new
+      stEditName: "",
+      stOverwriteConflictName: null,
+      stEditTargetCatalog: new Map(),
+      stEditSelectedTargetKeys: [],
+      stEditWebWidths: [],
+      stEditCustomWidth: "",
+      stEditAppDefault: false,
+      stEditWebDefault: false,
+      stEditInitialAppDefault: false,
+      stEditInitialWebDefault: false,
+      stSelectedPresetName: "",
+
+      // First review step (Step 5)
+      promptVariant: "ui", // 'ui' | 'logic'
+      copiedPrompt: false,
+      copyPromptFailed: false,
+      step5BaselineReady: false,
+      baselineCompletedRunIds: new Set(),
+      inProgressRun: null,
+      arrivedRun: null,
+
+      // Updater state
+      updaterStatus: null,
+    };
+
+    const t = (key, values) => host.t(key, values);
+
+    function skillHeaders(extra = {}) {
+      const headers = { ...extra };
+      if (state.desktopSessionToken) {
+        headers["X-Alibai-Desktop-Token"] = state.desktopSessionToken;
+      }
+      return headers;
+    }
+
+    function showToast(text, tone = "pass") {
+      if (!toastEl) {
+        toastEl = node("div", "al-toast al-glass");
+        toastEl.setAttribute("role", "status");
+        toastEl.setAttribute("aria-live", "polite");
+        document.body.append(toastEl);
+      }
+      toastEl.replaceChildren(createIcon(tone === "fail" ? "alert" : "check"), node("span", "", text));
+      toastEl.classList.add("al-toast--show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        toastEl?.classList.remove("al-toast--show");
+      }, 2400);
+    }
+
+    async function copyToClipboard(text, toastLabel) {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        showToast(t("obCopyFailedToast"), "fail");
+        return false;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(toastLabel || t("obCopiedToast"), "pass");
+        return true;
+      } catch {
+        showToast(t("obCopyFailedToast"), "fail");
+        return false;
+      }
+    }
+
+    function applyReduceTransparency(enabled) {
+      document.documentElement.dataset.reduceTransparency = enabled ? "true" : "false";
+    }
+
+    async function loadCliStatus() {
+      state.cliBusy = true;
+      render();
+      try {
+        state.cliStatus = await host.desktopInvoke("get_cli_status");
+        state.cliActionError = null;
+        state.cliPermissionManualCmd = null;
+        state.cliConfirmSwitch = false;
+        state.cliPendingAction = null;
+      } catch (err) {
+        state.cliActionError = String(err?.message ?? err);
+      } finally {
+        state.cliBusy = false;
+        render();
+      }
+    }
+
+    async function runCliInstall(replaceExisting) {
+      const replacing = Boolean(replaceExisting);
+      state.cliPendingAction = { kind: replacing ? "switch" : "install" };
+      state.cliBusy = true;
+      state.cliActionError = null;
+      state.cliPermissionManualCmd = null;
+      render();
+      try {
+        const res = await host.desktopInvoke("install_cli_command", { replaceExisting: replacing });
+        if (res?.status) state.cliStatus = res.status;
+        if (res?.outcome === "installed" || res?.outcome === "already_installed") {
+          state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
+          showToast(t("obCliToastInstalled", { path: res.status?.linkPath || "/usr/local/bin/alibai" }));
+        } else if (res?.outcome === "switched") {
+          state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
+          showToast(t("obCliToastSwitched"));
+        } else if (res?.outcome === "repaired") {
+          state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
+          showToast(t("obCliToastRepaired"));
+        } else if (res?.outcome === "permission_denied") {
+          state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
+        } else if (res?.outcome === "path_conflict") {
+          state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
+        } else if (res?.outcome === "failed" || res?.outcome === "sidecar_missing") {
+          state.cliActionError = res.message || res.status?.error || "Failed to install CLI.";
+        }
+      } catch (err) {
+        state.cliActionError = String(err?.message ?? err);
+      } finally {
+        state.cliBusy = false;
+        render();
+      }
+    }
+
+    async function runCliRepair() {
+      state.cliPendingAction = { kind: "repair" };
+      state.cliBusy = true;
+      state.cliActionError = null;
+      state.cliPermissionManualCmd = null;
+      render();
+      try {
+        const res = await host.desktopInvoke("repair_cli_command");
+        if (res?.status) state.cliStatus = res.status;
+        if (res?.outcome === "repaired" || res?.outcome === "installed") {
+          state.cliPendingAction = null;
+          showToast(t("obCliToastRepaired"));
+        } else if (res?.outcome === "permission_denied") {
+          state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
+        } else if (res?.outcome === "failed" || res?.outcome === "sidecar_missing") {
+          state.cliActionError = res.message || res.status?.error || "Failed to repair CLI.";
+        }
+      } catch (err) {
+        state.cliActionError = String(err?.message ?? err);
+      } finally {
+        state.cliBusy = false;
+        render();
+      }
+    }
+
+    async function retryPendingCliAction() {
+      const pending = state.cliPendingAction;
+      if (pending?.kind === "repair") {
+        await runCliRepair();
+      } else if (pending?.kind === "switch") {
+        await runCliInstall(true);
+      } else {
+        await runCliInstall(false);
+      }
+    }
+
+    async function loadSkills(preserveSelection = false) {
+      state.skillsBusy = true;
+      render();
+      try {
+        const res = await fetch("./api/skills", { cache: "no-store", headers: skillHeaders() });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const snap = await res.json();
+        state.skillsSnapshot = snap;
+        if (!preserveSelection) {
+          state.skillsSelected = new Set(
+            snap.agents
+              .filter((a) => (
+                state.mode === "settings"
+                  ? a.status === "outdated"
+                  : a.detected && a.status !== "custom" && a.status !== "error"
+              ))
+              .map((a) => a.id),
+          );
+        }
+      } catch {
+        // Keep previous snapshot if unavailable.
+      } finally {
+        state.skillsBusy = false;
+        render();
+      }
+    }
+
+    async function installSelectedSkills(agentIds, forceOverride) {
+      const unique = [...new Set(agentIds)].filter(Boolean);
+      if (!unique.length) return;
+      state.skillsBusy = true;
+      render();
+      try {
+        const res = await fetch("./api/skills/install", {
+          method: "POST",
+          headers: skillHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ agents: unique, force: Boolean(forceOverride ?? state.skillsForceOverwrite) }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (data.snapshot) state.skillsSnapshot = data.snapshot;
+        state.skillsLastResult = {
+          installed: Array.isArray(data.installed) ? data.installed : [],
+          failed: Array.isArray(data.failed) ? data.failed : [],
+        };
+        if (state.skillsLastResult.failed.length > 0) {
+          state.skillsSelected = new Set(state.skillsLastResult.failed.map((f) => f.agent));
+        } else {
+          state.skillsSelected = new Set();
+          state.skillsForceOverwrite = false;
+          if (state.skillsLastResult.installed.length > 0) {
+            showToast(t("obAgentsToastInstalled", { count: state.skillsLastResult.installed.length }));
+          }
+        }
+      } catch (err) {
+        state.skillsLastResult = {
+          installed: [],
+          failed: unique.map((id) => ({ agent: id, error: String(err?.message ?? err) })),
+        };
+      } finally {
+        state.skillsBusy = false;
+        render();
+      }
+    }
+
+    function mobileTargetsFromData() {
+      const targets = state.deviceData?.targets ?? [];
+      return targets.filter((d) => d.platform === "ios" || d.platform === "android");
+    }
+
+    function presetNamesFromData() {
+      return Object.keys(state.deviceData?.presets ?? {});
+    }
+
+    function defaultForScreen(data, screen) {
+      return data?.defaultPresets?.[screen] ?? data?.defaultPreset ?? null;
+    }
+
+    function defaultBadgeLabel(data, name) {
+      const isAppDef = defaultForScreen(data, "app") === name;
+      const isWebDef = defaultForScreen(data, "web") === name;
+      if (isAppDef && isWebDef) return t("stDevicesDefaultBoth");
+      if (isAppDef) return t("stDevicesDefaultApp");
+      if (isWebDef) return t("stDevicesDefaultWeb");
+      return null;
+    }
+
+    function targetKey(target) {
+      return target.id
+        ? `${target.platform}:id:${target.id}`
+        : `${target.platform}:${target.formFactor}:${target.device}:${target.os}`;
+    }
+
+    function sanitizePresetTarget(d) {
+      return {
+        ...(d.id ? { id: d.id } : {}),
+        platform: d.platform,
+        formFactor: d.formFactor,
+        device: d.device,
+        os: d.os,
+      };
+    }
+
+    async function loadDevices(resetDraft = false) {
+      state.devicesBusy = true;
+      state.devicesError = null;
+      render();
+      try {
+        const res = await fetch("./api/devices", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        state.deviceData = data;
+        const names = Object.keys(data?.presets ?? {});
+        if (resetDraft) {
+          state.obOverwriteConflictName = null;
+          if (names.length > 0) {
+            state.obPresetMode = "existing";
+            const defName = defaultForScreen(data, "app") || defaultForScreen(data, "web") || names[0];
+            state.obSelectedExistingPreset = names.includes(defName) ? defName : names[0];
+            state.stSelectedPresetName = state.obSelectedExistingPreset;
+          } else {
+            state.obPresetMode = "new";
+            state.stSelectedPresetName = "";
+          }
+          const mobiles = mobileTargetsFromData();
+          const booted = mobiles.filter((d) => d.booted).map(targetKey);
+          state.obSelectedMobileIds = booted.length ? booted.slice(0, 2) : mobiles.slice(0, 1).map(targetKey);
+          state.obSelectedWebWidths = [375, 1440];
+          state.obPresetName = t("obDevicesDefaultPresetName");
+          state.obSetDefault = true;
+        }
+      } catch (err) {
+        state.devicesError = String(err?.message ?? err);
+      } finally {
+        state.devicesBusy = false;
+        render();
+      }
+    }
+
+    async function sendDeviceChange(payload) {
+      const revision = state.deviceData?.revision;
+      if (!revision) throw new Error("Missing preset revision.");
+      const res = await fetch("./api/devices", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "If-Match": `"${revision}"`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 409) {
+        const refreshed = await res.json().catch(() => null);
+        if (refreshed?.revision) {
+          state.deviceData = {
+            ...state.deviceData,
+            presets: refreshed.presets ?? {},
+            defaultPreset: refreshed.defaultPreset,
+            defaultPresets: refreshed.defaultPresets,
+            revision: refreshed.revision,
+          };
+        }
+        const err = new Error("Preset config changed or name conflict.");
+        err.status = 409;
+        throw err;
+      }
+      if (!res.ok) {
+        throw new Error((await res.text()) || `HTTP ${res.status}`);
+      }
+      const next = await res.json();
+      state.deviceData = {
+        ...state.deviceData,
+        presets: next.presets ?? {},
+        defaultPreset: next.defaultPreset,
+        defaultPresets: next.defaultPresets,
+        revision: next.revision,
+      };
+      return state.deviceData;
+    }
+
+    function buildPresetPayload(mobileKeys, webWidths) {
+      const byKey = new Map(mobileTargetsFromData().map((d) => [targetKey(d), d]));
+      const targets = mobileKeys
+        .map((key) => byKey.get(key))
+        .filter(Boolean)
+        .map(sanitizePresetTarget);
+      const widths = [...new Set(webWidths.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+      return {
+        targets,
+        ...(widths.length ? { web: { widths } } : {}),
+      };
+    }
+
+    function buildEditorPresetPayload(selectedKeys, targetCatalog, webWidths) {
+      const discoveredByKey = new Map(mobileTargetsFromData().map((d) => [targetKey(d), d]));
+      const targets = [];
+      const seen = new Set();
+      for (const key of selectedKeys) {
+        if (seen.has(key)) continue;
+        const resolved = discoveredByKey.get(key) ?? targetCatalog.get(key);
+        if (!resolved) continue;
+        seen.add(key);
+        targets.push(sanitizePresetTarget(resolved));
+      }
+      const widths = [...new Set(webWidths.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+      return {
+        targets,
+        ...(widths.length ? { web: { widths } } : {}),
+      };
+    }
+
+    async function applyEditedPlatformDefaults(name, wantApp, wantWeb, initApp, initWeb) {
+      if (wantApp === initApp && wantWeb === initWeb) return;
+      const legacyDefault = state.deviceData?.defaultPreset;
+      if (legacyDefault === name && (!wantApp || !wantWeb)) {
+        const otherApp = state.deviceData?.defaultPresets?.app;
+        const otherWeb = state.deviceData?.defaultPresets?.web;
+        await sendDeviceChange({ action: "set-default", name: null });
+        if (wantApp) {
+          await sendDeviceChange({ action: "set-default", name, screen: "app" });
+        } else if (otherApp && otherApp !== name) {
+          await sendDeviceChange({ action: "set-default", name: otherApp, screen: "app" });
+        }
+        if (wantWeb) {
+          await sendDeviceChange({ action: "set-default", name, screen: "web" });
+        } else if (otherWeb && otherWeb !== name) {
+          await sendDeviceChange({ action: "set-default", name: otherWeb, screen: "web" });
+        }
+        return;
+      }
+      if (wantApp !== initApp) {
+        await sendDeviceChange({ action: "set-default", name: wantApp ? name : null, screen: "app" });
+      }
+      if (wantWeb !== initWeb) {
+        await sendDeviceChange({ action: "set-default", name: wantWeb ? name : null, screen: "web" });
+      }
+    }
+
+    async function loadUpdaterStatus() {
+      try {
+        state.updaterStatus = await host.desktopInvoke("get_updater_status");
+      } catch {
+        // Updater command unavailable in partial mock.
+      }
+      render();
+    }
+
+    async function triggerUpdateCheck() {
+      try {
+        state.updaterStatus = await host.desktopInvoke("check_for_updates");
+      } catch (err) {
+        state.updaterStatus = {
+          ...(state.updaterStatus ?? {}),
+          phase: "error",
+          currentVersion: state.appVersion,
+          error: String(err?.message ?? err),
+        };
+      }
+      render();
+    }
+
+    async function triggerUpdateInstall() {
+      try {
+        state.updaterStatus = await host.desktopInvoke("install_available_update");
+      } catch (err) {
+        state.updaterStatus = {
+          ...(state.updaterStatus ?? {}),
+          phase: "error",
+          currentVersion: state.appVersion,
+          error: String(err?.message ?? err),
+        };
+      }
+      render();
+    }
+
+    async function toggleAutoCheckUpdates() {
+      const next = !(state.updaterStatus?.autoCheckEnabled ?? true);
+      try {
+        state.updaterStatus = await host.desktopInvoke("set_auto_check_updates", { enabled: next });
+      } catch {
+        // Ignore error and keep previous state.
+      }
+      render();
+    }
+
+    function isCompletedRun(run) {
+      if (!run || typeof run !== "object") return false;
+      const hasVerdict = run.verdict === "pass" || run.verdict === "fail" || run.verdict === "info";
+      const hasSummary = typeof run.summary === "string" && run.summary.trim().length > 0;
+      return hasVerdict && hasSummary;
+    }
+
+    function stopFirstRunWatcher() {
+      if (firstRunPollTimer) {
+        clearInterval(firstRunPollTimer);
+        firstRunPollTimer = null;
+      }
+    }
+
+    async function checkForArrivedRun(expectedToken = state.obStepNavToken) {
+      if (
+        expectedToken !== state.obStepNavToken ||
+        state.mode !== "onboarding" ||
+        state.obStep !== 5 ||
+        state.arrivedRun ||
+        !state.step5BaselineReady
+      ) {
+        return;
+      }
+      try {
+        const res = await fetch("./api/runs", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (
+          expectedToken !== state.obStepNavToken ||
+          state.mode !== "onboarding" ||
+          state.obStep !== 5 ||
+          state.arrivedRun
+        ) {
+          return;
+        }
+        const runs = Array.isArray(data?.runs) ? data.runs : [];
+        const candidateRuns = runs.filter((run) => !state.baselineCompletedRunIds.has(run.id));
+        const completed = candidateRuns.find(isCompletedRun);
+        if (completed) {
+          state.arrivedRun = completed;
+          state.inProgressRun = null;
+          stopFirstRunWatcher();
+          render();
+          return;
+        }
+        const pending = candidateRuns.find((run) => !isCompletedRun(run)) || null;
+        if ((pending?.id ?? null) !== (state.inProgressRun?.id ?? null)) {
+          state.inProgressRun = pending;
+          render();
+        }
+      } catch {
+        // Keep watching silently.
+      }
+    }
+
+    async function enterStep5WithBaseline(token) {
+      stopFirstRunWatcher();
+      state.obStep5Loading = true;
+      state.step5BaselineReady = false;
+      render();
+
+      const baselineCompleted = new Set(
+        (host.getRuns() ?? []).filter(isCompletedRun).map((r) => r.id),
+      );
+      let initialPending = null;
+      try {
+        const res = await fetch("./api/runs", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (token !== state.obStepNavToken || state.mode !== "onboarding") return;
+        const runs = Array.isArray(data?.runs) ? data.runs : [];
+        for (const run of runs) {
+          if (run?.id && isCompletedRun(run)) baselineCompleted.add(run.id);
+        }
+        initialPending = runs.find((run) => run?.id && !isCompletedRun(run)) || null;
+      } catch {
+        if (token !== state.obStepNavToken || state.mode !== "onboarding") return;
+        state.obStep5Loading = false;
+        showToast(t("loadError"), "fail");
+        render();
+        return;
+      }
+
+      if (token !== state.obStepNavToken || state.mode !== "onboarding") return;
+      state.obStep5Loading = false;
+      state.cliPendingAction = null;
+      state.copiedPrompt = false;
+      state.copyPromptFailed = false;
+      state.baselineCompletedRunIds = baselineCompleted;
+      state.inProgressRun = initialPending;
+      state.arrivedRun = null;
+      state.step5BaselineReady = true;
+      state.obStep = 5;
+      firstRunPollTimer = setInterval(() => {
+        void checkForArrivedRun(token);
+      }, 1500);
+      render();
+      void checkForArrivedRun(token);
+    }
+
+    async function goObStep(step) {
+      const target = Math.max(1, Math.min(5, step));
+      if (target === 5 && (state.obStep5Loading || (state.mode === "onboarding" && state.obStep === 5))) {
+        return;
+      }
+      const token = ++state.obStepNavToken;
+      stopFirstRunWatcher();
+      state.step5BaselineReady = false;
+      if (target === 5) {
+        await enterStep5WithBaseline(token);
+        return;
+      }
+      state.obStep5Loading = false;
+      if (target !== 2) state.cliPendingAction = null;
+      state.obStep = target;
+      render();
+      if (target === 2) {
+        await loadCliStatus();
+      } else if (target === 3) {
+        state.skillsLastResult = null;
+        await loadSkills(false);
+      } else if (target === 4) {
+        await loadDevices(true);
+      }
+    }
+
+    async function finishOnboarding({ completed, skipped, openRunId = null }) {
+      state.obStepNavToken++;
+      stopFirstRunWatcher();
+      state.obStep5Loading = false;
+      state.step5BaselineReady = false;
+      try {
+        await host.desktopInvoke("set_onboarding_state", {
+          completed: Boolean(completed),
+          skipped: Boolean(skipped),
+        });
+      } catch {
+        // Proceed to viewer even if persistence fails.
+      }
+      state.mode = null;
+      render();
+      await host.refreshRuns();
+      if (openRunId) {
+        host.openRun(openRunId);
+      }
+    }
+
+    async function openOnboarding() {
+      state.obStepNavToken++;
+      stopFirstRunWatcher();
+      state.obStep5Loading = false;
+      state.step5BaselineReady = false;
+      state.mode = "onboarding";
+      state.obStep = 1;
+      state.copiedPrompt = false;
+      state.copyPromptFailed = false;
+      state.obChosenPresetName = null;
+      state.inProgressRun = null;
+      state.arrivedRun = null;
+      render();
+    }
+
+    async function openSettings(tab = "cli", triggerCheck = false) {
+      state.obStepNavToken++;
+      stopFirstRunWatcher();
+      state.obStep5Loading = false;
+      state.step5BaselineReady = false;
+      state.mode = "settings";
+      state.settingsTab = ["cli", "agents", "devices", "updates"].includes(tab) ? tab : "cli";
+      state.skillsShowAddDrawer = false;
+      state.stDevicesMode = "list";
+      render();
+      await Promise.all([
+        loadCliStatus(),
+        loadSkills(false),
+        loadDevices(false),
+        loadUpdaterStatus(),
+      ]);
+      if (triggerCheck) {
+        await triggerUpdateCheck();
+      }
+    }
+
+    function closeOverlay() {
+      if (state.mode === "settings") {
+        state.obStepNavToken++;
+        stopFirstRunWatcher();
+        state.obStep5Loading = false;
+        state.step5BaselineReady = false;
+        state.mode = null;
+        render();
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // Shared UI builders
+    // ------------------------------------------------------------------------
+
+    function buildBanner(tone, iconName, title, desc, actions = []) {
+      const iconWrap = node("span", `al-banner__icon al-banner__icon--${tone}`, createIcon(iconName));
+      const body = node("div", "al-banner__body");
+      if (title) body.append(node("p", "al-banner__title", title));
+      if (desc) {
+        const p = node("p", "al-banner__desc");
+        if (typeof desc === "string") p.textContent = desc;
+        else p.append(...(Array.isArray(desc) ? desc : [desc]));
+        body.append(p);
+      }
+      if (actions.length) {
+        const bar = node("div", "al-banner__actions", ...actions);
+        body.append(bar);
+      }
+      return node("div", `al-banner al-banner--${tone}`, iconWrap, body);
+    }
+
+    function buildCodeCard(commandText, toastMsg) {
+      const copyBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("copy"), t("obCopy"));
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", () => void copyToClipboard(commandText, toastMsg));
+      return node("div", "al-code-card", node("code", "", commandText), copyBtn);
+    }
+
+    function buildSharedPresetNotice() {
+      const strong = node("strong", "", `${t("obDevicesSharedNoticeLead")} `);
+      return buildBanner("info", "info", null, [strong, document.createTextNode(t("obDevicesSharedNoticeBody"))]);
+    }
+
+    function buildBadge(tone, iconName, label) {
+      return node("span", `al-badge al-badge--${tone}`, iconName ? createIcon(iconName) : null, label);
+    }
+
+    function cliStatusBadge(cli, hasPermError, hasActionError) {
+      if (hasPermError) return buildBadge("fail", "alert", t("obCliStatusPermDenied"));
+      if (hasActionError || cli?.status === "sidecar_missing") return buildBadge("fail", "alert", t("obCliStatusFailed"));
+      if (!cli || cli.status === "not_installed") return buildBadge("skip", null, t("obCliStatusNotInstalled"));
+      if (cli.status === "installed_bundled") return buildBadge("pass", "check", state.mode === "settings" ? t("obCliStatusConnected") : t("obCliStatusInstalled"));
+      if (cli.status === "broken_symlink") return buildBadge("fail", "alert", t("obCliStatusBroken"));
+      if (cli.status === "existing_npm") return buildBadge("accent", null, state.mode === "settings" ? t("obCliStatusNpmUsing") : t("obCliStatusNpm"));
+      return buildBadge("accent", null, t("obCliStatusOther"));
+    }
+
+    function buildLegacyImportBanner() {
+      const cmd = "alibai runs import";
+      const copyBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("copy"), t("obCliLegacyCopy"));
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", () => void copyToClipboard(cmd));
+      return buildBanner("info", "info", t("obCliLegacyTitle"), t("obCliLegacyDesc"), [copyBtn]);
+    }
+
+    function renderCliSection(inSettings) {
+      const cli = state.cliStatus;
+      const status = cli?.status ?? "not_installed";
+      const hasPerm = Boolean(state.cliPermissionManualCmd);
+      const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
+      const badge = cliStatusBadge(cli, hasPerm, hasFail);
+      const parts = [];
+
+      if (hasPerm) {
+        const permActions = [];
+        if (inSettings) {
+          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
+          retryBtn.type = "button";
+          retryBtn.disabled = state.cliBusy;
+          retryBtn.addEventListener("click", () => void retryPendingCliAction());
+          permActions.push(retryBtn);
+        }
+        parts.push(buildBanner(
+          "fail",
+          "alert",
+          t("obCliPermTitle"),
+          t("obCliPermDesc", { path: cli?.linkPath || "/usr/local/bin/alibai" }),
+          permActions,
+        ));
+        parts.push(buildCodeCard(state.cliPermissionManualCmd));
+      } else if (hasFail) {
+        const failActions = [];
+        if (inSettings) {
+          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
+          retryBtn.type = "button";
+          retryBtn.disabled = state.cliBusy;
+          retryBtn.addEventListener("click", () => void retryPendingCliAction());
+          failActions.push(retryBtn);
+        }
+        parts.push(buildBanner(
+          "fail",
+          "alert",
+          t("obCliFailTitle"),
+          t("obCliFailDesc"),
+          failActions,
+        ));
+      } else if (status === "installed_bundled") {
+        if (!inSettings) {
+          parts.push(buildBanner("pass", "check", t("obCliInstalledTitle"), t("obCliInstalledDesc")));
+        }
+        if (cli?.shadowedPath) {
+          parts.push(buildBanner("info", "info", null, t("obCliShadowedNote", { path: cli.shadowedPath })));
+        }
+      } else if (status === "broken_symlink") {
+        const actions = [];
+        if (inSettings) {
+          const repairBtn = node("button", "al-btn al-btn--prominent", createIcon("link"), t("obCliRepairCta"));
+          repairBtn.type = "button";
+          repairBtn.disabled = state.cliBusy;
+          repairBtn.addEventListener("click", () => void runCliRepair());
+          actions.push(repairBtn);
+        }
+        parts.push(buildBanner("fail", "alert", t("obCliBrokenTitle"), t("obCliBrokenDesc"), actions));
+      } else if (status === "existing_npm" || status === "existing_other") {
+        const actions = [];
+        const npmCmd = cli.npmUninstallCommand || "npm uninstall -g alibai";
+        if (cli.pathConflict || !cli.canReplaceDirectly) {
+          const copyBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("copy"), t("obCliCopyNpmUninstall"));
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", () => void copyToClipboard(npmCmd));
+          const recheckBtn = node("button", "al-btn al-btn--sm", createIcon("refresh"), t("obRecheck"));
+          recheckBtn.type = "button";
+          recheckBtn.disabled = state.cliBusy;
+          recheckBtn.addEventListener("click", () => void loadCliStatus());
+          actions.push(copyBtn, recheckBtn);
+          if (!inSettings) {
+            const keepBtn = node("button", "al-btn al-btn--sm", t("obCliKeepNpm"));
+            keepBtn.type = "button";
+            keepBtn.addEventListener("click", () => void goObStep(3));
+            actions.push(keepBtn);
+          }
+          parts.push(buildBanner(
+            "info",
+            "info",
+            t("obCliNpmTitle"),
+            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: "/usr/local/bin/alibai" }),
+            actions,
+          ));
+          parts.push(buildCodeCard(npmCmd));
+        } else {
+          if (state.cliConfirmSwitch) {
+            const confirmBtn = node("button", "al-btn al-btn--prominent al-btn--sm", t("obCliSwitchConfirm"));
+            confirmBtn.type = "button";
+            confirmBtn.disabled = state.cliBusy;
+            confirmBtn.addEventListener("click", () => void runCliInstall(true));
+            const cancelBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stDevicesCancel"));
+            cancelBtn.type = "button";
+            cancelBtn.addEventListener("click", () => { state.cliConfirmSwitch = false; render(); });
+            actions.push(confirmBtn, cancelBtn);
+            parts.push(buildBanner(
+              "info",
+              "info",
+              t("obCliNpmTitle"),
+              t("obCliSwitchConfirmHint", { path: cli.existingPath || cli.linkPath }),
+              actions,
+            ));
+          } else {
+            if (inSettings) {
+              const switchBtn = node("button", "al-btn al-btn--prominent al-btn--sm", t("obCliSwitchCta"));
+              switchBtn.type = "button";
+              switchBtn.disabled = state.cliBusy;
+              switchBtn.addEventListener("click", () => { state.cliConfirmSwitch = true; render(); });
+              actions.push(switchBtn);
+            }
+            const copyBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("copy"), t("obCliCopyNpmUninstall"));
+            copyBtn.type = "button";
+            copyBtn.addEventListener("click", () => void copyToClipboard(npmCmd));
+            actions.push(copyBtn);
+            if (!inSettings) {
+              const keepBtn = node("button", "al-btn al-btn--sm", t("obCliKeepNpm"));
+              keepBtn.type = "button";
+              keepBtn.addEventListener("click", () => void goObStep(3));
+              actions.push(keepBtn);
+            }
+            parts.push(buildBanner("info", "info", t("obCliNpmTitle"), t("obCliNpmDesc"), actions));
+          }
+        }
+        if (cli.isLegacyOutdated) {
+          parts.push(buildLegacyImportBanner());
+        }
+      }
+
+      // Details grouped card
+      const group = node("div", "al-group");
+      if (inSettings) {
+        group.append(
+          node("div", "al-row",
+            node("div", "al-row__main",
+              node("div", "al-row__title", t("stCliCommandTitle")),
+              node("div", "al-row__sub", t("stCliCommandSub")),
+            ),
+            node("div", "al-row__end", badge),
+          ),
+          node("div", "al-row al-row--kv",
+            node("div", "al-row__main", node("span", "al-kv-label", t("obCliPathRow"))),
+            node("div", "al-row__end", node("span", "al-kv-val", cli?.linkPath || "/usr/local/bin/alibai")),
+          ),
+          node("div", "al-row al-row--kv",
+            node("div", "al-row__main", node("span", "al-kv-label", t("obCliTargetRow"))),
+            node("div", "al-row__end", node("span", "al-kv-val", cli?.targetPath || cli?.bundledPath || "—")),
+          ),
+        );
+        if (cli?.existingVersion) {
+          group.append(
+            node("div", "al-row al-row--kv",
+              node("div", "al-row__main", node("span", "al-kv-label", t("obCliExistingRow"))),
+              node("div", "al-row__end", node("span", "al-tag", formatVersion(cli.existingVersion))),
+            ),
+          );
+        }
+        group.append(
+          node("div", "al-row al-row--kv",
+            node("div", "al-row__main", node("span", "al-kv-label", t("obCliBundledRow"))),
+            node("div", "al-row__end", node("span", "al-tag", formatVersion(cli?.bundledVersion || "0.10.0"))),
+          ),
+        );
+        parts.push(node("div", "",
+          node("div", "al-group-header", node("p", "al-group-title", t("stCliStateGroup"))),
+          group,
+        ));
+      } else {
+        if (status === "existing_npm" || status === "existing_other") {
+          group.append(
+            node("div", "al-row",
+              node("div", "al-row__main",
+                node("div", "al-row__title", t("obCliExistingRow")),
+                node("div", "al-row__sub",
+                  node("span", "al-inline-code", cli.existingPath || cli.linkPath),
+                  cli.targetPath ? document.createTextNode(` → ${cli.targetPath}`) : null,
+                ),
+              ),
+              node("div", "al-row__end", node("span", "al-tag", formatVersion(cli.existingVersion) || "npm")),
+            ),
+            node("div", "al-row",
+              node("div", "al-row__main",
+                node("div", "al-row__title", t("obCliBundledTargetRow")),
+                node("div", "al-row__sub", node("span", "al-inline-code", cli.bundledPath || "alibai-sidecar")),
+              ),
+              node("div", "al-row__end", buildBadge("pass", null, t("obCliLatestTag", { version: formatVersion(cli.bundledVersion || "0.10.0") }))),
+            ),
+          );
+        } else if (hasFail) {
+          group.append(
+            node("div", "al-row",
+              node("div", "al-row__main",
+                node("div", "al-row__title", t("obCliErrorDetailRow")),
+                node("div", "al-row__sub", node("span", "al-inline-code", state.cliActionError || cli?.error || "Sidecar unavailable")),
+              ),
+              node("div", "al-row__end", badge),
+            ),
+          );
+        } else {
+          group.append(
+            node("div", "al-row",
+              node("div", "al-row__main",
+                node("div", "al-row__title", t("obCliPathRow")),
+                node("div", "al-row__sub",
+                  node("span", "al-inline-code", cli?.linkPath || "/usr/local/bin/alibai"),
+                  cli?.targetPath ? document.createTextNode(` → ${cli.targetPath}`) : null,
+                ),
+              ),
+              node("div", "al-row__end", badge),
+            ),
+            node("div", "al-row",
+              node("div", "al-row__main",
+                node("div", "al-row__title", t("obCliBundledRow")),
+                node("div", "al-row__sub", status === "installed_bundled" ? t("obCliInstalledSub") : t("obCliBundledSub")),
+              ),
+              node("div", "al-row__end", node("span", "al-tag", formatVersion(cli?.bundledVersion || "0.10.0"))),
+            ),
+          );
+        }
+        parts.push(group);
+      }
+
+      return parts;
+    }
+
+    // ------------------------------------------------------------------------
+    // Onboarding renderer (Steps 1–5)
+    // ------------------------------------------------------------------------
+
+    function renderOnboarding() {
+      const stepLabels = [
+        t("obStepWelcome"),
+        t("obStepCli"),
+        t("obStepAgents"),
+        t("obStepDevices"),
+        t("obStepFirstRun"),
+      ];
+
+      // Header: Step 1 (Welcome v2) has NO step indicators!
+      const headerLeft = node("div", "ob-header__left", node("span", "ob-window-title", t("obWindowTitle")));
+      const header = node("div", "ob-header al-glass", headerLeft);
+      if (state.obStep > 1) {
+        const nav = node("nav", "ob-steps");
+        nav.setAttribute("aria-label", t("obStepNavLabel"));
+        stepLabels.forEach((label, idx) => {
+          const stepNum = idx + 1;
+          const isCurrent = stepNum === state.obStep;
+          const isDone = stepNum < state.obStep;
+          const btn = node("button", `ob-step-dot${isDone ? " ob-step-dot--done" : ""}`,
+            node("span", "", isDone ? "✓" : String(stepNum)),
+            node("span", "", label),
+          );
+          btn.type = "button";
+          if (isCurrent) btn.setAttribute("aria-current", "step");
+          if (stepNum === 5 && state.obStep5Loading) btn.disabled = true;
+          btn.addEventListener("click", () => void goObStep(stepNum));
+          nav.append(btn);
+        });
+        header.append(nav);
+      }
+
+      const body = node("div", `ob-body${state.obStep === 1 ? " ob-body--center" : ""}`);
+      const footerLeft = node("div", "ob-footer__group");
+      const footerRight = node("div", "ob-footer__group");
+
+      // ── Step 1: Welcome (v2 centered icon + headline/copy, NO step indicator, NO install-order card) ──
+      if (state.obStep === 1) {
+        body.append(
+          node("div", "welcome-hero",
+            createAppIcon(84),
+            node("h1", "welcome-title", t("obWelcomeTitle")),
+            node("p", "welcome-sub", t("obWelcomeSub")),
+          ),
+        );
+
+        const skipBtn = node("button", "al-btn al-btn--quiet", t("obLaterInSettings"));
+        skipBtn.type = "button";
+        skipBtn.addEventListener("click", () => void finishOnboarding({ completed: false, skipped: true }));
+        footerLeft.append(skipBtn);
+
+        const startBtn = node("button", "al-btn al-btn--prominent al-btn--lg", t("obStart"));
+        startBtn.type = "button";
+        startBtn.addEventListener("click", () => void goObStep(2));
+        footerRight.append(startBtn);
+      }
+
+      // ── Step 2: CLI Install ──
+      else if (state.obStep === 2) {
+        body.append(
+          node("div", "step-head",
+            node("span", "step-eyebrow", t("obCliEyebrow")),
+            node("h1", "step-title", t("obCliTitle")),
+            node("p", "step-desc", t("obCliDesc")),
+          ),
+          ...renderCliSection(false),
+        );
+
+        const cli = state.cliStatus;
+        const status = cli?.status ?? "not_installed";
+        const hasPerm = Boolean(state.cliPermissionManualCmd);
+        const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
+
+        const backBtn = node("button", "al-btn al-btn--quiet", t("obBack"));
+        backBtn.type = "button";
+        backBtn.addEventListener("click", () => void goObStep(1));
+        footerLeft.append(backBtn);
+
+        if (status !== "installed_bundled") {
+          const skipBtn = node("button", "al-btn al-btn--quiet", t("obSkip"));
+          skipBtn.type = "button";
+          skipBtn.addEventListener("click", () => void goObStep(3));
+          footerLeft.append(skipBtn);
+        }
+
+        if (status === "installed_bundled" && !hasPerm && !hasFail) {
+          const nextBtn = node("button", "al-btn al-btn--prominent", t("obNext"));
+          nextBtn.type = "button";
+          nextBtn.addEventListener("click", () => void goObStep(3));
+          footerRight.append(nextBtn);
+        } else if (hasPerm || hasFail) {
+          const retryBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obRetry"));
+          retryBtn.type = "button";
+          retryBtn.disabled = state.cliBusy;
+          retryBtn.addEventListener("click", () => void retryPendingCliAction());
+          footerRight.append(retryBtn);
+        } else if (status === "broken_symlink") {
+          const repairBtn = node("button", "al-btn al-btn--prominent", createIcon("link"), t("obCliRepairCta"));
+          repairBtn.type = "button";
+          repairBtn.disabled = state.cliBusy;
+          repairBtn.addEventListener("click", () => void runCliRepair());
+          footerRight.append(repairBtn);
+        } else if (status === "existing_npm" || status === "existing_other") {
+          if (cli.pathConflict || !cli.canReplaceDirectly) {
+            const recheckBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obRecheck"));
+            recheckBtn.type = "button";
+            recheckBtn.disabled = state.cliBusy;
+            recheckBtn.addEventListener("click", () => void loadCliStatus());
+            footerRight.append(recheckBtn);
+          } else if (!state.cliConfirmSwitch) {
+            const switchBtn = node("button", "al-btn al-btn--prominent", t("obCliSwitchCta"));
+            switchBtn.type = "button";
+            switchBtn.disabled = state.cliBusy;
+            switchBtn.addEventListener("click", () => { state.cliConfirmSwitch = true; render(); });
+            footerRight.append(switchBtn);
+          }
+        } else {
+          const installBtn = node("button", "al-btn al-btn--prominent", t("obCliInstallCta"));
+          installBtn.type = "button";
+          installBtn.disabled = state.cliBusy;
+          installBtn.addEventListener("click", () => void runCliInstall(false));
+          footerRight.append(installBtn);
+        }
+      }
+
+      // ── Step 3: Agent Detection & Skill Install ──
+      else if (state.obStep === 3) {
+        const agents = state.skillsSnapshot?.agents ?? [];
+        const detected = agents.filter((a) => a.detected);
+        const undetected = agents.filter((a) => !a.detected);
+        const failedMap = new Map((state.skillsLastResult?.failed ?? []).map((f) => [f.agent, f.error]));
+        const installedCount = state.skillsLastResult?.installed?.length ?? 0;
+        const failedCount = failedMap.size;
+        const allInstalled = agents.some((a) => a.status === "up_to_date") && failedCount === 0 && state.skillsLastResult && installedCount > 0;
+        const isEmpty = detected.length === 0 && !state.skillsManualPick && !state.skillsLastResult;
+
+        body.append(
+          node("div", "step-head",
+            node("span", "step-eyebrow", t("obAgentsEyebrow")),
+            node("h1", "step-title", t("obAgentsTitle")),
+            node("p", "step-desc", t("obAgentsDesc")),
+          ),
+        );
+
+        if (isEmpty) {
+          const redetectBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obAgentsRedetect"));
+          redetectBtn.type = "button";
+          redetectBtn.disabled = state.skillsBusy;
+          redetectBtn.addEventListener("click", async () => {
+            await loadSkills(false);
+            const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
+            showToast(t("obAgentsToastRedetected", { count }));
+          });
+          const manualBtn = node("button", "al-btn al-btn--outline", t("obAgentsManualPick"));
+          manualBtn.type = "button";
+          manualBtn.addEventListener("click", () => {
+            state.skillsManualPick = true;
+            state.skillsSelected = new Set(["claude"]);
+            render();
+          });
+          body.append(
+            node("div", "al-empty-box",
+              node("div", "al-empty-box__icon", createIcon("sparkles")),
+              node("h2", "al-empty-box__title", t("obAgentsEmptyTitle")),
+              node("p", "al-empty-box__desc", t("obAgentsEmptyDesc")),
+              node("div", "al-inline-actions", redetectBtn, manualBtn),
+            ),
+          );
+        } else {
+          if (failedCount > 0) {
+            body.append(buildBanner(
+              "fail",
+              "alert",
+              t("obAgentsPartialTitle", { installed: installedCount, failed: failedCount }),
+              t("obAgentsPartialDesc"),
+            ));
+          } else if (allInstalled) {
+            body.append(buildBanner("pass", "check", t("obAgentsDoneTitle"), t("obAgentsDoneDesc")));
+          }
+
+          const renderAgentRow = (agent) => {
+            const checked = state.skillsSelected.has(agent.id);
+            const rowErr = failedMap.get(agent.id) || agent.error;
+            let badge;
+            if (rowErr || agent.status === "error") badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
+            else if (agent.status === "up_to_date") badge = buildBadge("pass", "check", t("obAgentsStatusInstalled"));
+            else if (agent.status === "outdated") badge = buildBadge("accent", null, t("obAgentsStatusOutdated"));
+            else if (agent.status === "custom") badge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
+            else if (!agent.detected) badge = buildBadge("skip", null, t("obAgentsStatusNotDetected"));
+            else badge = buildBadge("skip", null, t("obAgentsStatusReady"));
+
+            const checkbox = node("input", "al-check");
+            checkbox.type = "checkbox";
+            checkbox.checked = checked;
+            checkbox.setAttribute("aria-label", agent.name);
+            checkbox.addEventListener("change", () => {
+              if (checkbox.checked) state.skillsSelected.add(agent.id);
+              else state.skillsSelected.delete(agent.id);
+              render();
+            });
+
+            const main = node("div", "al-row__main",
+              node("div", "al-row__title", agent.name),
+              node("div", "al-row__sub", node("span", "al-inline-code", agent.displayPath)),
+            );
+            if (rowErr) main.append(node("div", "al-row__error", rowErr));
+            else if (agent.status === "custom") main.append(node("div", "al-row__sub", t("obAgentsCustomHint")));
+
+            return node("label", `al-row al-row--selectable${checked ? " al-row--selected" : ""}`,
+              checkbox, main, node("div", "al-row__end", badge),
+            );
+          };
+
+          const primaryList = state.skillsManualPick && detected.length === 0 ? agents : detected;
+          const allPrimarySelected = primaryList.length > 0 && primaryList.every((a) => state.skillsSelected.has(a.id));
+
+          const selectAllBtn = node("button", "al-btn al-btn--quiet al-btn--sm",
+            allPrimarySelected ? t("obAgentsDeselectAll") : t("obAgentsSelectAll"));
+          selectAllBtn.type = "button";
+          selectAllBtn.addEventListener("click", () => {
+            if (allPrimarySelected) primaryList.forEach((a) => state.skillsSelected.delete(a.id));
+            else primaryList.forEach((a) => state.skillsSelected.add(a.id));
+            render();
+          });
+
+          const redetectBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("refresh"), t("obAgentsRedetect"));
+          redetectBtn.type = "button";
+          redetectBtn.disabled = state.skillsBusy;
+          redetectBtn.addEventListener("click", async () => {
+            state.skillsLastResult = null;
+            await loadSkills(false);
+            const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
+            showToast(t("obAgentsToastRedetected", { count }));
+          });
+
+          body.append(
+            node("div", "",
+              node("div", "al-group-header",
+                node("p", "al-group-title", t("obAgentsDetectedGroup", { count: primaryList.length })),
+                node("div", "al-inline-actions", selectAllBtn, redetectBtn),
+              ),
+              node("div", "al-group", ...primaryList.map(renderAgentRow)),
+            ),
+          );
+
+          if (!state.skillsManualPick && undetected.length > 0) {
+            body.append(
+              node("div", "",
+                node("div", "al-group-header",
+                  node("p", "al-group-title", t("obAgentsUndetectedGroup")),
+                ),
+                node("div", "al-group", ...undetected.map(renderAgentRow)),
+              ),
+            );
+          }
+
+          const hasSelectedCustom = agents.some((a) => state.skillsSelected.has(a.id) && a.status === "custom");
+          if (hasSelectedCustom) {
+            const forceCheck = node("input", "al-check");
+            forceCheck.type = "checkbox";
+            forceCheck.checked = state.skillsForceOverwrite;
+            forceCheck.addEventListener("change", () => {
+              state.skillsForceOverwrite = forceCheck.checked;
+              render();
+            });
+            body.append(
+              node("div", "al-group",
+                node("label", "al-row al-row--selectable",
+                  forceCheck,
+                  node("div", "al-row__main", node("div", "al-row__title", t("obAgentsForceOverwrite"))),
+                ),
+              ),
+            );
+          }
+        }
+
+        const backBtn = node("button", "al-btn al-btn--quiet", t("obBack"));
+        backBtn.type = "button";
+        backBtn.addEventListener("click", () => void goObStep(2));
+        footerLeft.append(backBtn);
+
+        if (!allInstalled) {
+          const skipBtn = node("button", "al-btn al-btn--quiet", t("obSkip"));
+          skipBtn.type = "button";
+          skipBtn.addEventListener("click", () => void goObStep(4));
+          footerLeft.append(skipBtn);
+        }
+
+        if (isEmpty) {
+          const laterBtn = node("button", "al-btn", t("obAgentsLater"));
+          laterBtn.type = "button";
+          laterBtn.addEventListener("click", () => void goObStep(4));
+          footerRight.append(laterBtn);
+        } else if (failedCount > 0) {
+          const contBtn = node("button", "al-btn", t("obAgentsContinuePartial"));
+          contBtn.type = "button";
+          contBtn.addEventListener("click", () => void goObStep(4));
+          const retryBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obAgentsRetryFailed", { count: failedCount }));
+          retryBtn.type = "button";
+          retryBtn.disabled = state.skillsBusy;
+          retryBtn.addEventListener("click", () => void installSelectedSkills([...failedMap.keys()]));
+          footerRight.append(contBtn, retryBtn);
+        } else if (allInstalled) {
+          const nextBtn = node("button", "al-btn al-btn--prominent", t("obNext"));
+          nextBtn.type = "button";
+          nextBtn.addEventListener("click", () => void goObStep(4));
+          footerRight.append(nextBtn);
+        } else {
+          const selectedCount = state.skillsSelected.size;
+          const installBtn = node("button", "al-btn al-btn--prominent", t("obAgentsInstallCta", { count: selectedCount }));
+          installBtn.type = "button";
+          installBtn.disabled = state.skillsBusy || selectedCount === 0;
+          installBtn.addEventListener("click", () => void installSelectedSkills([...state.skillsSelected]));
+          footerRight.append(installBtn);
+        }
+      }
+
+      // ── Step 4: Shared Test Device Presets ──
+      else if (state.obStep === 4) {
+        const names = presetNamesFromData();
+        const hasExisting = names.length > 0;
+        const isExistingTab = hasExisting && state.obPresetMode === "existing";
+        const mobiles = mobileTargetsFromData();
+
+        body.append(
+          node("div", "step-head",
+            node("span", "step-eyebrow", t("obDevicesEyebrow")),
+            node("h1", "step-title", t("obDevicesTitle")),
+            node("p", "step-desc", t("obDevicesDesc")),
+          ),
+        );
+
+        if (state.devicesError) {
+          body.append(buildBanner("fail", "alert", null, state.devicesError));
+        }
+
+        if (hasExisting) {
+          const existingTabBtn = node("button", "", t("obDevicesTabExisting"));
+          existingTabBtn.type = "button";
+          existingTabBtn.setAttribute("role", "tab");
+          existingTabBtn.setAttribute("aria-selected", String(isExistingTab));
+          existingTabBtn.addEventListener("click", () => {
+            state.obPresetMode = "existing";
+            state.obOverwriteConflictName = null;
+            render();
+          });
+
+          const newTabBtn = node("button", "", t("obDevicesTabNew"));
+          newTabBtn.type = "button";
+          newTabBtn.setAttribute("role", "tab");
+          newTabBtn.setAttribute("aria-selected", String(!isExistingTab));
+          newTabBtn.addEventListener("click", () => {
+            state.obPresetMode = "new";
+            state.obOverwriteConflictName = null;
+            render();
+          });
+
+          const seg = node("div", "al-seg", existingTabBtn, newTabBtn);
+          seg.setAttribute("role", "tablist");
+          body.append(seg);
+        }
+
+        const saveOnboardingPreset = async (allowOverwrite) => {
+          const presetName = (state.obPresetName || "").trim() || t("obDevicesDefaultPresetName");
+          if (!allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+            state.obOverwriteConflictName = presetName;
+            state.devicesError = null;
+            render();
+            return;
+          }
+          state.devicesBusy = true;
+          state.devicesError = null;
+          render();
+          try {
+            const preset = buildPresetPayload(state.obSelectedMobileIds, state.obSelectedWebWidths);
+            await sendDeviceChange({
+              action: "save",
+              name: presetName,
+              preset,
+              setDefault: state.obSetDefault,
+              createOnly: !allowOverwrite,
+            });
+            state.obOverwriteConflictName = null;
+            state.obChosenPresetName = presetName;
+            showToast(t("obDevicesToastSaved", { name: presetName }));
+            state.devicesBusy = false;
+            await goObStep(5);
+          } catch (err) {
+            if (err?.status === 409 && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+              state.obOverwriteConflictName = presetName;
+              state.devicesError = null;
+            } else {
+              state.devicesError = String(err?.message ?? err);
+            }
+            state.devicesBusy = false;
+            render();
+          }
+        };
+
+        if (isExistingTab) {
+          const config = state.deviceData;
+          const listGroup = node("div", "al-group");
+          for (const name of names) {
+            const preset = config.presets[name];
+            const selected = state.obSelectedExistingPreset === name;
+            const defLabel = defaultBadgeLabel(config, name);
+            const summaryParts = [];
+            if (preset.targets?.length) {
+              summaryParts.push(preset.targets.map((d) => `${d.device} · ${d.os}`).join(", "));
+            }
+            if (preset.web?.widths?.length) {
+              summaryParts.push(t("stDevicesWebShort", { widths: preset.web.widths.map((w) => `${w}px`).join(" · ") }));
+            }
+
+            const radio = node("input", "al-radio");
+            radio.type = "radio";
+            radio.name = "ob-existing-preset";
+            radio.checked = selected;
+            radio.addEventListener("change", () => { state.obSelectedExistingPreset = name; render(); });
+
+            const titleEl = node("div", "al-row__title", name);
+            if (defLabel) titleEl.append(buildBadge("accent", null, defLabel));
+
+            listGroup.append(
+              node("label", `al-row al-row--selectable${selected ? " al-row--selected" : ""}`,
+                radio,
+                node("div", "al-row__main", titleEl, node("div", "al-row__sub", summaryParts.join("  /  ") || "—")),
+              ),
+            );
+          }
+
+          body.append(
+            node("div", "",
+              node("div", "al-group-header", node("p", "al-group-title", t("obDevicesFoundGroup"))),
+              listGroup,
+            ),
+            buildSharedPresetNotice(),
+          );
+        } else {
+          if (state.obOverwriteConflictName) {
+            const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
+            overwriteBtn.type = "button";
+            overwriteBtn.disabled = state.devicesBusy;
+            overwriteBtn.addEventListener("click", () => void saveOnboardingPreset(true));
+            body.append(buildBanner(
+              "fail",
+              "alert",
+              null,
+              t("obDevicesNameConflict", { name: state.obOverwriteConflictName }),
+              [overwriteBtn],
+            ));
+          }
+          if (mobiles.length === 0) {
+            body.append(
+              node("div", "al-group",
+                node("div", "al-row",
+                  node("div", "al-row__main",
+                    node("div", "al-row__title", t("obDevicesNoMobileTitle")),
+                    node("div", "al-row__sub", t("obDevicesNoMobileDesc")),
+                  ),
+                  node("div", "al-row__end", buildBadge("skip", null, t("obDevicesWebOnlyBadge"))),
+                ),
+              ),
+            );
+          } else {
+            const grid = node("div", "al-device-grid");
+            for (const dev of mobiles) {
+              const key = targetKey(dev);
+              const checked = state.obSelectedMobileIds.includes(key);
+              const cb = node("input", "al-check");
+              cb.type = "checkbox";
+              cb.checked = checked;
+              cb.addEventListener("change", () => {
+                if (cb.checked) state.obSelectedMobileIds = [...state.obSelectedMobileIds, key];
+                else state.obSelectedMobileIds = state.obSelectedMobileIds.filter((x) => x !== key);
+                render();
+              });
+              grid.append(
+                node("label", `al-device-card${checked ? " al-device-card--selected" : ""}`,
+                  cb,
+                  node("div", "al-device-card__body",
+                    node("div", "al-device-card__title", dev.device),
+                    node("div", "al-device-card__sub", `${dev.os} · ${dev.formFactor}`),
+                  ),
+                  dev.booted
+                    ? buildBadge("pass", null, t("obDevicesBooted"))
+                    : buildBadge("skip", null, t("obDevicesInstalled")),
+                ),
+              );
+            }
+            body.append(
+              node("div", "al-preset-section",
+                node("div", "al-group-header",
+                  node("p", "al-group-title", t("obDevicesMobileGroup")),
+                  node("span", "al-count-label", t("obDevicesSelectedCount", { count: state.obSelectedMobileIds.length })),
+                ),
+                grid,
+              ),
+            );
+          }
+
+          const allWidths = [...new Set([...STANDARD_WIDTHS, ...state.obSelectedWebWidths])].sort((a, b) => a - b);
+          const chipGroup = node("div", "al-chip-group");
+          for (const w of allWidths) {
+            const activeChip = state.obSelectedWebWidths.includes(w);
+            const btn = node("button", `al-tag al-tag--btn${activeChip ? " al-tag--selected" : ""}`,
+              activeChip ? createIcon("check") : null,
+              `${w}px`,
+            );
+            btn.type = "button";
+            btn.setAttribute("aria-pressed", String(activeChip));
+            btn.addEventListener("click", () => {
+              if (activeChip) state.obSelectedWebWidths = state.obSelectedWebWidths.filter((x) => x !== w);
+              else state.obSelectedWebWidths = [...state.obSelectedWebWidths, w].sort((a, b) => a - b);
+              render();
+            });
+            chipGroup.append(btn);
+          }
+
+          const widthInput = node("input", "al-input al-input--sm");
+          widthInput.type = "number";
+          widthInput.min = "240";
+          widthInput.max = "3840";
+          widthInput.placeholder = t("obDevicesCustomWidthPlaceholder");
+          widthInput.value = state.obCustomWidth;
+          widthInput.addEventListener("input", () => { state.obCustomWidth = widthInput.value; });
+
+          const addWidthBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("plus"), t("obDevicesAddWidth"));
+          addWidthBtn.type = "button";
+          addWidthBtn.addEventListener("click", () => {
+            const val = Number.parseInt(state.obCustomWidth, 10);
+            if (!Number.isInteger(val) || val < 240 || val > 3840) {
+              showToast(t("obDevicesWidthError"));
+              return;
+            }
+            if (!state.obSelectedWebWidths.includes(val)) {
+              state.obSelectedWebWidths = [...state.obSelectedWebWidths, val].sort((a, b) => a - b);
+            }
+            state.obCustomWidth = "";
+            render();
+          });
+
+          body.append(
+            node("div", "al-preset-section",
+              node("div", "al-group-header",
+                node("p", "al-group-title", t("obDevicesWebWidthsGroup")),
+                node("span", "al-count-label", t("obDevicesSelectedCount", { count: state.obSelectedWebWidths.length })),
+              ),
+              node("div", "al-group",
+                node("div", "al-chip-bar",
+                  chipGroup,
+                  node("div", "al-inline-actions", widthInput, addWidthBtn),
+                ),
+              ),
+            ),
+          );
+
+          const nameInput = node("input", "al-input al-input--name");
+          nameInput.id = "al-ob-preset-name";
+          nameInput.type = "text";
+          nameInput.value = state.obPresetName;
+          nameInput.addEventListener("input", () => {
+            state.obPresetName = nameInput.value;
+            if (state.obOverwriteConflictName) {
+              state.obOverwriteConflictName = null;
+              render();
+            }
+          });
+
+          const nameLabel = node("label", "al-row__title", t("obDevicesPresetNameLabel"));
+          nameLabel.htmlFor = "al-ob-preset-name";
+
+          const defSwitch = node("button", "al-switch");
+          defSwitch.type = "button";
+          defSwitch.setAttribute("role", "switch");
+          defSwitch.setAttribute("aria-checked", String(state.obSetDefault));
+          defSwitch.setAttribute("aria-label", t("obDevicesSetDefaultLabel"));
+          defSwitch.addEventListener("click", () => { state.obSetDefault = !state.obSetDefault; render(); });
+
+          body.append(
+            node("div", "al-group",
+              node("div", "al-preset-meta-row",
+                node("div", "al-preset-meta-field", nameLabel, nameInput),
+                node("div", "al-preset-meta-field",
+                  node("span", "al-row__title", t("obDevicesSetDefaultLabel")),
+                  defSwitch,
+                ),
+              ),
+            ),
+            buildSharedPresetNotice(),
+          );
+        }
+
+        const backBtn = node("button", "al-btn al-btn--quiet", t("obBack"));
+        backBtn.type = "button";
+        backBtn.addEventListener("click", () => void goObStep(3));
+        const laterBtn = node("button", "al-btn al-btn--quiet", t("obDevicesLater"));
+        laterBtn.type = "button";
+        laterBtn.disabled = state.obStep5Loading;
+        laterBtn.addEventListener("click", () => {
+          state.obChosenPresetName = null;
+          void goObStep(5);
+        });
+        footerLeft.append(backBtn, laterBtn);
+
+        if (isExistingTab) {
+          const contBtn = node("button", "al-btn al-btn--prominent", t("obDevicesContinueExisting"));
+          contBtn.type = "button";
+          contBtn.disabled = state.devicesBusy || state.obStep5Loading;
+          contBtn.addEventListener("click", () => {
+            state.obChosenPresetName = state.obSelectedExistingPreset || null;
+            void goObStep(5);
+          });
+          footerRight.append(contBtn);
+        } else {
+          const totalSelected = state.obSelectedMobileIds.length + state.obSelectedWebWidths.length;
+          const saveBtn = node("button", "al-btn al-btn--prominent", t("obDevicesSaveContinue"));
+          saveBtn.type = "button";
+          saveBtn.disabled = state.devicesBusy || state.obStep5Loading || totalSelected === 0;
+          saveBtn.addEventListener("click", () => void saveOnboardingPreset(false));
+          footerRight.append(saveBtn);
+        }
+      }
+
+      // ── Step 5: First Review Prompt & Live Arrival ──
+      else if (state.obStep === 5) {
+        const arrived = state.arrivedRun;
+        const inProgress = state.inProgressRun;
+        const chosenPreset = state.obChosenPresetName;
+        const promptText = chosenPreset
+          ? (state.promptVariant === "ui"
+              ? t("obFirstPromptUiWithPreset", { preset: chosenPreset })
+              : t("obFirstPromptLogicWithPreset", { preset: chosenPreset }))
+          : (state.promptVariant === "ui" ? t("obFirstPromptUi") : t("obFirstPromptLogic"));
+
+        body.append(
+          node("div", "step-head",
+            node("span", "step-eyebrow", t("obFirstEyebrow")),
+            node("h1", "step-title", t("obFirstTitle")),
+            node("p", "step-desc", t("obFirstDesc")),
+          ),
+        );
+
+        const uiTab = node("button", "", t("obFirstTabUi"));
+        uiTab.type = "button";
+        uiTab.setAttribute("role", "tab");
+        uiTab.setAttribute("aria-selected", String(state.promptVariant === "ui"));
+        uiTab.addEventListener("click", () => {
+          state.promptVariant = "ui";
+          state.copiedPrompt = false;
+          state.copyPromptFailed = false;
+          render();
+        });
+
+        const logicTab = node("button", "", t("obFirstTabLogic"));
+        logicTab.type = "button";
+        logicTab.setAttribute("role", "tab");
+        logicTab.setAttribute("aria-selected", String(state.promptVariant === "logic"));
+        logicTab.addEventListener("click", () => {
+          state.promptVariant = "logic";
+          state.copiedPrompt = false;
+          state.copyPromptFailed = false;
+          render();
+        });
+
+        const seg = node("div", "al-seg", uiTab, logicTab);
+        seg.setAttribute("role", "tablist");
+
+        const copyBtn = node("button", `al-btn${arrived ? "" : " al-btn--prominent"}`,
+          state.copiedPrompt ? createIcon("check") : createIcon("copy"),
+          state.copiedPrompt ? t("obCopied") : t("obFirstCopyPrompt"),
+        );
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", async () => {
+          const ok = await copyToClipboard(promptText);
+          state.copiedPrompt = ok;
+          state.copyPromptFailed = !ok;
+          render();
+        });
+
+        body.append(
+          node("div", "al-prompt-card",
+            node("div", "al-prompt-bar", seg, copyBtn),
+            chosenPreset ? node("div", "al-inline-actions", node("span", "al-tag", t("obFirstSelectedPresetTag", { preset: chosenPreset }))) : null,
+            node("p", "al-prompt-quote", promptText),
+          ),
+        );
+
+        if (state.copyPromptFailed) {
+          body.append(buildBanner("fail", "alert", null, t("obCopyFailedHint")));
+        }
+
+        const step1State = state.copiedPrompt || arrived ? "done" : "active";
+        const step2State = arrived ? "done" : (state.copiedPrompt || inProgress ? "active" : "");
+        const step3State = arrived ? "done" : "";
+
+        body.append(
+          node("div", "al-live-pipeline",
+            node("div", `al-pipe-step${step1State ? ` al-pipe-step--${step1State}` : ""}`,
+              node("span", "al-pipe-step__num", step1State === "done" ? t("obFirstPipe1Done") : t("obFirstPipe1")),
+              node("span", "al-pipe-step__title", t("obFirstPipe1Title")),
+            ),
+            node("div", `al-pipe-step${step2State ? ` al-pipe-step--${step2State}` : ""}`,
+              node("span", "al-pipe-step__num", step2State === "done" ? t("obFirstPipe2Done") : t("obFirstPipe2")),
+              node("span", "al-pipe-step__title", t("obFirstPipe2Title")),
+            ),
+            node("div", `al-pipe-step${step3State ? ` al-pipe-step--${step3State}` : ""}`,
+              node("span", "al-pipe-step__num", step3State === "done" ? t("obFirstPipe3Done") : t("obFirstPipe3")),
+              node("span", "al-pipe-step__title", t("obFirstPipe3Title")),
+            ),
+          ),
+        );
+
+        if (arrived) {
+          const verdict = arrived.verdict || "info";
+          const vBadge = verdict === "pass"
+            ? buildBadge("pass", "check", t("holdsVerdict"))
+            : verdict === "fail"
+              ? buildBadge("fail", "alert", t("brokenVerdict"))
+              : buildBadge("skip", null, t("informational"));
+          const meta = node("div", "al-run-arrival-meta");
+          if (arrived.git?.branch) meta.append(node("span", "al-tag", arrived.git.branch));
+          if (arrived.agent) meta.append(node("span", "", arrived.agent));
+          const stepsCount = Array.isArray(arrived.steps) ? arrived.steps.length : 0;
+          const checksCount = Array.isArray(arrived.checks) ? arrived.checks.length : 0;
+          if (stepsCount) meta.append(node("span", "", "·"), node("span", "", t("obFirstStepsCount", { count: stepsCount })));
+          if (checksCount) meta.append(node("span", "", "·"), node("span", "", t("obFirstChecksCount", { count: checksCount })));
+
+          body.append(
+            node("div", `al-run-arrival-card${verdict === "fail" ? " al-run-arrival-card--fail" : ""}`,
+              node("div", "al-run-arrival-top",
+                vBadge,
+                node("span", "al-count-label", t("obFirstArrivedMeta")),
+              ),
+              node("div", "",
+                node("p", "al-run-arrival-title", arrived.title || arrived.id),
+                meta,
+              ),
+            ),
+          );
+        } else if (inProgress) {
+          body.append(
+            node("div", "al-group",
+              node("div", "al-row",
+                node("div", "al-row__main",
+                  node("div", "al-row__title", node("span", "al-pulse-dot"), t("obFirstInProgressTitle", { title: inProgress.title || inProgress.id })),
+                  node("div", "al-row__sub", t("obFirstInProgressDesc")),
+                ),
+              ),
+            ),
+          );
+        } else {
+          body.append(
+            node("div", "al-group",
+              node("div", "al-row",
+                node("div", "al-row__main",
+                  node("div", "al-row__title", node("span", "al-pulse-dot"), t("obFirstWaitingTitle")),
+                  node("div", "al-row__sub", t("obFirstWaitingDesc")),
+                ),
+              ),
+            ),
+          );
+        }
+
+        const backBtn = node("button", "al-btn al-btn--quiet", t("obBack"));
+        backBtn.type = "button";
+        backBtn.addEventListener("click", () => void goObStep(4));
+        footerLeft.append(backBtn);
+
+        if (!arrived) {
+          const goAppBtn = node("button", "al-btn al-btn--quiet", t("obFirstGoToApp"));
+          goAppBtn.type = "button";
+          goAppBtn.addEventListener("click", () => void finishOnboarding({ completed: true, skipped: false }));
+          footerLeft.append(goAppBtn);
+
+          const openSettingsBtn = node("button", "al-btn", t("obFirstOpenSettings"));
+          openSettingsBtn.type = "button";
+          openSettingsBtn.addEventListener("click", async () => {
+            await finishOnboarding({ completed: true, skipped: false });
+            await openSettings("cli");
+          });
+          footerRight.append(openSettingsBtn);
+        } else {
+          const openRunBtn = node("button", "al-btn al-btn--prominent", t("obFirstOpenRun"));
+          openRunBtn.type = "button";
+          openRunBtn.addEventListener("click", () => void finishOnboarding({ completed: true, skipped: false, openRunId: arrived.id }));
+          footerRight.append(openRunBtn);
+        }
+      }
+
+      const footer = node("div", "ob-footer al-glass", footerLeft, footerRight);
+      const win = node("section", "al-mac-window al-mac-window--onboarding", header, body, footer);
+      win.setAttribute("role", "dialog");
+      win.setAttribute("aria-modal", "true");
+      win.setAttribute("aria-label", t("obWindowTitle"));
+      return node("div", "al-desktop-overlay", win);
+    }
+
+    // ------------------------------------------------------------------------
+    // 4-Tab Desktop Settings renderer
+    // ------------------------------------------------------------------------
+
+    function renderSettings() {
+      const cli = state.cliStatus;
+      const cliAlert = cli?.status === "broken_symlink" || Boolean(state.cliPermissionManualCmd);
+      const outdatedAgents = (state.skillsSnapshot?.agents ?? []).filter((a) => a.status === "outdated");
+      const failedSkillsCount = state.skillsLastResult?.failed?.length ?? 0;
+      const agentAlert = outdatedAgents.length > 0 || failedSkillsCount > 0;
+      const updateAlert = state.updaterStatus?.phase === "available" || outdatedAgents.length > 0;
+
+      const navItems = [
+        { id: "cli", label: t("stNavCli"), icon: "terminal", badge: cliAlert ? buildBadge("fail", null, t("stBadgeRepair")) : null },
+        { id: "agents", label: t("stNavAgents"), icon: "sparkles", badge: agentAlert ? buildBadge("accent", null, `${outdatedAgents.length || failedSkillsCount}+`) : null },
+        { id: "devices", label: t("stNavDevices"), icon: "devices", badge: null },
+        { id: "updates", label: t("stNavUpdates"), icon: "update", badge: updateAlert ? buildBadge("accent", null, t("stBadgeNewVersion")) : null },
+      ];
+
+      const nav = node("nav", "al-settings-nav");
+      for (const item of navItems) {
+        const btn = node("button", "al-settings-nav__item",
+          node("span", "al-settings-nav__left", createIcon(item.icon), node("span", "", item.label)),
+          item.badge,
+        );
+        btn.type = "button";
+        btn.dataset.settingsTab = item.id;
+        if (state.settingsTab === item.id) btn.setAttribute("aria-current", "page");
+        btn.addEventListener("click", () => {
+          state.settingsTab = item.id;
+          state.skillsShowAddDrawer = false;
+          state.stDevicesMode = "list";
+          render();
+        });
+        nav.append(btn);
+      }
+
+      // Sidebar footer: Language, Theme, Launch at login (cleanly synced with viewer.js)
+      const langSeg = node("div", "al-seg al-seg--full");
+      for (const [code, label] of [["en", "EN"], ["ko", "한"], ["ja", "日"]]) {
+        const b = node("button", "", label);
+        b.type = "button";
+        b.setAttribute("aria-pressed", String(host.getLocale() === code));
+        b.addEventListener("click", () => { host.setLocale(code); render(); });
+        langSeg.append(b);
+      }
+
+      const themeSeg = node("div", "al-seg al-seg--full");
+      for (const [val, key] of [["Light", "light"], ["Dark", "dark"], ["System", "system"]]) {
+        const b = node("button", "", t(key));
+        b.type = "button";
+        b.setAttribute("aria-pressed", String(host.getTheme() === val));
+        b.addEventListener("click", () => { host.setTheme(val); render(); });
+        themeSeg.append(b);
+      }
+
+      const autostartSwitch = node("button", "al-switch");
+      autostartSwitch.type = "button";
+      autostartSwitch.setAttribute("role", "switch");
+      autostartSwitch.setAttribute("aria-checked", String(host.getAutostart()));
+      autostartSwitch.setAttribute("aria-label", t("launchAtLogin"));
+      autostartSwitch.addEventListener("click", async () => {
+        await host.toggleAutostart();
+        render();
+      });
+
+      const sidebarFooter = node("div", "al-settings-sidebar__footer",
+        node("div", "al-sidebar-pref", node("span", "al-sidebar-pref__label", t("languageLabel")), langSeg),
+        node("div", "al-sidebar-pref", node("span", "al-sidebar-pref__label", t("theme")), themeSeg),
+        node("div", "al-sidebar-pref al-sidebar-pref--row",
+          node("span", "al-sidebar-pref__label", t("launchAtLogin")),
+          autostartSwitch,
+        ),
+      );
+
+      const sidebar = node("aside", "al-settings-sidebar al-glass",
+        node("div", "al-settings-sidebar__brand",
+          createAppIcon(30),
+          node("div", "",
+            node("div", "al-settings-sidebar__title", t("desktopSettingsTitle")),
+            node("div", "al-settings-sidebar__ver", formatVersion(state.appVersion)),
+          ),
+        ),
+        nav,
+        sidebarFooter,
+      );
+
+      let paneTitle = "";
+      const headerActions = [];
+      const paneBody = node("div", "al-settings-pane-body");
+
+      // ── Tab: CLI ──
+      if (state.settingsTab === "cli") {
+        paneTitle = t("stNavCli");
+        paneBody.append(...renderCliSection(true));
+
+        const checkBtn = node("button", "al-btn al-btn--outline", t("stCliRecheckCta"));
+        checkBtn.type = "button";
+        checkBtn.disabled = state.cliBusy;
+        checkBtn.addEventListener("click", () => void loadCliStatus());
+
+        const status = cli?.status ?? "not_installed";
+        const hasPermOrFail = Boolean(state.cliPermissionManualCmd) || Boolean(state.cliActionError) || status === "sidecar_missing";
+        const primaryLabel = status === "broken_symlink"
+          ? t("obCliRepairCta")
+          : status === "not_installed"
+            ? t("obCliInstallCta")
+            : t("stCliReinstallCta");
+        const primaryAction = node("button", `al-btn${status === "not_installed" && !hasPermOrFail ? " al-btn--prominent" : ""}`, primaryLabel);
+        primaryAction.type = "button";
+        primaryAction.disabled = state.cliBusy;
+        primaryAction.addEventListener("click", () => {
+          if (hasPermOrFail && state.cliPendingAction) void retryPendingCliAction();
+          else if (status === "broken_symlink") void runCliRepair();
+          else if (status === "not_installed") void runCliInstall(false);
+          else if (status === "installed_bundled") void runCliInstall(true);
+          else {
+            state.cliConfirmSwitch = true;
+            render();
+          }
+        });
+
+        const onboardingBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stCliRunOnboardingCta"));
+        onboardingBtn.type = "button";
+        onboardingBtn.addEventListener("click", () => void openOnboarding());
+
+        paneBody.append(
+          node("div", "",
+            node("div", "al-group-header", node("p", "al-group-title", t("stCliManageGroup"))),
+            node("div", "al-group",
+              node("div", "al-row",
+                node("div", "al-row__main",
+                  node("div", "al-row__title", t("stCliReinstallTitle")),
+                  node("div", "al-row__sub", t("stCliReinstallSub")),
+                ),
+                node("div", "al-row__end", checkBtn, primaryAction),
+              ),
+              node("div", "al-row",
+                node("div", "al-row__main",
+                  node("div", "al-row__title", t("obWindowTitle")),
+                  node("div", "al-row__sub", t("obWelcomeSub")),
+                ),
+                node("div", "al-row__end", onboardingBtn),
+              ),
+            ),
+          ),
+        );
+      }
+
+      // ── Tab: Agents ──
+      else if (state.settingsTab === "agents") {
+        paneTitle = t("stNavAgents");
+        const agents = state.skillsSnapshot?.agents ?? [];
+        const bundledVer = state.skillsSnapshot?.bundledVersion || "0.10.0";
+        const failedMap = new Map((state.skillsLastResult?.failed ?? []).map((f) => [f.agent, f.error]));
+        const activeAgents = agents.filter((a) => a.detected || a.status !== "not_installed" || failedMap.has(a.id));
+        const addableAgents = agents.filter((a) => !activeAgents.includes(a));
+
+        const redetectBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("refresh"), t("obAgentsRedetect"));
+        redetectBtn.type = "button";
+        redetectBtn.disabled = state.skillsBusy;
+        redetectBtn.addEventListener("click", async () => {
+          state.skillsLastResult = null;
+          await loadSkills(false);
+          const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
+          showToast(t("obAgentsToastRedetected", { count }));
+        });
+        headerActions.push(redetectBtn);
+
+        if (addableAgents.length > 0) {
+          const addBtn = node("button", "al-btn al-btn--sm", createIcon("plus"), t("stAgentsAdd"));
+          addBtn.type = "button";
+          addBtn.addEventListener("click", () => {
+            state.skillsShowAddDrawer = !state.skillsShowAddDrawer;
+            render();
+          });
+          headerActions.push(addBtn);
+        }
+
+        if (failedMap.size > 0) {
+          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"),
+            t("obAgentsRetryFailed", { count: failedMap.size }));
+          retryBtn.type = "button";
+          retryBtn.disabled = state.skillsBusy;
+          retryBtn.addEventListener("click", () => void installSelectedSkills([...failedMap.keys()]));
+          paneBody.append(buildBanner("fail", "alert", t("stAgentsPartialFailTitle"), t("stAgentsPartialFailDesc"), [retryBtn]));
+        } else if (outdatedAgents.length > 0) {
+          paneBody.append(buildBanner(
+            "info",
+            "info",
+            t("stAgentsUpdateBannerTitle", { version: bundledVer }),
+            t("stAgentsUpdateBannerDesc", { count: outdatedAgents.length }),
+          ));
+        }
+
+        if (state.skillsShowAddDrawer && addableAgents.length > 0) {
+          const closeDrawerBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("stAgentsCloseDrawer"));
+          closeDrawerBtn.type = "button";
+          closeDrawerBtn.addEventListener("click", () => { state.skillsShowAddDrawer = false; render(); });
+          const drawer = node("div", "al-group",
+            node("div", "al-row al-drawer-head",
+              node("div", "al-row__main", node("div", "al-row__title", t("stAgentsAddTitle"))),
+              node("div", "al-row__end", closeDrawerBtn),
+            ),
+          );
+          for (const agent of addableAgents) {
+            const installOneBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("plus"), t("stAgentsInstallOne"));
+            installOneBtn.type = "button";
+            installOneBtn.disabled = state.skillsBusy;
+            installOneBtn.addEventListener("click", async () => {
+              state.skillsShowAddDrawer = false;
+              await installSelectedSkills([agent.id], false);
+            });
+            drawer.append(
+              node("div", "al-row",
+                node("div", "al-row__main",
+                  node("div", "al-row__title", agent.name),
+                  node("div", "al-row__sub", node("span", "al-inline-code", agent.displayPath)),
+                ),
+                node("div", "al-row__end", installOneBtn),
+              ),
+            );
+          }
+          paneBody.append(drawer);
+        }
+
+        if (activeAgents.length === 0) {
+          const cta = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("stAgentsRedetectCta"));
+          cta.type = "button";
+          cta.disabled = state.skillsBusy;
+          cta.addEventListener("click", () => void loadSkills(false));
+          paneBody.append(
+            node("div", "al-empty-box",
+              node("div", "al-empty-box__icon", createIcon("sparkles")),
+              node("h2", "al-empty-box__title", t("stAgentsEmptyTitle")),
+              node("p", "al-empty-box__desc", t("stAgentsEmptyDesc")),
+              cta,
+            ),
+          );
+        } else {
+          const allSelected = activeAgents.every((a) => state.skillsSelected.has(a.id));
+          const toggleAllBtn = node("button", "al-btn al-btn--quiet al-btn--sm",
+            allSelected ? t("obAgentsDeselectAll") : t("obAgentsSelectAll"));
+          toggleAllBtn.type = "button";
+          toggleAllBtn.addEventListener("click", () => {
+            if (allSelected) activeAgents.forEach((a) => state.skillsSelected.delete(a.id));
+            else activeAgents.forEach((a) => state.skillsSelected.add(a.id));
+            render();
+          });
+
+          const group = node("div", "al-group");
+          for (const agent of activeAgents) {
+            const checked = state.skillsSelected.has(agent.id);
+            const rowErr = failedMap.get(agent.id) || agent.error;
+            let badge;
+            if (rowErr || agent.status === "error") badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
+            else if (agent.status === "up_to_date") badge = buildBadge("pass", "check", `${t("obAgentsStatusInstalled")} · ${formatVersion(agent.installedVersion || bundledVer)}`);
+            else if (agent.status === "outdated") badge = buildBadge("accent", null, agent.installedVersion ? `${t("obAgentsStatusOutdated")} · ${formatVersion(agent.installedVersion)}` : t("obAgentsStatusOutdated"));
+            else if (agent.status === "custom") badge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
+            else badge = buildBadge("skip", null, t("obAgentsStatusReady"));
+
+            const cb = node("input", "al-check");
+            cb.type = "checkbox";
+            cb.checked = checked;
+            cb.setAttribute("aria-label", agent.name);
+            cb.addEventListener("change", () => {
+              if (cb.checked) state.skillsSelected.add(agent.id);
+              else state.skillsSelected.delete(agent.id);
+              render();
+            });
+
+            const main = node("div", "al-row__main",
+              node("div", "al-row__title", agent.name),
+              node("div", "al-row__sub", node("span", "al-inline-code", agent.displayPath)),
+            );
+            if (rowErr) main.append(node("div", "al-row__error", rowErr));
+            else if (agent.status === "custom") main.append(node("div", "al-row__sub", t("obAgentsCustomHint")));
+
+            group.append(
+              node("label", `al-row al-row--selectable${checked ? " al-row--selected" : ""}`,
+                cb, main, node("div", "al-row__end", badge),
+              ),
+            );
+          }
+
+          paneBody.append(
+            node("div", "",
+              node("div", "al-group-header",
+                node("p", "al-group-title", t("stAgentsGroupTitle", { count: activeAgents.length, version: bundledVer })),
+                toggleAllBtn,
+              ),
+              group,
+            ),
+          );
+
+          const hasSelectedCustom = activeAgents.some((a) => state.skillsSelected.has(a.id) && a.status === "custom");
+          if (hasSelectedCustom) {
+            const forceCheck = node("input", "al-check");
+            forceCheck.type = "checkbox";
+            forceCheck.checked = state.skillsForceOverwrite;
+            forceCheck.addEventListener("change", () => {
+              state.skillsForceOverwrite = forceCheck.checked;
+              render();
+            });
+            paneBody.append(
+              node("div", "al-group",
+                node("label", "al-row al-row--selectable",
+                  forceCheck,
+                  node("div", "al-row__main", node("div", "al-row__title", t("obAgentsForceOverwrite"))),
+                ),
+              ),
+            );
+          }
+
+          const selectedIds = activeAgents.filter((a) => state.skillsSelected.has(a.id)).map((a) => a.id);
+          const hasOutdatedOrMissing = activeAgents.some((a) => state.skillsSelected.has(a.id) && (a.status === "outdated" || a.status === "not_installed"));
+          const useProminent = failedMap.size === 0 && outdatedAgents.length > 0 && selectedIds.length > 0;
+          const submitBtn = node("button", `al-btn${useProminent ? " al-btn--prominent" : ""}`,
+            hasOutdatedOrMissing
+              ? t("stAgentsUpdateSelected", { count: selectedIds.length })
+              : t("stAgentsReinstallSelected", { count: selectedIds.length }),
+          );
+          submitBtn.type = "button";
+          submitBtn.disabled = state.skillsBusy || selectedIds.length === 0;
+          submitBtn.addEventListener("click", () => void installSelectedSkills(selectedIds));
+          paneBody.append(node("div", "al-actions-end", submitBtn));
+        }
+      }
+
+      // ── Tab: Test Devices ──
+      else if (state.settingsTab === "devices") {
+        paneTitle = t("stNavDevices");
+        const names = presetNamesFromData();
+        const mobiles = mobileTargetsFromData();
+
+        const rescanBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("refresh"), t("stDevicesRescan"));
+        rescanBtn.type = "button";
+        rescanBtn.disabled = state.devicesBusy;
+        rescanBtn.addEventListener("click", async () => {
+          await loadDevices(false);
+          showToast(t("stDevicesRescanToast"));
+        });
+        headerActions.push(rescanBtn);
+
+        const openEditor = (existingName) => {
+          state.stDevicesMode = "edit";
+          state.devicesError = null;
+          state.stOverwriteConflictName = null;
+          if (existingName && state.deviceData?.presets?.[existingName]) {
+            const p = state.deviceData.presets[existingName];
+            const savedTargets = (Array.isArray(p.targets) ? p.targets : []).map(sanitizePresetTarget);
+            state.stEditingOriginalName = existingName;
+            state.stEditName = existingName;
+            state.stEditTargetCatalog = new Map(savedTargets.map((target) => [targetKey(target), target]));
+            state.stEditSelectedTargetKeys = [...state.stEditTargetCatalog.keys()];
+            state.stEditWebWidths = [...(p.web?.widths ?? [])];
+            const defApp = defaultForScreen(state.deviceData, "app");
+            const defWeb = defaultForScreen(state.deviceData, "web");
+            state.stEditAppDefault = defApp === existingName;
+            state.stEditWebDefault = defWeb === existingName;
+            state.stEditInitialAppDefault = state.stEditAppDefault;
+            state.stEditInitialWebDefault = state.stEditWebDefault;
+          } else {
+            const initialMobiles = mobiles.filter((d) => d.booted).slice(0, 2).map(sanitizePresetTarget);
+            state.stEditingOriginalName = null;
+            state.stEditName = "";
+            state.stEditTargetCatalog = new Map(initialMobiles.map((target) => [targetKey(target), target]));
+            state.stEditSelectedTargetKeys = [...state.stEditTargetCatalog.keys()];
+            state.stEditWebWidths = [375, 1440];
+            const autoDef = names.length === 0;
+            state.stEditAppDefault = autoDef;
+            state.stEditWebDefault = autoDef;
+            state.stEditInitialAppDefault = false;
+            state.stEditInitialWebDefault = false;
+          }
+          state.stEditCustomWidth = "";
+          render();
+        };
+
+        if (state.stDevicesMode !== "edit") {
+          const newBtn = node("button", "al-btn al-btn--sm", createIcon("plus"), t("stDevicesNewPreset"));
+          newBtn.type = "button";
+          newBtn.addEventListener("click", () => openEditor(null));
+          headerActions.push(newBtn);
+        }
+
+        if (state.devicesError) {
+          paneBody.append(buildBanner("fail", "alert", null, state.devicesError));
+        }
+
+        if (state.stDevicesMode === "edit") {
+          const saveSettingsPreset = async (allowOverwrite) => {
+            const nextName = (state.stEditName || "").trim() || t("obDevicesDefaultPresetName");
+            const isNew = state.stEditingOriginalName === null;
+            if (isNew && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, nextName)) {
+              state.stOverwriteConflictName = nextName;
+              state.devicesError = null;
+              render();
+              return;
+            }
+            state.devicesBusy = true;
+            state.devicesError = null;
+            render();
+            try {
+              if (state.stEditingOriginalName && state.stEditingOriginalName !== nextName) {
+                await sendDeviceChange({
+                  action: "rename",
+                  name: state.stEditingOriginalName,
+                  newName: nextName,
+                });
+              }
+              await sendDeviceChange({
+                action: "save",
+                name: nextName,
+                preset: buildEditorPresetPayload(
+                  state.stEditSelectedTargetKeys,
+                  state.stEditTargetCatalog,
+                  state.stEditWebWidths,
+                ),
+                createOnly: isNew && !allowOverwrite,
+              });
+              await applyEditedPlatformDefaults(
+                nextName,
+                state.stEditAppDefault,
+                state.stEditWebDefault,
+                state.stEditInitialAppDefault,
+                state.stEditInitialWebDefault,
+              );
+              state.stOverwriteConflictName = null;
+              state.stDevicesMode = "list";
+              state.stSelectedPresetName = nextName;
+              showToast(t("obDevicesToastSaved", { name: nextName }));
+            } catch (err) {
+              if (err?.status === 409 && isNew && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, nextName)) {
+                state.stOverwriteConflictName = nextName;
+                state.devicesError = null;
+              } else {
+                state.devicesError = String(err?.message ?? err);
+              }
+            } finally {
+              state.devicesBusy = false;
+              render();
+            }
+          };
+
+          if (state.stOverwriteConflictName) {
+            const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
+            overwriteBtn.type = "button";
+            overwriteBtn.disabled = state.devicesBusy;
+            overwriteBtn.addEventListener("click", () => void saveSettingsPreset(true));
+            paneBody.append(buildBanner(
+              "fail",
+              "alert",
+              null,
+              t("obDevicesNameConflict", { name: state.stOverwriteConflictName }),
+              [overwriteBtn],
+            ));
+          }
+
+          const nameInput = node("input", "al-input al-input--name");
+          nameInput.id = "al-st-preset-name";
+          nameInput.type = "text";
+          nameInput.value = state.stEditName;
+          nameInput.placeholder = t("obDevicesDefaultPresetName");
+          nameInput.addEventListener("input", () => {
+            state.stEditName = nameInput.value;
+            if (state.stOverwriteConflictName) {
+              state.stOverwriteConflictName = null;
+              render();
+            }
+          });
+          const nameLabel = node("label", "al-row__title", t("obDevicesPresetNameLabel"));
+          nameLabel.htmlFor = "al-st-preset-name";
+
+          const appDefSwitch = node("button", "al-switch");
+          appDefSwitch.type = "button";
+          appDefSwitch.setAttribute("role", "switch");
+          appDefSwitch.setAttribute("aria-checked", String(state.stEditAppDefault));
+          appDefSwitch.setAttribute("aria-label", t("stDevicesDefaultAppLabel"));
+          appDefSwitch.addEventListener("click", () => { state.stEditAppDefault = !state.stEditAppDefault; render(); });
+
+          const webDefSwitch = node("button", "al-switch");
+          webDefSwitch.type = "button";
+          webDefSwitch.setAttribute("role", "switch");
+          webDefSwitch.setAttribute("aria-checked", String(state.stEditWebDefault));
+          webDefSwitch.setAttribute("aria-label", t("stDevicesDefaultWebLabel"));
+          webDefSwitch.addEventListener("click", () => { state.stEditWebDefault = !state.stEditWebDefault; render(); });
+
+          const editGroup = node("div", "al-group",
+            node("div", "al-row",
+              node("div", "al-row__main", nameLabel),
+              node("div", "al-row__end", nameInput),
+            ),
+            node("div", "al-row",
+              node("div", "al-row__main", node("div", "al-row__title", t("stDevicesDefaultAppLabel"))),
+              node("div", "al-row__end", appDefSwitch),
+            ),
+            node("div", "al-row",
+              node("div", "al-row__main", node("div", "al-row__title", t("stDevicesDefaultWebLabel"))),
+              node("div", "al-row__end", webDefSwitch),
+            ),
+          );
+
+          const discoveredByKey = new Map(mobiles.map((d) => [targetKey(d), d]));
+          const offlineSaved = [...state.stEditTargetCatalog.values()].filter((saved) => !discoveredByKey.has(targetKey(saved)));
+
+          if (mobiles.length > 0 || offlineSaved.length > 0) {
+            const mChips = node("div", "al-chip-wrap al-chip-wrap--bordered");
+            for (const dev of mobiles) {
+              const key = targetKey(dev);
+              const activeChip = state.stEditSelectedTargetKeys.includes(key);
+              const chip = node("button", `al-tag al-tag--btn${activeChip ? " al-tag--selected" : ""}`,
+                activeChip ? createIcon("check") : null,
+                `${dev.device} · ${dev.os}`,
+              );
+              chip.type = "button";
+              chip.setAttribute("aria-pressed", String(activeChip));
+              chip.addEventListener("click", () => {
+                if (activeChip) {
+                  state.stEditSelectedTargetKeys = state.stEditSelectedTargetKeys.filter((x) => x !== key);
+                } else {
+                  state.stEditTargetCatalog.set(key, sanitizePresetTarget(dev));
+                  state.stEditSelectedTargetKeys = [...state.stEditSelectedTargetKeys, key];
+                }
+                render();
+              });
+              mChips.append(chip);
+            }
+            for (const saved of offlineSaved) {
+              const key = targetKey(saved);
+              const activeChip = state.stEditSelectedTargetKeys.includes(key);
+              const chip = node("button", `al-tag al-tag--btn${activeChip ? " al-tag--selected" : ""}`,
+                activeChip ? createIcon("check") : null,
+                `${saved.device} · ${saved.os} (${t("stDevicesOfflineBadge")})`,
+              );
+              chip.type = "button";
+              chip.setAttribute("aria-pressed", String(activeChip));
+              chip.addEventListener("click", () => {
+                if (activeChip) {
+                  state.stEditSelectedTargetKeys = state.stEditSelectedTargetKeys.filter((x) => x !== key);
+                } else {
+                  state.stEditSelectedTargetKeys = [...state.stEditSelectedTargetKeys, key];
+                }
+                render();
+              });
+              mChips.append(chip);
+            }
+            editGroup.append(
+              node("div", "al-row",
+                node("div", "al-row__main", node("div", "al-row__title", t("obDevicesMobileGroup"))),
+              ),
+              mChips,
+            );
+          }
+
+          const allWidths = [...new Set([...STANDARD_WIDTHS, ...state.stEditWebWidths])].sort((a, b) => a - b);
+          const wChips = node("div", "al-chip-group");
+          for (const w of allWidths) {
+            const activeChip = state.stEditWebWidths.includes(w);
+            const chip = node("button", `al-tag al-tag--btn${activeChip ? " al-tag--selected" : ""}`,
+              activeChip ? createIcon("check") : null,
+              `${w}px`,
+            );
+            chip.type = "button";
+            chip.setAttribute("aria-pressed", String(activeChip));
+            chip.addEventListener("click", () => {
+              if (activeChip) state.stEditWebWidths = state.stEditWebWidths.filter((x) => x !== w);
+              else state.stEditWebWidths = [...state.stEditWebWidths, w].sort((a, b) => a - b);
+              render();
+            });
+            wChips.append(chip);
+          }
+          const customInput = node("input", "al-input al-input--sm");
+          customInput.type = "number";
+          customInput.min = "240";
+          customInput.max = "3840";
+          customInput.placeholder = t("obDevicesCustomWidthPlaceholder");
+          customInput.value = state.stEditCustomWidth;
+          customInput.addEventListener("input", () => { state.stEditCustomWidth = customInput.value; });
+          const addBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("plus"), t("obDevicesAddWidth"));
+          addBtn.type = "button";
+          addBtn.addEventListener("click", () => {
+            const val = Number.parseInt(state.stEditCustomWidth, 10);
+            if (!Number.isInteger(val) || val < 240 || val > 3840) {
+              showToast(t("obDevicesWidthError"));
+              return;
+            }
+            if (!state.stEditWebWidths.includes(val)) {
+              state.stEditWebWidths = [...state.stEditWebWidths, val].sort((a, b) => a - b);
+            }
+            state.stEditCustomWidth = "";
+            render();
+          });
+
+          editGroup.append(
+            node("div", "al-row",
+              node("div", "al-row__main", node("div", "al-row__title", t("obDevicesWebWidthsGroup"))),
+            ),
+            node("div", "al-chip-bar al-chip-wrap--bordered",
+              wChips,
+              node("div", "al-inline-actions", customInput, addBtn),
+            ),
+          );
+
+          const cancelBtn = node("button", "al-btn", t("stDevicesCancel"));
+          cancelBtn.type = "button";
+          cancelBtn.addEventListener("click", () => {
+            state.stOverwriteConflictName = null;
+            state.stDevicesMode = "list";
+            render();
+          });
+
+          const totalEditTargets = state.stEditSelectedTargetKeys.length + state.stEditWebWidths.length;
+          const saveBtn = node("button", "al-btn al-btn--prominent", t("stDevicesSaveChanges"));
+          saveBtn.type = "button";
+          saveBtn.disabled = state.devicesBusy || totalEditTargets === 0;
+          saveBtn.addEventListener("click", () => void saveSettingsPreset(false));
+
+          paneBody.append(editGroup, node("div", "al-actions-end", cancelBtn, saveBtn), buildSharedPresetNotice());
+        } else if (state.devicesBusy && !state.deviceData) {
+          paneBody.append(
+            node("div", "al-group",
+              node("div", "al-row",
+                node("div", "al-row__main", node("div", "al-row__title", t("loading"))),
+              ),
+            ),
+            buildSharedPresetNotice(),
+          );
+        } else if (names.length === 0) {
+          const createFirstBtn = node("button", "al-btn al-btn--prominent", createIcon("plus"), t("stDevicesCreateFirst"));
+          createFirstBtn.type = "button";
+          createFirstBtn.addEventListener("click", () => openEditor(null));
+          paneBody.append(
+            node("div", "al-empty-box",
+              node("div", "al-empty-box__icon", createIcon("devices")),
+              node("h2", "al-empty-box__title", t("stDevicesEmptyTitle")),
+              node("p", "al-empty-box__desc", t("stDevicesEmptyDesc")),
+              createFirstBtn,
+            ),
+            buildSharedPresetNotice(),
+          );
+        } else {
+          const config = state.deviceData;
+          const group = node("div", "al-group");
+          for (const name of names) {
+            const p = config.presets[name];
+            const defLabel = defaultBadgeLabel(config, name);
+            const isDef = Boolean(defLabel);
+
+            const titleEl = node("div", "al-row__title", name);
+            if (defLabel) titleEl.append(buildBadge("accent", null, defLabel));
+
+            const devSummary = p.targets?.length
+              ? p.targets.map((d) => `${d.device} · ${d.os}`).join(" · ")
+              : t("stDevicesNoMobileShort");
+            const webSummary = p.web?.widths?.length
+              ? t("stDevicesWebShort", { widths: p.web.widths.map((w) => `${w}px`).join(", ") })
+              : "";
+            const subText = webSummary ? `${devSummary}  /  ${webSummary}` : devSummary;
+
+            const end = node("div", "al-row__end");
+            if (!isDef) {
+              const defBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stDevicesSetDefault"));
+              defBtn.type = "button";
+              defBtn.disabled = state.devicesBusy;
+              defBtn.addEventListener("click", async (ev) => {
+                ev.stopPropagation();
+                state.devicesBusy = true;
+                try {
+                  await sendDeviceChange({ action: "set-default", name });
+                  showToast(t("stDevicesDefaultToast", { name }));
+                } catch (err) {
+                  state.devicesError = String(err?.message ?? err);
+                } finally {
+                  state.devicesBusy = false;
+                  render();
+                }
+              });
+              end.append(defBtn);
+            }
+            const editBtn = node("button", "al-btn al-btn--sm", t("stDevicesEdit"));
+            editBtn.type = "button";
+            editBtn.addEventListener("click", (ev) => { ev.stopPropagation(); openEditor(name); });
+            end.append(editBtn);
+
+            const delBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("stDevicesDelete"));
+            delBtn.type = "button";
+            delBtn.disabled = state.devicesBusy;
+            delBtn.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              state.devicesBusy = true;
+              try {
+                await sendDeviceChange({ action: "delete", name });
+                showToast(t("stDevicesDeletedToast", { name }));
+              } catch (err) {
+                state.devicesError = String(err?.message ?? err);
+              } finally {
+                state.devicesBusy = false;
+                render();
+              }
+            });
+            end.append(delBtn);
+
+            const row = node("div", `al-row al-row--selectable${state.stSelectedPresetName === name ? " al-row--selected" : ""}`,
+              node("div", "al-row__main", titleEl, node("div", "al-row__sub", subText)),
+              end,
+            );
+            row.addEventListener("click", () => { state.stSelectedPresetName = name; render(); });
+            group.append(row);
+          }
+
+          paneBody.append(
+            node("div", "",
+              node("div", "al-group-header", node("p", "al-group-title", t("stDevicesListTitle", { count: names.length }))),
+              group,
+            ),
+            buildSharedPresetNotice(),
+          );
+        }
+      }
+
+      // ── Tab: Updates ──
+      else if (state.settingsTab === "updates") {
+        paneTitle = t("stNavUpdates");
+        const up = state.updaterStatus ?? {
+          phase: "idle",
+          currentVersion: state.appVersion,
+          autoCheckEnabled: true,
+          configured: true,
+          lastCheckedAt: null,
+          downloadedBytes: 0,
+          totalBytes: null,
+        };
+        const phase = up.phase || "idle";
+        const checkedLabel = up.lastCheckedAt
+          ? new Date(up.lastCheckedAt).toLocaleString()
+          : t("stUpdatesNeverChecked");
+
+        const checkBtn = node("button", `al-btn${(phase === "idle" || phase === "up_to_date") && outdatedAgents.length === 0 ? " al-btn--prominent" : ""}`,
+          phase === "checking" ? t("stUpdatesChecking") : t("stUpdatesCheckCta"),
+        );
+        checkBtn.type = "button";
+        checkBtn.disabled = phase === "checking" || phase === "downloading" || phase === "installing";
+        checkBtn.addEventListener("click", () => void triggerUpdateCheck());
+
+        const autoSwitch = node("button", "al-switch");
+        autoSwitch.type = "button";
+        autoSwitch.setAttribute("role", "switch");
+        autoSwitch.setAttribute("aria-checked", String(Boolean(up.autoCheckEnabled)));
+        autoSwitch.setAttribute("aria-label", t("stUpdatesAutoTitle"));
+        autoSwitch.addEventListener("click", () => void toggleAutoCheckUpdates());
+
+        paneBody.append(
+          node("div", "al-group",
+            node("div", "al-row",
+              node("div", "al-app-identity",
+                createAppIcon(44),
+                node("div", "",
+                  node("div", "al-row__title", "Alibai", node("span", "al-tag", formatVersion(up.currentVersion || state.appVersion))),
+                  node("div", "al-row__sub", t("stUpdatesAppSub", { checked: checkedLabel })),
+                ),
+              ),
+              node("div", "al-row__end",
+                phase === "up_to_date" ? buildBadge("pass", "check", t("stUpdatesLatestBadge")) : null,
+                checkBtn,
+              ),
+            ),
+            node("div", "al-row",
+              node("div", "al-row__main",
+                node("div", "al-row__title", t("stUpdatesAutoTitle")),
+                node("div", "al-row__sub", t("stUpdatesAutoSub")),
+              ),
+              node("div", "al-row__end", autoSwitch),
+            ),
+          ),
+        );
+
+        if (phase === "available" || phase === "downloading" || phase === "installing") {
+          const installBtn = node("button", "al-btn al-btn--prominent", t("stUpdatesInstallRestart"));
+          installBtn.type = "button";
+          installBtn.disabled = phase !== "available";
+          installBtn.addEventListener("click", () => void triggerUpdateInstall());
+
+          const percent = up.totalBytes && up.totalBytes > 0
+            ? Math.min(100, Math.round((up.downloadedBytes / up.totalBytes) * 100))
+            : 0;
+          const subText = phase === "downloading"
+            ? t("stUpdatesDownloading", { percent })
+            : phase === "installing"
+              ? t("stUpdatesInstalling")
+              : t("stUpdatesAvailableSub", { current: up.currentVersion || state.appVersion });
+
+          const availCard = node("div", "al-group",
+            node("div", "al-row",
+              node("div", "al-row__main",
+                node("div", "al-row__title",
+                  t("stUpdatesAvailableTitle", { version: up.availableVersion || "" }),
+                  buildBadge("accent", null, t("stBadgeNewVersion")),
+                ),
+                node("div", "al-row__sub", subText),
+                phase === "downloading"
+                  ? (() => {
+                      const bar = node("progress", "al-progress");
+                      bar.max = 100;
+                      bar.value = percent;
+                      return bar;
+                    })()
+                  : null,
+              ),
+              node("div", "al-row__end", installBtn),
+            ),
+          );
+          if (up.releaseNotes) {
+            availCard.append(
+              node("div", "al-row al-row--top",
+                node("div", "al-row__main",
+                  node("div", "al-row__title", t("stUpdatesNotesTitle")),
+                  node("pre", "al-release-notes-pre", up.releaseNotes),
+                ),
+              ),
+            );
+          }
+          paneBody.append(availCard);
+        } else if (phase === "error") {
+          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRecheck"));
+          retryBtn.type = "button";
+          retryBtn.addEventListener("click", () => void triggerUpdateCheck());
+          paneBody.append(buildBanner(
+            "fail",
+            "alert",
+            t("stUpdatesErrorTitle"),
+            up.error || t("stUpdatesErrorDesc"),
+            [retryBtn],
+          ));
+        } else if (phase === "unconfigured") {
+          paneBody.append(buildBanner("info", "info", t("stUpdatesUnconfiguredTitle"), t("stUpdatesUnconfiguredDesc")));
+        }
+
+        // Outdated skill alert banner -> jumps directly to Agents tab with outdated agents pre-selected!
+        if (outdatedAgents.length > 0) {
+          const bundledVer = state.skillsSnapshot?.bundledVersion || "0.10.0";
+          const jumpBtn = node("button",
+            `al-btn${phase !== "available" && phase !== "error" ? " al-btn--prominent" : " al-btn--outline"} al-btn--sm`,
+            t("stUpdatesSkillNoticeCta"),
+          );
+          jumpBtn.type = "button";
+          jumpBtn.addEventListener("click", () => {
+            state.skillsSelected = new Set(outdatedAgents.map((a) => a.id));
+            state.settingsTab = "agents";
+            render();
+          });
+          paneBody.append(buildBanner(
+            "info",
+            "sparkles",
+            t("stUpdatesSkillNoticeTitle", { version: bundledVer }),
+            t("stUpdatesSkillNoticeDesc", {
+              count: outdatedAgents.length,
+              names: outdatedAgents.map((a) => a.name).join(", "),
+            }),
+            [jumpBtn],
+          ));
+        }
+
+        // Synced components card (bundled CLI auto-sync + skill notice)
+        paneBody.append(
+          node("div", "",
+            node("div", "al-group-header", node("p", "al-group-title", t("stUpdatesSyncedGroup"))),
+            node("div", "al-group",
+              node("div", "al-row",
+                node("div", "al-row__main",
+                  node("div", "al-row__title", t("stUpdatesCliCardTitle")),
+                  node("div", "al-row__sub", t("stUpdatesCliCardSub")),
+                ),
+                node("div", "al-row__end", buildBadge("pass", null, t("stUpdatesCliAutoBadge"))),
+              ),
+              node("div", "al-row",
+                node("div", "al-row__main",
+                  node("div", "al-row__title", t("stUpdatesSkillCardTitle")),
+                  node("div", "al-row__sub", t("stUpdatesSkillCardSub")),
+                ),
+                node("div", "al-row__end", node("span", "al-tag", formatVersion(state.skillsSnapshot?.bundledVersion || "0.10.0"))),
+              ),
+            ),
+          ),
+        );
+      }
+
+      const closeBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("closeSettings"));
+      closeBtn.type = "button";
+      closeBtn.addEventListener("click", closeOverlay);
+      headerActions.push(closeBtn);
+
+      const paneHeader = node("div", "al-settings-pane-header al-glass",
+        node("h1", "al-settings-pane-title", paneTitle),
+        node("div", "al-settings-pane-actions", ...headerActions),
+      );
+
+      const main = node("div", "al-settings-main", paneHeader, paneBody);
+      const win = node("section", "al-mac-window al-mac-window--settings", sidebar, main);
+      win.setAttribute("role", "dialog");
+      win.setAttribute("aria-modal", "true");
+      win.setAttribute("aria-label", t("desktopSettingsTitle"));
+
+      const backdrop = node("div", "al-desktop-overlay al-desktop-overlay--modal", win);
+      backdrop.addEventListener("click", (ev) => {
+        if (ev.target === backdrop) closeOverlay();
+      });
+      return backdrop;
+    }
+
+    function render() {
+      if (!active) return;
+      if (!state.mode) {
+        if (overlayEl) {
+          overlayEl.remove();
+          overlayEl = null;
+        }
+        return;
+      }
+      const next = state.mode === "onboarding" ? renderOnboarding() : renderSettings();
+      if (overlayEl) {
+        overlayEl.replaceWith(next);
+      } else {
+        document.body.append(next);
+      }
+      overlayEl = next;
+    }
+
+    async function init(options) {
+      host = options;
+      if (!host || host.isDemo || !host.desktopInvoke) return;
+
+      let desktopState;
+      try {
+        desktopState = await host.desktopInvoke("get_desktop_state");
+      } catch {
+        // Minimal mock or non-desktop context: stay cleanly dormant.
+        return;
+      }
+      if (!desktopState || typeof desktopState !== "object") return;
+
+      active = true;
+      state.appVersion = desktopState.appVersion || "0.1.0";
+      state.desktopSessionToken = typeof desktopState.desktopSessionToken === "string" ? desktopState.desktopSessionToken : "";
+      applyReduceTransparency(Boolean(desktopState.reduceTransparency));
+
+      // Intercept gear button in desktop mode to open the 2-column Settings window directly.
+      const gearBtn = document.getElementById("settings-toggle");
+      if (gearBtn) {
+        gearBtn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          void openSettings("cli");
+        });
+      }
+
+      // Also expose a button inside the legacy #settings popover for fallback / accessibility.
+      const desktopSection = document.getElementById("settings-desktop");
+      if (desktopSection && !document.getElementById("settings-open-desktop")) {
+        const openBtn = node("button", "al-btn al-btn--outline al-btn--sm settings-open-desktop", t("openDesktopSettings"));
+        openBtn.id = "settings-open-desktop";
+        openBtn.type = "button";
+        openBtn.addEventListener("click", () => {
+          document.getElementById("settings")?.hidePopover?.();
+          void openSettings("cli");
+        });
+        desktopSection.append(openBtn);
+      }
+
+      // Keyboard shortcut: Cmd+, (macOS) / Ctrl+, opens Settings; Escape closes Settings.
+      document.addEventListener("keydown", (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && ev.key === ",") {
+          ev.preventDefault();
+          if (state.mode === "settings") closeOverlay();
+          else void openSettings("cli");
+        } else if (ev.key === "Escape" && state.mode === "settings") {
+          ev.preventDefault();
+          closeOverlay();
+        }
+      });
+
+      if (host.desktopListen) {
+        host.desktopListen("alibai://open-settings", (event) => {
+          const payload = event?.payload ?? {};
+          void openSettings(payload.tab || "cli", Boolean(payload.checkUpdates));
+        }).catch(() => {});
+
+        host.desktopListen("alibai://accessibility-changed", (event) => {
+          applyReduceTransparency(Boolean(event?.payload?.reduceTransparency));
+        }).catch(() => {});
+
+        host.desktopListen("alibai://updater-status", (event) => {
+          if (event?.payload && typeof event.payload === "object") {
+            state.updaterStatus = event.payload;
+            render();
+          }
+        }).catch(() => {});
+
+        host.desktopListen("alibai://runs-changed", () => {
+          if (state.mode === "onboarding" && state.obStep === 5) {
+            void checkForArrivedRun();
+          }
+        }).catch(() => {});
+      }
+
+      if (desktopState.pendingSettings) {
+        await openSettings(desktopState.pendingSettings.tab || "cli", Boolean(desktopState.pendingSettings.checkUpdates));
+      } else if (desktopState.shouldShowOnboarding) {
+        await openOnboarding();
+      }
+    }
+
+    function syncExternal() {
+      const openBtn = document.getElementById("settings-open-desktop");
+      if (openBtn && host) openBtn.textContent = t("openDesktopSettings");
+      render();
+    }
+
+    return {
+      init,
+      openOnboarding,
+      openSettings,
+      closeOverlay,
+      syncExternal,
+      isActive: () => active,
+      getState: () => ({ mode: state.mode, obStep: state.obStep, settingsTab: state.settingsTab }),
+    };
+  }
+
+  window.AlibaiDesktopUI = createController();
+})();
