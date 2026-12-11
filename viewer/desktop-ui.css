@@ -16,9 +16,10 @@
 
 .al-desktop-overlay--onboarding {
   flex-direction: column;
-  justify-content: flex-start;
+  justify-content: center;
+  align-items: center;
   overflow-y: auto;
-  padding: clamp(16px, 3.2vh, 28px) clamp(10px, 4vw, 38px);
+  padding: 44px clamp(16px, 4vw, 38px);
 }
 
 .al-desktop-overlay--modal {
@@ -553,10 +554,11 @@
 }
 
 /* ==========================================================================
-   Onboarding Centered Card Layout (v3 — approved card draft)
+   Onboarding Centered Card Layout (v3 — unified 4:3 landscape card)
    ========================================================================== */
 .ob-shell {
-  width: min(100%, 620px);
+  width: min(720px, calc(100vw - 32px));
+  height: min(540px, max(320px, calc(100vh - 88px)));
   margin: auto 0;
   display: flex;
   flex-direction: column;
@@ -564,20 +566,17 @@
 }
 
 .ob-card {
-  display: grid;
-  grid-template-rows: auto 1fr auto;
-  min-height: 465px;
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  padding: 0 clamp(15px, 5vw, 41px);
+  height: 100%;
+  padding: 0 clamp(22px, 4.5vw, 44px);
   border-radius: 20px;
   border: 1px solid var(--al-separator);
   background: var(--al-surface);
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.04);
   color: var(--al-label);
-}
-
-.ob-card[data-step="1"] {
-  grid-template-rows: 1fr auto;
+  overflow: hidden;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -596,6 +595,7 @@
 
 /* Progress indicator (Steps 2-5 only; equal stroke thickness, active segment elongated, counter on right) */
 .ob-progress {
+  flex: 0 0 auto;
   display: flex;
   justify-content: center;
   align-items: center;
@@ -658,31 +658,64 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Stage & step typography */
+/* Stage & step typography (explicitly resets viewer.css global `main` rules) */
+main.ob-stage,
 .ob-stage {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-items: center;
+  flex: 1 1 0;
+  width: 100%;
+  max-width: none;
   min-width: 0;
-  padding: 21px 0 29px;
+  min-height: 0;
+  margin: 0;
+  gap: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 20px 2px 24px;
 }
 
 .ob-card[data-step="4"] .ob-stage {
-  padding-top: 16px;
-  padding-bottom: 22px;
+  padding-top: 8px;
+  padding-bottom: 10px;
 }
 
 .ob-step-content {
-  width: min(100%, 442px);
+  width: 100%;
+  max-width: 580px;
   min-width: 0;
+  margin: auto 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+}
+
+.ob-card[data-step="4"] .ob-step-content {
+  max-width: 616px;
+  gap: 8px;
+}
+
+.ob-card[data-step="4"] .ob-step-heading {
+  margin-bottom: 0;
+}
+
+.ob-card[data-step="4"] .ob-step-heading p {
+  margin-top: 5px;
+}
+
+.ob-card[data-step="4"] .ob-row {
+  min-height: 38px;
+  padding: 5px 2px;
+}
+
+.ob-card[data-step="4"] .ob-device-list {
+  max-height: 124px;
 }
 
 .ob-step-heading {
   text-align: center;
-  margin: 0 auto 10px;
+  margin: 0 auto 8px;
 }
 
 .ob-step-heading h1 {
@@ -710,18 +743,18 @@
 }
 
 .ob-card[data-step="1"] .ob-step-heading h1 {
-  font-size: clamp(22px, 4.2vw, 29px);
+  font-size: clamp(24px, 4.2vw, 30px);
 }
 
 .ob-card[data-step="1"] .ob-step-heading p {
-  max-width: 340px;
+  max-width: 420px;
 }
 
 .ob-welcome-mark {
   display: block;
-  width: 69px;
-  height: 69px;
-  margin: 0 auto 10px;
+  width: 72px;
+  height: 72px;
+  margin: 0 auto 14px;
   filter: drop-shadow(0 3px 10px rgba(0, 0, 0, 0.09));
 }
 
@@ -731,13 +764,13 @@
 }
 
 .ob-row {
-  min-height: 45px;
+  min-height: 48px;
   display: flex;
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px 10px;
-  padding: 8px 0;
+  gap: 8px 16px;
+  padding: 10px 2px;
 }
 
 .ob-row + .ob-row {
@@ -807,11 +840,11 @@
 }
 
 .ob-select {
-  min-width: 165px;
+  min-width: 210px;
 }
 
 .ob-text-input {
-  width: 195px;
+  width: 230px;
 }
 
 .ob-text-input::placeholder {
@@ -843,19 +876,19 @@
 /* Step 4: Two-column real mobile devices & web widths picker */
 .ob-targets {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 10px;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 14px;
 }
 
 .ob-targets fieldset {
   min-width: 0;
   margin: 0;
-  padding: 6px 10px 10px;
+  padding: 10px 14px 12px;
   border: 1px solid var(--al-separator);
   border-radius: 10px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 
 .ob-targets legend {
@@ -895,17 +928,17 @@
 .ob-device-list {
   display: flex;
   flex-direction: column;
-  max-height: 180px;
+  max-height: 196px;
   overflow-y: auto;
-  padding: 0 2px 4px 0;
+  padding: 2px 4px 4px 0;
 }
 
 .ob-device-option {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 35px;
-  padding: 4px 0;
+  gap: 10px;
+  min-height: 36px;
+  padding: 5px 0;
   cursor: pointer;
 }
 
@@ -949,9 +982,9 @@
 
 .ob-target-sizes {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding-top: 4px;
+  padding-top: 6px;
 }
 
 .ob-width-chip {
@@ -973,8 +1006,8 @@
 .ob-width-chip span {
   border: 1px solid var(--al-separator);
   border-radius: 7px;
-  padding: 4px 8px;
-  font-size: 12px;
+  padding: 5px 11px;
+  font-size: 12.5px;
   color: var(--al-label-2);
   background: var(--al-surface);
   white-space: nowrap;
@@ -1012,7 +1045,7 @@
 
 /* Step 5: Chat-input prompt composer */
 .ob-composer {
-  padding: 11px 13px 10px;
+  padding: 14px 16px 12px;
   background: var(--al-bg);
   border: 1px solid var(--al-separator);
   border-radius: 15px;
@@ -1204,11 +1237,15 @@
 }
 
 .ob-card-footer {
-  min-height: 60px;
+  height: 62px;
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 2;
+  background: var(--al-surface);
   padding: 10px 0;
   border-top: 1px solid var(--al-separator);
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1216,9 +1253,9 @@
 
 .ob-card-footer__right {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   margin-inline-start: auto;
 }
 
@@ -1573,7 +1610,7 @@
 }
 
 .al-toast--onboarding {
-  top: clamp(8px, 1.8vh, 16px);
+  top: clamp(8px, 1.5vh, 14px);
   bottom: auto;
   left: 50%;
   right: auto;
@@ -1619,19 +1656,54 @@
   }
 }
 
-@media (max-width: 480px) {
-  .ob-card {
-    border-radius: 15px;
-    min-height: 425px;
+@media (max-height: 600px) {
+  .ob-progress {
+    padding-top: 16px;
   }
   .ob-stage {
-    padding-block: 19px 23px;
+    padding: 14px 2px 16px;
+  }
+  .ob-card[data-step="4"] .ob-stage {
+    padding-top: 10px;
+    padding-bottom: 12px;
   }
   .ob-step-heading {
-    margin-bottom: 8px;
+    margin-bottom: 4px;
+  }
+  .ob-device-list {
+    max-height: 148px;
+  }
+}
+
+@media (max-width: 560px) {
+  .ob-card {
+    border-radius: 15px;
+    padding: 0 16px;
+  }
+  .ob-stage {
+    padding-block: 16px 18px;
+  }
+  .ob-step-heading {
+    margin-bottom: 6px;
   }
   .ob-targets {
     grid-template-columns: 1fr;
-    gap: 8px;
+    gap: 10px;
+  }
+  .ob-select,
+  .ob-text-input {
+    min-width: 0;
+    width: 100%;
+  }
+}
+
+@media (max-width: 420px) {
+  .ob-card-footer {
+    height: auto;
+    min-height: 60px;
+    flex-wrap: wrap;
+  }
+  .ob-card-footer__right {
+    flex-wrap: wrap;
   }
 }

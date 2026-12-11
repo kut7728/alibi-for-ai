@@ -513,7 +513,7 @@ test("first-run onboarding card end-to-end: centered card, progress bar geometry
   assert.equal(welcomeCheck.hasOuterBrand, false);
   assert.equal(welcomeCheck.hasWelcomeMark, true);
   assert.match(welcomeCheck.subText, /2분 안에 준비해 드립니다/);
-  assert.equal(welcomeCheck.cardWidth, 620);
+  assert.equal(welcomeCheck.cardWidth, 720);
   assert.equal(welcomeCheck.startLabel, "시작하기");
   assert.equal(welcomeCheck.skipLabel, "나중에 설정");
   assert.equal(welcomeCheck.primaryBg, "rgb(184, 67, 28)"); // #B8431C (5.44:1 with white)
@@ -2136,5 +2136,173 @@ test("PR #103 review fixes: Step 3 in-flight install does not clobber navigation
   await reloaded;
   await waitFor('document.getElementById("app")?.textContent.includes("Pre-existing run")');
   assert.equal(await evaluate('Boolean(document.querySelector(".al-desktop-overlay"))'), false);
+  assert.deepEqual(consoleErrors, []);
+});
+
+test("unified landscape 4:3 card geometry: identical card & CTA bounds across Steps 1-5 on default (1280x840) and small (640x480) windows with internal body scroll", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude", "codex", "cursor", "antigravity"],
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") consoleErrors.push(JSON.stringify(params));
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const res = await origFetch(input, init);
+          const urlStr = typeof input === "string" ? input : input.url;
+          if (urlStr.includes("/api/devices") && (!init?.method || init.method === "GET")) {
+            const data = await res.json();
+            data.targets = [
+              { id: "sim-1", device: "iPhone 17 Pro", platform: "ios", formFactor: "large-phone", kind: "simulator", os: "iOS 26.0", booted: true, available: true },
+              { id: "sim-2", device: "iPhone 17 Pro Max", platform: "ios", formFactor: "large-phone", kind: "simulator", os: "iOS 26.0", booted: false, available: true },
+              { id: "sim-3", device: "iPhone 16e", platform: "ios", formFactor: "small-phone", kind: "simulator", os: "iOS 26.0", booted: false, available: true },
+              { id: "sim-4", device: "iPad Pro 13-inch (M4)", platform: "ios", formFactor: "tablet", kind: "simulator", os: "iPadOS 26.0", booted: false, available: true },
+              { id: "emu-1", device: "Pixel 9 Pro", platform: "android", formFactor: "large-phone", kind: "avd", os: "Android 15", booted: true, available: true },
+              { id: "emu-2", device: "Pixel Fold", platform: "android", formFactor: "tablet", kind: "avd", os: "Android 15", booted: false, available: true },
+            ];
+            return new Response(JSON.stringify(data), {
+              status: res.status,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return res;
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.1.0",
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  onboardingCompleted: false,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: true,
+                  autoCheckUpdates: true,
+                  reduceTransparency: false,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "not_installed", linkPath: "/tmp/bin/alibai", targetPath: null, bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "sudo ln -s /app/sidecar /tmp/bin/alibai", npmUninstallCommand: "npm uninstall -g alibai" };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "idle", currentVersion: "0.1.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+
+  const measureAllSteps = async (width, height) => {
+    await send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+    const results = [];
+    for (const step of [1, 2, 3, 4, 5]) {
+      if (step === 1) {
+        if (await evaluate('window.AlibaiDesktopUI.getState().obStep !== 1')) {
+          await evaluate('document.querySelector("[data-step-jump=\\"1\\"]").click()');
+        }
+      } else if (step === 2 && (await evaluate('window.AlibaiDesktopUI.getState().obStep === 1'))) {
+        await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+      } else {
+        await evaluate(`document.querySelector('[data-step-jump="${step}"]').click()`);
+      }
+      await waitFor(`document.querySelector('.ob-card[data-step="${step}"] h1')`);
+      if (step === 4) {
+        await waitFor('document.querySelector(".ob-card")?.textContent.includes("iPhone 17 Pro")');
+      }
+      const m = await evaluate(`(() => {
+        const card = document.querySelector(".ob-card").getBoundingClientRect();
+        const footer = document.querySelector(".ob-card-footer").getBoundingClientRect();
+        const cta = document.querySelector(".ob-card-footer .ob-btn--primary").getBoundingClientRect();
+        const content = document.querySelector(".ob-step-content").getBoundingClientRect();
+        const stage = document.querySelector(".ob-stage");
+        const stageStyle = getComputedStyle(stage);
+        return {
+          step: Number(document.querySelector(".ob-card").dataset.step),
+          cardTop: Math.round(card.top),
+          cardBottom: Math.round(card.bottom),
+          cardLeft: Math.round(card.left),
+          cardRight: Math.round(card.right),
+          cardWidth: Math.round(card.width),
+          cardHeight: Math.round(card.height),
+          footerTop: Math.round(footer.top),
+          footerBottom: Math.round(footer.bottom),
+          ctaTop: Math.round(cta.top),
+          ctaBottom: Math.round(cta.bottom),
+          ctaInViewport: cta.top >= 0 && cta.bottom <= window.innerHeight && cta.left >= 0 && cta.right <= window.innerWidth,
+          contentWidth: Math.round(content.width),
+          stageOverflowY: stageStyle.overflowY,
+          stageScrollable: stage.scrollHeight > stage.clientHeight,
+        };
+      })()`);
+      results.push(m);
+    }
+    return results;
+  };
+
+  // 1. Default desktop window (1280x840): unified 720x540 (4:3) card, 0px drift across Steps 1-5, wider content on Steps 3-4!
+  const desktopMetrics = await measureAllSteps(1280, 840);
+  const baseDesktop = desktopMetrics[0];
+  assert.equal(baseDesktop.cardWidth, 720);
+  assert.equal(baseDesktop.cardHeight, 540);
+  for (const m of desktopMetrics) {
+    assert.equal(m.cardWidth, 720, `step ${m.step} width`);
+    assert.equal(m.cardHeight, 540, `step ${m.step} height`);
+    assert.equal(m.cardTop, baseDesktop.cardTop, `step ${m.step} cardTop`);
+    assert.equal(m.cardBottom, baseDesktop.cardBottom, `step ${m.step} cardBottom`);
+    assert.equal(m.cardLeft, baseDesktop.cardLeft, `step ${m.step} cardLeft`);
+    assert.equal(m.cardRight, baseDesktop.cardRight, `step ${m.step} cardRight`);
+    assert.equal(m.footerTop, baseDesktop.footerTop, `step ${m.step} footerTop`);
+    assert.equal(m.footerBottom, baseDesktop.footerBottom, `step ${m.step} footerBottom`);
+    assert.equal(m.ctaTop, baseDesktop.ctaTop, `step ${m.step} ctaTop`);
+    assert.equal(m.ctaBottom, baseDesktop.ctaBottom, `step ${m.step} ctaBottom`);
+    assert.equal(m.ctaInViewport, true, `step ${m.step} ctaInViewport`);
+    assert.equal(m.stageOverflowY, "auto", `step ${m.step} stageOverflowY`);
+  }
+  assert.ok(desktopMetrics[2].contentWidth >= 560, `Step 3 agents should use wider card width, got ${desktopMetrics[2].contentWidth}`);
+  assert.ok(desktopMetrics[3].contentWidth >= 600, `Step 4 devices should use wider card width, got ${desktopMetrics[3].contentWidth}`);
+
+  // 2. Small minimum desktop window (640x480): identical card & CTA bounds across Steps 1-5, footer never clipped, dense Step 4 scrolls inside .ob-stage!
+  const smallMetrics = await measureAllSteps(640, 480);
+  const baseSmall = smallMetrics[0];
+  assert.equal(baseSmall.cardWidth, 608);
+  assert.equal(baseSmall.cardHeight, 392);
+  for (const m of smallMetrics) {
+    assert.equal(m.cardWidth, baseSmall.cardWidth, `small step ${m.step} width`);
+    assert.equal(m.cardHeight, baseSmall.cardHeight, `small step ${m.step} height`);
+    assert.equal(m.cardTop, baseSmall.cardTop, `small step ${m.step} cardTop`);
+    assert.equal(m.cardBottom, baseSmall.cardBottom, `small step ${m.step} cardBottom`);
+    assert.equal(m.footerTop, baseSmall.footerTop, `small step ${m.step} footerTop`);
+    assert.equal(m.footerBottom, baseSmall.footerBottom, `small step ${m.step} footerBottom`);
+    assert.equal(m.ctaTop, baseSmall.ctaTop, `small step ${m.step} ctaTop`);
+    assert.equal(m.ctaBottom, baseSmall.ctaBottom, `small step ${m.step} ctaBottom`);
+    assert.equal(m.ctaInViewport, true, `small step ${m.step} ctaInViewport`);
+  }
+  assert.equal(smallMetrics[3].stageScrollable, true, "dense Step 4 at 640x480 should scroll inside .ob-stage without clipping footer");
   assert.deepEqual(consoleErrors, []);
 });
