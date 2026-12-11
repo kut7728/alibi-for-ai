@@ -180,7 +180,6 @@ function readSkillManifest(): SkillManifest {
 
 function recordSkillManifestEntries(
   updates: Array<{ path: string; hash: string; version: string }>,
-  createConfigDir = false,
 ): void {
   if (!updates.length) return;
   const path = skillManifestPath();
@@ -188,7 +187,6 @@ function recordSkillManifestEntries(
   try {
     const dir = sharedConfigDir();
     if (!existsSync(dir)) {
-      if (!createConfigDir) return;
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
     const manifest = readSkillManifest();
@@ -237,9 +235,20 @@ function readSkillFrontmatter(path: string): Record<string, unknown> | null {
   }
 }
 
-function ownsSkill(path: string): boolean {
-  const data = readSkillFrontmatter(path);
-  return Boolean(data && Object.hasOwn(data, "name") && data.name === "alibai");
+function isVerifiedOfficialSkill(target: string, manifest: SkillManifest): { verified: boolean; manifestVersion: string | null } {
+  try {
+    const installedHash = hashSkillDirectory(target);
+    const manifestEntry = manifest.entries[target];
+    if (KNOWN_OFFICIAL_SKILL_HASHES.has(installedHash)) {
+      return { verified: true, manifestVersion: manifestEntry?.version ?? null };
+    }
+    if (manifestEntry && manifestEntry.hash === installedHash) {
+      return { verified: true, manifestVersion: manifestEntry.version };
+    }
+    return { verified: false, manifestVersion: null };
+  } catch {
+    return { verified: false, manifestVersion: null };
+  }
 }
 
 function readInstalledSkillVersion(path: string): string | null {
@@ -298,12 +307,8 @@ export function inspectSkills(): SkillInspectionSnapshot {
       }
 
       if (existing.isDirectory()) {
-        const installedHash = hashSkillDirectory(target);
-        const manifestEntry = manifest.entries[target];
-        const matchesOfficialHistory = KNOWN_OFFICIAL_SKILL_HASHES.has(installedHash);
-        const matchesRecordedManifest = Boolean(manifestEntry && manifestEntry.hash === installedHash);
-
-        if (matchesOfficialHistory || matchesRecordedManifest) {
+        const provenance = isVerifiedOfficialSkill(target, manifest);
+        if (provenance.verified) {
           return {
             id: agent,
             name: agentDisplayNames[agent],
@@ -311,7 +316,7 @@ export function inspectSkills(): SkillInspectionSnapshot {
             displayPath,
             detected: true,
             status: "outdated",
-            installedVersion: manifestEntry?.version ?? readInstalledSkillVersion(target),
+            installedVersion: provenance.manifestVersion ?? readInstalledSkillVersion(target),
             customModified: false,
             error: null,
           };
@@ -378,7 +383,14 @@ function matchesBundle(bundled: string, target: string, force: boolean): boolean
 
 type InstallStatus = "installed" | "up to date" | "replaced";
 
-function install(bundled: string, directory: string, target: string, force: boolean, warnings: string[]): InstallStatus {
+function install(
+  bundled: string,
+  directory: string,
+  target: string,
+  force: boolean,
+  warnings: string[],
+  manifest: SkillManifest,
+): InstallStatus {
   for (const name of readdirSync(directory)) {
     if (/^\.alibai-(?:install|backup)(?:-|$)/.test(name)) {
       warnings.push(`Left staging or backup untouched at ${join(directory, name)}.`);
@@ -386,8 +398,8 @@ function install(bundled: string, directory: string, target: string, force: bool
   }
   const existing = entry(target);
   if (existing?.isDirectory() && matchesBundle(bundled, target, force)) return "up to date";
-  if (existing && !force && !(existing.isDirectory() && ownsSkill(target))) {
-    throw new Error(`Refusing to replace the unrecognized skill at ${target}. Use --force to replace it.`);
+  if (existing && !force && !(existing.isDirectory() && isVerifiedOfficialSkill(target, manifest).verified)) {
+    throw new Error(`Refusing to replace the user-modified or unrecognized skill at ${target}. Use --force to replace it.`);
   }
 
   const staging = mkdtempSync(join(directory, ".alibai-install-"));
@@ -439,6 +451,7 @@ function ensureDirectoryChain(root: string, segments: readonly string[]): string
 export function installSkill(projectRoot: string | undefined, agents: Agent[], force: boolean) {
   const bundled = resolveBundledSkillDir();
   const bundledHash = hashSkillDirectory(bundled);
+  const manifest = readSkillManifest();
   const root = projectRoot ?? resolve(homedir());
   const seen = new Set<string>();
   const installed = [];
@@ -454,7 +467,7 @@ export function installSkill(projectRoot: string | undefined, agents: Agent[], f
     seen.add(path);
     try {
       ensureDirectoryChain(root, directorySegments);
-      const status = install(bundled, directory, path, force, warnings);
+      const status = install(bundled, directory, path, force, warnings, manifest);
       installed.push({ agent, path, status });
       if (!projectRoot) {
         manifestUpdates.push({ path, hash: bundledHash, version: bundledSkillVersion });
@@ -470,40 +483,10 @@ export function installSkill(projectRoot: string | undefined, agents: Agent[], f
 }
 
 export function installSkillsForAgents(agents: SkillAgent[], force = false) {
-  const preSnapshot = inspectSkills();
-  const preById = new Map(preSnapshot.agents.map((a) => [a.id, a]));
-  const eligible: SkillAgent[] = [];
-  const blockedFailed: Array<{ agent: SkillAgent; path: string; error: string }> = [];
-
-  for (const agent of agents) {
-    const current = preById.get(agent);
-    // Strict provenance guard: never overwrite user-modified or unknown-origin skills unless force=true.
-    if (!force && current?.status === "custom") {
-      blockedFailed.push({
-        agent,
-        path: current.path,
-        error: `Refusing to overwrite user-modified or unrecognized skill at ${current.path}. Confirm overwrite to replace it.`,
-      });
-      continue;
-    }
-    eligible.push(agent);
-  }
-
-  const result = eligible.length
-    ? installSkill(undefined, eligible, force)
-    : { installed: [], failed: [], warnings: [] };
-
-  if (result.installed.length > 0) {
-    const bundledHash = hashSkillDirectory(resolveBundledSkillDir());
-    recordSkillManifestEntries(
-      result.installed.map((item) => ({ path: item.path, hash: bundledHash, version: bundledSkillVersion })),
-      true,
-    );
-  }
-
+  const result = installSkill(undefined, agents, force);
   return {
     installed: result.installed,
-    failed: [...blockedFailed, ...result.failed],
+    failed: result.failed,
     warnings: result.warnings,
     snapshot: inspectSkills(),
   };
