@@ -72,6 +72,18 @@ const proofViewerAssets = [
   ["/agent-codex.png", "agent-codex.png", "image/png"],
   ["/agent-cursor.svg", "agent-cursor.svg", "image/svg+xml"],
   ["/agent-antigravity.svg", "agent-antigravity.svg", "image/svg+xml"],
+  ["/agent-opencode.png", "agent-opencode.png", "image/png"],
+  ["/agent-copilot.svg", "agent-copilot.svg", "image/svg+xml"],
+  ["/agent-gemini.png", "agent-gemini.png", "image/png"],
+  ["/agent-cline.png", "agent-cline.png", "image/png"],
+  ["/agent-kiro.svg", "agent-kiro.svg", "image/svg+xml"],
+  ["/agent-pi.svg", "agent-pi.svg", "image/svg+xml"],
+  ["/agent-grok.png", "agent-grok.png", "image/png"],
+  ["/agent-kimi.png", "agent-kimi.png", "image/png"],
+  ["/agent-hermes.png", "agent-hermes.png", "image/png"],
+  ["/agent-qwen.png", "agent-qwen.png", "image/png"],
+  ["/agent-dsh.png", "agent-dsh.png", "image/png"],
+  ["/agent-muse.png", "agent-muse.png", "image/png"],
 ];
 
 function resolveAssetsDir(explicitAssets) {

@@ -12,7 +12,7 @@ import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
 import { DataDirError, RunStore, sharedDataDir, type CommentChange } from "./store";
 import { runId, type ProjectMetadata, type Run } from "./report";
-import { inspectSkills, installSkillsForAgents, isSkillAgent, type SkillAgent } from "./skill";
+import { inspectSkills, installSkillsForAgents, isSkillInstallTarget, type SkillInstallTarget } from "./skill";
 
 const host = "127.0.0.1";
 const assets = new Map([
@@ -27,6 +27,18 @@ const assets = new Map([
   ["/agent-codex.png", ["agent-codex.png", "image/png"]],
   ["/agent-cursor.svg", ["agent-cursor.svg", "image/svg+xml"]],
   ["/agent-antigravity.svg", ["agent-antigravity.svg", "image/svg+xml"]],
+  ["/agent-opencode.png", ["agent-opencode.png", "image/png"]],
+  ["/agent-copilot.svg", ["agent-copilot.svg", "image/svg+xml"]],
+  ["/agent-gemini.png", ["agent-gemini.png", "image/png"]],
+  ["/agent-cline.png", ["agent-cline.png", "image/png"]],
+  ["/agent-kiro.svg", ["agent-kiro.svg", "image/svg+xml"]],
+  ["/agent-pi.svg", ["agent-pi.svg", "image/svg+xml"]],
+  ["/agent-grok.png", ["agent-grok.png", "image/png"]],
+  ["/agent-kimi.png", ["agent-kimi.png", "image/png"]],
+  ["/agent-hermes.png", ["agent-hermes.png", "image/png"]],
+  ["/agent-qwen.png", ["agent-qwen.png", "image/png"]],
+  ["/agent-dsh.png", ["agent-dsh.png", "image/png"]],
+  ["/agent-muse.png", ["agent-muse.png", "image/png"]],
   ["/tokens.css", ["tokens.css", "text/css; charset=utf-8"]],
   ["/viewer.css", ["viewer.css", "text/css; charset=utf-8"]],
   ["/desktop-ui.css", ["desktop-ui.css", "text/css; charset=utf-8"]],
@@ -77,12 +89,12 @@ function isConfirmedRun(value: unknown): value is { id: string; comments: number
   return isRunId(id) && typeof comments === "number" && Number.isSafeInteger(comments) && comments >= 0;
 }
 
-function parseSkillInstall(value: unknown): { agents: SkillAgent[]; force: boolean } | undefined {
+function parseSkillInstall(value: unknown): { agents: SkillInstallTarget[]; force: boolean } | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const record = value as Record<string, unknown>;
   if (!Object.keys(record).every((key) => key === "agents" || key === "force")) return;
   if (!Array.isArray(record.agents) || record.agents.length === 0) return;
-  if (!record.agents.every(isSkillAgent)) return;
+  if (!record.agents.every(isSkillInstallTarget)) return;
   if (record.force !== undefined && typeof record.force !== "boolean") return;
   return { agents: [...new Set(record.agents)], force: Boolean(record.force) };
 }

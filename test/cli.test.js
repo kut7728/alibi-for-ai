@@ -472,10 +472,10 @@ test("CLI detects agents and installs their bundled skill outside a Git work tre
   assert.deepEqual(JSON.parse(run("skill", "path", "--json").stdout), { path: bundled });
   const help = run("--help");
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /alibai skill install \[--agent <claude\|codex\|cursor\|antigravity>\]/);
+  assert.match(help.stdout, /alibai skill install \[--agent <claude\|codex\|cursor\|antigravity\|opencode\|copilot\|gemini\|cline\|kiro\|pi\|grok\|kimi\|hermes\|qwen\|dsh\|muse>\]/);
   const helpJson = run("--help", "--json");
   assert.equal(helpJson.status, 0, helpJson.stderr);
-  assert.match(JSON.parse(helpJson.stdout).usage, /alibai skill install \[--agent <claude\|codex\|cursor\|antigravity>\]/);
+  assert.match(JSON.parse(helpJson.stdout).usage, /alibai skill install \[--agent <claude\|codex\|cursor\|antigravity\|opencode\|copilot\|gemini\|cline\|kiro\|pi\|grok\|kimi\|hermes\|qwen\|dsh\|muse>\]/);
 
   assert.deepEqual(install(), { installed: agents, notice: "" });
   for (const { path } of agents) assert.deepEqual(readFileSync(join(path, "SKILL.md")), readFileSync(bundled));
@@ -508,19 +508,30 @@ test("CLI falls back to .agents and allows explicit repeated and comma-separated
 test("CLI detects Antigravity installation traces without false positives on generic ~/.gemini", (t) => {
   const bundled = readFileSync(join(__dirname, "../skills/alibai/SKILL.md"));
 
-  // Generic ~/.gemini without Antigravity directories should not trigger Antigravity detection.
+  // Generic ~/.gemini with Gemini CLI files detects Gemini CLI without triggering Antigravity.
   {
     const { home, install } = skillHome(t);
     mkdirSync(join(home, ".gemini", "skills"), { recursive: true });
     writeFileSync(join(home, ".gemini", "settings.json"), "{}");
     writeFileSync(join(home, ".gemini", "GEMINI.md"), "# Generic Gemini");
     writeFileSync(join(home, ".gemini", "config"), "not a directory");
+    const result = install();
+    assert.equal(result.notice, "");
+    assert.deepEqual(result.installed, [
+      { agent: "gemini", path: join(home, ".gemini", "skills", "alibai"), status: "installed" },
+    ]);
+    assert.equal(readFileSync(join(home, ".gemini", "config"), "utf8"), "not a directory");
+  }
+
+  // Empty ~/.gemini without Gemini CLI files or Antigravity subdirs detects neither.
+  {
+    const { home, install } = skillHome(t);
+    mkdirSync(join(home, ".gemini"), { recursive: true });
     const fallback = install();
     assert.match(fallback.notice, /No supported agent detected/);
     assert.deepEqual(fallback.installed, [
       { agent: "codex", path: join(home, ".agents", "skills", "alibai"), status: "installed" },
     ]);
-    assert.equal(readFileSync(join(home, ".gemini", "config"), "utf8"), "not a directory");
   }
 
   // Each genuine Antigravity directory under ~/.gemini is detected and installs to ~/.gemini/config/skills/alibai.
@@ -552,6 +563,46 @@ test("CLI detects Antigravity installation traces without false positives on gen
       installed: [{ agent: "antigravity", path: target, status: "up to date" }],
       notice: "",
     });
+  }
+});
+
+test("CLI detects and installs skills for all 12 newly added agents via config dirs and executables", { skip: process.platform === "win32" }, (t) => {
+  const bundled = readFileSync(join(__dirname, "../skills/alibai/SKILL.md"));
+  const { home, install } = skillHome(t);
+  const localBin = join(home, ".local", "bin");
+  mkdirSync(localBin, { recursive: true });
+  // Mix config-directory detection and executable detection across the 12 new agents
+  mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+  mkdirSync(join(home, ".copilot"), { recursive: true });
+  writeFileSync(join(home, ".local", "bin", "gemini"), "#!/bin/sh\n", { mode: 0o755 });
+  mkdirSync(join(home, ".cline"), { recursive: true });
+  writeFileSync(join(home, ".local", "bin", "kiro-cli"), "#!/bin/sh\n", { mode: 0o755 });
+  mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+  writeFileSync(join(home, ".local", "bin", "grok"), "#!/bin/sh\n", { mode: 0o755 });
+  mkdirSync(join(home, ".kimi-code"), { recursive: true });
+  mkdirSync(join(home, ".hermes"), { recursive: true });
+  writeFileSync(join(home, ".local", "bin", "qwen"), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(join(home, ".local", "bin", "dsh"), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(join(home, ".local", "bin", "muse"), "#!/bin/sh\n", { mode: 0o755 });
+
+  const res = install();
+  assert.equal(res.notice, "");
+  assert.deepEqual(res.installed, [
+    { agent: "opencode", path: join(home, ".config", "opencode", "skills", "alibai"), status: "installed" },
+    { agent: "copilot", path: join(home, ".copilot", "skills", "alibai"), status: "installed" },
+    { agent: "gemini", path: join(home, ".gemini", "skills", "alibai"), status: "installed" },
+    { agent: "cline", path: join(home, ".cline", "skills", "alibai"), status: "installed" },
+    { agent: "kiro", path: join(home, ".kiro", "skills", "alibai"), status: "installed" },
+    { agent: "pi", path: join(home, ".pi", "agent", "skills", "alibai"), status: "installed" },
+    { agent: "grok", path: join(home, ".grok", "skills", "alibai"), status: "installed" },
+    { agent: "kimi", path: join(home, ".kimi-code", "skills", "alibai"), status: "installed" },
+    { agent: "hermes", path: join(home, ".hermes", "skills", "alibai"), status: "installed" },
+    { agent: "qwen", path: join(home, ".qwen", "skills", "alibai"), status: "installed" },
+    { agent: "dsh", path: join(home, ".dsh", "skills", "alibai"), status: "installed" },
+    { agent: "muse", path: join(home, ".config", "muse", "skills", "alibai"), status: "installed" },
+  ]);
+  for (const item of res.installed) {
+    assert.deepEqual(readFileSync(join(item.path, "SKILL.md")), bundled);
   }
 });
 

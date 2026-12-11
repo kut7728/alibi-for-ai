@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { accessSync, constants as fsConstants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { delimiter, join, resolve } from "node:path";
 import { parse } from "yaml";
 import { resolveBundledSkillDir } from "./assets";
 import { sharedConfigDir } from "./presets";
@@ -46,8 +46,27 @@ export function resolveSkillPath(): string {
   return join(resolveBundledSkillDir(), "SKILL.md");
 }
 export const skillPath = resolveSkillPath();
-export const skillAgents = ["claude", "codex", "cursor", "antigravity"] as const;
+export const SHARED_SKILL_TARGET_ID = "shared" as const;
+export const skillAgents = [
+  "claude",
+  "codex",
+  "cursor",
+  "antigravity",
+  "opencode",
+  "copilot",
+  "gemini",
+  "cline",
+  "kiro",
+  "pi",
+  "grok",
+  "kimi",
+  "hermes",
+  "qwen",
+  "dsh",
+  "muse",
+] as const;
 export type SkillAgent = typeof skillAgents[number];
+export type SkillInstallTarget = typeof SHARED_SKILL_TARGET_ID | SkillAgent;
 type Agent = SkillAgent;
 
 const agentDisplayNames: Record<Agent, string> = {
@@ -55,6 +74,18 @@ const agentDisplayNames: Record<Agent, string> = {
   codex: "Codex",
   cursor: "Cursor",
   antigravity: "Antigravity",
+  opencode: "OpenCode",
+  copilot: "GitHub Copilot CLI",
+  gemini: "Gemini CLI",
+  cline: "Cline",
+  kiro: "Kiro",
+  pi: "Pi",
+  grok: "Grok",
+  kimi: "Kimi Code",
+  hermes: "Hermes Agent",
+  qwen: "Qwen Code",
+  dsh: "DeepSeek Harness",
+  muse: "Muse Code",
 };
 
 const userSegments: Record<Agent, readonly string[]> = {
@@ -62,6 +93,18 @@ const userSegments: Record<Agent, readonly string[]> = {
   codex: [".agents"],
   cursor: [".cursor"],
   antigravity: [".gemini", "config"],
+  opencode: [".config", "opencode"],
+  copilot: [".copilot"],
+  gemini: [".gemini"],
+  cline: [".cline"],
+  kiro: [".kiro"],
+  pi: [".pi", "agent"],
+  grok: [".grok"],
+  kimi: [".kimi-code"],
+  hermes: [".hermes"],
+  qwen: [".qwen"],
+  dsh: [".dsh"],
+  muse: [".config", "muse"],
 };
 
 const projectSegments: Record<Agent, readonly string[]> = {
@@ -69,6 +112,37 @@ const projectSegments: Record<Agent, readonly string[]> = {
   codex: [".agents"],
   cursor: [".agents"],
   antigravity: [".agents"],
+  opencode: [".agents"],
+  copilot: [".agents"],
+  gemini: [".agents"],
+  cline: [".cline"],
+  kiro: [".agents"],
+  pi: [".agents"],
+  grok: [".agents"],
+  kimi: [".agents"],
+  hermes: [".hermes"],
+  qwen: [".agents"],
+  dsh: [".agents"],
+  muse: [".agents"],
+};
+
+const sharedSkillSupport: Record<Agent, { supportsSharedSkills: boolean; usesSharedPathOnly: boolean }> = {
+  claude: { supportsSharedSkills: false, usesSharedPathOnly: false },
+  codex: { supportsSharedSkills: true, usesSharedPathOnly: true },
+  cursor: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  antigravity: { supportsSharedSkills: false, usesSharedPathOnly: false },
+  opencode: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  copilot: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  gemini: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  cline: { supportsSharedSkills: false, usesSharedPathOnly: false },
+  kiro: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  pi: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  grok: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  kimi: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  hermes: { supportsSharedSkills: false, usesSharedPathOnly: false },
+  qwen: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  dsh: { supportsSharedSkills: true, usesSharedPathOnly: false },
+  muse: { supportsSharedSkills: true, usesSharedPathOnly: false },
 };
 
 const detectionDirectories: Record<Agent, readonly (readonly string[])[]> = {
@@ -81,9 +155,62 @@ const detectionDirectories: Record<Agent, readonly (readonly string[])[]> = {
     [".gemini", "antigravity-cli"],
     [".gemini", "antigravity-ide"],
   ],
+  opencode: [[".config", "opencode"], [".local", "share", "opencode"]],
+  copilot: [[".copilot"]],
+  gemini: [[".gemini", "skills"], [".gemini", "commands"], [".gemini", "policies"]],
+  cline: [[".cline"]],
+  kiro: [[".kiro"]],
+  pi: [[".pi", "agent"], [".pi"]],
+  grok: [[".grok"]],
+  kimi: [[".kimi-code"], [".kimi"]],
+  hermes: [[".hermes"]],
+  qwen: [[".qwen"]],
+  dsh: [[".dsh"]],
+  muse: [[".config", "muse"]],
+};
+
+const detectionFiles: Partial<Record<Agent, readonly (readonly string[])[]>> = {
+  gemini: [
+    [".gemini", "settings.json"],
+    [".gemini", "GEMINI.md"],
+    [".gemini", "oauth_creds.json"],
+    [".gemini", "google_accounts.json"],
+    [".gemini", "installation_id"],
+  ],
+  muse: [[".local", "bin", "muse"]],
+};
+
+const detectionExecutables: Record<Agent, readonly string[]> = {
+  claude: ["claude"],
+  codex: ["codex"],
+  cursor: ["cursor"],
+  antigravity: ["antigravity", "agy"],
+  opencode: ["opencode"],
+  copilot: ["copilot"],
+  gemini: ["gemini"],
+  cline: ["cline"],
+  kiro: ["kiro-cli", "kiro"],
+  pi: ["pi"],
+  grok: ["grok"],
+  kimi: ["kimi"],
+  hermes: ["hermes"],
+  qwen: ["qwen"],
+  dsh: ["dsh"],
+  muse: ["muse"],
 };
 
 export type SkillStatus = "up_to_date" | "outdated" | "custom" | "not_installed" | "error";
+
+export type SharedSkillState = {
+  id: typeof SHARED_SKILL_TARGET_ID;
+  path: string;
+  displayPath: string;
+  fileDisplayPath: string;
+  status: SkillStatus;
+  installedVersion: string | null;
+  customModified: boolean;
+  error: string | null;
+};
 
 export type AgentSkillState = {
   id: SkillAgent;
@@ -94,6 +221,8 @@ export type AgentSkillState = {
   status: SkillStatus;
   installedVersion: string | null;
   customModified: boolean;
+  supportsSharedSkills: boolean;
+  usesSharedPathOnly: boolean;
   error: string | null;
 };
 
@@ -101,11 +230,56 @@ export type SkillInspectionSnapshot = {
   bundledVersion: string;
   bundledHash: string;
   outdatedCount: number;
+  shared: SharedSkillState;
   agents: AgentSkillState[];
 };
 
 export function isSkillAgent(value: unknown): value is SkillAgent {
   return typeof value === "string" && (skillAgents as readonly string[]).includes(value);
+}
+
+export function isSkillInstallTarget(value: unknown): value is SkillInstallTarget {
+  return value === SHARED_SKILL_TARGET_ID || isSkillAgent(value);
+}
+
+function isExecutableFile(fullPath: string): boolean {
+  try {
+    const st = statSync(fullPath, { throwIfNoEntry: false });
+    if (!st?.isFile()) return false;
+    if (process.platform === "win32") return true;
+    accessSync(fullPath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function executableSearchDirs(home: string): string[] {
+  const dirs = [join(home, ".local", "bin"), join(home, ".opencode", "bin")];
+  const explicitPath = process.env.ALIBAI_AGENT_PATH;
+  if (typeof explicitPath === "string") {
+    dirs.push(...explicitPath.split(delimiter).filter(Boolean));
+    return [...new Set(dirs)];
+  }
+  let osHome = "";
+  try {
+    osHome = resolve(userInfo().homedir);
+  } catch {
+    osHome = "";
+  }
+  const resolvedHome = resolve(home);
+  const isolatedHome = Boolean(osHome) && resolvedHome !== osHome;
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(delimiter).filter(Boolean)) {
+    const resolvedDir = resolve(dir);
+    // When running under an isolated temp HOME (tests / preview bundles), skip host system
+    // and real-user PATH entries outside the isolated HOME so host installations never leak in.
+    if (isolatedHome && resolvedDir !== resolvedHome && !resolvedDir.startsWith(`${resolvedHome}/`) && !resolvedDir.startsWith(`${resolvedHome}\\`)) {
+      continue;
+    }
+    dirs.push(resolvedDir);
+  }
+  return [...new Set(dirs)];
 }
 
 export function detectAgents(): Agent[] {
@@ -117,7 +291,23 @@ export function detectAgents(): Agent[] {
       return false;
     }
   };
-  return skillAgents.filter((agent) => detectionDirectories[agent].some(hasDirectory));
+  const hasFile = (segments: readonly string[]) => {
+    try {
+      return statSync(join(home, ...segments), { throwIfNoEntry: false })?.isFile() ?? false;
+    } catch {
+      return false;
+    }
+  };
+  const binDirs = executableSearchDirs(home);
+  const hasExecutable = (names: readonly string[]) => names.some((name) => {
+    const candidates = process.platform === "win32" ? [name, `${name}.exe`, `${name}.cmd`] : [name];
+    return binDirs.some((dir) => candidates.some((candidate) => isExecutableFile(join(dir, candidate))));
+  });
+  return skillAgents.filter((agent) =>
+    detectionDirectories[agent].some(hasDirectory) ||
+    (detectionFiles[agent]?.some(hasFile) ?? false) ||
+    hasExecutable(detectionExecutables[agent]),
+  );
 }
 
 export function hashSkillDirectory(dir: string): string {
@@ -263,6 +453,72 @@ function readInstalledSkillVersion(path: string): string | null {
   return null;
 }
 
+function inspectTargetAt(
+  bundled: string,
+  target: string,
+  manifest: SkillManifest,
+): {
+  status: SkillStatus;
+  installedVersion: string | null;
+  customModified: boolean;
+  error: string | null;
+  existsOnDisk: boolean;
+} {
+  try {
+    const existing = entry(target);
+    if (!existing) {
+      return {
+        status: "not_installed",
+        installedVersion: null,
+        customModified: false,
+        error: null,
+        existsOnDisk: false,
+      };
+    }
+
+    if (existing.isDirectory() && identical(bundled, target)) {
+      return {
+        status: "up_to_date",
+        installedVersion: bundledSkillVersion,
+        customModified: false,
+        error: null,
+        existsOnDisk: true,
+      };
+    }
+
+    if (existing.isDirectory()) {
+      const provenance = isVerifiedOfficialSkill(target, manifest);
+      if (provenance.verified) {
+        return {
+          status: "outdated",
+          installedVersion: provenance.manifestVersion ?? readInstalledSkillVersion(target),
+          customModified: false,
+          error: null,
+          existsOnDisk: true,
+        };
+      }
+    }
+
+    // Any non-matching copy (including user-modified copies that retain `name: alibai`)
+    // is classified as `custom` and preserved untouched unless the user explicitly confirms overwrite.
+    return {
+      status: "custom",
+      installedVersion: null,
+      customModified: true,
+      error: null,
+      existsOnDisk: true,
+    };
+  } catch (error) {
+    return {
+      status: "error",
+      installedVersion: null,
+      customModified: false,
+      error: (error as Error).message,
+      existsOnDisk: true,
+    };
+  }
+}
+
 export function inspectSkills(): SkillInspectionSnapshot {
   const bundled = resolveBundledSkillDir();
   const bundledHash = hashSkillDirectory(bundled);
@@ -270,92 +526,51 @@ export function inspectSkills(): SkillInspectionSnapshot {
   const detectedSet = new Set(detectAgents());
   const manifest = readSkillManifest();
 
+  const sharedPath = join(home, ".agents", "skills", "alibai");
+  const sharedInspected = inspectTargetAt(bundled, sharedPath, manifest);
+  const shared: SharedSkillState = {
+    id: SHARED_SKILL_TARGET_ID,
+    path: sharedPath,
+    displayPath: "~/.agents/skills",
+    fileDisplayPath: "~/.agents/skills/alibai/SKILL.md",
+    status: sharedInspected.status,
+    installedVersion: sharedInspected.installedVersion,
+    customModified: sharedInspected.customModified,
+    error: sharedInspected.error,
+  };
+
   const agents: AgentSkillState[] = skillAgents.map((agent) => {
     const segments = [...userSegments[agent], "skills", "alibai"];
     const target = join(home, ...segments);
     const displayPath = `~/${segments.join("/")}`;
     const detected = detectedSet.has(agent);
-
-    try {
-      const existing = entry(target);
-      if (!existing) {
-        return {
-          id: agent,
-          name: agentDisplayNames[agent],
-          path: target,
-          displayPath,
-          detected,
-          status: "not_installed",
-          installedVersion: null,
-          customModified: false,
-          error: null,
-        };
-      }
-
-      if (existing.isDirectory() && identical(bundled, target)) {
-        return {
-          id: agent,
-          name: agentDisplayNames[agent],
-          path: target,
-          displayPath,
-          detected: true,
-          status: "up_to_date",
-          installedVersion: bundledSkillVersion,
-          customModified: false,
-          error: null,
-        };
-      }
-
-      if (existing.isDirectory()) {
-        const provenance = isVerifiedOfficialSkill(target, manifest);
-        if (provenance.verified) {
-          return {
-            id: agent,
-            name: agentDisplayNames[agent],
-            path: target,
-            displayPath,
-            detected: true,
-            status: "outdated",
-            installedVersion: provenance.manifestVersion ?? readInstalledSkillVersion(target),
-            customModified: false,
-            error: null,
-          };
-        }
-      }
-
-      // Any non-matching copy (including user-modified copies that retain `name: alibai`)
-      // is classified as `custom` and preserved untouched unless the user explicitly confirms overwrite.
-      return {
-        id: agent,
-        name: agentDisplayNames[agent],
-        path: target,
-        displayPath,
-        detected: true,
-        status: "custom",
-        installedVersion: null,
-        customModified: true,
-        error: null,
-      };
-    } catch (error) {
-      return {
-        id: agent,
-        name: agentDisplayNames[agent],
-        path: target,
-        displayPath,
-        detected: true,
-        status: "error",
-        installedVersion: null,
-        customModified: false,
-        error: (error as Error).message,
-      };
-    }
+    const inspected = target === sharedPath ? sharedInspected : inspectTargetAt(bundled, target, manifest);
+    const { supportsSharedSkills, usesSharedPathOnly } = sharedSkillSupport[agent];
+    return {
+      id: agent,
+      name: agentDisplayNames[agent],
+      path: target,
+      displayPath,
+      detected: detected || inspected.existsOnDisk,
+      status: inspected.status,
+      installedVersion: inspected.installedVersion,
+      customModified: inspected.customModified,
+      supportsSharedSkills,
+      usesSharedPathOnly,
+      error: inspected.error,
+    };
   });
 
-  const outdatedCount = agents.filter((agent) => agent.status === "outdated").length;
+  const outdatedPaths = new Set<string>();
+  if (shared.status === "outdated") outdatedPaths.add(shared.path);
+  for (const agent of agents) {
+    if (agent.status === "outdated") outdatedPaths.add(agent.path);
+  }
   return {
     bundledVersion: bundledSkillVersion,
     bundledHash,
-    outdatedCount,
+    outdatedCount: outdatedPaths.size,
+    shared,
     agents,
   };
 }
@@ -448,7 +663,7 @@ function ensureDirectoryChain(root: string, segments: readonly string[]): string
   return current;
 }
 
-export function installSkill(projectRoot: string | undefined, agents: Agent[], force: boolean) {
+export function installSkill(projectRoot: string | undefined, targets: SkillInstallTarget[], force: boolean) {
   const bundled = resolveBundledSkillDir();
   const bundledHash = hashSkillDirectory(bundled);
   const manifest = readSkillManifest();
@@ -458,8 +673,10 @@ export function installSkill(projectRoot: string | undefined, agents: Agent[], f
   const failed = [];
   const warnings: string[] = [];
   const manifestUpdates: Array<{ path: string; hash: string; version: string }> = [];
-  for (const agent of agents) {
-    const configSegments = projectRoot ? projectSegments[agent] : userSegments[agent];
+  for (const agent of targets) {
+    const configSegments = agent === SHARED_SKILL_TARGET_ID
+      ? [".agents"]
+      : (projectRoot ? projectSegments[agent] : userSegments[agent]);
     const directorySegments = [...configSegments, "skills"];
     const directory = join(root, ...directorySegments);
     const path = join(directory, "alibai");
@@ -482,8 +699,8 @@ export function installSkill(projectRoot: string | undefined, agents: Agent[], f
   return { installed, failed, warnings };
 }
 
-export function installSkillsForAgents(agents: SkillAgent[], force = false) {
-  const result = installSkill(undefined, agents, force);
+export function installSkillsForAgents(targets: SkillInstallTarget[], force = false) {
+  const result = installSkill(undefined, targets, force);
   return {
     installed: result.installed,
     failed: result.failed,

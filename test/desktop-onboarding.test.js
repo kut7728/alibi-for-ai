@@ -168,12 +168,24 @@ test("/api/skills is disabled on plain browser viewer and strictly token+origin 
     body: JSON.stringify({ agents: ["claude"] }),
   })).status, 404);
 
-  // Bundled local agent logos are served from viewer with exact MIME types.
+  // Bundled local agent logos (all 16 official agents) are served from viewer with exact MIME types.
   for (const [route, expectedType] of [
     ["agent-claude.png", "image/png"],
     ["agent-codex.png", "image/png"],
     ["agent-cursor.svg", "image/svg+xml"],
     ["agent-antigravity.svg", "image/svg+xml"],
+    ["agent-opencode.png", "image/png"],
+    ["agent-copilot.svg", "image/svg+xml"],
+    ["agent-gemini.png", "image/png"],
+    ["agent-cline.png", "image/png"],
+    ["agent-kiro.svg", "image/svg+xml"],
+    ["agent-pi.svg", "image/svg+xml"],
+    ["agent-grok.png", "image/png"],
+    ["agent-kimi.png", "image/png"],
+    ["agent-hermes.png", "image/png"],
+    ["agent-qwen.png", "image/png"],
+    ["agent-dsh.png", "image/png"],
+    ["agent-muse.png", "image/png"],
   ]) {
     const res = await fetch(`${plain.url}${route}`);
     assert.equal(res.status, 200, route);
@@ -578,6 +590,18 @@ test("first-run onboarding card end-to-end: centered card, progress bar geometry
     ["codex", "Codex", true],
     ["cursor", "Cursor", true],
     ["antigravity", "Antigravity", true],
+    ["opencode", "OpenCode", true],
+    ["copilot", "GitHub Copilot CLI", true],
+    ["gemini", "Gemini CLI", true],
+    ["cline", "Cline", true],
+    ["kiro", "Kiro", true],
+    ["pi", "Pi", true],
+    ["grok", "Grok", true],
+    ["kimi", "Kimi Code", true],
+    ["hermes", "Hermes Agent", true],
+    ["qwen", "Qwen Code", true],
+    ["dsh", "DeepSeek Harness", true],
+    ["muse", "Muse Code", true],
   ]);
   for (const logo of step3Check.logos) {
     assert.match(logo.src, /^\.\/agent-/);
@@ -1109,10 +1133,10 @@ test("onboarding failure & retry flows: npm keep vs confirmed switch, CLI permis
 
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1")?.textContent === "에이전트 연결"');
-  // Select cursor too (which has custom skill) without force -> clicking "다음" yields partial failure (1 installed, 1 failed)
+  // Select cursor too (which has custom skill) without force -> clicking "다음" yields partial failure (shared + claude installed, cursor failed)
   await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').click()');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
-  await waitFor('document.querySelector(".al-banner--fail .al-banner__title")?.textContent === "1개 설치됨 · 1개 실패"');
+  await waitFor('document.querySelector(".al-banner--fail .al-banner__title")?.textContent === "2개 설치됨 · 1개 실패"');
   assert.equal(await evaluate('Boolean(document.querySelector(\'[data-retry-agent="cursor"]\'))'), true);
 
   // Enable explicit force overwrite checkbox and click per-agent retry for cursor
@@ -2416,8 +2440,8 @@ test("re-review ctx_0d324eec8c00: Step 3 preserves failed detected & manual-unde
   await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
 
-  // Case A: ALL detected agents (claude + codex) fail while user jumps Step 3 -> Step 5!
-  await evaluate('window.__recheck.failAgents = ["claude", "codex"]; window.__recheck.holdInstall = true; window.__recheck.installRequests = [];');
+  // Case A: ALL targets (mandatory shared + detected claude) fail while user jumps Step 3 -> Step 5!
+  await evaluate('window.__recheck.failAgents = ["shared", "claude"]; window.__recheck.holdInstall = true; window.__recheck.installRequests = [];');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('typeof window.__recheck.releaseInstall === "function"');
   await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
@@ -2434,33 +2458,34 @@ test("re-review ctx_0d324eec8c00: Step 3 preserves failed detected & manual-unde
   await waitFor(`window.__recheck.skillsGetCount > ${beforeReentryGets} && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled`);
   const caseAState = await evaluate(`(() => ({
     bannerTitle: document.querySelector(".al-banner--fail .al-banner__title")?.textContent,
+    sharedChecked: document.querySelector('input[data-shared-skill="true"]')?.checked,
+    sharedDisabled: document.querySelector('input[data-shared-skill="true"]')?.disabled,
     claudeChecked: document.querySelector('input[data-agent-id="claude"]')?.checked,
-    codexChecked: document.querySelector('input[data-agent-id="codex"]')?.checked,
+    sharedRetry: Boolean(document.querySelector('[data-retry-agent="shared"]')),
     claudeRetry: Boolean(document.querySelector('[data-retry-agent="claude"]')),
-    codexRetry: Boolean(document.querySelector('[data-retry-agent="codex"]')),
     errors: [...document.querySelectorAll(".ob-card .al-row__error")].map((el) => el.textContent),
   }))()`);
   assert.equal(caseAState.bannerTitle, "0개 설치됨 · 2개 실패");
+  assert.equal(caseAState.sharedChecked, true);
+  assert.equal(caseAState.sharedDisabled, true);
   assert.equal(caseAState.claudeChecked, true);
-  assert.equal(caseAState.codexChecked, true);
+  assert.equal(caseAState.sharedRetry, true);
   assert.equal(caseAState.claudeRetry, true);
-  assert.equal(caseAState.codexRetry, true);
+  assert.ok(caseAState.errors.some((e) => e.includes("Simulated write error for shared")));
   assert.ok(caseAState.errors.some((e) => e.includes("Simulated write error for claude")));
-  assert.ok(caseAState.errors.some((e) => e.includes("Simulated write error for codex")));
 
-  // Retry ONLY claude -> claude succeeds, codex failure MUST still be preserved!
-  await evaluate('window.__recheck.failAgents = ["codex"]; window.__recheck.installRequests = [];');
+  // Retry ONLY claude -> claude succeeds, shared failure MUST still be preserved!
+  await evaluate('window.__recheck.failAgents = ["shared"]; window.__recheck.installRequests = [];');
   await evaluate('document.querySelector(\'[data-retry-agent="claude"]\').click()');
   await waitFor('document.querySelector(".al-banner--fail .al-banner__title")?.textContent === "1개 설치됨 · 1개 실패" && !document.querySelector(\'[data-retry-agent="claude"]\')');
   assert.deepEqual(await evaluate('window.__recheck.installRequests'), [["claude"]]);
-  assert.equal(await evaluate('Boolean(document.querySelector(\'[data-retry-agent="codex"]\'))'), true);
-  assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="codex"]\')?.checked'), true);
+  assert.equal(await evaluate('Boolean(document.querySelector(\'[data-retry-agent="shared"]\'))'), true);
 
-  // Retry ONLY codex (via bulk retry button) -> sends ONLY ["codex"] and succeeds!
+  // Retry ONLY shared (via bulk retry button) -> sends ONLY ["shared"] and succeeds!
   await evaluate('window.__recheck.failAgents = []; window.__recheck.installRequests = [];');
   await evaluate('document.querySelector(".al-banner--fail .al-btn--prominent").click()');
   await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "선택한 에이전트에 alibai 스킬을 설치했습니다"');
-  assert.deepEqual(await evaluate('window.__recheck.installRequests'), [["codex"]]);
+  assert.deepEqual(await evaluate('window.__recheck.installRequests'), [["shared"]]);
 
   // Case B: Undetected manually-selected agent ONLY (cursor) fails while jumping Step 3 -> Step 5!
   await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').click()');
@@ -2534,4 +2559,195 @@ test("re-review ctx_0d324eec8c00: Step 3 preserves failed detected & manual-unde
   assert.equal(await evaluate('Boolean(document.querySelector(\'[data-retry-agent="antigravity"]\'))'), false);
   assert.equal(await evaluate('document.querySelectorAll(".ob-card .al-row__error").length'), 0);
   assert.deepEqual(consoleErrors, []);
+});
+
+test("16 supported agents + mandatory shared skill row: 0-detected clean install, Select All isolation, zero duplicate writes, shared custom-conflict overwrite & 640x480 scroll", { skip: !chromium, timeout: 45000 }, async (t) => {
+  // Part 1: Clean home with 0 detected agents (and NO ~/.agents dir) -> mandatory shared row installs ~/.agents/skills/alibai/SKILL.md cleanly!
+  {
+    const { root, homeDir, configDir, url, desktopSessionToken } = await isolatedFixture(t, { agents: [] });
+    assert.equal(existsSync(join(homeDir, ".agents")), false);
+    const loadWaiters = [];
+    const requestedUrls = [];
+    const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+      if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+      if (method === "Network.requestWillBeSent" && params?.request?.url) requestedUrls.push(params.request.url);
+    });
+    await send("Page.enable");
+    await send("Network.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") return { appVersion: "0.1.0", desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, onboardingCompleted: false, onboardingSkipped: false, shouldShowOnboarding: true, autoCheckUpdates: true, reduceTransparency: false, pendingSettings: null };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              if (cmd === "get_cli_status") return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.1.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();`,
+    });
+
+    const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+    await send("Page.navigate", { url: `${url}?lang=ko` });
+    await loaded;
+    await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+    await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-shared-skill=\\"true\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+
+    // Mandatory shared row is checked+disabled even when 0 agents are detected
+    const sharedZero = await evaluate(`(() => {
+      const cb = document.querySelector('[data-shared-skill="true"]');
+      const row = document.querySelector('[data-shared-skill-row="true"]');
+      return {
+        checked: cb?.checked,
+        disabled: cb?.disabled,
+        text: row?.textContent,
+      };
+    })()`);
+    assert.equal(sharedZero.checked, true);
+    assert.equal(sharedZero.disabled, true);
+    assert.match(sharedZero.text, /공용 경로에 스킬 설치/);
+    assert.match(sharedZero.text, /~\/\.agents\/skills/);
+
+    // Clicking Next with 0 detected & 0 individual selected STILL installs ~/.agents/skills/alibai/SKILL.md and advances to Step 4!
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")?.textContent === "테스트 기기"');
+    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true);
+    const manifest = JSON.parse(await readFile(join(configDir, "skill-manifest.json"), "utf8"));
+    assert.ok(manifest.entries[join(homeDir, ".agents", "skills", "alibai")]);
+
+    // API deduplication check: installing ["shared", "codex"] writes ~/.agents/skills/alibai strictly ONCE (no duplicate entry)
+    const origin = url.replace(/\/$/, "");
+    const dedupRes = await fetch(`${url}api/skills/install`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: origin, "X-Alibai-Desktop-Token": desktopSessionToken },
+      body: JSON.stringify({ agents: ["shared", "codex"], force: false }),
+    });
+    assert.equal(dedupRes.status, 200);
+    const dedupBody = await dedupRes.json();
+    assert.equal(dedupBody.installed.length, 1);
+    assert.equal(dedupBody.installed[0].agent, "shared");
+    assert.equal(dedupBody.failed.length, 0);
+
+    const localOrigin = new URL(url).origin;
+    assert.deepEqual(requestedUrls.filter((u) => !u.startsWith(localOrigin) && !u.startsWith("data:") && !u.startsWith("about:")), []);
+  }
+
+  // Part 2: Shared-path user-modified conflict + all 16 agents + Select All isolation + Settings Agents tab + 640x480 scroll
+  {
+    const { root, homeDir, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["claude", "cursor", "codex"] });
+    // Also detect opencode, kiro, grok, muse (shared-capable) -> verify NONE are pre-selected by default (zero unnecessary duplicates!)
+    await mkdir(join(homeDir, ".config", "opencode"), { recursive: true });
+    await mkdir(join(homeDir, ".kiro"), { recursive: true });
+    await mkdir(join(homeDir, ".grok"), { recursive: true });
+    await mkdir(join(homeDir, ".config", "muse"), { recursive: true });
+    // Seed user-modified copy at ~/.agents/skills/alibai/SKILL.md
+    const sharedDir = join(homeDir, ".agents", "skills", "alibai");
+    await mkdir(sharedDir, { recursive: true });
+    await writeFile(join(sharedDir, "SKILL.md"), "---\nname: alibai\n---\nMy custom shared skill\n", "utf8");
+
+    const loadWaiters = [];
+    const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+      if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    });
+    await send("Page.enable");
+    await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") return { appVersion: "0.1.0", desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, onboardingCompleted: false, onboardingSkipped: false, shouldShowOnboarding: true, autoCheckUpdates: true, reduceTransparency: false, pendingSettings: null };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              if (cmd === "get_cli_status") return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.1.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();`,
+    });
+
+    const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+    await send("Page.navigate", { url: `${url}?lang=ko` });
+    await loaded;
+    await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+    await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+    await waitFor('document.querySelectorAll(".ob-card input[data-agent-id]").length === 16 && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+    await waitFor('Array.from(document.querySelectorAll(".ob-card img.al-agent-mark")).every((img) => img.complete && img.naturalWidth > 0)');
+
+    // Check 16 individual rows + 1 mandatory shared row + pre-selection (ONLY claude pre-checked; shared-capable agents unchecked!) + 640x480 scroll
+    const layoutInfo = await evaluate(`(() => {
+      const individual = [...document.querySelectorAll(".ob-card input[data-agent-id]")];
+      const sharedCb = document.querySelector('.ob-card input[data-shared-skill="true"]');
+      const stage = document.querySelector(".ob-stage");
+      const card = document.querySelector(".ob-card").getBoundingClientRect();
+      const cta = document.querySelector("[data-ob-nav=\\"next\\"]").getBoundingClientRect();
+      return {
+        individualCount: individual.length,
+        checkedIds: individual.filter((el) => el.checked).map((el) => el.dataset.agentId),
+        sharedChecked: sharedCb?.checked,
+        sharedDisabled: sharedCb?.disabled,
+        stageScrollable: stage.scrollHeight > stage.clientHeight,
+        cardW: Math.round(card.width),
+        cardH: Math.round(card.height),
+        ctaVisible: cta.top >= 0 && cta.bottom <= window.innerHeight,
+      };
+    })()`);
+    assert.equal(layoutInfo.individualCount, 16);
+    assert.deepEqual(layoutInfo.checkedIds, ["claude"]);
+    assert.equal(layoutInfo.sharedChecked, true);
+    assert.equal(layoutInfo.sharedDisabled, true);
+    assert.equal(layoutInfo.stageScrollable, true);
+    assert.equal(layoutInfo.cardW, 608);
+    assert.equal(layoutInfo.cardH, 392);
+    assert.equal(layoutInfo.ctaVisible, true);
+
+    // Toggle Select All / Deselect All -> MUST NOT change mandatory shared checkbox!
+    await evaluate('document.querySelector("[data-ob-select-all-agents=\\"true\\"]").click()');
+    assert.equal(await evaluate('document.querySelector(\'[data-shared-skill="true"]\').checked'), true);
+    await evaluate('document.querySelector("[data-ob-select-all-agents=\\"true\\"]").click()');
+    assert.equal(await evaluate('document.querySelector(\'[data-shared-skill="true"]\').checked'), true);
+    assert.equal(await evaluate('document.querySelectorAll(".ob-card input[data-agent-id]:checked").length'), 0);
+
+    // Re-check claude and click Next without force -> claude installs cleanly, shared FAILS (custom conflict preserved!), stays on Step 3!
+    await evaluate('document.querySelector(\'input[data-agent-id="claude"]\').click()');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".al-banner--fail .al-banner__title")?.textContent === "1개 설치됨 · 1개 실패"');
+    assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 3);
+    assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai", "SKILL.md")), true);
+    // Zero unnecessary duplicate writes to shared-capable agents' dedicated dirs!
+    assert.equal(existsSync(join(homeDir, ".cursor", "skills", "alibai")), false);
+    assert.equal(existsSync(join(homeDir, ".config", "opencode", "skills", "alibai")), false);
+    assert.equal(existsSync(join(homeDir, ".kiro", "skills", "alibai")), false);
+    assert.equal(existsSync(join(homeDir, ".grok", "skills", "alibai")), false);
+    assert.equal(existsSync(join(homeDir, ".config", "muse", "skills", "alibai")), false);
+    // User-modified shared copy still untouched!
+    assert.match(await readFile(join(sharedDir, "SKILL.md"), "utf8"), /My custom shared skill/);
+    assert.equal(await evaluate('Boolean(document.querySelector(\'[data-retry-agent="shared"]\'))'), true);
+
+    // Explicitly check force overwrite & retry shared -> succeeds and updates ~/.agents/skills/alibai/SKILL.md!
+    await evaluate('Array.from(document.querySelectorAll(".ob-card label")).find((l) => l.textContent.includes("덮어쓰기")).querySelector("input").click()');
+    await evaluate('document.querySelector(\'[data-retry-agent="shared"]\').click()');
+    await waitFor('!document.querySelector(".al-banner--fail") && document.querySelector(\'[data-shared-skill-row="true"]\')?.textContent.includes("설치됨")');
+    assert.doesNotMatch(await readFile(join(sharedDir, "SKILL.md"), "utf8"), /My custom shared skill/);
+
+    // Verify Settings -> Agents tab ALSO shows mandatory shared row + all 16 individual rows + all 16 local logos!
+    await evaluate('window.AlibaiDesktopUI.openSettings("agents")');
+    await waitFor('document.querySelectorAll(".al-settings-pane-body input[data-agent-id]").length === 16');
+    await waitFor('Array.from(document.querySelectorAll(".al-settings-pane-body img.al-agent-mark")).every((img) => img.complete && img.naturalWidth > 0)');
+    assert.equal(await evaluate('document.querySelector(\'.al-settings-pane-body input[data-shared-skill="true"]\')?.checked'), true);
+    assert.equal(await evaluate('document.querySelector(\'.al-settings-pane-body input[data-shared-skill="true"]\')?.disabled'), true);
+  }
 });

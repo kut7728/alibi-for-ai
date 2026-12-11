@@ -500,6 +500,11 @@
   background: var(--al-btn-prominent-fg);
 }
 
+.al-check:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
 .al-agent-mark {
   display: block;
   width: 20px;
@@ -507,6 +512,48 @@
   object-fit: contain;
   flex: 0 0 20px;
   border-radius: 5px;
+}
+
+.al-agent-mark--light-tile {
+  background: #ffffff;
+  padding: 1px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .al-agent-mark--mono {
+    filter: invert(1);
+  }
+}
+:root[data-theme="dark"] .al-agent-mark--mono {
+  filter: invert(1);
+}
+
+.ob-row--shared,
+.al-row--shared {
+  background: var(--al-row-selected-bg);
+  border-radius: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--al-separator);
+}
+
+.al-row--shared {
+  border-radius: 0;
+  border: 0;
+}
+
+.ob-row--shared .ob-row__label {
+  cursor: default;
+}
+
+.ob-shared-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  border-radius: 5px;
+  background: var(--al-accent-soft);
+  color: var(--al-accent-text);
 }
 
 .al-radio {
