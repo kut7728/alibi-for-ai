@@ -342,14 +342,26 @@ tr + tr td { border-top: 1px solid var(--al-separator); }
 .ex-bar i.fail { background: var(--al-fail); }
 .result-cell, th:last-child { text-align: right; }
 .table-box:has(> table[hidden]) { display: none; }
-.case-list-heading, .run-cleanup-bar {
+.case-list-heading {
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-start;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--al-space-2) var(--al-space-4);
+  gap: var(--al-space-2) var(--al-space-3);
 }
-.case-list-heading { justify-content: flex-start; gap: var(--al-space-2) var(--al-space-3); }
+.run-cleanup-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px var(--al-space-4);
+}
+.run-cleanup-status {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+}
+.run-cleanup-hidden { font-size: var(--al-text-footnote); }
+.run-cleanup-hint { grid-column: 1; grid-row: 2; }
 .project-selector { min-width: 0; max-width: min(320px, 100%); }
 .project-selector-name {
   min-width: 0;
@@ -392,11 +404,12 @@ tr + tr td { border-top: 1px solid var(--al-separator); }
 }
 .run-cleanup-toggle:disabled { opacity: .45; cursor: not-allowed; filter: none; transform: none; }
 .run-cleanup-actions {
+  grid-column: 2;
+  grid-row: 1 / 3;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--al-space-2);
-  margin-inline-start: auto;
 }
 .run-cleanup-bar button { min-height: var(--al-control-h-lg); white-space: nowrap; }
 .run-cleanup {
@@ -1403,8 +1416,12 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .case-title { grid-column: 1 / -1; grid-row: 1; }
   .run-cleanup-table thead .run-select-cell { display: none; }
   .table-box .run-cleanup-table tbody tr { grid-template-columns: 24px minmax(0, 1fr) auto; }
-  .table-box .run-cleanup-table .run-select-cell { grid-column: 1; grid-row: 1 / 3; align-self: center; width: auto; }
-  .run-cleanup-table .case-title { grid-column: 2 / -1; }
+  .table-box .run-cleanup-table .run-select-cell { grid-column: 1; grid-row: 1 / 4; align-self: center; width: auto; }
+  .run-cleanup-table .case-title { grid-column: 2 / -1; grid-row: 1; }
+  .run-cleanup-table .branch-cell { grid-column: 2; grid-row: 2; }
+  .run-cleanup-table .exhibit-cell { grid-column: 3; grid-row: 2; }
+  .run-cleanup-table .time-cell { grid-column: 2; grid-row: 3; min-width: 0; }
+  .run-cleanup-table .result-cell { grid-column: 3; grid-row: 3; }
   .table-box .run-cleanup-table tbody tr:has(.run-select:checked) { background: var(--al-row-selected-bg); }
   .table-box .run-cleanup-table tbody tr:has(.run-select:checked) td { background: none; }
   .screenshot-pair { column-gap: var(--al-space-2); }
@@ -1423,6 +1440,43 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 
 @media screen and (max-width: 480px) {
+  .run-cleanup { padding: 10px 12px; }
+  .run-cleanup-bar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px var(--al-space-2);
+  }
+  .run-cleanup-status { display: contents; }
+  .run-cleanup-count {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+    font-size: var(--al-text-footnote);
+    line-height: 1.25;
+    white-space: nowrap;
+  }
+  .run-cleanup-sep { display: none; }
+  .run-cleanup-hidden {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    font-size: var(--al-text-caption);
+  }
+  .run-cleanup-actions {
+    grid-column: 2;
+    grid-row: 1;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .run-cleanup-bar button {
+    min-height: var(--al-control-h);
+    height: var(--al-control-h);
+    padding: 0 10px;
+    font-size: var(--al-text-caption);
+  }
+  .run-cleanup-hint {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    font-size: var(--al-text-caption);
+  }
   .case-header { column-gap: 6px; }
   .case-heading { flex-basis: 100%; }
   .case-header .counts { width: 100%; justify-content: flex-start; column-gap: var(--al-space-2); }
@@ -1435,6 +1489,14 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .export-remote .evidence-button { padding-inline: 10px; }
   .clear-selection { padding-inline: 6px; }
   .selection-count { font-size: var(--al-text-caption); }
+}
+
+@media screen and (max-width: 360px) {
+  .run-cleanup { padding: 10px; }
+  .run-cleanup-bar { gap: 4px 6px; }
+  .run-cleanup-count { font-size: var(--al-text-caption); }
+  .run-cleanup-actions { gap: 4px; }
+  .run-cleanup-bar button { padding: 0 8px; }
 }
 
 /* Standalone HTML & Print Report */

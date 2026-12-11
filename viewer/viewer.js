@@ -701,8 +701,14 @@ function showList() {
   const manage = targetButton("", "run-cleanup-toggle", () => setCleanup(true));
   manage.append(emptyCheckboxIcon(), el("span", "", t("selectRecords")));
   const listHeading = el("header", "case-list-heading", title, projectTrigger, projectOutlet);
-  const selected = el("strong", "");
-  selected.setAttribute("role", "status");
+  const selectedCount = el("strong", "run-cleanup-count");
+  const selectedSep = el("span", "run-cleanup-sep");
+  selectedSep.setAttribute("aria-hidden", "true");
+  selectedSep.hidden = true;
+  const selectedHidden = el("span", "run-cleanup-hidden muted");
+  selectedHidden.hidden = true;
+  const selectedStatus = el("div", "run-cleanup-status", selectedCount, selectedSep, selectedHidden);
+  selectedStatus.setAttribute("role", "status");
   const cancelCleanup = targetButton(t("cancel"), "run-cleanup-cancel", () => setCleanup(false));
   const bulkDelete = targetButton("", "comment-submit danger run-delete-bulk", () => {
     const runs = [...selection.values()];
@@ -714,8 +720,9 @@ function showList() {
   const cleanupActions = el("div", "run-cleanup-actions", cancelCleanup, bulkDelete);
   const failures = el("ul", "run-delete-errors");
   failures.setAttribute("role", "status");
+  const cleanupHint = el("p", "run-cleanup-hint muted", t("cleanupHint"));
   const cleanup = el("section", "run-cleanup",
-    el("div", "run-cleanup-bar", el("div", "run-cleanup-summary", selected, el("p", "muted", t("cleanupHint"))), cleanupActions), failures);
+    el("div", "run-cleanup-bar", selectedStatus, cleanupActions, cleanupHint), failures);
   cleanup.setAttribute("aria-label", t("selectRecords"));
   cleanup.hidden = true;
   const receipt = el("p", "run-delete-receipt");
@@ -781,12 +788,20 @@ function showList() {
     const visible = eligible.filter(({ id }) => selection.has(id)).length;
     const hidden = selection.size - visible;
     const count = formats.count.format(selection.size);
-    const message = t(hidden ? "cleanupHiddenSelection" : "cleanupSelected", { count, hidden: formats.count.format(hidden) });
-    if (selected.textContent !== message) selected.textContent = message;
+    const countText = t("cleanupSelected", { count });
+    if (selectedCount.textContent !== countText) selectedCount.textContent = countText;
+    const hiddenText = hidden ? t("cleanupHiddenCount", { hidden: formats.count.format(hidden) }) : "";
+    selectedSep.hidden = !hidden;
+    selectedSep.textContent = hidden ? " · " : "";
+    selectedHidden.hidden = !hidden;
+    if (selectedHidden.textContent !== hiddenText) selectedHidden.textContent = hiddenText;
     const hasSelection = selection.size > 0;
+    const deleteLabel = hasSelection ? t("deleteSelectedRuns", { count }) : "";
     bulkDelete.hidden = !hasSelection;
     bulkDelete.disabled = !hasSelection;
-    bulkDelete.textContent = hasSelection ? t("deleteSelectedRuns", { count }) : "";
+    bulkDelete.textContent = deleteLabel;
+    if (deleteLabel) bulkDelete.setAttribute("aria-label", deleteLabel);
+    else bulkDelete.removeAttribute("aria-label");
     selectVisible.disabled = eligible.length === 0;
     selectVisible.checked = visible > 0 && visible === eligible.length;
     selectVisible.indeterminate = visible > 0 && visible < eligible.length;

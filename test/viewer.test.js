@@ -249,14 +249,35 @@ test("viewer sends a fresh snapshot only when run or comment data changes", asyn
 
 test("run deletion API validates requests before touching a record", async (t) => {
   const { url, run, directory } = await fixture(t);
+  const origin = new URL(url).origin;
   const body = { action: "delete", runs: [{ id: run.id, comments: 0 }] };
   const path = url + "api/runs/delete";
   const post = (value, headers = {}, target = path) => fetch(target, {
-    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(value),
+    method: "POST", headers: { "Content-Type": "application/json", Origin: origin, ...headers }, body: JSON.stringify(value),
   });
-  assert.equal((await post(body, { Origin: "http://localhost:9999" })).status, 403);
-  assert.equal((await post(body, { "Sec-Fetch-Site": "same-site" })).status, 403);
-  assert.equal((await post(body, { "Content-Type": "text/plain" })).status, 415);
+  const postRaw = (rawBody, headers = {}, target = path) => fetch(target, {
+    method: "POST", headers, body: rawBody,
+  });
+  // Allow paths: plain local browser same-origin JSON (with or without Sec-Fetch-Site: same-origin, no desktop token required).
+  const previewOk = await post({ action: "preview", runs: [run.id] }, { "Sec-Fetch-Site": "same-origin" });
+  assert.equal(previewOk.status, 200);
+  assert.deepEqual(await previewOk.json(), { results: [{ id: run.id, comments: 0 }] });
+  const charsetOk = await post({ action: "preview", runs: [run.id] }, { "Content-Type": "APPLICATION/JSON; charset=utf-8" });
+  assert.equal(charsetOk.status, 200);
+  // Reject paths MUST fail before body parsing (malformed/oversized bodies still yield 403/415, not 400/413).
+  for (const raw of [JSON.stringify(body), "{not-json", "x".repeat(33000)]) {
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json" })).status, 403, "missing Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: "" })).status, 403, "empty Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: "null" })).status, 403, "null Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: "http://localhost:9999" })).status, 403, "wrong port Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: "https://evil.example" })).status, 403, "cross-origin Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "cross-site" })).status, 403, "cross-site");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-site" })).status, 403, "same-site");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "none" })).status, 403, "fetch-site none");
+    assert.equal((await postRaw(raw, { Origin: origin })).status, 415, "missing Content-Type");
+    assert.equal((await postRaw(raw, { "Content-Type": "text/plain", Origin: origin })).status, 415, "text/plain");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/x-www-form-urlencoded", Origin: origin })).status, 415, "form simple request");
+  }
   for (const suffix of ["/", "/extra", "%2F", "/%2e%2e/other", "d"]) {
     assert.equal((await post(body, {}, path + suffix)).status, 405);
   }
@@ -1195,7 +1216,79 @@ test("run selection button sits beside search with progressive disclosure, keybo
       `layout check failed at ${width}x${height}`);
   }
 
-  // Verify ja locale labels as well.
+  // Verify narrow selection bar stays on a single horizontal row at 320x480 and 390x530 (Light & Dark),
+  // preserves accessible delete count, keyboard focus order, hidden-by-filter count, and date column wrapping.
+  for (const [width, height] of [[320, 480], [390, 530]]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    await send("Page.navigate", { url: url + "?lang=ko" });
+    await waitFor('app.querySelectorAll("tbody tr").length === 2');
+    await evaluate('app.querySelector(".run-cleanup-toggle").click()');
+    await waitFor('!app.querySelector(".run-cleanup").hidden');
+    await evaluate('app.querySelectorAll("tbody .run-select")[0].click(); app.querySelectorAll("tbody .run-select")[1].click();');
+    await waitFor('!app.querySelector(".run-delete-bulk").hidden');
+    for (const theme of ["light", "dark"]) {
+      await evaluate(`document.documentElement.dataset.theme = "${theme}"; document.getAnimations().forEach((a) => a.finish());`);
+      const narrow = await evaluate(`(() => {
+        const card = app.querySelector(".run-cleanup").getBoundingClientRect();
+        const count = app.querySelector(".run-cleanup-count").getBoundingClientRect();
+        const cancel = app.querySelector(".run-cleanup-cancel").getBoundingClientRect();
+        const del = app.querySelector(".run-delete-bulk").getBoundingClientRect();
+        const row = app.querySelector("tbody tr");
+        const rowRect = row.getBoundingClientRect();
+        const check = row.querySelector(".run-select-cell").getBoundingClientRect();
+        const time = row.querySelector(".time-cell").getBoundingClientRect();
+        const result = row.querySelector(".result-cell").getBoundingClientRect();
+        return {
+          overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          countCancelSameRow: Math.abs((count.top + count.height / 2) - (cancel.top + cancel.height / 2)) <= 2,
+          cancelDeleteSameRow: Math.abs((cancel.top + cancel.height / 2) - (del.top + del.height / 2)) <= 2,
+          noRowOverlap: count.right <= cancel.left + 0.5 && cancel.right <= del.left + 0.5,
+          withinCard: count.left >= card.left - 0.5 && del.right <= card.right + 0.5,
+          singleLineButtons: cancel.height <= 36 && del.height <= 36,
+          deleteAriaLabel: app.querySelector(".run-delete-bulk").getAttribute("aria-label"),
+          deleteText: app.querySelector(".run-delete-bulk").textContent,
+          dateNotCrushed: time.width >= 90 && time.left >= check.right - 0.5 && time.right <= result.left + 0.5 && time.right <= rowRect.right + 0.5,
+        };
+      })()`);
+      assert.deepEqual(narrow, {
+        overflowX: false,
+        countCancelSameRow: true,
+        cancelDeleteSameRow: true,
+        noRowOverlap: true,
+        withinCard: true,
+        singleLineButtons: true,
+        deleteAriaLabel: "선택한 2건 삭제",
+        deleteText: "선택한 2건 삭제",
+        dateNotCrushed: true,
+      }, `narrow selection bar failed at ${width}x${height} (${theme})`);
+    }
+    // Keyboard focus Tab order: 취소 -> 선택한 2건 삭제
+    await evaluate('app.querySelector(".run-cleanup-cancel").focus()');
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    assert.equal(await evaluate('document.activeElement === app.querySelector(".run-delete-bulk")'), true);
+    // Hidden-by-search count stays visible without breaking the single-line action row.
+    await evaluate('const s = app.querySelector(".search"); s.value = "Checkout"; s.dispatchEvent(new Event("input"));');
+    const filteredNarrow = await evaluate(`(() => {
+      const count = app.querySelector(".run-cleanup-count").getBoundingClientRect();
+      const cancel = app.querySelector(".run-cleanup-cancel").getBoundingClientRect();
+      const del = app.querySelector(".run-delete-bulk").getBoundingClientRect();
+      const hidden = app.querySelector(".run-cleanup-hidden").getBoundingClientRect();
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        statusText: app.querySelector(".run-cleanup [role=status]").textContent,
+        rowStillSingleLine: Math.abs((count.top + count.height / 2) - (del.top + del.height / 2)) <= 2 && count.right <= cancel.left + 0.5 && cancel.right <= del.left + 0.5,
+        hiddenBelowRow: hidden.height > 0 && hidden.top >= del.bottom - 1,
+      };
+    })()`);
+    assert.equal(filteredNarrow.overflowX, false);
+    assert.match(filteredNarrow.statusText, /2건 선택 · 검색 결과 밖 1건 포함/);
+    assert.equal(filteredNarrow.rowStillSingleLine, true);
+    assert.equal(filteredNarrow.hiddenBelowRow, true);
+  }
+
+  // Verify ja & en locales also stay single-line at 320x480 without overflow.
+  await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 480, deviceScaleFactor: 1, mobile: false });
   await send("Page.navigate", { url: url + "?lang=ja" });
   await waitFor('app.querySelector(".run-cleanup-toggle")?.textContent.includes("記録を選択")');
   await evaluate('app.querySelector(".run-cleanup-toggle").click()');
@@ -1203,6 +1296,17 @@ test("run selection button sits beside search with progressive disclosure, keybo
     ["0件を選択中", "キャンセル", true]);
   await evaluate('app.querySelector("tbody .run-select").click()');
   assert.equal(await evaluate('app.querySelector(".run-delete-bulk").textContent'), "選択した1件を削除");
+  assert.deepEqual(await evaluate(`(() => {
+    const card = app.querySelector(".run-cleanup").getBoundingClientRect();
+    const count = app.querySelector(".run-cleanup-count").getBoundingClientRect();
+    const cancel = app.querySelector(".run-cleanup-cancel").getBoundingClientRect();
+    const del = app.querySelector(".run-delete-bulk").getBoundingClientRect();
+    return {
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      sameRow: Math.abs((count.top + count.height / 2) - (del.top + del.height / 2)) <= 2,
+      withinCard: count.right <= cancel.left + 0.5 && cancel.right <= del.left + 0.5 && del.right <= card.right + 0.5,
+    };
+  })()`), { overflowX: false, sameRow: true, withinCard: true });
 });
 
 test("Pages exposes neither record deletion nor local storage usage", { skip: !chromium, timeout: 15000 }, async (t) => {
