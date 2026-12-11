@@ -241,6 +241,10 @@
     let lastRenderedViewKey = "";
     let toastEl = null;
     let toastTimer = null;
+    let agentTooltipEl = null;
+    let agentTooltipTrigger = null;
+    let agentTooltipPinned = false;
+    let agentTooltipHideTimer = null;
     let cliLoadSeq = 0;
     let cliActionSeq = 0;
     let skillsLoadSeq = 0;
@@ -270,6 +274,8 @@
 
       // Agents / Skills state
       skillsSnapshot: null,
+      skillsLoading: false,
+      skillsVerified: false,
       skillsBusy: false,
       skillsInstallingTargets: new Set(),
       skillsSelected: new Set(),
@@ -343,6 +349,148 @@
       toastTimer = setTimeout(() => {
         toastEl?.classList.remove("al-toast--show");
       }, 2400);
+    }
+
+    function ensureAgentTooltip() {
+      if (!agentTooltipEl) {
+        agentTooltipEl = node("div", "ob-agent-tooltip");
+        agentTooltipEl.id = "al-ob-agent-tooltip";
+        agentTooltipEl.setAttribute("role", "tooltip");
+        agentTooltipEl.hidden = true;
+        agentTooltipEl.addEventListener("mouseenter", () => {
+          clearTimeout(agentTooltipHideTimer);
+        });
+        agentTooltipEl.addEventListener("mouseleave", () => {
+          if (!agentTooltipPinned && document.activeElement !== agentTooltipTrigger) {
+            hideAgentTooltip(true);
+          }
+        });
+        document.body.append(agentTooltipEl);
+      }
+      return agentTooltipEl;
+    }
+
+    function hideAgentTooltip(force = false) {
+      clearTimeout(agentTooltipHideTimer);
+      if (!force && agentTooltipPinned) return;
+      if (agentTooltipTrigger) {
+        agentTooltipTrigger.setAttribute("aria-expanded", "false");
+        agentTooltipTrigger.removeAttribute("aria-describedby");
+      }
+      agentTooltipTrigger = null;
+      agentTooltipPinned = false;
+      if (agentTooltipEl) {
+        agentTooltipEl.hidden = true;
+        delete agentTooltipEl.dataset.forAgent;
+      }
+    }
+
+    function positionAgentTooltip(trigger) {
+      if (!trigger || !agentTooltipEl || agentTooltipEl.hidden) return;
+      if (!trigger.isConnected) {
+        hideAgentTooltip(true);
+        return;
+      }
+      const rect = trigger.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        hideAgentTooltip(true);
+        return;
+      }
+      const stage = trigger.closest(".ob-stage");
+      if (stage) {
+        const stageRect = stage.getBoundingClientRect();
+        if (rect.bottom < stageRect.top || rect.top > stageRect.bottom) {
+          hideAgentTooltip(true);
+          return;
+        }
+      }
+      const margin = 10;
+      const gap = 8;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const tipRect = agentTooltipEl.getBoundingClientRect();
+      let top = rect.bottom + gap;
+      if (top + tipRect.height > vh - margin && rect.top - gap - tipRect.height >= margin) {
+        top = rect.top - gap - tipRect.height;
+      }
+      top = Math.max(margin, Math.min(vh - margin - tipRect.height, top));
+      let left = rect.left + rect.width / 2 - tipRect.width / 2;
+      left = Math.max(margin, Math.min(vw - margin - tipRect.width, left));
+      agentTooltipEl.style.top = `${Math.round(top)}px`;
+      agentTooltipEl.style.left = `${Math.round(left)}px`;
+    }
+
+    function showAgentTooltip(trigger, text, { pin = false } = {}) {
+      if (!trigger || !text) return;
+      clearTimeout(agentTooltipHideTimer);
+      const tip = ensureAgentTooltip();
+      if (agentTooltipTrigger && agentTooltipTrigger !== trigger) {
+        agentTooltipTrigger.setAttribute("aria-expanded", "false");
+        agentTooltipTrigger.removeAttribute("aria-describedby");
+      }
+      agentTooltipTrigger = trigger;
+      agentTooltipPinned = Boolean(pin);
+      tip.textContent = text;
+      tip.dataset.forAgent = trigger.dataset.agentInfo || "";
+      tip.hidden = false;
+      trigger.setAttribute("aria-expanded", "true");
+      trigger.setAttribute("aria-describedby", tip.id);
+      positionAgentTooltip(trigger);
+    }
+
+    function getStep3AgentHelpText(agent) {
+      if (!agent) return "";
+      if (agent.usesSharedPathOnly) {
+        return t("obAgentsSharedOnlyHelp");
+      }
+      if (agent.supportsSharedSkills) {
+        return agent.id === "kiro"
+          ? t("obAgentsSharedSupportedKiroSub", { path: agent.displayPath })
+          : t("obAgentsSharedSupportedSub", { path: agent.displayPath });
+      }
+      return "";
+    }
+
+    function createAgentInfoButton(agent) {
+      const helpText = getStep3AgentHelpText(agent);
+      if (!helpText) return null;
+      const btn = node("button", "ob-agent-info-btn", "i");
+      btn.type = "button";
+      btn.dataset.agentInfo = agent.id;
+      btn.setAttribute("aria-label", t("obAgentsInfoAriaLabel", { name: agent.name }));
+      btn.setAttribute("aria-expanded", "false");
+      btn.addEventListener("mouseenter", () => {
+        showAgentTooltip(btn, helpText, { pin: agentTooltipPinned && agentTooltipTrigger === btn });
+      });
+      btn.addEventListener("mouseleave", () => {
+        clearTimeout(agentTooltipHideTimer);
+        agentTooltipHideTimer = setTimeout(() => {
+          if (!agentTooltipPinned && document.activeElement !== btn && !agentTooltipEl?.matches?.(":hover")) {
+            hideAgentTooltip(true);
+          }
+        }, 90);
+      });
+      btn.addEventListener("focus", () => {
+        showAgentTooltip(btn, helpText, { pin: agentTooltipPinned && agentTooltipTrigger === btn });
+      });
+      btn.addEventListener("blur", () => {
+        clearTimeout(agentTooltipHideTimer);
+        agentTooltipHideTimer = setTimeout(() => {
+          if (document.activeElement !== btn && !agentTooltipEl?.matches?.(":hover")) {
+            hideAgentTooltip(true);
+          }
+        }, 40);
+      });
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (agentTooltipPinned && agentTooltipTrigger === btn && agentTooltipEl && !agentTooltipEl.hidden) {
+          hideAgentTooltip(true);
+        } else {
+          showAgentTooltip(btn, helpText, { pin: true });
+        }
+      });
+      return btn;
     }
 
     async function copyToClipboard(text, toastLabel) {
@@ -494,6 +642,8 @@
       const navToken = state.obNavToken;
       const sessionSeq = state.obSessionSeq;
       const startMode = state.mode;
+      state.skillsLoading = true;
+      state.skillsVerified = false;
       state.skillsBusy = true;
       render();
       try {
@@ -507,6 +657,7 @@
           return;
         }
         state.skillsSnapshot = snap;
+        state.skillsVerified = true;
         // Reconcile unresolved failures against disk snapshot: keep every failure whose target is NOT up_to_date.
         if (state.skillsLastResult?.failed?.length) {
           const stillFailed = state.skillsLastResult.failed.filter((f) => {
@@ -550,6 +701,7 @@
           seq === skillsLoadSeq &&
           (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken && state.obSessionSeq === sessionSeq))
         ) {
+          state.skillsLoading = false;
           state.skillsBusy = false;
           render();
         }
@@ -609,7 +761,10 @@
         const effectiveInstalledEntries = installedEntries.filter((entry) => activeSet.has(installedAgentId(entry)));
         const effectiveInstalled = effectiveInstalledEntries.map(installedAgentId);
         const effectiveFailed = failed.filter((f) => activeSet.has(f.agent));
-        mergeSkillsSnapshot(snapshot, activeSet, reqSeq === skillsInstallSeq);
+        if (snapshot) {
+          mergeSkillsSnapshot(snapshot, activeSet, reqSeq === skillsInstallSeq);
+          state.skillsVerified = true;
+        }
 
         const newBackups = effectiveInstalledEntries
           .filter((entry) => entry && typeof entry === "object" && typeof entry.backupPath === "string" && entry.backupPath.trim())
@@ -969,13 +1124,19 @@
     function resetSkillsSessionTransient() {
       skillsTargetInstallSeq = new Map();
       skillsInFlightCount = 0;
+      state.skillsLoading = false;
+      state.skillsVerified = false;
       state.skillsInstallingTargets = new Set();
       state.skillsForceOverwriteTargets = new Set();
       state.skillsConflictTarget = null;
       state.skillsLastBackups = [];
+      hideAgentTooltip(true);
     }
 
     function isSharedSkillSatisfied() {
+      if (!state.skillsVerified || state.skillsLoading || state.skillsInstallingTargets.has(SHARED_SKILL_ID)) {
+        return false;
+      }
       const shared = state.skillsSnapshot?.shared ?? null;
       const failedShared = (state.skillsLastResult?.failed ?? []).some((f) => f.agent === SHARED_SKILL_ID);
       return Boolean(shared && shared.status === "up_to_date" && !failedShared);
@@ -983,16 +1144,25 @@
 
     async function goObStep(step) {
       const target = Math.max(1, Math.min(5, step));
-      // Universal forward gate on Step 3: advancing past Step 3 requires shared skill installation to have succeeded cleanly.
-      if (state.mode === "onboarding" && state.obStep === 3 && target > 3 && !isSharedSkillSatisfied()) {
+      // Universal forward gate across ALL onboarding screens: entering Step 4 or 5 requires verified shared skill install.
+      // Normal back navigation (target < state.obStep) and skipping/closing remain allowed.
+      if (state.mode === "onboarding" && target >= 4 && target > state.obStep && !isSharedSkillSatisfied()) {
         return;
       }
+      hideAgentTooltip(true);
       state.obNavToken++;
       resetOnboardingTransientState();
       if (target !== 2) state.cliPendingAction = null;
       if (target !== 3) {
+        state.skillsLoading = false;
+        state.skillsBusy = false;
         state.skillsForceOverwriteTargets.clear();
         state.skillsConflictTarget = null;
+      } else {
+        // Re-entering Step 3 must re-verify disk state before any forward progress opens (never trust stale prior success).
+        state.skillsVerified = false;
+        state.skillsLoading = true;
+        state.skillsBusy = true;
       }
       if (target === 5) {
         state.copiedPrompt = false;
@@ -1065,6 +1235,7 @@
       state.obChosenPresetName = null;
       state.obValidationError = null;
       state.obOverwriteConflictName = null;
+      state.skillsSnapshot = null;
       state.skillsLastResult = null;
       state.skillsSelected = new Set();
       state.skillsManualPick = false;
@@ -1513,7 +1684,7 @@
       // Steps 2-5 progress indicator (NO progress indicator on Step 1)
       if (state.obStep >= 2) {
         const lines = node("div", "ob-progress-lines");
-        const sharedGateBlocksForward = state.obStep === 3 && !isSharedSkillSatisfied();
+        const sharedReady = isSharedSkillSatisfied();
         stepLabels.forEach((label, idx) => {
           const stepNum = idx + 1;
           const seg = node("button", "ob-progress-seg");
@@ -1522,7 +1693,7 @@
           seg.setAttribute("aria-label", `${stepNum} / 5 · ${label}`);
           if (stepNum < state.obStep) seg.setAttribute("data-past", "");
           if (stepNum === state.obStep) seg.setAttribute("aria-current", "step");
-          if (sharedGateBlocksForward && stepNum > 3) {
+          if (stepNum >= 4 && stepNum > state.obStep && !sharedReady) {
             seg.disabled = true;
             seg.setAttribute("aria-disabled", "true");
             seg.title = t("obAgentsSharedRequiredHint");
@@ -1540,6 +1711,9 @@
 
       const content = node("div", "ob-step-content");
       const stage = node("main", "ob-stage", content);
+      stage.addEventListener("scroll", () => {
+        if (agentTooltipTrigger) positionAgentTooltip(agentTooltipTrigger);
+      }, { passive: true });
       const footer = node("footer", "ob-card-footer");
       const footerRight = node("div", "ob-card-footer__right");
 
@@ -1866,11 +2040,12 @@
         }
         primaryListEl.append(sharedRow);
 
-        const renderStep3AgentRow = (agent, compact) => {
+        const renderStep3AgentRow = (agent) => {
           const rowErr = failedMap.get(agent.id) || agent.error || null;
           const isCustomConflict = agent.status === "custom";
           const isWriteFail = !isCustomConflict && (Boolean(rowErr) || agent.status === "error");
           const descId = `al-ob-agent-desc-${agent.id}`;
+          const infoBtn = createAgentInfoButton(agent);
 
           // Shared-path-only agent (Codex): checked & disabled, zero duplicate install
           if (agent.usesSharedPathOnly) {
@@ -1885,15 +2060,19 @@
               lockedCb,
               createAgentMark(agent.id),
               node("span", "ob-agent-row__info",
-                node("span", "ob-agent-row__name", agent.name),
-                node("span", "ob-agent-row__sub", t("obAgentsSharedOnlySub")),
+                node("span", "ob-agent-row__name-line",
+                  node("span", "ob-agent-row__name", agent.name),
+                  infoBtn,
+                ),
               ),
               node("span", "ob-agent-state", agent.detected ? t("obAgentsSharedConnectedBadge") : t("obAgentsStatusNotDetected")),
             );
           }
 
           const checked = state.skillsSelected.has(agent.id);
+          const checkboxId = `al-ob-agent-cb-${agent.id}`;
           const checkbox = node("input", "al-check");
+          checkbox.id = checkboxId;
           checkbox.type = "checkbox";
           checkbox.checked = checked;
           checkbox.dataset.agentId = agent.id;
@@ -1915,12 +2094,6 @@
           let stateEl;
           const isInstalling = state.skillsInstallingTargets.has(agent.id);
           if (isInstalling) {
-            if (agent.supportsSharedSkills) {
-              const subText = compact
-                ? (agent.id === "kiro" ? t("obAgentsSharedSupportedKiroCompactSub") : t("obAgentsSharedSupportedCompactSub"))
-                : (agent.id === "kiro" ? t("obAgentsSharedSupportedKiroOptSub") : t("obAgentsSharedSupportedOptSub"));
-              subEl = node("span", "ob-agent-row__sub", subText);
-            }
             stateEl = node("span", "ob-agent-state", node("span", "ob-spinner"), t("obAgentsStatusInstalling"));
             stateEl.dataset.installingTarget = agent.id;
           } else if (isCustomConflict) {
@@ -1951,12 +2124,6 @@
             });
             stateEl = node("span", "ob-agent-state ob-agent-state--fail", `! ${t("obAgentsStatusFailed")}`, retryOne);
           } else {
-            if (agent.supportsSharedSkills) {
-              const subText = compact
-                ? (agent.id === "kiro" ? t("obAgentsSharedSupportedKiroCompactSub") : t("obAgentsSharedSupportedCompactSub"))
-                : (agent.id === "kiro" ? t("obAgentsSharedSupportedKiroOptSub") : t("obAgentsSharedSupportedOptSub"));
-              subEl = node("span", "ob-agent-row__sub", subText);
-            }
             if (agent.status === "up_to_date") {
               stateEl = node("span", "ob-agent-state ob-agent-state--pass", `✓ ${t("obAgentsStatusInstalled")}`);
             } else if (agent.status === "outdated") {
@@ -1966,15 +2133,25 @@
             }
           }
 
-          const row = node("label", "ob-agent-row",
+          const nameLabel = node("label", "ob-agent-row__name", agent.name);
+          nameLabel.htmlFor = checkboxId;
+
+          const row = node("div", "ob-agent-row",
             checkbox,
             createAgentMark(agent.id),
             node("span", "ob-agent-row__info",
-              node("span", "ob-agent-row__name", agent.name),
+              node("span", "ob-agent-row__name-line",
+                nameLabel,
+                infoBtn,
+              ),
               subEl,
             ),
             stateEl,
           );
+          row.addEventListener("click", (ev) => {
+            if (ev.target.closest("button, a, input, label")) return;
+            checkbox.click();
+          });
           if (isCustomConflict || isWriteFail) {
             row.setAttribute("aria-describedby", descId);
           }
@@ -1982,7 +2159,7 @@
         };
 
         for (const agent of detected) {
-          primaryListEl.append(renderStep3AgentRow(agent, false));
+          primaryListEl.append(renderStep3AgentRow(agent));
         }
         content.append(primaryListEl);
 
@@ -2014,7 +2191,7 @@
           });
 
           const moreGrid = node("div", "ob-agents-more",
-            ...undetected.map((a) => renderStep3AgentRow(a, true)),
+            ...undetected.map((a) => renderStep3AgentRow(a)),
           );
           moreGrid.id = "al-ob-undetected-panel";
           moreGrid.dataset.obUndetectedPanel = "true";
@@ -2024,9 +2201,9 @@
         }
 
         const handleStep3Next = async () => {
-          if (sharedConflict) return;
+          if (sharedConflict || state.skillsBusy || state.skillsLoading) return;
           const pending = [];
-          const sharedNeedsInstall = shared ? shared.status !== "up_to_date" : true;
+          const sharedNeedsInstall = !isSharedSkillSatisfied();
           if (sharedNeedsInstall) {
             pending.push(SHARED_SKILL_ID);
           }
@@ -3610,6 +3787,7 @@
       const d = el.dataset || {};
       if (d.focusKey) return `[data-focus-key="${esc(d.focusKey)}"]`;
       if (d.agentId) return `input[data-agent-id="${esc(d.agentId)}"]`;
+      if (d.agentInfo) return `button[data-agent-info="${esc(d.agentInfo)}"]`;
       if (d.obSelectAllAgents) return `input[data-ob-select-all-agents="true"]`;
       if (d.obUndetectedToggle) return `button[data-ob-undetected-toggle="true"]`;
       if (d.retryAgent) return `button[data-retry-agent="${esc(d.retryAgent)}"]`;
@@ -3659,6 +3837,7 @@
       const selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
       const selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
 
+      hideAgentTooltip(true);
       const next = state.mode === "onboarding" ? renderOnboarding() : renderSettings();
       if (overlayEl) {
         overlayEl.replaceWith(next);
@@ -3733,8 +3912,14 @@
         desktopSection.append(openBtn);
       }
 
-      // Keyboard shortcut: Cmd+, (macOS) / Ctrl+, opens Settings; Escape closes Settings.
+      // Keyboard shortcut: Cmd+, (macOS) / Ctrl+, opens Settings; Escape dismisses agent tooltip first, then closes Settings.
       document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && agentTooltipEl && !agentTooltipEl.hidden) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          hideAgentTooltip(true);
+          return;
+        }
         if ((ev.metaKey || ev.ctrlKey) && ev.key === ",") {
           ev.preventDefault();
           if (state.mode === "settings") closeOverlay();
@@ -3742,6 +3927,19 @@
         } else if (ev.key === "Escape" && state.mode === "settings") {
           ev.preventDefault();
           closeOverlay();
+        }
+      });
+
+      document.addEventListener("pointerdown", (ev) => {
+        if (!agentTooltipEl || agentTooltipEl.hidden) return;
+        if (agentTooltipEl.contains(ev.target)) return;
+        if (agentTooltipTrigger && agentTooltipTrigger.contains(ev.target)) return;
+        hideAgentTooltip(true);
+      });
+
+      window.addEventListener("resize", () => {
+        if (agentTooltipTrigger && agentTooltipEl && !agentTooltipEl.hidden) {
+          positionAgentTooltip(agentTooltipTrigger);
         }
       });
 

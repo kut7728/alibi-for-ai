@@ -730,7 +730,7 @@ main.ob-stage,
 }
 
 .ob-card[data-step="3"] .ob-stage {
-  padding: 0 2px 10px;
+  padding: 0 8px 10px 2px;
   scrollbar-gutter: stable;
 }
 
@@ -740,10 +740,10 @@ main.ob-stage,
   gap: 0;
 }
 
-.ob-step-heading--fixed {
+.ob-step-heading.ob-step-heading--fixed {
   flex: 0 0 auto;
   width: 100%;
-  margin: 12px auto 0;
+  margin: 14px auto 0;
   padding: 0 2px 10px;
 }
 
@@ -818,6 +818,13 @@ main.ob-stage,
 .ob-agents-list {
   display: flex;
   flex-direction: column;
+  margin: 6px 0 4px 2px;
+  padding: 2px 0 2px 12px;
+  border-left: 1px solid var(--al-separator);
+}
+
+.ob-agents-list .ob-agent-row:last-child {
+  border-bottom: 0;
 }
 
 .ob-agent-row {
@@ -861,6 +868,14 @@ main.ob-stage,
   gap: 1px;
 }
 
+.ob-agent-row__name-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .ob-agent-row__name {
   font-size: 14px;
   font-weight: 500;
@@ -869,6 +884,84 @@ main.ob-stage,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+}
+
+label.ob-agent-row__name {
+  cursor: pointer;
+}
+
+.ob-agent-info-btn {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--al-control-border);
+  background: transparent;
+  color: var(--al-label-2);
+  font-family: var(--al-font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  font-style: normal;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color var(--al-dur) var(--al-ease), border-color var(--al-dur) var(--al-ease), background var(--al-dur) var(--al-ease);
+}
+
+.ob-agent-info-btn:hover,
+.ob-agent-info-btn[aria-expanded="true"] {
+  color: var(--al-label);
+  border-color: var(--al-label-2);
+  background: var(--al-surface-2);
+}
+
+.ob-agent-info-btn:focus-visible {
+  outline: 2px solid var(--al-accent-text);
+  outline-offset: 2px;
+  color: var(--al-label);
+  border-color: var(--al-accent-text);
+  background: var(--al-surface-2);
+}
+
+.ob-agent-tooltip {
+  position: fixed;
+  z-index: 960;
+  max-width: min(300px, calc(100vw - 20px));
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--al-separator);
+  background: var(--al-surface);
+  color: var(--al-label);
+  font-family: var(--al-font-sans);
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1.45;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.08);
+  pointer-events: auto;
+}
+
+.ob-agent-tooltip[hidden] {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ob-agent-tooltip {
+    background: var(--al-surface-2);
+    border-color: var(--al-control-border);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.4);
+  }
+}
+
+:root[data-theme="dark"] .ob-agent-tooltip {
+  background: var(--al-surface-2);
+  border-color: var(--al-control-border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.4);
 }
 
 .ob-agent-row__sub {
@@ -909,9 +1002,11 @@ main.ob-stage,
 .ob-disclosure {
   width: 100%;
   min-height: 40px;
+  margin-top: 2px;
   padding: 0 2px;
   border: 0;
-  border-radius: 6px;
+  border-top: 1px solid var(--al-separator);
+  border-radius: 0 0 6px 6px;
   background: transparent;
   color: var(--al-label);
   font-family: var(--al-font-sans);
@@ -961,7 +1056,10 @@ main.ob-stage,
 .ob-agents-more {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  column-gap: 20px;
+  column-gap: 18px;
+  margin: 4px 0 6px 2px;
+  padding: 4px 0 4px 12px;
+  border-left: 1px solid var(--al-separator);
 }
 
 .ob-agents-more[hidden] {
@@ -1007,6 +1105,7 @@ main.ob-stage,
   color: var(--al-label);
   font-size: 12px;
   line-height: 1.45;
+  word-break: keep-all;
   overflow-wrap: anywhere;
   display: flex;
   align-items: flex-start;
@@ -1050,11 +1149,16 @@ main.ob-stage,
 }
 
 @container (max-width: 560px) {
+  .ob-agents-list,
+  .ob-agents-more {
+    margin-left: 1px;
+    padding-left: 10px;
+  }
   .ob-agents-more {
     grid-template-columns: 1fr;
   }
-  .ob-step-heading--fixed {
-    margin-top: 8px;
+  .ob-step-heading.ob-step-heading--fixed {
+    margin-top: 10px;
     padding-bottom: 6px;
   }
   .ob-step-heading--fixed h1 {
@@ -2146,8 +2250,8 @@ main.ob-stage,
   .ob-stage {
     padding: 14px 2px 16px;
   }
-  .ob-step-heading--fixed {
-    margin-top: 8px;
+  .ob-step-heading.ob-step-heading--fixed {
+    margin-top: 10px;
     padding-bottom: 8px;
   }
   .ob-step-heading--fixed p {

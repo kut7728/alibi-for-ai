@@ -8,7 +8,7 @@ const { test } = require("node:test");
 const { randomBytes, randomUUID } = require("node:crypto");
 const { startViewer } = require("../dist/viewer");
 const { RunStore } = require("../dist/store");
-const { hashSkillDirectory } = require("../dist/skill");
+const { hashSkillDirectory, inspectSkills, installSkill } = require("../dist/skill");
 
 const REAL_HOME = process.env.HOME;
 const chromium = process.env.ALIBAI_TEST_CHROMIUM;
@@ -1343,7 +1343,13 @@ test("regressions #4 & #6: CLI permission retry preserves repair/switch action, 
     { cmd: "install_cli_command", args: { replaceExisting: true } },
   ]);
 
-  // Jump to Step 5: test truthful clipboard failure (writeText rejects -> NOT "복사됨", shows manual hint & selects prompt!)
+  // Universal shared-skill gate: Step 2 MUST block jumping straight to Step 5 before shared skill is installed;
+  // advance through Step 3 -> install shared -> jump to Step 5!
+  assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), true);
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")');
   await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
   await evaluate('document.querySelector("[data-ob-copy-prompt]").click()');
@@ -1433,11 +1439,14 @@ test("regression #5: shared presets collision protection, disconnected device & 
   await send("Page.navigate", { url: `${url}?lang=ko` });
   await loaded;
 
-  // Go to Onboarding Step 4 via Step 2 -> progress bar segment 4
+  // Go to Onboarding Step 4 via Step 2 -> Step 3 (installing shared skill) -> Step 4
   await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".ob-progress")');
-  await evaluate('document.querySelector("[data-step-jump=\\"4\\"]").click()');
+  assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.getElementById("al-ob-preset-select")?.value === "AppOnly"');
 
   // 1. Accurate platform default labels in Step 4 preset selector & offline target preserved in mobile fieldset!
@@ -1897,11 +1906,14 @@ test("Step 4 empty device list, rescan-while-editing with platform-qualified key
   await send("Page.navigate", { url: `${url}?lang=ko` });
   await loaded;
 
-  // Enter Step 4 via Step 2 -> progress bar segment 4
+  // Enter Step 4 via Step 2 -> Step 3 (shared skill install) -> Step 4
   await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".ob-progress")');
-  await evaluate('document.querySelector("[data-step-jump=\\"4\\"]").click()');
+  assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.getElementById("al-ob-preset-select")?.value === "DualOb"');
 
   // Hide Android target & rescan -> Pixel 9 stays checked as offline while iPhone 17 stays online!
@@ -3446,5 +3458,377 @@ test("pr103-v2-8ccb426b cross-review: universal Step 3 shared gate, .bak backup 
       await chmod(backupsRoot, 0o700).catch(() => {});
       await chmod(cursorSkillsDir, 0o700).catch(() => {});
     }
+  }
+});
+
+test("Step 3 polish: top spacing, child-group hierarchy, quiet circular i popover (hover/focus/click/Escape/zero-clipping) at 1280x840 & 640x480", { skip: !chromium, timeout: 40000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["claude", "codex", "cursor", "antigravity"] });
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_desktop_state") return { appVersion: "0.1.0", desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, onboardingCompleted: false, onboardingSkipped: false, shouldShowOnboarding: true, autoCheckUpdates: true, reduceTransparency: false, pendingSettings: null };
+            if (cmd === "set_onboarding_state") return { ok: true };
+            if (cmd === "get_cli_status") return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+            if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+            return {};
+          },
+        },
+        event: { listen: async () => () => {} },
+      };
+    })();`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] .ob-agent-info-btn")');
+
+  // 1. Top spacing between progress bar and heading, plus child-group hierarchy under toolbar (detected + undetected)
+  await evaluate('document.querySelector(\'[data-ob-undetected-toggle="true"]\').click()');
+  await waitFor('document.querySelector(\'[data-ob-undetected-toggle="true"]\')?.getAttribute("aria-expanded") === "true"');
+
+  const layout1280 = await evaluate(`(() => {
+    const progress = document.querySelector(".ob-progress").getBoundingClientRect();
+    const heading = document.querySelector(".ob-step-heading--fixed");
+    const headingRect = heading.getBoundingClientRect();
+    const toolbar = document.querySelector(".ob-agents-toolbar").getBoundingClientRect();
+    const list = document.querySelector(".ob-agents-list");
+    const listRect = list.getBoundingClientRect();
+    const listRowRect = list.querySelector(".ob-agent-row").getBoundingClientRect();
+    const more = document.querySelector(".ob-agents-more");
+    const moreRowRect = more.querySelector(".ob-agent-row").getBoundingClientRect();
+    const listStyle = getComputedStyle(list);
+    const moreStyle = getComputedStyle(more);
+    const infoIds = [...document.querySelectorAll(".ob-agent-info-btn")].map((b) => b.dataset.agentInfo);
+    const inlineSubs = [...document.querySelectorAll(".ob-agent-row:not([data-shared-skill-row]) .ob-agent-row__sub")].map((el) => el.textContent);
+    const sharedSub = document.querySelector("[data-shared-skill-row] .ob-agent-row__sub")?.textContent || "";
+    return {
+      headingGap: Math.round(headingRect.top - progress.bottom),
+      listIndent: Math.round(listRowRect.left - toolbar.left),
+      moreIndent: Math.round(moreRowRect.left - toolbar.left),
+      listBorderLeftWidth: parseFloat(listStyle.borderLeftWidth),
+      moreBorderLeftWidth: parseFloat(moreStyle.borderLeftWidth),
+      infoIds,
+      inlineSubs,
+      sharedSub,
+    };
+  })()`);
+  assert.ok(layout1280.headingGap >= 10 && layout1280.headingGap <= 20, `expected increased top gap 10-20px, got ${layout1280.headingGap}px`);
+  assert.ok(layout1280.listIndent >= 12 && layout1280.listIndent <= 18, `expected detected child indent 12-18px, got ${layout1280.listIndent}px`);
+  assert.ok(layout1280.moreIndent >= 12 && layout1280.moreIndent <= 18, `expected undetected child indent 12-18px, got ${layout1280.moreIndent}px`);
+  assert.equal(layout1280.listIndent, layout1280.moreIndent, "detected & undetected child groups must share identical hierarchy indentation");
+  assert.ok(layout1280.listBorderLeftWidth >= 1 && layout1280.moreBorderLeftWidth >= 1, "both groups must render a soft vertical hierarchy divider");
+  assert.ok(layout1280.infoIds.includes("codex") && layout1280.infoIds.includes("cursor") && layout1280.infoIds.includes("kiro"), "rows with path guidance must render i button");
+  assert.equal(layout1280.infoIds.includes("claude"), false, "Claude Code (no extra path guidance) must NOT render an empty i button");
+  assert.equal(layout1280.infoIds.includes("antigravity"), false, "Antigravity must NOT render an empty i button");
+  assert.equal(layout1280.infoIds.includes("cline"), false, "Cline must NOT render an empty i button");
+  assert.equal(layout1280.infoIds.includes("hermes"), false, "Hermes Agent must NOT render an empty i button");
+  assert.deepEqual(layout1280.inlineSubs, [], "repetitive inline path subtext must be removed from normal individual agent rows");
+  assert.match(layout1280.sharedSub, /~\/\.agents\/skills/, "mandatory shared path subtext must stay directly visible");
+
+  // 2. Scroll to bottom -> hover, keyboard focus, and click toggle on an undetected row's `i` button:
+  // MUST NOT toggle checkbox, MUST NOT reset scrollTop, MUST NOT lose focus, and tooltip MUST stay 100% inside viewport!
+  await evaluate(`(() => {
+    const stage = document.querySelector(".ob-stage");
+    stage.scrollTop = stage.scrollHeight;
+  })()`);
+  const beforeScroll = await evaluate('document.querySelector(".ob-stage").scrollTop');
+  assert.ok(beforeScroll > 80, `expected scrolled list before i-button test, got ${beforeScroll}`);
+
+  const beforeCursorChecked = await evaluate('document.querySelector(\'input[data-agent-id="muse"]\').checked');
+  // Hover test
+  await evaluate(`(() => {
+    const btn = document.querySelector('button[data-agent-info="muse"]');
+    btn.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+  })()`);
+  const hoverState = await evaluate(`(() => {
+    const tip = document.getElementById("al-ob-agent-tooltip");
+    const rect = tip.getBoundingClientRect();
+    return {
+      hidden: tip.hidden,
+      text: tip.textContent,
+      scrollTop: document.querySelector(".ob-stage").scrollTop,
+      inViewport: rect.left >= 0 && rect.top >= 0 && rect.right <= window.innerWidth && rect.bottom <= window.innerHeight && rect.width > 40 && rect.height > 14,
+      ariaExpanded: document.querySelector('button[data-agent-info="muse"]').getAttribute("aria-expanded"),
+    };
+  })()`);
+  assert.equal(hoverState.hidden, false, "hover must open tooltip");
+  assert.match(hoverState.text, /~\/\.config\/muse\/skills/);
+  assert.equal(hoverState.scrollTop, beforeScroll, "hovering i button must NOT reset scrollTop");
+  assert.equal(hoverState.inViewport, true, "tooltip at bottom scrolled row must stay completely inside viewport");
+  assert.equal(hoverState.ariaExpanded, "true");
+
+  // Keyboard focus + Escape dismiss + Click toggle open/closed (must NEVER toggle row checkbox or lose focus!)
+  await evaluate(`(() => {
+    const btn = document.querySelector('button[data-agent-info="muse"]');
+    btn.focus({ preventScroll: true });
+    btn.click();
+  })()`);
+  const afterClickOpen = await evaluate(`(() => ({
+    checked: document.querySelector('input[data-agent-id="muse"]').checked,
+    scrollTop: document.querySelector(".ob-stage").scrollTop,
+    activeInfo: document.activeElement?.dataset?.agentInfo || null,
+    tipHidden: document.getElementById("al-ob-agent-tooltip")?.hidden,
+    ariaExpanded: document.querySelector('button[data-agent-info="muse"]').getAttribute("aria-expanded"),
+  }))()`);
+  assert.equal(afterClickOpen.checked, beforeCursorChecked, "clicking i button must NEVER toggle the row checkbox");
+  assert.equal(afterClickOpen.scrollTop, beforeScroll, "clicking i button must NEVER reset scrollTop");
+  assert.equal(afterClickOpen.activeInfo, "muse", "clicking i button must preserve keyboard focus on button");
+  assert.equal(afterClickOpen.tipHidden, false);
+  assert.equal(afterClickOpen.ariaExpanded, "true");
+
+  // Escape dismisses tooltip cleanly while keeping focus on button
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))');
+  assert.equal(await evaluate('document.getElementById("al-ob-agent-tooltip").hidden'), true, "Escape must dismiss tooltip");
+  assert.equal(await evaluate('document.activeElement?.dataset?.agentInfo'), "muse", "Escape must keep focus on i button");
+
+  // Click open then click again to toggle closed
+  await evaluate('document.querySelector(\'button[data-agent-info="muse"]\').click()');
+  assert.equal(await evaluate('document.getElementById("al-ob-agent-tooltip").hidden'), false);
+  await evaluate('document.querySelector(\'button[data-agent-info="muse"]\').click()');
+  assert.equal(await evaluate('document.getElementById("al-ob-agent-tooltip").hidden'), true, "second click on i button must toggle tooltip closed");
+  assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="muse"]\').checked'), beforeCursorChecked);
+
+  // 3. Small window (640x480): verify header & footer stay unclipped, indentation adapts cleanly, and top/bottom tooltips never clip!
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(() => {
+    const stage = document.querySelector(".ob-stage");
+    stage.scrollTop = 0;
+    document.querySelector('button[data-agent-info="codex"]').click();
+  })()`);
+  const smallTop = await evaluate(`(() => {
+    const tip = document.getElementById("al-ob-agent-tooltip").getBoundingClientRect();
+    const head = document.querySelector(".ob-step-heading--fixed").getBoundingClientRect();
+    const footer = document.querySelector(".ob-card-footer").getBoundingClientRect();
+    const toolbar = document.querySelector(".ob-agents-toolbar").getBoundingClientRect();
+    const row = document.querySelector(".ob-agents-list .ob-agent-row").getBoundingClientRect();
+    return {
+      tipInViewport: tip.left >= 0 && tip.top >= 0 && tip.right <= window.innerWidth && tip.bottom <= window.innerHeight && tip.width > 40,
+      headVisible: head.top >= 0 && head.bottom <= footer.top,
+      footerVisible: footer.bottom <= window.innerHeight + 1,
+      smallIndent: Math.round(row.left - toolbar.left),
+      tipText: document.getElementById("al-ob-agent-tooltip").textContent,
+    };
+  })()`);
+  assert.equal(smallTop.tipInViewport, true, "640x480 tooltip must stay 100% inside viewport");
+  assert.equal(smallTop.headVisible, true);
+  assert.equal(smallTop.footerVisible, true);
+  assert.ok(smallTop.smallIndent >= 10 && smallTop.smallIndent <= 18, `expected adapted small indent 10-18px, got ${smallTop.smallIndent}px`);
+  assert.match(smallTop.tipText, /~\/\.agents\/skills/);
+
+  // Bottom row on 640x480 also flips/clamps inside viewport with zero clipping
+  await evaluate(`(() => {
+    const stage = document.querySelector(".ob-stage");
+    stage.scrollTop = stage.scrollHeight;
+    document.querySelector('button[data-agent-info="muse"]').click();
+  })()`);
+  const smallBottomInViewport = await evaluate(`(() => {
+    const tip = document.getElementById("al-ob-agent-tooltip").getBoundingClientRect();
+    return tip.left >= 0 && tip.top >= 0 && tip.right <= window.innerWidth && tip.bottom <= window.innerHeight && tip.width > 40;
+  })()`);
+  assert.equal(smallBottomInViewport, true, "640x480 scrolled-bottom tooltip must flip/clamp inside viewport");
+});
+
+test("b84c120 cross-review: universal shared gate on all screens + Step 3 re-entry reload lock, and atomic concurrent-save protection", { skip: !chromium, timeout: 40000 }, async (t) => {
+  // Part A: Atomic concurrent-save protection in src/skill.ts (isolated HOME & config dir)
+  {
+    const isoRoot = await mkdtemp(join(tmpdir(), "alibai-concurrent-skill-"));
+    const isoHome = join(isoRoot, "home");
+    const isoConfig = join(isoRoot, "config");
+    await mkdir(isoHome, { recursive: true });
+    await mkdir(isoConfig, { recursive: true });
+    const prevHome = process.env.HOME;
+    const prevCfg = process.env.ALIBAI_CONFIG_DIR;
+    process.env.HOME = isoHome;
+    process.env.ALIBAI_CONFIG_DIR = isoConfig;
+    try {
+      const sharedDir = join(isoHome, ".agents", "skills", "alibai");
+      const backupsRoot = join(isoConfig, "skill-backups");
+
+      // 1) Explicit shared overwrite (.bak): user saves newer SKILL.md + companion file between backup copy and swap ->
+      // MUST abort safely, keep user's latest files intact, NOT mark installed, preserve earlier backup, and succeed cleanly on retry!
+      await mkdir(join(sharedDir, "refs"), { recursive: true });
+      await writeFile(join(sharedDir, "SKILL.md"), "---\nname: alibai\n---\nUser v1\n", "utf8");
+      await writeFile(join(sharedDir, "refs", "guide.txt"), "guide-v1", "utf8");
+
+      // Seed an earlier .bak to prove aborted overwrite never touches earlier backups
+      await mkdir(join(backupsRoot, "prior.bak"), { recursive: true });
+      await writeFile(join(backupsRoot, "prior.bak", "KEEP.txt"), "prior-backup-intact", "utf8");
+
+      const raceOverwrite = installSkill(undefined, ["shared"], true, {
+        backupCustom: true,
+        onBeforeSwap: (target) => {
+          // Simulate user saving newer edits right between .bak copy and renameSync(target, previous)
+          require("node:fs").writeFileSync(join(target, "SKILL.md"), "---\nname: alibai\n---\nUser v2 LATEST SAVE\n", "utf8");
+          require("node:fs").writeFileSync(join(target, "refs", "latest-note.txt"), "brand-new-companion", "utf8");
+        },
+      });
+      assert.equal(raceOverwrite.installed.length, 0, "aborted concurrent overwrite MUST NOT report installed");
+      assert.equal(raceOverwrite.failed.length, 1, "aborted concurrent overwrite MUST report failure");
+      assert.match(raceOverwrite.failed[0].error, /changed during installation/i);
+      assert.match(await readFile(join(sharedDir, "SKILL.md"), "utf8"), /User v2 LATEST SAVE/, "latest user SKILL.md must be preserved at target");
+      assert.equal(await readFile(join(sharedDir, "refs", "latest-note.txt"), "utf8"), "brand-new-companion", "latest companion file must be preserved at target");
+      assert.equal(await readFile(join(backupsRoot, "prior.bak", "KEEP.txt"), "utf8"), "prior-backup-intact", "prior backup must stay untouched");
+      assert.equal(inspectSkills().shared.status, "custom", "aborted overwrite must NOT mark shared skill complete");
+
+      // Retry when steady -> succeeds and backs up the LATEST v2 SKILL.md + brand-new companion into .bak!
+      const retryOverwrite = installSkill(undefined, ["shared"], true, { backupCustom: true });
+      assert.equal(retryOverwrite.failed.length, 0);
+      assert.equal(retryOverwrite.installed.length, 1);
+      const retryBk = retryOverwrite.installed[0].backupPath;
+      assert.ok(retryBk && retryBk.endsWith(".bak"));
+      assert.match(await readFile(join(retryBk, "SKILL.md"), "utf8"), /User v2 LATEST SAVE/);
+      assert.equal(await readFile(join(retryBk, "refs", "latest-note.txt"), "utf8"), "brand-new-companion");
+      assert.equal(inspectSkills().shared.status, "up_to_date");
+
+      // 2) Normal official skill update (force: false on verified outdated official skill):
+      // user saves a custom edit + companion file between provenance check and swap ->
+      // MUST abort safely, keep user's latest files intact, reclassify as custom (NOT up_to_date), and succeed on explicit retry!
+      await rm(sharedDir, { recursive: true, force: true });
+      await mkdir(sharedDir, { recursive: true });
+      await writeFile(join(sharedDir, "SKILL.md"), "---\nname: alibai\nversion: 0.9.4\n---\nOfficial old skill\n", "utf8");
+      const oldOfficialHash = hashSkillDirectory(sharedDir);
+      await writeFile(join(isoConfig, "skill-manifest.json"), JSON.stringify({
+        entries: { [sharedDir]: { hash: oldOfficialHash, version: "0.9.4", updatedAt: "2026-01-01T00:00:00Z" } },
+      }), "utf8");
+      assert.equal(inspectSkills().shared.status, "outdated");
+
+      const raceUpdate = installSkill(undefined, ["shared"], false, {
+        backupCustom: true,
+        onBeforeSwap: (target) => {
+          require("node:fs").writeFileSync(join(target, "SKILL.md"), "---\nname: alibai\n---\nEdited during official update\n", "utf8");
+          require("node:fs").writeFileSync(join(target, "extra-during-update.txt"), "keep-me", "utf8");
+        },
+      });
+      assert.equal(raceUpdate.installed.length, 0, "aborted official update MUST NOT report installed");
+      assert.equal(raceUpdate.failed.length, 1, "aborted official update MUST report failure");
+      assert.match(await readFile(join(sharedDir, "SKILL.md"), "utf8"), /Edited during official update/);
+      assert.equal(await readFile(join(sharedDir, "extra-during-update.txt"), "utf8"), "keep-me");
+      assert.equal(inspectSkills().shared.status, "custom", "concurrently edited skill must now classify as custom, NOT up_to_date");
+
+      // Explicit overwrite retry backs up the user's concurrent edit + companion and completes cleanly
+      const retryAfterOfficialRace = installSkill(undefined, ["shared"], true, { backupCustom: true });
+      assert.equal(retryAfterOfficialRace.failed.length, 0);
+      assert.equal(retryAfterOfficialRace.installed.length, 1);
+      assert.match(await readFile(join(retryAfterOfficialRace.installed[0].backupPath, "SKILL.md"), "utf8"), /Edited during official update/);
+      assert.equal(await readFile(join(retryAfterOfficialRace.installed[0].backupPath, "extra-during-update.txt"), "utf8"), "keep-me");
+      assert.equal(inspectSkills().shared.status, "up_to_date");
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+      if (prevCfg === undefined) delete process.env.ALIBAI_CONFIG_DIR; else process.env.ALIBAI_CONFIG_DIR = prevCfg;
+      await rm(isoRoot, { recursive: true, force: true });
+    }
+  }
+
+  // Part B: Universal shared-skill forward gate across ALL screens (including Step 2) AND Step 3 re-entry reload lock
+  {
+    const { root, homeDir, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["claude"] });
+    const loadWaiters = [];
+    const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+      if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    });
+    await send("Page.enable");
+    await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__gate = { holdNextSkillsGet: false, releaseSkillsGet: null };
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const href = typeof input === "string" ? input : input?.url || "";
+          const method = (init?.method || "GET").toUpperCase();
+          if (method === "GET" && href.includes("/api/skills") && window.__gate.holdNextSkillsGet) {
+            window.__gate.holdNextSkillsGet = false;
+            await new Promise((resolve) => { window.__gate.releaseSkillsGet = resolve; });
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") return { appVersion: "0.1.0", desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, onboardingCompleted: false, onboardingSkipped: false, shouldShowOnboarding: true, autoCheckUpdates: true, reduceTransparency: false, pendingSettings: null };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              if (cmd === "get_cli_status") return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();`,
+    });
+
+    const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+    await send("Page.navigate", { url: `${url}?lang=ko` });
+    await loaded;
+
+    // Step 1 -> Step 2: before shared skill is installed, Step 4 and Step 5 MUST be disabled & blocked even from Step 2!
+    await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true, "Step 2 must disable Step 4 before shared install");
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), true, "Step 2 must disable Step 5 before shared install");
+    await evaluate('document.querySelector("[data-step-jump=\\"4\\"]").click(); document.querySelector("[data-step-jump=\\"5\\"]").click();');
+    assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 2, "Step 2 must NOT jump to Step 4/5 before shared install");
+    // Back to Step 1 still works!
+    await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+
+    // Step 2 -> Step 3 -> install shared -> enters Step 4!
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")');
+
+    // Now delete shared SKILL.md externally AND hold the next GET /api/skills while re-entering Step 3 ->
+    // DURING the reload, stale prior success MUST NOT unlock Step 4/5 or Next!
+    await rm(join(homeDir, ".agents", "skills", "alibai"), { recursive: true, force: true });
+    await evaluate('window.__gate.holdNextSkillsGet = true;');
+    await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+    await waitFor('typeof window.__gate.releaseSkillsGet === "function"');
+    const duringReload = await evaluate(`(() => ({
+      step: window.AlibaiDesktopUI.getState().obStep,
+      seg4Disabled: document.querySelector('[data-step-jump="4"]')?.disabled,
+      seg5Disabled: document.querySelector('[data-step-jump="5"]')?.disabled,
+      nextDisabled: document.querySelector('[data-ob-nav="next"]')?.disabled,
+    }))()`);
+    assert.equal(duringReload.step, 3);
+    assert.equal(duringReload.seg4Disabled, true, "Step 4 segment MUST stay disabled while Step 3 re-entry reload is in flight");
+    assert.equal(duringReload.seg5Disabled, true, "Step 5 segment MUST stay disabled while Step 3 re-entry reload is in flight");
+    assert.equal(duringReload.nextDisabled, true, "Next CTA MUST stay disabled while Step 3 re-entry reload is in flight");
+
+    // Release reload -> now disk shows shared missing, so Step 4/5 STAY disabled until re-installed!
+    await evaluate('window.__gate.releaseSkillsGet(); window.__gate.releaseSkillsGet = null;');
+    await waitFor('!document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true, "deleted shared skill must keep Step 4 blocked after reload");
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), true, "deleted shared skill must keep Step 5 blocked after reload");
+
+    // Re-install via Next -> succeeds & advances to Step 4; re-enter Step 3 with shared intact -> reload completes -> unlocks Step 4/5!
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")');
+    await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-step-jump=\\"4\\"]")?.disabled');
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), false);
+    await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+    // Normal Back from Step 5 -> Step 4 still works!
+    await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")');
   }
 });

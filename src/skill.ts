@@ -425,10 +425,14 @@ function readSkillFrontmatter(path: string): Record<string, unknown> | null {
   }
 }
 
-function isVerifiedOfficialSkill(target: string, manifest: SkillManifest): { verified: boolean; manifestVersion: string | null } {
+function isVerifiedOfficialSkill(
+  target: string,
+  manifest: SkillManifest,
+  manifestKey: string = target,
+): { verified: boolean; manifestVersion: string | null } {
   try {
     const installedHash = hashSkillDirectory(target);
-    const manifestEntry = manifest.entries[target];
+    const manifestEntry = manifest.entries[manifestKey];
     if (KNOWN_OFFICIAL_SKILL_HASHES.has(installedHash)) {
       return { verified: true, manifestVersion: manifestEntry?.version ?? null };
     }
@@ -603,6 +607,61 @@ function formatBackupTimestamp(now = new Date()): string {
   return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
 }
 
+function hashFileBytes(path: string): string {
+  const hash = createHash("sha256");
+  const buf = readFileSync(path);
+  hash.update(`rootfile:${buf.length}\n`);
+  hash.update(buf);
+  return hash.digest("hex");
+}
+
+function hashSkillTargetTree(dir: string): string {
+  const hash = createHash("sha256");
+  const walk = (current: string, prefix: string) => {
+    for (const name of readdirSync(current).sort()) {
+      const full = join(current, name);
+      const rel = prefix ? `${prefix}/${name}` : name;
+      const stat = lstatSync(full);
+      if (stat.isDirectory()) {
+        hash.update(`dir:${rel}\n`);
+        walk(full, rel);
+      } else if (stat.isFile()) {
+        const buf = readFileSync(full);
+        hash.update(`file:${rel}:${buf.length}\n`);
+        hash.update(buf);
+        hash.update("\n");
+      } else if (stat.isSymbolicLink()) {
+        hash.update(`symlink:${rel}:${readlinkSync(full)}\n`);
+      }
+    }
+  };
+  walk(dir, "");
+  return hash.digest("hex");
+}
+
+function snapshotTargetDigest(target: string): string | null {
+  const stat = entry(target);
+  if (!stat) return null;
+  if (stat.isSymbolicLink()) {
+    return `symlink:${readlinkSync(target)}\n`;
+  }
+  if (stat.isDirectory()) {
+    return `dir:${hashSkillTargetTree(target)}`;
+  }
+  return `file:${hashFileBytes(target)}`;
+}
+
+function snapshotBackupDigest(existing: ReturnType<typeof entry>, backupPath: string): string | null {
+  if (!existing) return null;
+  if (existing.isSymbolicLink()) {
+    return `symlink:${readFileSync(join(backupPath, "SYMLINK_TARGET.txt"), "utf8")}`;
+  }
+  if (existing.isDirectory()) {
+    return `dir:${hashSkillTargetTree(backupPath)}`;
+  }
+  return `file:${hashFileBytes(join(backupPath, "SKILL.md"))}`;
+}
+
 /**
  * Safely backs up a user-modified or unrecognized existing skill before explicit overwrite.
  * Stored under Alibai's config directory (`<configDir>/skill-backups/<target>-<timestamp>[-N].bak`)
@@ -664,6 +723,7 @@ function install(
   warnings: string[],
   manifest: SkillManifest,
   backupAgent?: SkillInstallTarget,
+  onBeforeSwap?: (target: string) => void,
 ): { status: InstallStatus; backupPath?: string } {
   for (const name of readdirSync(directory)) {
     if (/^\.alibai-(?:install|backup)(?:-|$)/.test(name)) {
@@ -676,12 +736,15 @@ function install(
   if (existing && !force && !isVerifiedExisting) {
     throw new Error(`Refusing to replace the user-modified or unrecognized skill at ${target}. Use --force to replace it.`);
   }
+  const verifiedExistingDigest = isVerifiedExisting ? snapshotTargetDigest(target) : null;
 
   // When explicitly overwriting a user-modified/unrecognized target with backup enabled,
   // back up the complete original target BEFORE staging or mutating `target`.
   let backupPath: string | undefined;
+  let backupDigest: string | null = null;
   if (existing && force && !isVerifiedExisting && backupAgent) {
     backupPath = backupCustomSkillTarget(backupAgent, target);
+    backupDigest = snapshotBackupDigest(existing, backupPath);
   }
 
   const staging = mkdtempSync(join(directory, ".alibai-install-"));
@@ -690,14 +753,18 @@ function install(
   let keepBackup = false;
   try {
     cpSync(bundled, next, { recursive: true });
+    if (onBeforeSwap) {
+      onBeforeSwap(target);
+    }
     const current = entry(target);
     if (current?.dev !== existing?.dev || current?.ino !== existing?.ino) {
+      if (backupPath) {
+        try { rmSync(backupPath, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
       throw new Error(`The skill at ${target} changed during installation. Retry the command.`);
     }
     if (existing) renameSync(target, previous);
-    try {
-      renameSync(next, target);
-    } catch (error) {
+    const restorePrevious = (reason: Error): never => {
       try {
         if (existing) {
           if (entry(target)) throw new Error(`The skill path ${target} is occupied.`);
@@ -705,9 +772,42 @@ function install(
         }
       } catch {
         keepBackup = true;
-        throw new Error(`Could not install the skill at ${target}. The previous contents are at ${previous}.`, { cause: error });
+        throw new Error(`Could not install the skill at ${target}. The previous contents are at ${previous}.`, { cause: reason });
       }
-      throw error;
+      throw reason;
+    };
+
+    // Post-detach atomic integrity check on frozen `previous` (before promoting `next` to `target`):
+    // Protects concurrent user saves to SKILL.md or companion files during both official updates and explicit .bak replacements.
+    if (existing && isVerifiedExisting) {
+      let frozenDigest: string | null = null;
+      let stillVerified = false;
+      try {
+        frozenDigest = snapshotTargetDigest(previous);
+        stillVerified = isVerifiedOfficialSkill(previous, manifest, target).verified;
+      } catch {
+        stillVerified = false;
+      }
+      if (!stillVerified || !verifiedExistingDigest || frozenDigest !== verifiedExistingDigest) {
+        restorePrevious(new Error(`The skill at ${target} changed during installation. Retry the command.`));
+      }
+    } else if (existing && force && backupPath) {
+      let frozenDigest: string | null = null;
+      try {
+        frozenDigest = snapshotTargetDigest(previous);
+      } catch {
+        frozenDigest = null;
+      }
+      if (!backupDigest || !frozenDigest || frozenDigest !== backupDigest) {
+        try { rmSync(backupPath, { recursive: true, force: true }); } catch { /* preserve earlier backups */ }
+        restorePrevious(new Error(`The skill at ${target} changed during installation. Retry the command.`));
+      }
+    }
+
+    try {
+      renameSync(next, target);
+    } catch (error) {
+      restorePrevious(error as Error);
     }
     return { status: existing ? "replaced" : "installed", ...(backupPath ? { backupPath } : {}) };
   } finally {
@@ -734,7 +834,7 @@ export function installSkill(
   projectRoot: string | undefined,
   targets: SkillInstallTarget[],
   force: boolean,
-  options: { backupCustom?: boolean } = {},
+  options: { backupCustom?: boolean; onBeforeSwap?: (target: string) => void } = {},
 ) {
   const bundled = resolveBundledSkillDir();
   const bundledHash = hashSkillDirectory(bundled);
@@ -757,7 +857,16 @@ export function installSkill(
     seen.add(path);
     try {
       ensureDirectoryChain(root, directorySegments);
-      const outcome = install(bundled, directory, path, force, warnings, manifest, backupCustom ? agent : undefined);
+      const outcome = install(
+        bundled,
+        directory,
+        path,
+        force,
+        warnings,
+        manifest,
+        backupCustom ? agent : undefined,
+        options.onBeforeSwap,
+      );
       installed.push({
         agent,
         path,
