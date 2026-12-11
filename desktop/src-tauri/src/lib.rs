@@ -157,13 +157,24 @@ fn is_local_viewer_url(current: Option<&Url>, sidecar_url: Option<&Url>) -> bool
         && url.port() == expected.port()
 }
 
-fn require_local_viewer_origin<R: Runtime>(
+pub(crate) fn validate_local_viewer_origin(
+    window_label: &str,
+    current: Option<&Url>,
+    sidecar_url: Option<&Url>,
+) -> Result<(), String> {
+    if window_label != MAIN_WINDOW_LABEL {
+        return Err("Desktop settings commands are only allowed from the main window".to_owned());
+    }
+    if !is_local_viewer_url(current, sidecar_url) {
+        return Err("Desktop settings commands are restricted to the local viewer origin".to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn require_local_viewer_origin<R: Runtime>(
     window: &WebviewWindow<R>,
     app: &AppHandle<R>,
 ) -> Result<(), String> {
-    if window.label() != MAIN_WINDOW_LABEL {
-        return Err("Desktop settings commands are only allowed from the main window".to_owned());
-    }
     let current = window.url().ok();
     let expected = app
         .state::<SidecarUrlState>()
@@ -171,21 +182,38 @@ fn require_local_viewer_origin<R: Runtime>(
         .lock()
         .ok()
         .and_then(|guard| guard.clone());
-    if !is_local_viewer_url(current.as_ref(), expected.as_ref()) {
-        return Err("Desktop settings commands are restricted to the local viewer origin".to_owned());
-    }
-    Ok(())
+    validate_local_viewer_origin(window.label(), current.as_ref(), expected.as_ref())
+}
+
+#[cfg(test)]
+fn run_guarded_viewer_action<T, F>(
+    window_label: &str,
+    current: Option<&Url>,
+    sidecar_url: Option<&Url>,
+    action: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    validate_local_viewer_origin(window_label, current, sidecar_url)?;
+    action()
 }
 
 #[tauri::command]
-fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+fn get_autostart_enabled(window: WebviewWindow, app: AppHandle) -> Result<bool, String> {
+    require_local_viewer_origin(&window, &app)?;
     app.autolaunch()
         .is_enabled()
         .map_err(|err| format!("Failed to read launch at login state: {err}"))
 }
 
 #[tauri::command]
-fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+fn set_autostart_enabled(
+    window: WebviewWindow,
+    app: AppHandle,
+    enabled: bool,
+) -> Result<bool, String> {
+    require_local_viewer_origin(&window, &app)?;
     set_autostart_state(&app, enabled)
 }
 
@@ -798,5 +826,152 @@ mod origin_tests {
         ));
         assert!(!is_local_viewer_url(None, Some(&expected)));
         assert!(!is_local_viewer_url(None, None));
+    }
+
+    #[test]
+    fn every_default_capability_command_enforces_local_viewer_origin_guard() {
+        let cap_src = include_str!("../capabilities/default.json");
+        let cap: serde_json::Value = serde_json::from_str(cap_src).unwrap();
+        let perms = cap["permissions"].as_array().unwrap();
+        let app_commands: Vec<String> = perms
+            .iter()
+            .filter_map(|p| p.as_str())
+            .filter_map(|p| p.strip_prefix("allow-"))
+            .map(|cmd| cmd.replace('-', "_"))
+            .collect();
+
+        // Sanity-check key commands from capabilities/default.json are present.
+        for required in [
+            "get_autostart_enabled",
+            "set_autostart_enabled",
+            "print_report_html",
+            "reveal_in_finder",
+            "get_desktop_state",
+        ] {
+            assert!(
+                app_commands.iter().any(|c| c == required),
+                "Expected {required} in capabilities/default.json"
+            );
+        }
+
+        let combined_sources = format!("{}\n{}", include_str!("lib.rs"), include_str!("export.rs"));
+        for cmd in &app_commands {
+            let fn_sig = format!("fn {cmd}(");
+            let start = combined_sources
+                .find(&fn_sig)
+                .unwrap_or_else(|| panic!("Missing command definition for {cmd}"));
+            let body_slice = &combined_sources[start..(start + 450).min(combined_sources.len())];
+            assert!(
+                body_slice.contains("require_local_viewer_origin(&window, &app)?"),
+                "Command `{cmd}` in capabilities/default.json MUST call require_local_viewer_origin(&window, &app)?"
+            );
+        }
+    }
+
+    #[test]
+    fn autostart_print_and_reveal_guards_reject_unregistered_or_mismatched_origins_and_allow_registered_main() {
+        let registered = Url::parse("http://127.0.0.1:43123/").unwrap();
+        let main_viewer = Url::parse("http://127.0.0.1:43123/?lang=ko#case/1").unwrap();
+        let other_port = Url::parse("http://127.0.0.1:49999/").unwrap();
+        let shell_url = Url::parse("tauri://localhost/index.html").unwrap();
+
+        // 1. Pre-registration (SidecarUrlState = None) MUST reject without running inner action.
+        let mut ran = false;
+        assert!(run_guarded_viewer_action(MAIN_WINDOW_LABEL, Some(&main_viewer), None, || {
+            ran = true;
+            Ok(true)
+        })
+        .is_err());
+        assert!(!ran, "Pre-registration call must not execute autostart/print/reveal logic");
+
+        // 2. Non-main window label (e.g. hidden print window) MUST reject even on same origin.
+        assert!(run_guarded_viewer_action("print-report-1", Some(&main_viewer), Some(&registered), || {
+            ran = true;
+            Ok(true)
+        })
+        .is_err());
+        assert!(!ran);
+
+        // 3. Different loopback port or bundled shell URL MUST reject.
+        assert!(run_guarded_viewer_action(MAIN_WINDOW_LABEL, Some(&other_port), Some(&registered), || {
+            ran = true;
+            Ok(true)
+        })
+        .is_err());
+        assert!(run_guarded_viewer_action(MAIN_WINDOW_LABEL, Some(&shell_url), Some(&registered), || {
+            ran = true;
+            Ok(true)
+        })
+        .is_err());
+        assert!(!ran);
+
+        // 4. Authorized main window on exact registered sidecar origin passes cleanly for:
+        //    - get_autostart_enabled / set_autostart_enabled (simulated without touching macOS Login Items)
+        let mut fake_autostart = false;
+        let initial = run_guarded_viewer_action(
+            MAIN_WINDOW_LABEL,
+            Some(&main_viewer),
+            Some(&registered),
+            || Ok(fake_autostart),
+        )
+        .unwrap();
+        assert!(!initial);
+        let updated = run_guarded_viewer_action(
+            MAIN_WINDOW_LABEL,
+            Some(&main_viewer),
+            Some(&registered),
+            || {
+                fake_autostart = true;
+                Ok(fake_autostart)
+            },
+        )
+        .unwrap();
+        assert!(updated);
+
+        //    - print_report_html entry guard + HTML validation (without spawning native print dialog)
+        assert!(export::validate_guarded_print_entry(
+            MAIN_WINDOW_LABEL,
+            Some(&main_viewer),
+            None,
+            "<!doctype html><html></html>",
+        )
+        .is_err());
+        assert!(export::validate_guarded_print_entry(
+            MAIN_WINDOW_LABEL,
+            Some(&other_port),
+            Some(&registered),
+            "<!doctype html><html></html>",
+        )
+        .is_err());
+        assert!(export::validate_guarded_print_entry(
+            MAIN_WINDOW_LABEL,
+            Some(&main_viewer),
+            Some(&registered),
+            "<!doctype html><html></html>",
+        )
+        .is_ok());
+
+        //    - reveal_in_finder entry guard (without invoking /usr/bin/open)
+        assert!(export::validate_guarded_reveal_entry(
+            MAIN_WINDOW_LABEL,
+            Some(&main_viewer),
+            None,
+            "/tmp/report.html",
+        )
+        .is_err());
+        assert!(export::validate_guarded_reveal_entry(
+            "print-report-1",
+            Some(&main_viewer),
+            Some(&registered),
+            "/tmp/report.html",
+        )
+        .is_err());
+        assert!(export::validate_guarded_reveal_entry(
+            MAIN_WINDOW_LABEL,
+            Some(&main_viewer),
+            Some(&registered),
+            "/tmp/report.html",
+        )
+        .is_ok());
     }
 }
