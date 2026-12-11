@@ -147,7 +147,7 @@ const sharedSkillSupport: Record<Agent, { supportsSharedSkills: boolean; usesSha
 
 const detectionDirectories: Record<Agent, readonly (readonly string[])[]> = {
   claude: [[".claude"]],
-  codex: [[".agents"], [".codex"]],
+  codex: [[".codex"]],
   cursor: [[".cursor"]],
   antigravity: [
     [".gemini", "config"],
@@ -551,7 +551,7 @@ export function inspectSkills(): SkillInspectionSnapshot {
       name: agentDisplayNames[agent],
       path: target,
       displayPath,
-      detected: detected || inspected.existsOnDisk,
+      detected: target === sharedPath ? detected : (detected || inspected.existsOnDisk),
       status: inspected.status,
       installedVersion: inspected.installedVersion,
       customModified: inspected.customModified,

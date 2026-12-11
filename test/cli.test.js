@@ -482,7 +482,11 @@ test("CLI detects agents and installs their bundled skill outside a Git work tre
 
   rmSync(join(home, ".codex"), { recursive: true });
   rmSync(join(home, ".gemini", "antigravity"), { recursive: true });
-  assert.deepEqual(install(), { installed: agents.map((agent) => ({ ...agent, status: "up to date" })), notice: "" });
+  // Removing ~/.codex while shared ~/.agents/skills/alibai remains must NOT falsely detect Codex.
+  assert.deepEqual(install(), {
+    installed: agents.filter((a) => a.agent !== "codex").map((agent) => ({ ...agent, status: "up to date" })),
+    notice: "",
+  });
 });
 
 test("CLI falls back to .agents and allows explicit repeated and comma-separated agents", (t) => {
