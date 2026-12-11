@@ -30,7 +30,8 @@
   --al-c-coral-50: #FCEDE7;
   --al-c-coral-300: #F2754B;   /* logo on dark */
   --al-c-coral-500: #E0582E;   /* logo on light */
-  --al-c-coral-700: #B8431C;   /* coral text on light */
+  --al-c-coral-700: #B8431C;   /* coral text on light & accessible primary CTA bg (5.44:1 with white) */
+  --al-c-coral-800: #A13816;   /* primary CTA hover bg (6.79:1 with white) */
   --al-c-coral-900: #3A1E14;
 
   --al-c-green-700: #1C7A36; --al-c-green-50: #E8F5EC;
@@ -89,8 +90,9 @@
   --al-shadow-card: 0 1px 2px rgba(0,0,0,.04);
 
   /* ── 3. component ── */
-  --al-btn-prominent-bg: var(--al-accent);
-  --al-btn-prominent-fg: var(--al-on-accent);
+  --al-btn-prominent-bg: var(--al-c-coral-700);
+  --al-btn-prominent-hover: var(--al-c-coral-800);
+  --al-btn-prominent-fg: var(--al-c-white);
   --al-btn-bg: var(--al-fill);
   --al-btn-fg: var(--al-label);
   --al-seg-track: var(--al-fill);

@@ -68,6 +68,10 @@ const proofViewerAssets = [
   ["/favicon-16x16.png", "favicon-16x16.png", "image/png"],
   ["/favicon-32x32.png", "favicon-32x32.png", "image/png"],
   ["/apple-touch-icon.png", "apple-touch-icon.png", "image/png"],
+  ["/agent-claude.png", "agent-claude.png", "image/png"],
+  ["/agent-codex.png", "agent-codex.png", "image/png"],
+  ["/agent-cursor.svg", "agent-cursor.svg", "image/svg+xml"],
+  ["/agent-antigravity.svg", "agent-antigravity.svg", "image/svg+xml"],
 ];
 
 function resolveAssetsDir(explicitAssets) {
