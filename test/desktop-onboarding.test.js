@@ -167,6 +167,19 @@ test("/api/skills is disabled on plain browser viewer and strictly token+origin 
     headers: { "Content-Type": "application/json", Origin: plain.url.replace(/\/$/, "") },
     body: JSON.stringify({ agents: ["claude"] }),
   })).status, 404);
+
+  // Bundled local agent logos are served from viewer with exact MIME types.
+  for (const [route, expectedType] of [
+    ["agent-claude.png", "image/png"],
+    ["agent-codex.png", "image/png"],
+    ["agent-cursor.svg", "image/svg+xml"],
+    ["agent-antigravity.svg", "image/svg+xml"],
+  ]) {
+    const res = await fetch(`${plain.url}${route}`);
+    assert.equal(res.status, 200, route);
+    assert.equal(res.headers.get("content-type"), expectedType, route);
+    assert.ok((await res.arrayBuffer()).byteLength > 0, route);
+  }
 });
 
 test("/api/skills distinguishes verified official releases from user-modified name:alibai copies and isolates unreadable agent dirs", async (t) => {
@@ -306,18 +319,23 @@ test("two separate git repos read the exact same shared preset & default without
   assert.equal(outB.defaultPreset, "공통 모바일+웹");
 });
 
-test("first-run onboarding v2 end-to-end: centered Welcome, CLI install, skill install, shared preset save, and live run arrival", { skip: !chromium, timeout: 45000 }, async (t) => {
+test("first-run onboarding card end-to-end: centered card, progress bar geometry, local agent logos, real devices/web widths, Step 5 시작하기 instant entry (0 runs) & reload persistence", { skip: !chromium, timeout: 45000 }, async (t) => {
   const { root, homeDir, configDir, dataDir, url, desktopSessionToken } = await isolatedFixture(t, {
     agents: ["claude", "codex"],
   });
   const loadWaiters = [];
   const consoleErrors = [];
+  const requestedUrls = [];
   const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
     if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
     if (method === "Runtime.exceptionThrown") consoleErrors.push(JSON.stringify(params));
+    if (method === "Network.requestWillBeSent" && params?.request?.url) {
+      requestedUrls.push(params.request.url);
+    }
   });
   await send("Page.enable");
   await send("Runtime.enable");
+  await send("Network.enable");
 
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: `
@@ -330,9 +348,49 @@ test("first-run onboarding v2 end-to-end: centered Welcome, CLI install, skill i
             writeText: async (text) => { window.__copiedText = text; },
           },
         });
-        window.__mockState = {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const urlStr = typeof input === "string" ? input : input.url;
+          const method = (init?.method || "GET").toUpperCase();
+          const res = await origFetch(input, init);
+          if (method === "GET" && urlStr.includes("/api/devices")) {
+            const data = await res.json();
+            data.targets = [
+              {
+                id: "sim-ios-1",
+                platform: "ios",
+                formFactor: "large-phone",
+                kind: "simulator",
+                device: "iPhone 17 Pro",
+                os: "iOS 27.2",
+                booted: true,
+                available: true,
+              },
+              {
+                id: "avd-android-1",
+                platform: "android",
+                formFactor: "large-phone",
+                kind: "avd",
+                device: "Pixel 9",
+                os: "Android 15",
+                booted: false,
+                available: true,
+              },
+            ];
+            return new Response(JSON.stringify(data), {
+              status: res.status,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return res;
+        };
+        const persisted = JSON.parse(sessionStorage.getItem("__mockDesktopPrefs") || "null") || {
           onboardingCompleted: false,
           onboardingSkipped: false,
+        };
+        window.__mockState = {
+          onboardingCompleted: persisted.onboardingCompleted,
+          onboardingSkipped: persisted.onboardingSkipped,
           autoCheckUpdates: true,
           reduceTransparency: false,
           cliInstalled: false,
@@ -362,6 +420,10 @@ test("first-run onboarding v2 end-to-end: centered Welcome, CLI install, skill i
               if (cmd === "set_onboarding_state") {
                 window.__mockState.onboardingCompleted = Boolean(args?.completed);
                 window.__mockState.onboardingSkipped = Boolean(args?.skipped);
+                sessionStorage.setItem("__mockDesktopPrefs", JSON.stringify({
+                  onboardingCompleted: window.__mockState.onboardingCompleted,
+                  onboardingSkipped: window.__mockState.onboardingSkipped,
+                }));
                 return { ok: true };
               }
               if (cmd === "get_cli_status") {
@@ -425,101 +487,198 @@ test("first-run onboarding v2 end-to-end: centered Welcome, CLI install, skill i
   await send("Page.navigate", { url: `${url}?lang=ko` });
   await loaded;
 
-  // Step 1: Welcome v2 — centered, NO step indicator, NO install-order card grid!
-  await waitFor('document.querySelector(".welcome-title")?.textContent === "Alibai에 오신 것을 환영합니다"');
-  const welcomeCheck = await evaluate(`({
-    hasStepsNav: Boolean(document.querySelector(".ob-steps")),
-    hasOrderGrid: Boolean(document.querySelector(".welcome-steps-grid")),
-    isCentered: document.querySelector(".ob-body")?.classList.contains("ob-body--center"),
-    prominentCount: document.querySelectorAll(".al-desktop-overlay .al-btn--prominent").length,
-    startText: document.querySelector(".ob-footer .al-btn--prominent")?.textContent,
-    laterText: document.querySelector(".ob-footer .al-btn--quiet")?.textContent,
-  })`);
-  assert.deepEqual(welcomeCheck, {
-    hasStepsNav: false,
-    hasOrderGrid: false,
-    isCentered: true,
-    prominentCount: 1,
-    startText: "시작하기",
-    laterText: "나중에 설정에서 진행",
-  });
+  // Step 1: Centered card Welcome — Proof app icon, restored intro copy, NO progress indicator, accessible coral primary CTA!
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")?.textContent === "Alibai에 오신 것을 환영합니다"');
+  const welcomeCheck = await evaluate(`(() => {
+    const card = document.querySelector(".ob-card");
+    const primary = document.querySelector(".ob-card-footer .ob-btn--primary");
+    const style = getComputedStyle(primary);
+    return {
+      hasProgress: Boolean(document.querySelector(".ob-progress")),
+      hasWelcomeMark: Boolean(document.querySelector(".ob-welcome-mark")),
+      subText: document.querySelector(".ob-step-heading p")?.textContent,
+      cardWidth: Math.round(card.getBoundingClientRect().width),
+      startLabel: primary?.firstElementChild?.textContent,
+      skipLabel: document.querySelector(".ob-card-footer [data-ob-nav=\\"skip\\"]")?.textContent,
+      primaryBg: style.backgroundColor,
+      primaryFg: style.color,
+    };
+  })()`);
+  assert.equal(welcomeCheck.hasProgress, false);
+  assert.equal(welcomeCheck.hasWelcomeMark, true);
+  assert.match(welcomeCheck.subText, /2분 안에 준비해 드립니다/);
+  assert.equal(welcomeCheck.cardWidth, 620);
+  assert.equal(welcomeCheck.startLabel, "시작하기");
+  assert.equal(welcomeCheck.skipLabel, "나중에 설정");
+  assert.equal(welcomeCheck.primaryBg, "rgb(184, 67, 28)"); // #B8431C (5.44:1 with white)
+  assert.equal(welcomeCheck.primaryFg, "rgb(255, 255, 255)");
 
-  // Step 1 -> Step 2 (CLI install): step indicators appear from Step 2!
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".step-title")?.textContent === "alibai 명령을 터미널에 연결하세요"');
-  assert.equal(await evaluate('Boolean(document.querySelector(".ob-steps"))'), true);
-  assert.equal(await evaluate('document.querySelectorAll(".al-desktop-overlay .al-btn--prominent").length'), 1);
+  // Step 1 -> Step 2 (CLI Setup): progress bar appears with equal stroke thickness, ONLY step 2 elongated, counter on right, bottom primary = "다음"
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")?.textContent === "CLI 설치"');
+  const step2Progress = await evaluate(`(() => {
+    const segs = [...document.querySelectorAll(".ob-progress-seg")];
+    const linesRect = document.querySelector(".ob-progress-lines").getBoundingClientRect();
+    const numEl = document.querySelector(".ob-progress-number");
+    const numRect = numEl.getBoundingClientRect();
+    return {
+      count: segs.length,
+      widths: segs.map((s) => Math.round(s.getBoundingClientRect().width)),
+      thicknesses: segs.map((s) => getComputedStyle(s, "::before").height),
+      numberText: numEl.textContent,
+      numberIsRightOfLines: numRect.left >= linesRect.right,
+      nextLabel: document.querySelector("[data-ob-nav=\\"next\\"]")?.firstElementChild?.textContent,
+    };
+  })()`);
+  assert.equal(step2Progress.count, 5);
+  assert.deepEqual(step2Progress.widths, [17, 31, 17, 17, 17]);
+  assert.deepEqual(step2Progress.thicknesses, ["2px", "2px", "2px", "2px", "2px"]);
+  assert.equal(step2Progress.numberText, "2 / 5");
+  assert.equal(step2Progress.numberIsRightOfLines, true);
+  assert.equal(step2Progress.nextLabel, "다음");
 
-  // Install CLI -> transitions to installed -> Next
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "alibai 명령이 연결되었습니다"');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  // Click inline CLI install -> connects -> click "다음"
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"install\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"installed\\"]")?.disabled === true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
 
-  // Step 3: Real /api/skills detects isolated ~/.claude & ~/.agents and installs real SKILL.md!
-  await waitFor('document.querySelector(".step-title")?.textContent === "사용 중인 AI 에이전트에 스킬을 설치하세요"');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "선택한 에이전트에 alibai 스킬을 설치했습니다"');
+  // Step 3: Agent logos loaded locally immediately to the left of each agent name, zero external network requests, bottom primary = "다음"
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1")?.textContent === "에이전트 연결"');
+  await waitFor('Array.from(document.querySelectorAll(".ob-card img.al-agent-mark")).every((img) => img.complete && img.naturalWidth > 0)');
+  const step3Check = await evaluate(`(() => {
+    const segs = [...document.querySelectorAll(".ob-progress-seg")];
+    const rows = [...document.querySelectorAll(".ob-card .ob-row__name")].filter((el) => el.querySelector(".al-agent-mark"));
+    return {
+      widths: segs.map((s) => Math.round(s.getBoundingClientRect().width)),
+      numberText: document.querySelector(".ob-progress-number")?.textContent,
+      nextLabel: document.querySelector("[data-ob-nav=\\"next\\"]")?.firstElementChild?.textContent,
+      logos: rows.map((r) => {
+        const img = r.querySelector(".al-agent-mark");
+        const nameSpan = r.querySelector("span");
+        return {
+          id: img.dataset.agentLogo,
+          src: img.getAttribute("src"),
+          leftOfName: img.getBoundingClientRect().right <= nameSpan.getBoundingClientRect().left + 1,
+          name: nameSpan.textContent,
+        };
+      }),
+    };
+  })()`);
+  assert.deepEqual(step3Check.widths, [17, 17, 31, 17, 17]);
+  assert.equal(step3Check.numberText, "3 / 5");
+  assert.equal(step3Check.nextLabel, "다음");
+  assert.deepEqual(step3Check.logos.map((l) => [l.id, l.name, l.leftOfName]), [
+    ["claude", "Claude Code", true],
+    ["codex", "Codex", true],
+    ["cursor", "Cursor", true],
+    ["antigravity", "Antigravity", true],
+  ]);
+  for (const logo of step3Check.logos) {
+    assert.match(logo.src, /^\.\/agent-/);
+  }
+
+  // Click "다음" on Step 3 -> installs real SKILL.md for Claude & Codex and advances to Step 4!
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")?.textContent === "테스트 기기"');
   assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai", "SKILL.md")), true);
   assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true);
 
-  // Step 3 -> Step 4 (Shared Device Presets)
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".step-title")?.textContent === "자주 검수할 기기와 웹 폭을 골라 두세요"');
-  await waitFor('!document.querySelector(".ob-footer .al-btn--prominent")?.disabled');
-  const sharedNotice = await evaluate('document.querySelector(".al-banner--info .al-banner__desc")?.textContent');
-  assert.match(sharedNotice, /이 Mac의 공통 프리셋이에요/);
-  assert.match(sharedNotice, /어느 저장소나 워크트리에서 검수하든/);
+  // Step 4: Real discovered devices + web widths + shared scope notice + bottom primary = "다음"
+  await waitFor('document.querySelector(".ob-card")?.textContent.includes("iPhone 17 Pro")');
+  const step4Check = await evaluate(`({
+    numberText: document.querySelector(".ob-progress-number")?.textContent,
+    nextLabel: document.querySelector("[data-ob-nav=\\"next\\"]")?.firstElementChild?.textContent,
+    skipLabel: document.querySelector("[data-ob-nav=\\"skip\\"]")?.textContent,
+    devicesText: document.querySelector(".ob-targets")?.textContent,
+    detailText: document.querySelector(".ob-detail")?.textContent,
+  })`);
+  assert.equal(step4Check.numberText, "4 / 5");
+  assert.equal(step4Check.nextLabel, "다음");
+  assert.equal(step4Check.skipLabel, "나중에 설정");
+  assert.match(step4Check.devicesText, /iPhone 17 Pro/);
+  assert.match(step4Check.devicesText, /Pixel 9/);
+  assert.match(step4Check.devicesText, /375px/);
+  assert.match(step4Check.devicesText, /1440px/);
+  assert.match(step4Check.detailText, /같은 Mac 사용자 계정의 모든 에이전트, 저장소, 워크트리에서/);
 
-  // Save preset via real PUT /api/devices into isolated ALIBAI_CONFIG_DIR/config.json
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".step-title")?.textContent === "에이전트에게 첫 검수를 요청해 보세요"');
+  // Also check Pixel 9 + 768px and save preset via "다음"
+  await evaluate('document.querySelector(\'[data-device-key="android:id:avd-android-1"]\').click()');
+  await evaluate('document.querySelector(\'[data-web-width="768"]\').click()');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+
+  // Step 5: "시작하기" with chat-input prompts, inline copy button, Back nav, and "알리바이 시작하기 →"
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
   const savedConfig = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.equal(savedConfig.defaultPreset, "기본 검수");
-  assert.deepEqual(savedConfig.presets["기본 검수"].web.widths, [375, 1440]);
+  assert.deepEqual(savedConfig.presets["기본 검수"].targets.map((d) => d.id), ["sim-ios-1", "avd-android-1"]);
+  assert.deepEqual(savedConfig.presets["기본 검수"].web.widths, [375, 768, 1440]);
 
-  // Step 5: Switch UI/Logic prompt + Copy + Live Run Arrival -> Open Review Result!
-  await evaluate('document.querySelectorAll(".al-prompt-bar .al-seg button")[1].click()');
-  assert.match(await evaluate('document.querySelector(".al-prompt-quote").textContent'), /계산·API 로직/);
-  await evaluate('document.querySelector(".al-prompt-bar .al-btn").click()');
-  await waitFor('document.querySelector(".al-prompt-bar .al-btn")?.textContent.includes("복사됨")');
-  assert.match(await evaluate('window.__copiedText'), /계산·API 로직/);
+  const step5Check = await evaluate(`({
+    numberText: document.querySelector(".ob-progress-number")?.textContent,
+    title: document.querySelector(".ob-card h1")?.textContent,
+    startAppLabel: document.querySelector("[data-ob-nav=\\"start-app\\"]")?.firstElementChild?.textContent,
+    hasCopyInsideComposer: Boolean(document.querySelector(".ob-composer [data-ob-copy-prompt]")),
+    hasWaitingCard: Boolean(document.querySelector(".al-run-arrival-card, .al-live-pipeline, .al-pulse-dot")),
+    uiPrompt: document.querySelector(".ob-prompt-text")?.textContent,
+  })`);
+  assert.equal(step5Check.numberText, "5 / 5");
+  assert.equal(step5Check.title, "시작하기");
+  assert.equal(step5Check.startAppLabel, "알리바이 시작하기");
+  assert.equal(step5Check.hasCopyInsideComposer, true);
+  assert.equal(step5Check.hasWaitingCard, false);
+  assert.match(step5Check.uiPrompt, /기본 검수/);
 
-  // Record a real run in isolated ALIBAI_DATA_DIR and emit alibai://runs-changed
+  // Switch to Logic prompt and copy
+  await evaluate('document.querySelector(\'[data-prompt-mode="logic"]\').click()');
+  assert.match(await evaluate('document.querySelector(".ob-prompt-text").textContent'), /이 로직을 수정한 뒤/);
+  await evaluate('document.querySelector("[data-ob-copy-prompt]").click()');
+  await waitFor('document.querySelector(".ob-copy-feedback")?.textContent === "복사됨"');
+  assert.match(await evaluate('window.__copiedText'), /이 로직을 수정한 뒤/);
+
+  // Verify Back button returns to Step 4 and Next returns to Step 5
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")?.textContent === "테스트 기기" && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+
+  // Click "알리바이 시작하기 →" -> immediately persists onboardingCompleted and enters main viewer even with 0 runs!
+  await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]").click()');
+  await waitFor('!document.querySelector(".al-desktop-overlay")');
+  assert.equal(await evaluate('window.__mockState.onboardingCompleted'), true);
+  assert.equal(await evaluate('window.__mockState.onboardingSkipped'), false);
+
+  // Main viewer live watcher non-regression: recording a new run & emitting alibai://runs-changed renders it in the main viewer!
   const store = new RunStore(dataDir);
   const newRunId = randomUUID();
   await store.start({
     formatVersion: 2,
     id: newRunId,
-    title: "장바구니 소계 반올림 수정",
+    title: "메인 화면 실시간 도착 검증",
     platform: "web",
     agent: "Claude Code",
     createdAt: new Date().toISOString(),
     endedAt: new Date().toISOString(),
     verdict: "pass",
-    summary: "Rounded cleanly.",
-    git: { baseSha: "a".repeat(40), branch: "feat/cart-rounding", headSha: "b".repeat(40), dirty: false },
+    summary: "Main viewer live refresh still works.",
+    git: { baseSha: "a".repeat(40), branch: "feat/live-check", headSha: "b".repeat(40), dirty: false },
     project: { name: "shop-app", commonDir: join(root, "shop/.git"), worktree: join(root, "shop") },
     steps: [],
-    checks: [{
-      id: randomUUID(),
-      createdAt: new Date().toISOString(),
-      target: "roundSubtotal",
-      input: { cents: 125 },
-      before: 120,
-      after: 130,
-      expected: 130,
-      result: "pass",
-    }],
+    checks: [],
   });
-
   await evaluate('window.__emitEvent("alibai://runs-changed", { added: ["' + newRunId + '"], modified: [], removed: [] })');
-  await waitFor('Boolean(document.querySelector(".al-run-arrival-card"))');
-  assert.equal(await evaluate('document.querySelector(".al-run-arrival-title").textContent'), "장바구니 소계 반올림 수정");
+  await waitFor('document.getElementById("app")?.textContent.includes("메인 화면 실시간 도착 검증")');
 
-  // Click "검수 결과 열기" -> completes onboarding and navigates to #case/<id>
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('!document.querySelector(".al-desktop-overlay") && location.hash === "#case/' + newRunId + '"');
-  assert.equal(await evaluate('window.__mockState.onboardingCompleted'), true);
+  // Reload page -> onboarding stays completed (opens directly into main screen, NOT onboarding)!
+  const reloaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.reload");
+  await reloaded;
+  await waitFor('document.getElementById("app")?.textContent.includes("메인 화면 실시간 도착 검증")');
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-desktop-overlay"))'), false);
+
+  // Verify zero external network requests across the entire session!
+  const localOrigin = new URL(url).origin;
+  const externalRequests = requestedUrls.filter((u) => !u.startsWith(localOrigin) && !u.startsWith("data:") && !u.startsWith("about:"));
+  assert.deepEqual(externalRequests, []);
   assert.deepEqual(consoleErrors, []);
 });
 
@@ -750,9 +909,10 @@ test("Settings 4 tabs: broken CLI repair, npm conflict, partial skill retry, out
   await waitFor('document.querySelector("progress.al-progress")?.value === 50');
   assert.equal(await evaluate('window.__mock.installCalls'), 2);
 
-  // Click "에이전트 탭에서 업데이트" -> jumps straight to Agents tab with outdated claude pre-selected!
+  // Click "에이전트 탭에서 업데이트" -> jumps straight to Agents tab with outdated claude pre-selected and local logos rendered!
   await evaluate('Array.from(document.querySelectorAll(".al-banner .al-btn")).find((b) => b.textContent.includes("에이전트 탭에서 업데이트")).click()');
   await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "에이전트"');
+  assert.ok(await evaluate('document.querySelectorAll(".al-settings-pane-body img.al-agent-mark").length >= 2'));
 
   // Test Devices tab preserves existing preset & shows shared notice
   await evaluate('document.querySelector(\'[data-settings-tab="devices"]\').click()');
@@ -883,7 +1043,12 @@ test("onboarding failure & retry flows: npm keep vs confirmed switch, CLI permis
               throw new Error("unexpected command: " + cmd);
             },
           },
-          event: { listen: async () => () => {} },
+          event: {
+            listen: async (name) => {
+              if (name === "alibai://runs-changed") window.__runsChangedListenerCount++;
+              return () => {};
+            },
+          },
         };
       })();
     `,
@@ -894,8 +1059,8 @@ test("onboarding failure & retry flows: npm keep vs confirmed switch, CLI permis
   await loaded;
 
   // Step 1 -> Step 2 (npm direct detected): first keep existing npm CLI (verify replaceCalls === 0!)
-  await waitFor('document.querySelector(".welcome-title")');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".al-banner--info .al-banner__title")?.textContent === "기존 npm CLI가 이미 설치되어 있습니다"');
   await evaluate('Array.from(document.querySelectorAll(".al-banner .al-btn")).find((b) => b.textContent.includes("기존 npm CLI 유지")).click()');
 
@@ -903,51 +1068,57 @@ test("onboarding failure & retry flows: npm keep vs confirmed switch, CLI permis
   await waitFor('document.querySelector(".al-empty-box__title")?.textContent === "감지된 AI 에이전트가 없습니다"');
   assert.equal(await evaluate('window.__flow.replaceCalls'), 0);
 
-  // Back to Step 2 -> test user-confirmed switch (click 앱 CLI로 전환 -> requires 전환 확인!)
-  await evaluate('document.querySelector(".ob-footer .al-btn--quiet").click()');
-  await waitFor('document.querySelector(".ob-footer .al-btn--prominent")?.textContent === "앱 CLI로 전환"');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  // Back to Step 2 -> test user-confirmed switch (click inline 앱 CLI로 전환 -> requires 전환 확인!)
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"switch\\"]")?.textContent === "앱 CLI로 전환"');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"switch\\"]").click()');
   await waitFor('document.querySelector(".al-banner .al-btn--prominent")?.textContent === "전환 확인"');
   assert.equal(await evaluate('window.__flow.replaceCalls'), 0);
   await evaluate('document.querySelector(".al-banner .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "alibai 명령이 연결되었습니다"');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"installed\\"]")?.disabled === true');
   assert.equal(await evaluate('window.__flow.replaceCalls'), 1);
 
   // Also test CLI permission_denied -> sudo command + retry succeeds
   await evaluate('window.__flow.cliMode = "not_installed"; window.__flow.permFailOnce = true;');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[1].click()');
-  await waitFor('document.querySelector(".ob-footer .al-btn--prominent")?.textContent === "CLI 설치"');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await evaluate('document.querySelector("[data-step-jump=\\"2\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"install\\"]")?.textContent === "CLI 설치"');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"install\\"]").click()');
   await waitFor('document.querySelector(".al-code-card code")?.textContent.includes("sudo ln -s")');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "alibai 명령이 연결되었습니다"');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"retry\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"installed\\"]")?.disabled === true');
 
-  // Seed 1 clean agent (.claude) and 1 custom-conflict agent (.cursor) -> Step 3 rescan -> partial failure -> retry failed!
+  // Seed 1 clean agent (.claude) and 1 custom-conflict agent (.cursor) -> Step 3 -> partial failure -> per-agent retry!
   await mkdir(join(homeDir, ".claude"), { recursive: true });
   await mkdir(join(homeDir, ".cursor", "skills", "alibai"), { recursive: true });
   await writeFile(join(homeDir, ".cursor", "skills", "alibai", "SKILL.md"), "---\nname: foreign\n---\nUser custom\n", "utf8");
 
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".step-title")?.textContent === "사용 중인 AI 에이전트에 스킬을 설치하세요"');
-  // Select cursor too (which has custom skill) without force -> partial success (1 installed, 1 failed)
-  await evaluate('Array.from(document.querySelectorAll(".ob-body input.al-check")).forEach((el) => { if (!el.checked) el.click(); })');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1")?.textContent === "에이전트 연결"');
+  // Select cursor too (which has custom skill) without force -> clicking "다음" yields partial failure (1 installed, 1 failed)
+  await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').click()');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".al-banner--fail .al-banner__title")?.textContent === "1개 설치됨 · 1개 실패"');
+  assert.equal(await evaluate('Boolean(document.querySelector(\'[data-retry-agent="cursor"]\'))'), true);
 
-  // Enable explicit force overwrite checkbox and click "실패 항목 재시도 (1)"
-  await evaluate('Array.from(document.querySelectorAll(".ob-body label")).find((l) => l.textContent.includes("덮어쓰기")).querySelector("input").click()');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  // Enable explicit force overwrite checkbox and click per-agent retry for cursor
+  await evaluate('Array.from(document.querySelectorAll(".ob-card label")).find((l) => l.textContent.includes("덮어쓰기")).querySelector("input").click()');
+  await evaluate('document.querySelector(\'[data-retry-agent="cursor"]\').click()');
   await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "선택한 에이전트에 alibai 스킬을 설치했습니다"');
 
-  // Step 4: Existing presets detected -> defaults to "기존 프리셋 사용" & preserves existing config untouched!
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".ob-body .al-seg button[aria-selected=\\"true\\"]")?.textContent === "기존 프리셋 사용"');
+  // Step 4: Existing presets detected -> selects existing preset in dropdown & preserves existing config untouched!
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.getElementById("al-ob-preset-select")?.value === "기존 보존 프리셋"');
   const configAfter = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.deepEqual(configAfter, originalPresets);
+
+  // Also test "나중에 설정" on Step 4 -> skips preset selection and goes to Step 5 without preset tag!
+  await evaluate('document.querySelector("[data-ob-nav=\\"skip\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  assert.equal(await evaluate('Boolean(document.querySelector(".ob-composer .al-tag"))'), false);
 });
 
-test("regressions #4 & #6: CLI permission retry preserves repair/switch action, Step 5 gates on finished run and truthful clipboard", { skip: !chromium, timeout: 45000 }, async (t) => {
-  const { root, dataDir, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["claude"], seedRun: true });
+test("regressions #4 & #6: CLI permission retry preserves repair/switch action, Step 5 truthful clipboard failure & immediate entry when existing runs exist", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["claude"], seedRun: true });
   const loadWaiters = [];
   const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
     if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
@@ -968,6 +1139,7 @@ test("regressions #4 & #6: CLI permission retry preserves repair/switch action, 
           mode: "broken",
           failNext: true,
           calls: [],
+          onboardingCompleted: false,
         };
         window.__emitEvent = (name, payload) => {
           for (const cb of listeners.get(name) ?? []) cb({ payload });
@@ -981,15 +1153,18 @@ test("regressions #4 & #6: CLI permission retry preserves repair/switch action, 
                 return {
                   appVersion: "0.1.0",
                   desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
-                  onboardingCompleted: false,
+                  onboardingCompleted: window.__reg.onboardingCompleted,
                   onboardingSkipped: false,
-                  shouldShowOnboarding: true,
+                  shouldShowOnboarding: !window.__reg.onboardingCompleted,
                   autoCheckUpdates: true,
                   reduceTransparency: false,
                   pendingSettings: null,
                 };
               }
-              if (cmd === "set_onboarding_state") return { ok: true };
+              if (cmd === "set_onboarding_state") {
+                window.__reg.onboardingCompleted = Boolean(args?.completed);
+                return { ok: true };
+              }
               if (cmd === "get_cli_status") {
                 if (window.__reg.mode === "broken") {
                   return {
@@ -1096,73 +1271,50 @@ test("regressions #4 & #6: CLI permission retry preserves repair/switch action, 
   await send("Page.navigate", { url: `${url}?lang=ko` });
   await loaded;
 
-  // Step 1 -> Step 2 (broken_symlink) -> click "명령 연결 복구" -> permission_denied -> click "다시 시도"
-  await waitFor('document.querySelector(".welcome-title")');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".ob-footer .al-btn--prominent")?.textContent === "명령 연결 복구"');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".ob-footer .al-btn--prominent")?.textContent === "다시 시도"');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "alibai 명령이 연결되었습니다"');
+  // Step 1 -> Step 2 (broken_symlink) -> click inline "명령 연결 복구" -> permission_denied -> click "다시 시도"
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"repair\\"]")?.textContent.includes("명령 연결 복구")');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"repair\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"retry\\"]")?.textContent.includes("다시 시도")');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"retry\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"installed\\"]")?.disabled === true');
 
   // Verify Retry replayed repair_cli_command (NOT install_cli_command)!
   const repairCalls = await evaluate('window.__reg.calls.filter((c) => c.cmd === "repair_cli_command" || c.cmd === "install_cli_command")');
   assert.deepEqual(repairCalls.map((c) => c.cmd), ["repair_cli_command", "repair_cli_command"]);
   // Verify shadowedPath informational banner appears when bundled CLI wins PATH.
-  assert.match(await evaluate('document.querySelector(".ob-body").textContent'), /\/opt\/homebrew\/bin\/alibai/);
+  assert.match(await evaluate('document.querySelector(".ob-card").textContent'), /\/opt\/homebrew\/bin\/alibai/);
 
   // Now test confirmed npm switch permission_denied -> Retry MUST replay install_cli_command({ replaceExisting: true })!
   await evaluate('window.__reg.mode = "npm_direct"; window.__reg.failNext = true; window.__reg.calls = [];');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[1].click()');
-  await waitFor('document.querySelector(".ob-footer .al-btn--prominent")?.textContent === "앱 CLI로 전환"');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await evaluate('document.querySelector("[data-step-jump=\\"2\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"switch\\"]")?.textContent === "앱 CLI로 전환"');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"switch\\"]").click()');
   await waitFor('document.querySelector(".al-banner .al-btn--prominent")?.textContent === "전환 확인"');
   await evaluate('document.querySelector(".al-banner .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".ob-footer .al-btn--prominent")?.textContent === "다시 시도"');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".al-banner--pass .al-banner__title")?.textContent === "alibai 명령이 연결되었습니다"');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"retry\\"]")?.textContent.includes("다시 시도")');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"retry\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"installed\\"]")?.disabled === true');
   const switchCalls = await evaluate('window.__reg.calls.filter((c) => c.cmd === "install_cli_command")');
   assert.deepEqual(switchCalls, [
     { cmd: "install_cli_command", args: { replaceExisting: true } },
     { cmd: "install_cli_command", args: { replaceExisting: true } },
   ]);
 
-  // Jump to Step 5: test truthful clipboard failure (writeText rejects -> NOT "복사됨", shows manual hint!)
-  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await waitFor('document.querySelector(".al-prompt-bar .al-btn")?.textContent.includes("예문 복사")');
-  await evaluate('document.querySelector(".al-prompt-bar .al-btn").click()');
-  await waitFor('document.querySelector(".al-banner--fail")?.textContent.includes("직접 선택해 복사")');
-  assert.match(await evaluate('document.querySelector(".al-prompt-bar .al-btn").textContent'), /예문 복사/);
-  assert.doesNotMatch(await evaluate('document.querySelector(".al-prompt-bar .al-btn").textContent'), /복사됨/);
+  // Jump to Step 5: test truthful clipboard failure (writeText rejects -> NOT "복사됨", shows manual hint & selects prompt!)
+  await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  await evaluate('document.querySelector("[data-ob-copy-prompt]").click()');
+  await waitFor('document.querySelector(".ob-copy-feedback--fail")?.textContent.includes("직접 복사")');
+  assert.match(await evaluate('document.querySelector("[data-ob-copy-prompt]").textContent'), /복사/);
+  assert.doesNotMatch(await evaluate('document.querySelector("[data-ob-copy-prompt]").textContent'), /복사됨/);
+  assert.match(await evaluate('window.getSelection().toString()'), /이 화면을 수정하고/);
 
-  // Unfinished run (no endedAt / verdict) MUST NOT trigger arrival card or "검수 결과 열기"!
-  const store = new RunStore(dataDir);
-  const runId = randomUUID();
-  await store.start({
-    formatVersion: 2,
-    id: runId,
-    title: "진행 중인 첫 검수",
-    platform: "web",
-    createdAt: new Date().toISOString(),
-    git: { baseSha: "a".repeat(40), branch: "feat/in-progress", headSha: "b".repeat(40), dirty: false },
-    project: { name: "demo", commonDir: join(root, "demo/.git"), worktree: join(root, "demo") },
-    steps: [],
-    checks: [],
-  });
-  await evaluate('window.__emitEvent("alibai://runs-changed", { added: ["' + runId + '"], modified: [], removed: [] })');
-  await waitFor('document.querySelector(".ob-body").textContent.includes("검수 기록 진행 중: 진행 중인 첫 검수")');
-  assert.equal(await evaluate('Boolean(document.querySelector(".al-run-arrival-card"))'), false);
-  assert.equal(await evaluate('document.querySelector(".ob-footer").textContent.includes("검수 결과 열기")'), false);
-
-  // Once finished with verdict + summary even when optional endedAt is omitted (matching RunStore/run.schema.json),
-  // arrival card & "검수 결과 열기" appear!
-  await store.mutate(runId, async (run) => {
-    run.verdict = "pass";
-    run.summary = "Finished cleanly without optional endedAt.";
-  });
-  await evaluate('window.__emitEvent("alibai://runs-changed", { added: [], modified: ["' + runId + '"], removed: [] })');
-  await waitFor('Boolean(document.querySelector(".al-run-arrival-card"))');
-  assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
+  // Click "알리바이 시작하기 →" when existing runs ALREADY exist -> immediately enters main viewer showing pre-existing run!
+  await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]").click()');
+  await waitFor('!document.querySelector(".al-desktop-overlay") && document.getElementById("app")?.textContent.includes("Pre-existing run")');
+  assert.equal(await evaluate('window.__reg.onboardingCompleted'), true);
 });
 
 test("regression #5: shared presets collision protection, disconnected device & platform default preservation, selection propagation, and accurate badges", { skip: !chromium, timeout: 45000 }, async (t) => {
@@ -1225,7 +1377,12 @@ test("regression #5: shared presets collision protection, disconnected device & 
               throw new Error("unexpected command: " + cmd);
             },
           },
-          event: { listen: async () => () => {} },
+          event: {
+            listen: async (name) => {
+              if (name === "alibai://runs-changed") window.__runsChangedListenerCount++;
+              return () => {};
+            },
+          },
         };
       })();
     `,
@@ -1235,49 +1392,54 @@ test("regression #5: shared presets collision protection, disconnected device & 
   await send("Page.navigate", { url: `${url}?lang=ko` });
   await loaded;
 
-  // Go to Onboarding Step 4 via Step 2 -> step dot 4
-  await waitFor('document.querySelector(".welcome-title")');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".ob-steps")');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[3].click()');
-  await waitFor('document.querySelector(".ob-body").textContent.includes("AppOnly")');
+  // Go to Onboarding Step 4 via Step 2 -> progress bar segment 4
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-progress")');
+  await evaluate('document.querySelector("[data-step-jump=\\"4\\"]").click()');
+  await waitFor('document.getElementById("al-ob-preset-select")?.value === "AppOnly"');
 
-  // 1. Accurate platform default badges in Step 4!
-  const badges = await evaluate(`Array.from(document.querySelectorAll(".ob-body .al-group .al-row")).map((row) => ({
-    title: row.querySelector(".al-row__title")?.textContent,
-    badge: row.querySelector(".al-badge")?.textContent ?? null,
-  }))`);
-  assert.equal(badges.find((b) => b.title.includes("AppOnly"))?.badge, "앱 기본");
-  assert.equal(badges.find((b) => b.title.includes("WebOnly"))?.badge, "웹 기본");
-  assert.equal(badges.find((b) => b.title.includes("Secondary"))?.badge, null);
+  // 1. Accurate platform default labels in Step 4 preset selector & offline target preserved in mobile fieldset!
+  const options = await evaluate('Array.from(document.getElementById("al-ob-preset-select").options).map((o) => ({ value: o.value, text: o.text }))');
+  assert.match(options.find((o) => o.value === "AppOnly").text, /앱 기본/);
+  assert.match(options.find((o) => o.value === "WebOnly").text, /웹 기본/);
+  assert.doesNotMatch(options.find((o) => o.value === "Secondary").text, /기본/);
+  assert.match(await evaluate('document.querySelector(".ob-targets").textContent'), /iPhone 15 Pro/);
+  assert.match(await evaluate('document.querySelector(".ob-targets").textContent'), /연결 안 됨/);
 
-  // 2. Name collision protection in Step 4 "새로 저장": colliding name warns & does NOT overwrite!
-  await evaluate('document.querySelectorAll(".ob-body .al-seg button")[1].click()');
+  // 2. Name collision protection in Step 4 "새 프리셋 만들기": colliding name warns & does NOT overwrite!
+  await evaluate(`(() => {
+    const sel = document.getElementById("al-ob-preset-select");
+    sel.value = "__new__";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
   await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
   await evaluate(`(() => {
     const input = document.getElementById("al-ob-preset-name");
     input.value = "WebOnly";
     input.dispatchEvent(new Event("input", { bubbles: true }));
   })()`);
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".al-banner--fail")?.textContent.includes("이미 있습니다")');
   const afterCollision = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.deepEqual(afterCollision.presets.WebOnly.web.widths, [1440]);
 
   // 3. Selection propagation: pick non-default "Secondary" -> Step 5 prompt reflects "Secondary"!
-  await evaluate('document.querySelectorAll(".ob-body .al-seg button")[0].click()');
-  await waitFor('document.querySelector(".ob-body").textContent.includes("Secondary")');
-  await evaluate('Array.from(document.querySelectorAll(".ob-body .al-row")).find((r) => r.textContent.includes("Secondary")).querySelector("input").click()');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".al-prompt-quote")');
-  assert.match(await evaluate('document.querySelector(".al-prompt-quote").textContent'), /Secondary/);
-  assert.match(await evaluate('document.querySelector(".al-prompt-card").textContent'), /선택한 프리셋: Secondary/);
+  await evaluate(`(() => {
+    const sel = document.getElementById("al-ob-preset-select");
+    sel.value = "Secondary";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-prompt-text")');
+  assert.match(await evaluate('document.querySelector(".ob-prompt-text").textContent'), /Secondary/);
+  assert.match(await evaluate('document.querySelector(".ob-composer").textContent'), /프리셋: Secondary/);
 
-  // 4. Open Settings -> Test Devices: verify badges, edit "AppOnly" preserves offline iPhone 15 Pro AND WebOnly default!
-  await evaluate('Array.from(document.querySelectorAll(".ob-footer .al-btn")).find((b) => b.textContent.includes("설정 창 보기")).click()');
-  await waitFor('document.querySelector(\'[data-settings-tab="devices"]\')');
-  await evaluate('document.querySelector(\'[data-settings-tab="devices"]\').click()');
-  await waitFor('document.querySelector(".al-settings-pane-body").textContent.includes("AppOnly")');
+  // 4. Enter main app & open Settings -> Test Devices: edit "AppOnly" preserves offline iPhone 15 Pro AND WebOnly default!
+  await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]").click()');
+  await waitFor('!document.querySelector(".al-desktop-overlay")');
+  await evaluate('void window.AlibaiDesktopUI.openSettings("devices")');
+  await waitFor('document.querySelector(".al-settings-pane-body")?.textContent.includes("AppOnly")');
 
   // Click Edit on AppOnly
   await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-row")).find((r) => r.textContent.includes("AppOnly")).querySelectorAll("button").forEach((b) => { if (b.textContent === "편집") b.click(); })');
@@ -1399,7 +1561,12 @@ test("regression #5 rescan-while-editing: preserves detected mobile target when 
               throw new Error("unexpected command: " + cmd);
             },
           },
-          event: { listen: async () => () => {} },
+          event: {
+            listen: async (name) => {
+              if (name === "alibai://runs-changed") window.__runsChangedListenerCount++;
+              return () => {};
+            },
+          },
         };
       })();
     `,
@@ -1539,7 +1706,12 @@ test("edge-case #1: platform-qualified target keys preserve iOS and Android targ
               throw new Error("unexpected command: " + cmd);
             },
           },
-          event: { listen: async () => () => {} },
+          event: {
+            listen: async (name) => {
+              if (name === "alibai://runs-changed") window.__runsChangedListenerCount++;
+              return () => {};
+            },
+          },
         };
       })();
     `,
@@ -1574,10 +1746,34 @@ test("edge-case #1: platform-qualified target keys preserve iOS and Android targ
   assert.equal(saved.defaultPresets.web, "WebOnly");
 });
 
-test("edge-case #2 & #3: Step 5 freezes pre-entry baseline before rendering, handles delayed/failed baseline fetches, and never absorbs post-entry completions", { skip: !chromium, timeout: 45000 }, async (t) => {
-  const { root, dataDir, url, desktopSessionToken } = await isolatedFixture(t, {
+test("Step 4 empty device list, rescan-while-editing with platform-qualified keys, and Step 5 zero arrival-watcher polling", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const iosTarget = {
+    id: "same-id",
+    platform: "ios",
+    formFactor: "large-phone",
+    device: "iPhone 17",
+    os: "iOS 27.2",
+  };
+  const androidTarget = {
+    id: "same-id",
+    platform: "android",
+    formFactor: "large-phone",
+    device: "Pixel 9",
+    os: "Android 15",
+  };
+  const { root, configDir, url, desktopSessionToken } = await isolatedFixture(t, {
     agents: ["claude"],
-    seedRun: true, // Pre-existing ALREADY-COMPLETED run must remain excluded!
+    seedPresets: {
+      presets: {
+        DualOb: {
+          targets: [iosTarget, androidTarget],
+          web: { widths: [375] },
+        },
+      },
+      defaultPresets: {
+        app: "DualOb",
+      },
+    },
   });
 
   const loadWaiters = [];
@@ -1589,27 +1785,35 @@ test("edge-case #2 & #3: Step 5 freezes pre-entry baseline before rendering, han
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: `
       (() => {
-        const listeners = new Map();
-        window.__delayNextRunsFetch = false;
-        window.__failNextRunsFetch = false;
-        window.__releaseDelayedRunsFetch = null;
+        window.__deviceMode = "both";
+        window.__failRunsFetch = false;
+        window.__runsChangedListenerCount = 0;
         const origFetch = window.fetch.bind(window);
         window.fetch = async (input, init) => {
           const urlStr = typeof input === "string" ? input : input.url;
-          if (urlStr.includes("/api/runs")) {
-            if (window.__delayNextRunsFetch) {
-              window.__delayNextRunsFetch = false;
-              await new Promise((resolve) => { window.__releaseDelayedRunsFetch = resolve; });
-            }
-            if (window.__failNextRunsFetch) {
-              window.__failNextRunsFetch = false;
-              return new Response("Simulated baseline failure", { status: 500 });
-            }
+          const method = (init?.method || "GET").toUpperCase();
+          if (urlStr.includes("/api/runs") && window.__failRunsFetch) {
+            return new Response("Simulated runs outage", { status: 500 });
           }
-          return origFetch(input, init);
-        };
-        window.__emitEvent = (name, payload) => {
-          for (const cb of listeners.get(name) ?? []) cb({ payload });
+          const res = await origFetch(input, init);
+          if (method === "GET" && urlStr.includes("/api/devices")) {
+            const data = await res.json();
+            if (window.__deviceMode === "empty") {
+              data.targets = [];
+            } else if (window.__deviceMode === "iosOnly") {
+              data.targets = [{ ...${JSON.stringify(iosTarget)}, kind: "simulator", booted: true, available: true }];
+            } else {
+              data.targets = [
+                { ...${JSON.stringify(iosTarget)}, kind: "simulator", booted: true, available: true },
+                { ...${JSON.stringify(androidTarget)}, kind: "avd", booted: false, available: true },
+              ];
+            }
+            return new Response(JSON.stringify(data), {
+              status: res.status,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return res;
         };
         window.__TAURI__ = {
           core: {
@@ -1638,10 +1842,8 @@ test("edge-case #2 & #3: Step 5 freezes pre-entry baseline before rendering, han
             },
           },
           event: {
-            listen: async (name, cb) => {
-              const list = listeners.get(name) ?? [];
-              list.push(cb);
-              listeners.set(name, list);
+            listen: async (name) => {
+              if (name === "alibai://runs-changed") window.__runsChangedListenerCount++;
               return () => {};
             },
           },
@@ -1654,137 +1856,51 @@ test("edge-case #2 & #3: Step 5 freezes pre-entry baseline before rendering, han
   await send("Page.navigate", { url: `${url}?lang=ko` });
   await loaded;
 
-  // Step 1 -> Step 2
-  await waitFor('document.querySelector(".welcome-title")');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".ob-steps")');
+  // Enter Step 4 via Step 2 -> progress bar segment 4
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-progress")');
+  await evaluate('document.querySelector("[data-step-jump=\\"4\\"]").click()');
+  await waitFor('document.getElementById("al-ob-preset-select")?.value === "DualOb"');
 
-  // (d1) Delayed baseline fetch while user navigates to Step 3: Step 5 MUST NOT render before baseline resolves,
-  // and resolving the stale fetch MUST keep the UI on Step 3!
-  await evaluate('window.__delayNextRunsFetch = true');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
-  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 2);
-  assert.equal(await evaluate('Boolean(document.querySelector(".al-prompt-quote"))'), false);
-  await evaluate('document.querySelectorAll(".ob-step-dot")[2].click()');
-  await waitFor('document.querySelector(".step-title")?.textContent === "사용 중인 AI 에이전트에 스킬을 설치하세요"');
-  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 3);
+  // Hide Android target & rescan -> Pixel 9 stays checked as offline while iPhone 17 stays online!
+  await evaluate('window.__deviceMode = "iosOnly"');
+  await evaluate('document.querySelector(".ob-legend-action").click()');
+  await waitFor('document.querySelector(".ob-targets")?.textContent.includes("연결 안 됨")');
+  // Toggle 1440px width and save via "다음" while /api/runs is failing -> Step 5 MUST enter instantaneously with zero arrival watcher!
+  await evaluate('window.__failRunsFetch = true');
+  await evaluate('document.querySelector(\'[data-web-width="1440"]\').click()');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
 
-  // (d2) Delayed baseline fetch while user closes onboarding (via Welcome "나중에 설정에서 진행"):
-  // resolving delayed fetch MUST NOT reopen onboarding!
-  await evaluate('window.__delayNextRunsFetch = true');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[0].click()');
-  await waitFor('Boolean(document.querySelector(".welcome-title"))');
-  await evaluate('document.querySelector(".ob-footer .al-btn--quiet").click()');
-  await waitFor('!document.querySelector(".al-desktop-overlay")');
-  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.equal(await evaluate('Boolean(document.querySelector(".al-desktop-overlay"))'), false);
+  const saved = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(saved.presets.DualOb.targets, [iosTarget, androidTarget]);
+  assert.deepEqual(saved.presets.DualOb.web.widths, [375, 1440]);
+  assert.equal(saved.defaultPresets.app, "DualOb");
 
-  // Reopen onboarding cleanly and navigate to Step 2
-  await evaluate('void window.AlibaiDesktopUI.openOnboarding()');
-  await waitFor('Boolean(document.querySelector(".welcome-title"))');
-  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
-  await waitFor('document.querySelector(".ob-steps")');
+  // Only viewer.js registers alibai://runs-changed (NO onboarding-only watcher in desktop-ui.js), and no arrival/waiting UI exists!
+  assert.equal(await evaluate('window.__runsChangedListenerCount'), 1);
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-run-arrival-card, .al-live-pipeline, .al-pulse-dot"))'), false);
+  await evaluate('window.__failRunsFetch = false');
 
-  // (c) Delayed baseline fetch fails (HTTP 500): UI stays un-wedged on Step 2 and user can retry cleanly!
-  await evaluate('window.__delayNextRunsFetch = true; window.__failNextRunsFetch = true;');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
-  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
-  await waitFor('!document.querySelectorAll(".ob-step-dot")[4].disabled');
-  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 2);
-  assert.equal(await evaluate('document.querySelector(".al-toast")?.classList.contains("al-toast--show")'), true);
+  // Back to Step 4 with empty mobile device discovery -> shows clear empty message & allows saving web-only preset!
+  await evaluate('window.__deviceMode = "empty"');
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")?.textContent === "테스트 기기" && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate(`(() => {
+    const sel = document.getElementById("al-ob-preset-select");
+    sel.value = "__new__";
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await waitFor('document.querySelector(".ob-device-empty__title")?.textContent.includes("에뮬레이터 없음")');
+  await evaluate(`(() => {
+    const input = document.getElementById("al-ob-preset-name");
+    input.value = "웹 전용 프리셋";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
 
-  // (a) Start an UNFINISHED run during Step 2, enter Step 5 with a delayed pre-entry baseline fetch:
-  // Step 5 stays hidden until baseline freezes, then shows in-progress, and finishing WITHOUT endedAt arrives cleanly!
-  const store = new RunStore(dataDir);
-  const earlyRunId = randomUUID();
-  await store.start({
-    formatVersion: 2,
-    id: earlyRunId,
-    title: "2단계에서 시작된 진행 중 검수",
-    platform: "web",
-    createdAt: new Date().toISOString(),
-    git: { baseSha: "a".repeat(40), branch: "feat/early-run", headSha: "b".repeat(40), dirty: false },
-    project: { name: "demo", commonDir: join(root, "demo/.git"), worktree: join(root, "demo") },
-    steps: [],
-    checks: [],
-  });
-
-  await evaluate('window.__delayNextRunsFetch = true');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
-  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 2);
-  assert.equal(await evaluate('Boolean(document.querySelector(".al-prompt-quote"))'), false);
-  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
-
-  // Once baseline is frozen and Step 5 becomes active: pre-existing completed run is excluded, early run is in-progress!
-  await waitFor('window.AlibaiDesktopUI.getState().obStep === 5 && document.querySelector(".ob-body")?.textContent.includes("검수 기록 진행 중: 2단계에서 시작된 진행 중 검수")');
-  assert.equal(await evaluate('Boolean(document.querySelector(".al-run-arrival-card"))'), false);
-  assert.equal(await evaluate('document.querySelector(".ob-footer").textContent.includes("검수 결과 열기")'), false);
-
-  // Re-click active Step 5 button while on Step 5 with in-progress run: MUST be a pure no-op (must NOT trigger a new baseline fetch or reset state)!
-  await evaluate('window.__delayNextRunsFetch = true');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.equal(await evaluate('window.__releaseDelayedRunsFetch'), null);
-  assert.equal(await evaluate('window.__delayNextRunsFetch'), true);
-  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 5);
-
-  // Hold the follow-up check, complete earlyRunId (verdict + summary, NO endedAt), then release follow-up -> arrival card & "검수 결과 열기" appear!
-  await evaluate('window.__emitEvent("alibai://runs-changed", { added: [], modified: ["' + earlyRunId + '"], removed: [] })');
-  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
-  await store.mutate(earlyRunId, async (run) => {
-    run.verdict = "pass";
-    run.summary = "Early run completed without endedAt.";
-  });
-  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
-  await waitFor('Boolean(document.querySelector(".al-run-arrival-card"))');
-  assert.equal(await evaluate('document.querySelector(".al-run-arrival-title")?.textContent'), "2단계에서 시작된 진행 중 검수");
-  assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
-
-  // Re-click active Step 5 button while arrival card & "검수 결과 열기" are already visible: MUST keep card & button intact!
-  await evaluate('window.__delayNextRunsFetch = true');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.equal(await evaluate('window.__releaseDelayedRunsFetch'), null);
-  assert.equal(await evaluate('window.__delayNextRunsFetch'), true);
-  await evaluate('window.__delayNextRunsFetch = false');
-  assert.equal(await evaluate('document.querySelector(".al-run-arrival-title")?.textContent'), "2단계에서 시작된 진행 중 검수");
-  assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
-
-  // (b) Re-enter Step 5 fresh (via Step 4 -> Step 5): earlyRunId is now already completed (excluded),
-  // and a brand-new run started right after Step 5 becomes active (without endedAt, while follow-up check is held) arrives cleanly!
-  await evaluate('document.querySelectorAll(".ob-step-dot")[3].click()');
-  await waitFor('document.querySelector(".step-title")?.textContent === "자주 검수할 기기와 웹 폭을 골라 두세요"');
-  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await waitFor('window.AlibaiDesktopUI.getState().obStep === 5 && document.querySelector(".ob-body")?.textContent.includes("새 검수 결과를 기다리는 중")');
-
-  const freshRunId = randomUUID();
-  await evaluate('window.__delayNextRunsFetch = true');
-  await evaluate('window.__emitEvent("alibai://runs-changed", { added: ["' + freshRunId + '"], modified: [], removed: [] })');
-  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
-  await store.start({
-    formatVersion: 2,
-    id: freshRunId,
-    title: "5단계 이후 시작된 새 검수",
-    platform: "web",
-    createdAt: new Date().toISOString(),
-    git: { baseSha: "a".repeat(40), branch: "feat/fresh-run", headSha: "c".repeat(40), dirty: false },
-    project: { name: "demo", commonDir: join(root, "demo/.git"), worktree: join(root, "demo") },
-    steps: [],
-    checks: [],
-  });
-  await store.mutate(freshRunId, async (run) => {
-    run.verdict = "pass";
-    run.summary = "Fresh post-Step-5 run completed without endedAt.";
-  });
-  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
-  await waitFor('document.querySelector(".al-run-arrival-title")?.textContent === "5단계 이후 시작된 새 검수"');
-  assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
+  const afterWebOnly = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(afterWebOnly.presets["웹 전용 프리셋"], { targets: [], web: { widths: [375, 1440] } });
 });
