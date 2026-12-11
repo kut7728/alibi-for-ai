@@ -5,6 +5,24 @@
   const STANDARD_WIDTHS = [375, 768, 1280, 1440];
   const NEW_PRESET_OPTION = "__new__";
   const SHARED_SKILL_ID = "shared";
+  // Official bundled local logos (zero external runtime network requests):
+  // - claude: Anthropic official Claude Code VS Code extension (https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code)
+  // - codex: OpenAI official Codex VS Code extension (https://marketplace.visualstudio.com/items?itemName=OpenAI.chatgpt)
+  // - cursor: Cursor official brand kit (https://cursor.com/en-US/brand, General Logos/Cube/SVG/CUBE_25D.svg)
+  // - antigravity: Google Antigravity official press kit (https://antigravity.google/press/)
+  // - opencode: https://opencode.ai/favicon-96x96-v3.png (MIT, anomalyco/opencode)
+  // - copilot: https://raw.githubusercontent.com/primer/octicons/main/icons/copilot-24.svg (MIT, primer/octicons)
+  // - gemini: https://geminicli.com/icon.png (Apache-2.0, google-gemini/gemini-cli)
+  // - cline: https://raw.githubusercontent.com/cline/cline/main/assets/icons/icon.png (Apache-2.0, cline/cline)
+  // - kiro: https://kiro.dev/icon.svg (Kiro / AWS brand asset)
+  // - pi: https://pi.dev/logo.svg (MIT, badlogic/pi-mono)
+  // - grok: https://grok.com/images/apple-touch-icon.png (xAI brand asset / xai-org/grok-build Apache-2.0)
+  // - kimi: https://raw.githubusercontent.com/MoonshotAI/kimi-code/main/apps/desktop/build/icon.png (MIT, MoonshotAI/kimi-code)
+  // - hermes: https://raw.githubusercontent.com/NousResearch/hermes-agent/main/apps/bootstrap-installer/src-tauri/icons/128x128.png (MIT, NousResearch/hermes-agent)
+  // - qwen: https://raw.githubusercontent.com/QwenLM/qwen-code/main/packages/desktop/src-tauri/icons/128x128.png (Apache-2.0, QwenLM/qwen-code)
+  // - dsh: https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/master/apps/web/public/icon-192.png (MIT, deepseek-ai/deepseek-harness)
+  // - muse: Meta Models official publisher/org avatar (https://avatars.githubusercontent.com/u/284106491?v=4, matches https://dev.meta.ai/favicon.ico);
+  //         no standalone Muse Code product-specific icon is published on dev.meta.ai or meta-models/muse-code-sdk.
   const AGENT_LOGO_SRC = {
     claude: "./agent-claude.png",
     codex: "./agent-codex.png",
@@ -253,11 +271,13 @@
       // Agents / Skills state
       skillsSnapshot: null,
       skillsBusy: false,
+      skillsInstallingTargets: new Set(),
       skillsSelected: new Set(),
       skillsManualPick: false,
       skillsUndetectedExpanded: false,
       skillsForceOverwriteTargets: new Set(),
       skillsConflictTarget: null,
+      skillsLastBackups: [], // Array<{ agent, backupPath }>
       skillsLastResult: null, // { installed: [], failed: [] }
       skillsShowAddDrawer: false,
 
@@ -487,7 +507,25 @@
           return;
         }
         state.skillsSnapshot = snap;
-        const hasPendingFailures = state.mode === "onboarding" && (state.skillsLastResult?.failed?.length ?? 0) > 0;
+        // Reconcile unresolved failures against disk snapshot: keep every failure whose target is NOT up_to_date.
+        if (state.skillsLastResult?.failed?.length) {
+          const stillFailed = state.skillsLastResult.failed.filter((f) => {
+            if (f.agent === SHARED_SKILL_ID) return snap.shared?.status !== "up_to_date";
+            const a = (snap.agents ?? []).find((item) => item.id === f.agent);
+            return !a || a.status !== "up_to_date";
+          });
+          state.skillsLastResult = {
+            installed: state.skillsLastResult.installed ?? [],
+            failed: stillFailed,
+          };
+        }
+        if (state.skillsConflictTarget) {
+          const conflictCleared = state.skillsConflictTarget === SHARED_SKILL_ID
+            ? snap.shared?.status !== "custom"
+            : (snap.agents ?? []).find((a) => a.id === state.skillsConflictTarget)?.status !== "custom";
+          if (conflictCleared) state.skillsConflictTarget = null;
+        }
+        const hasPendingFailures = (state.skillsLastResult?.failed?.length ?? 0) > 0;
         if (!preserveSelection && !hasPendingFailures) {
           state.skillsSelected = new Set(
             snap.agents
@@ -550,6 +588,7 @@
       const startStep = state.obStep;
       for (const id of unique) {
         skillsTargetInstallSeq.set(id, reqSeq);
+        state.skillsInstallingTargets.add(id);
       }
       skillsInFlightCount++;
       const isSameSession = () => (
@@ -560,15 +599,28 @@
         isSameSession() &&
         (startMode !== "onboarding" || (state.obNavToken === navToken && state.obStep === startStep))
       );
-      const applyInstallOutcome = (installed, failed, snapshot) => {
+      const installedAgentId = (entry) => (typeof entry === "string" ? entry : entry?.agent || "");
+      const applyInstallOutcome = (installedEntries, failed, snapshot) => {
         const activeTargets = unique.filter((id) => skillsTargetInstallSeq.get(id) === reqSeq);
         if (!activeTargets.length) {
           return { staleTargets: true, installed: [], failed: [] };
         }
         const activeSet = new Set(activeTargets);
-        const effectiveInstalled = installed.filter((id) => activeSet.has(id));
+        const effectiveInstalledEntries = installedEntries.filter((entry) => activeSet.has(installedAgentId(entry)));
+        const effectiveInstalled = effectiveInstalledEntries.map(installedAgentId);
         const effectiveFailed = failed.filter((f) => activeSet.has(f.agent));
         mergeSkillsSnapshot(snapshot, activeSet, reqSeq === skillsInstallSeq);
+
+        const newBackups = effectiveInstalledEntries
+          .filter((entry) => entry && typeof entry === "object" && typeof entry.backupPath === "string" && entry.backupPath.trim())
+          .map((entry) => ({ agent: entry.agent, backupPath: entry.backupPath }));
+        if (newBackups.length > 0) {
+          const replacedAgents = new Set(newBackups.map((b) => b.agent));
+          state.skillsLastBackups = [
+            ...state.skillsLastBackups.filter((b) => !replacedAgents.has(b.agent)),
+            ...newBackups,
+          ];
+        }
 
         const prevInstalled = state.skillsLastResult?.installed ?? [];
         const prevFailed = state.skillsLastResult?.failed ?? [];
@@ -603,7 +655,14 @@
           state.skillsForceOverwriteTargets.clear();
           state.skillsConflictTarget = null;
           if (isSameStep() && effectiveInstalled.length > 0) {
-            showToast(t("obAgentsToastInstalled", { count: effectiveInstalled.length }));
+            showToast(
+              newBackups.length > 0
+                ? t("obAgentsBackupNotice", {
+                  path: newBackups[newBackups.length - 1].backupPath.split(/[\\/]/).pop()
+                    || newBackups[newBackups.length - 1].backupPath,
+                })
+                : t("obAgentsToastInstalled", { count: effectiveInstalled.length }),
+            );
           }
         }
         return { staleTargets: false, installed: mergedInstalled, failed: mergedFailed };
@@ -646,6 +705,11 @@
         return { ok: merged.failed.length === 0, stale: !isSameStep(), installed: merged.installed, failed: merged.failed };
       } finally {
         if (isSameSession()) {
+          for (const id of unique) {
+            if (skillsTargetInstallSeq.get(id) === reqSeq) {
+              state.skillsInstallingTargets.delete(id);
+            }
+          }
           skillsInFlightCount = Math.max(0, skillsInFlightCount - 1);
           if (skillsInFlightCount === 0 || isSameStep()) {
             state.skillsBusy = false;
@@ -905,12 +969,24 @@
     function resetSkillsSessionTransient() {
       skillsTargetInstallSeq = new Map();
       skillsInFlightCount = 0;
+      state.skillsInstallingTargets = new Set();
       state.skillsForceOverwriteTargets = new Set();
       state.skillsConflictTarget = null;
+      state.skillsLastBackups = [];
+    }
+
+    function isSharedSkillSatisfied() {
+      const shared = state.skillsSnapshot?.shared ?? null;
+      const failedShared = (state.skillsLastResult?.failed ?? []).some((f) => f.agent === SHARED_SKILL_ID);
+      return Boolean(shared && shared.status === "up_to_date" && !failedShared);
     }
 
     async function goObStep(step) {
       const target = Math.max(1, Math.min(5, step));
+      // Universal forward gate on Step 3: advancing past Step 3 requires shared skill installation to have succeeded cleanly.
+      if (state.mode === "onboarding" && state.obStep === 3 && target > 3 && !isSharedSkillSatisfied()) {
+        return;
+      }
       state.obNavToken++;
       resetOnboardingTransientState();
       if (target !== 2) state.cliPendingAction = null;
@@ -1437,6 +1513,7 @@
       // Steps 2-5 progress indicator (NO progress indicator on Step 1)
       if (state.obStep >= 2) {
         const lines = node("div", "ob-progress-lines");
+        const sharedGateBlocksForward = state.obStep === 3 && !isSharedSkillSatisfied();
         stepLabels.forEach((label, idx) => {
           const stepNum = idx + 1;
           const seg = node("button", "ob-progress-seg");
@@ -1445,6 +1522,11 @@
           seg.setAttribute("aria-label", `${stepNum} / 5 · ${label}`);
           if (stepNum < state.obStep) seg.setAttribute("data-past", "");
           if (stepNum === state.obStep) seg.setAttribute("aria-current", "step");
+          if (sharedGateBlocksForward && stepNum > 3) {
+            seg.disabled = true;
+            seg.setAttribute("aria-disabled", "true");
+            seg.title = t("obAgentsSharedRequiredHint");
+          }
           seg.addEventListener("click", () => void goObStep(stepNum));
           lines.append(seg);
         });
@@ -1631,9 +1713,8 @@
         redetectBtn.disabled = state.skillsBusy;
         redetectBtn.dataset.obAgentsRedetect = "true";
         redetectBtn.addEventListener("click", async () => {
-          state.skillsLastResult = null;
-          state.skillsConflictTarget = null;
-          await loadSkills(false);
+          // Refresh detection ONLY: preserve unresolved failures, user selections (including manual undetected), retry UI, and disclosure state.
+          await loadSkills(true);
           const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
           showToast(t("obAgentsToastRedetected", { count }));
         });
@@ -1703,13 +1784,35 @@
           content.append(sheet);
         }
 
+        // Show truthful .bak backup location notice(s) after explicit overwrite
+        if (state.skillsLastBackups.length > 0) {
+          for (const bk of state.skillsLastBackups) {
+            const notice = node("div", "ob-backup-notice",
+              node("span", "ob-backup-notice__icon", createIcon("check")),
+              node("span", "",
+                t("obAgentsBackupNotice", { path: "" }),
+                node("code", "", bk.backupPath),
+              ),
+            );
+            notice.setAttribute("role", "status");
+            notice.dataset.obBackupNotice = bk.agent;
+            notice.dataset.backupPath = bk.backupPath;
+            content.append(notice);
+          }
+        }
+
         // Primary list: Mandatory shared row (always top, neutral style) + detected individual rows
         const primaryListEl = node("div", "ob-agents-list");
 
         const sharedSubId = "al-ob-shared-desc";
+        const sharedInstalling = state.skillsInstallingTargets.has(SHARED_SKILL_ID);
         let sharedSubEl;
         let sharedStateEl;
-        if (sharedConflict) {
+        if (sharedInstalling) {
+          sharedSubEl = node("span", "ob-agent-row__sub", t("obAgentsSharedSub"));
+          sharedStateEl = node("span", "ob-agent-state", node("span", "ob-spinner"), t("obAgentsStatusInstalling"));
+          sharedStateEl.dataset.installingTarget = SHARED_SKILL_ID;
+        } else if (sharedConflict) {
           sharedSubEl = node("span", "ob-agent-row__sub ob-agent-row__sub--fail al-row__error", t("obAgentsSharedConflictHint"));
           sharedSubEl.id = sharedSubId;
           const resolveBtn = node("button", "ob-linkbtn", t("obAgentsResolveConflict"));
@@ -1810,7 +1913,17 @@
 
           let subEl = null;
           let stateEl;
-          if (isCustomConflict) {
+          const isInstalling = state.skillsInstallingTargets.has(agent.id);
+          if (isInstalling) {
+            if (agent.supportsSharedSkills) {
+              const subText = compact
+                ? (agent.id === "kiro" ? t("obAgentsSharedSupportedKiroCompactSub") : t("obAgentsSharedSupportedCompactSub"))
+                : (agent.id === "kiro" ? t("obAgentsSharedSupportedKiroOptSub") : t("obAgentsSharedSupportedOptSub"));
+              subEl = node("span", "ob-agent-row__sub", subText);
+            }
+            stateEl = node("span", "ob-agent-state", node("span", "ob-spinner"), t("obAgentsStatusInstalling"));
+            stateEl.dataset.installingTarget = agent.id;
+          } else if (isCustomConflict) {
             subEl = node("span", "ob-agent-row__sub ob-agent-row__sub--fail al-row__error", rowErr || t("obAgentsSharedConflictHint"));
             subEl.id = descId;
             const resolveBtn = node("button", "ob-linkbtn", t("obAgentsResolveConflict"));
@@ -1940,11 +2053,13 @@
           }
         };
 
-        // Footer gating strictly matches approved Step 3 v2 rules:
+        // Footer gating strictly enforces shared skill install success before advancing:
         // 1) Shared conflict -> cannot continue; hint + disabled Next
         // 2) Shared write failure -> cannot continue; Retry primary CTA (NO "Continue Anyway")
-        // 3) Shared OK + individual failure -> "Continue Anyway" + "Retry Failed" primary CTA
-        // 4) Normal -> Back + Next
+        // 3) Shared succeeded AND individual failure -> ONLY case with "Continue Anyway" + "Retry Failed"
+        // 4) Individual failure while shared is NOT yet installed -> NO "Continue Anyway"; Retry runs shared + failed targets
+        // 5) Normal -> Back + Next (installs shared if needed + selected; advances only when shared is satisfied)
+        const sharedReady = isSharedSkillSatisfied();
         if (sharedConflict) {
           const hint = node("span", "ob-footer-hint--fail", t("obAgentsSharedConflictFooterHint"));
           hint.dataset.obSharedConflictHint = "true";
@@ -1962,12 +2077,12 @@
           retryBtn.addEventListener("click", async () => {
             const navToken = state.obNavToken;
             const res = await installSelectedSkills(retryTargets);
-            if (res?.ok && !res.stale && state.mode === "onboarding" && state.obStep === 3 && state.obNavToken === navToken) {
+            if (res?.ok && !res.stale && isSharedSkillSatisfied() && state.mode === "onboarding" && state.obStep === 3 && state.obNavToken === navToken) {
               await goObStep(4);
             }
           });
           footerRight.append(retryBtn);
-        } else if (hasIndividualFailure) {
+        } else if (hasIndividualFailure && sharedReady) {
           footer.append(makeBackBtn(2));
           const continueBtn = node("button", "ob-btn ob-btn--quiet", t("obAgentsContinueAnyway"));
           continueBtn.type = "button";
@@ -1981,11 +2096,27 @@
           retryFailedBtn.addEventListener("click", async () => {
             const navToken = state.obNavToken;
             const res = await installSelectedSkills(failedIndividualIds);
-            if (res?.ok && !res.stale && state.mode === "onboarding" && state.obStep === 3 && state.obNavToken === navToken) {
+            if (res?.ok && !res.stale && isSharedSkillSatisfied() && state.mode === "onboarding" && state.obStep === 3 && state.obNavToken === navToken) {
               await goObStep(4);
             }
           });
           footerRight.append(continueBtn, retryFailedBtn);
+        } else if (hasIndividualFailure && !sharedReady) {
+          // Shared skill is still not installed: MUST NOT offer Continue Anyway!
+          footerRight.append(makeBackBtn(2));
+          const retryAllTargets = [...new Set([SHARED_SKILL_ID, ...failedIndividualIds])];
+          const retryBtn = node("button", "ob-btn ob-btn--primary", t("obAgentsRetryFailedBtn"));
+          retryBtn.type = "button";
+          retryBtn.disabled = state.skillsBusy;
+          retryBtn.dataset.obNav = "retry-shared";
+          retryBtn.addEventListener("click", async () => {
+            const navToken = state.obNavToken;
+            const res = await installSelectedSkills(retryAllTargets);
+            if (res?.ok && !res.stale && isSharedSkillSatisfied() && state.mode === "onboarding" && state.obStep === 3 && state.obNavToken === navToken) {
+              await goObStep(4);
+            }
+          });
+          footerRight.append(retryBtn);
         } else {
           footerRight.append(makeBackBtn(2));
           const nextBtn = makePrimaryNextBtn(t("obNext"), () => void handleStep3Next(), state.skillsBusy);
@@ -2633,12 +2764,27 @@
         redetectBtn.type = "button";
         redetectBtn.disabled = state.skillsBusy;
         redetectBtn.addEventListener("click", async () => {
-          state.skillsLastResult = null;
-          await loadSkills(false);
+          await loadSkills(true);
           const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
           showToast(t("obAgentsToastRedetected", { count }));
         });
         headerActions.push(redetectBtn);
+
+        if (state.skillsLastBackups.length > 0) {
+          for (const bk of state.skillsLastBackups) {
+            const notice = node("div", "ob-backup-notice",
+              node("span", "ob-backup-notice__icon", createIcon("check")),
+              node("span", "",
+                t("obAgentsBackupNotice", { path: "" }),
+                node("code", "", bk.backupPath),
+              ),
+            );
+            notice.setAttribute("role", "status");
+            notice.dataset.obBackupNotice = bk.agent;
+            notice.dataset.backupPath = bk.backupPath;
+            paneBody.append(notice);
+          }
+        }
 
         if (failedMap.size > 0) {
           const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"),

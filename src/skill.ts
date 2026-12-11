@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { accessSync, constants as fsConstants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { parse } from "yaml";
@@ -598,6 +598,64 @@ function matchesBundle(bundled: string, target: string, force: boolean): boolean
 
 type InstallStatus = "installed" | "up to date" | "replaced";
 
+function formatBackupTimestamp(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
+}
+
+/**
+ * Safely backs up a user-modified or unrecognized existing skill before explicit overwrite.
+ * Stored under Alibai's config directory (`<configDir>/skill-backups/<target>-<timestamp>[-N].bak`)
+ * so AI agents scanning `~/.agents/skills/` or per-agent skill folders never auto-discover `.bak` files.
+ * Preserves `SKILL.md` plus all companion files/subdirectories, never clobbers earlier backups,
+ * and cleans up any partial backup directory if copying fails (aborting the overwrite cleanly).
+ */
+export function backupCustomSkillTarget(agent: SkillInstallTarget, target: string): string {
+  const existing = entry(target);
+  if (!existing) {
+    throw new Error(`No existing skill found to back up at ${target}.`);
+  }
+  const backupsRoot = join(sharedConfigDir(), "skill-backups");
+  mkdirSync(backupsRoot, { recursive: true });
+  const baseName = `${agent}-${formatBackupTimestamp()}`;
+
+  let backupPath = "";
+  for (let suffix = 1; suffix <= 9999; suffix++) {
+    const candidate = join(backupsRoot, suffix === 1 ? `${baseName}.bak` : `${baseName}-${suffix}.bak`);
+    try {
+      mkdirSync(candidate);
+      backupPath = candidate;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw new Error(`Could not create skill backup at ${candidate}: ${(error as Error).message}`, { cause: error });
+    }
+  }
+  if (!backupPath) {
+    throw new Error(`Could not allocate a unique .bak backup directory under ${backupsRoot}.`);
+  }
+
+  try {
+    if (existing.isSymbolicLink()) {
+      writeFileSync(join(backupPath, "SYMLINK_TARGET.txt"), `${readlinkSync(target)}\n`, "utf8");
+    } else if (existing.isDirectory()) {
+      for (const name of readdirSync(target)) {
+        cpSync(join(target, name), join(backupPath, name), { recursive: true, verbatimSymlinks: true });
+      }
+    } else {
+      copyFileSync(target, join(backupPath, "SKILL.md"));
+    }
+    return backupPath;
+  } catch (error) {
+    try {
+      rmSync(backupPath, { recursive: true, force: true });
+    } catch {
+      // Preserve earlier backups and abort overwrite cleanly.
+    }
+    throw new Error(`Failed to back up existing skill before overwrite: ${(error as Error).message}`, { cause: error });
+  }
+}
+
 function install(
   bundled: string,
   directory: string,
@@ -605,16 +663,25 @@ function install(
   force: boolean,
   warnings: string[],
   manifest: SkillManifest,
-): InstallStatus {
+  backupAgent?: SkillInstallTarget,
+): { status: InstallStatus; backupPath?: string } {
   for (const name of readdirSync(directory)) {
     if (/^\.alibai-(?:install|backup)(?:-|$)/.test(name)) {
       warnings.push(`Left staging or backup untouched at ${join(directory, name)}.`);
     }
   }
   const existing = entry(target);
-  if (existing?.isDirectory() && matchesBundle(bundled, target, force)) return "up to date";
-  if (existing && !force && !(existing.isDirectory() && isVerifiedOfficialSkill(target, manifest).verified)) {
+  if (existing?.isDirectory() && matchesBundle(bundled, target, force)) return { status: "up to date" };
+  const isVerifiedExisting = Boolean(existing?.isDirectory() && isVerifiedOfficialSkill(target, manifest).verified);
+  if (existing && !force && !isVerifiedExisting) {
     throw new Error(`Refusing to replace the user-modified or unrecognized skill at ${target}. Use --force to replace it.`);
+  }
+
+  // When explicitly overwriting a user-modified/unrecognized target with backup enabled,
+  // back up the complete original target BEFORE staging or mutating `target`.
+  let backupPath: string | undefined;
+  if (existing && force && !isVerifiedExisting && backupAgent) {
+    backupPath = backupCustomSkillTarget(backupAgent, target);
   }
 
   const staging = mkdtempSync(join(directory, ".alibai-install-"));
@@ -642,7 +709,7 @@ function install(
       }
       throw error;
     }
-    return existing ? "replaced" : "installed";
+    return { status: existing ? "replaced" : "installed", ...(backupPath ? { backupPath } : {}) };
   } finally {
     if (!keepBackup) {
       try {
@@ -663,16 +730,22 @@ function ensureDirectoryChain(root: string, segments: readonly string[]): string
   return current;
 }
 
-export function installSkill(projectRoot: string | undefined, targets: SkillInstallTarget[], force: boolean) {
+export function installSkill(
+  projectRoot: string | undefined,
+  targets: SkillInstallTarget[],
+  force: boolean,
+  options: { backupCustom?: boolean } = {},
+) {
   const bundled = resolveBundledSkillDir();
   const bundledHash = hashSkillDirectory(bundled);
   const manifest = readSkillManifest();
   const root = projectRoot ?? resolve(homedir());
   const seen = new Set<string>();
-  const installed = [];
+  const installed: Array<{ agent: SkillInstallTarget; path: string; status: InstallStatus; backupPath?: string }> = [];
   const failed = [];
   const warnings: string[] = [];
   const manifestUpdates: Array<{ path: string; hash: string; version: string }> = [];
+  const backupCustom = Boolean(options.backupCustom && !projectRoot);
   for (const agent of targets) {
     const configSegments = agent === SHARED_SKILL_TARGET_ID
       ? [".agents"]
@@ -684,8 +757,13 @@ export function installSkill(projectRoot: string | undefined, targets: SkillInst
     seen.add(path);
     try {
       ensureDirectoryChain(root, directorySegments);
-      const status = install(bundled, directory, path, force, warnings, manifest);
-      installed.push({ agent, path, status });
+      const outcome = install(bundled, directory, path, force, warnings, manifest, backupCustom ? agent : undefined);
+      installed.push({
+        agent,
+        path,
+        status: outcome.status,
+        ...(outcome.backupPath ? { backupPath: outcome.backupPath } : {}),
+      });
       if (!projectRoot) {
         manifestUpdates.push({ path, hash: bundledHash, version: bundledSkillVersion });
       }
@@ -700,7 +778,7 @@ export function installSkill(projectRoot: string | undefined, targets: SkillInst
 }
 
 export function installSkillsForAgents(targets: SkillInstallTarget[], force = false) {
-  const result = installSkill(undefined, targets, force);
+  const result = installSkill(undefined, targets, force, { backupCustom: true });
   return {
     installed: result.installed,
     failed: result.failed,

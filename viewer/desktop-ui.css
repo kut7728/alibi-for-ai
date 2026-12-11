@@ -699,6 +699,11 @@
   background: var(--al-accent);
 }
 
+.ob-progress-seg:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
+}
+
 .ob-progress-number {
   color: var(--al-label-2);
   font-size: var(--al-text-caption);
@@ -991,6 +996,47 @@ main.ob-stage,
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.ob-backup-notice {
+  margin: 8px 0 4px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--al-pass);
+  background: var(--al-pass-bg);
+  color: var(--al-label);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ob-backup-notice__icon {
+  color: var(--al-pass);
+  flex: 0 0 auto;
+  margin-top: 1px;
+  display: inline-flex;
+}
+
+.ob-backup-notice code {
+  font-family: var(--al-font-mono);
+  font-size: 11.5px;
+}
+
+@keyframes ob-spin {
+  to { transform: rotate(360deg); }
+}
+
+.ob-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.75px solid var(--al-separator);
+  border-top-color: var(--al-accent);
+  animation: ob-spin 0.75s linear infinite;
+  flex: 0 0 12px;
 }
 
 .ob-footer-hint--fail {
@@ -2048,8 +2094,15 @@ main.ob-stage,
   font-size: var(--al-text-caption);
   line-height: 1.3;
   max-width: min(460px, calc(100vw - 32px));
+  overflow: hidden;
   white-space: nowrap;
   transform: translate(-50%, -6px);
+}
+
+.al-toast--onboarding > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .al-toast--show {

@@ -2056,18 +2056,33 @@ test("PR #103 review fixes: Step 3 in-flight install does not clobber navigation
   assert.equal(welcomeLayout.hasWelcomeMark, true);
   assert.ok(Math.abs(welcomeLayout.topGap - welcomeLayout.bottomGap) <= 4, `Expected centered card, got gaps ${JSON.stringify(welcomeLayout)}`);
 
-  // 1a. Fix #1: Start delayed Step 3 install -> jump Step 3 -> Step 5 via progress bar -> resolve delayed install -> MUST stay on Step 5!
+  // 1a. Fix #1: Start delayed Step 3 install -> forward Step 4/5 segments blocked while shared is uninstalled, jump BACK Step 3 -> Step 2 -> resolve delayed install -> MUST stay on Step 2!
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
   await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+  assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), true);
   await evaluate('window.__holdNextSkillInstall = true');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('typeof window.__releaseSkillInstall === "function"');
-  // Jump to Step 5 while install is in-flight
+  // Jump back to Step 2 while install is in-flight
+  await evaluate('document.querySelector("[data-step-jump=\\"2\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  // Resolve delayed install -> user MUST stay on Step 2 (never bounced to Step 4)!
+  await evaluate('window.__releaseSkillInstall(); window.__releaseSkillInstall = null;');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 2);
+
+  // Now that shared skill IS installed, re-enter Step 3, trigger delayed cursor install, jump Step 3 -> Step 5 -> resolve delayed install -> MUST stay on Step 5!
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-step-jump=\\"5\\"]")?.disabled');
+  await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').click()');
+  await evaluate('window.__holdNextSkillInstall = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('typeof window.__releaseSkillInstall === "function"');
   await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
-  // Resolve delayed install -> user MUST stay on Step 5!
   await evaluate('window.__releaseSkillInstall(); window.__releaseSkillInstall = null;');
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 5);
@@ -2076,8 +2091,9 @@ test("PR #103 review fixes: Step 3 in-flight install does not clobber navigation
   // 1b. Fix #1: Start delayed Step 3 install -> close & re-enter onboarding -> resolve delayed install -> new session unaffected & buttons not stuck!
   await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
-  // Select an uninstalled agent (cursor) so clicking Next triggers /api/skills/install
-  await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').click()');
+  // Select an uninstalled undetected agent (opencode) so clicking Next triggers /api/skills/install
+  await evaluate('document.querySelector(\'[data-ob-undetected-toggle="true"]\').click()');
+  await evaluate('document.querySelector(\'input[data-agent-id="opencode"]\').click()');
   await evaluate('window.__holdNextSkillInstall = true');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('typeof window.__releaseSkillInstall === "function"');
@@ -2253,6 +2269,9 @@ test("unified landscape 4:3 card geometry: identical card & CTA bounds across St
           await evaluate('document.querySelector("[data-step-jump=\\"1\\"]").click()');
         }
       } else if (step === 2 && (await evaluate('window.AlibaiDesktopUI.getState().obStep === 1'))) {
+        await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+      } else if (step === 4 && (await evaluate('window.AlibaiDesktopUI.getState().obStep === 3 && document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'))) {
+        // Shared skill must install cleanly before advancing past Step 3
         await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
       } else {
         await evaluate(`document.querySelector('[data-step-jump="${step}"]').click()`);
@@ -2442,17 +2461,19 @@ test("re-review ctx_0d324eec8c00: Step 3 preserves failed detected & manual-unde
   await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
 
-  // Case A: ALL targets (mandatory shared + detected claude) fail while user jumps Step 3 -> Step 5!
+  // Case A: ALL targets (mandatory shared + detected claude) fail while user jumps BACK Step 3 -> Step 2 (Step 4/5 forward segments blocked while shared is uninstalled/failed)!
+  assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+  assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), true);
   await evaluate('window.__recheck.failAgents = ["shared", "claude"]; window.__recheck.holdInstall = true; window.__recheck.installRequests = [];');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('typeof window.__recheck.releaseInstall === "function"');
-  await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
-  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  await evaluate('document.querySelector("[data-step-jump=\\"2\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
 
-  // Resolve failed install while user is on Step 5 -> MUST remain on Step 5!
+  // Resolve failed install while user is on Step 2 -> MUST remain on Step 2!
   await evaluate('window.__recheck.releaseInstall(); window.__recheck.releaseInstall = null;');
   await new Promise((resolve) => setTimeout(resolve, 120));
-  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 5);
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 2);
 
   // Return to Step 3 -> re-entry GET /api/skills MUST NOT wipe selection or errors!
   // Because shared failed, NO Continue Anyway button is shown; footer CTA is Retry only!
@@ -3006,9 +3027,9 @@ test("Step 3 fixed header + list-only scroll, scroll & focus preservation across
   assert.equal(smallCheck.colsNarrow, 1, "expanded undetected list should collapse to 1 column at <=560px");
   assert.equal(smallCheck.footerVisible, true);
 
-  // 7. Same-session Step 3 -> Step 4 -> Step 3 preserves expanded state; fresh onboarding session resets to collapsed!
-  await evaluate('document.querySelector("[data-step-jump=\\"4\\"]").click()');
-  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")');
+  // 7. Same-session Step 3 -> Step 2 -> Step 3 preserves expanded state; fresh onboarding session resets to collapsed!
+  await evaluate('document.querySelector("[data-step-jump=\\"2\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
   await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-undetected-toggle=\\"true\\"]") && !document.querySelector(".ob-card-footer .ob-btn--primary")?.disabled');
   assert.equal(await evaluate('document.querySelector(\'[data-ob-undetected-toggle="true"]\')?.getAttribute("aria-expanded")'), "true");
@@ -3155,4 +3176,275 @@ test("cross-review msg_8133e930ed02: overlapping same-session installs preserve 
   assert.equal(overlapCheck.cursorInstalled, true);
   assert.equal(overlapCheck.hasContinueAnyway, true);
   assert.deepEqual(consoleErrors, []);
+});
+
+test("pr103-v2-8ccb426b cross-review: universal Step 3 shared gate, .bak backup outside discovery dir + companion assets + failure safety, Re-detect preservation, and row installing state", { skip: !chromium || process.platform === "win32", timeout: 60000 }, async (t) => {
+  const { chmod, readdir } = await import("node:fs/promises");
+
+  // Part 1: Universal Step 3 forward gate (shared write failure, shared conflict, and individual failure while shared not_installed) + valid paths (back, skip, post-shared-success)
+  {
+    const { root, homeDir, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["cursor"] });
+    const agentsDir = join(homeDir, ".agents");
+    const cursorSkillsDir = join(homeDir, ".cursor", "skills");
+    await mkdir(agentsDir, { recursive: true });
+    await mkdir(cursorSkillsDir, { recursive: true });
+    await chmod(agentsDir, 0o500);
+    await chmod(cursorSkillsDir, 0o500);
+    try {
+
+    const loadWaiters = [];
+    const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+      if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    });
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") return { appVersion: "0.1.0", desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, onboardingCompleted: false, onboardingSkipped: false, shouldShowOnboarding: true, autoCheckUpdates: true, reduceTransparency: false, pendingSettings: null };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              if (cmd === "get_cli_status") return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();`,
+    });
+
+    const loaded = new Promise((r) => loadWaiters.push(r));
+    await send("Page.navigate", { url: `${url}?lang=ko` });
+    await loaded;
+    await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+    await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-shared-skill=\\"true\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+
+    // 1a. Shared uninstalled -> Step 4/5 progress buttons disabled & clicking them stays on Step 3
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), true);
+    await evaluate('document.querySelector("[data-step-jump=\\"4\\"]").click(); document.querySelector("[data-step-jump=\\"5\\"]").click();');
+    assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 3);
+
+    // 1b. Shared write failure (EACCES) -> Retry only, NO Continue Anyway, Step 4/5 still blocked, SKILL.md absent
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-nav="retry-shared"]\'))');
+    assert.equal(await evaluate('Boolean(document.querySelector(\'[data-ob-nav="continue-anyway"]\'))'), false);
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), true);
+    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), false);
+
+    // 1c. Restore ~/.agents, seed user-modified shared SKILL.md -> conflict blocks Next AND blocks Step 4/5 progress buttons even after canceling conflict sheet
+    await chmod(agentsDir, 0o700);
+    const sharedDir = join(homeDir, ".agents", "skills", "alibai");
+    await mkdir(sharedDir, { recursive: true });
+    await writeFile(join(sharedDir, "SKILL.md"), "---\nname: alibai\n---\nUser custom conflict\n", "utf8");
+    await evaluate('document.querySelector(\'[data-ob-agents-redetect="true"]\').click()');
+    await waitFor('Boolean(document.querySelector(\'[data-resolve-conflict="shared"]\'))');
+    await evaluate('document.querySelector(\'[data-resolve-conflict="shared"]\').click()');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-conflict-cancel="true"]\'))');
+    await evaluate('document.querySelector(\'[data-ob-conflict-cancel="true"]\').click()');
+    assert.equal(await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled'), true);
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), true);
+
+    // 1d. Remove ~/.agents/skills so shared is not_installed and ~/.agents is read-only; trigger shared + Cursor install -> BOTH fail, MUST NOT offer Continue Anyway!
+    await rm(join(homeDir, ".agents", "skills"), { recursive: true, force: true });
+    await evaluate('void window.AlibaiDesktopUI.openOnboarding()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+    await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] input[data-agent-id=\\"cursor\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+    await chmod(agentsDir, 0o500);
+    await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').click()');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('Boolean(document.querySelector(\'[data-retry-agent="cursor"]\'))');
+    assert.equal(await evaluate('Boolean(document.querySelector(\'[data-ob-nav="continue-anyway"]\'))'), false);
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+    // Also test clicking ONLY Cursor's inline Retry while shared is still uninstalled -> MUST STILL NOT offer Continue Anyway!
+    await evaluate('document.querySelector(\'[data-retry-agent="cursor"]\').click()');
+    await waitFor('!document.querySelector(\'[data-retry-agent="cursor"]\')?.disabled');
+    assert.equal(await evaluate('Boolean(document.querySelector(\'[data-ob-nav="continue-anyway"]\'))'), false);
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+
+    // 1e. Valid paths: Back to Step 2 always works; once ~/.agents writable and shared succeeds (while Cursor still fails!), Continue Anyway & Step 4/5 unlock!
+    await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+    await chmod(agentsDir, 0o700);
+    await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+    await waitFor('Boolean(document.querySelector(\'[data-retry-agent="shared"]\'))');
+    await evaluate('document.querySelector(\'[data-retry-agent="shared"]\').click()');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-nav="continue-anyway"]\'))');
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), false);
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), false);
+    await evaluate('document.querySelector(\'[data-ob-nav="continue-anyway"]\').click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")?.textContent === "테스트 기기"');
+    // Re-entering Step 3 after shared succeeded allows advancing freely via Step 4/5 segments
+    await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-step-jump=\\"5\\"]")?.disabled');
+    await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+    } finally {
+      await chmod(agentsDir, 0o700).catch(() => {});
+      await chmod(cursorSkillsDir, 0o700).catch(() => {});
+    }
+  }
+
+  // Part 2: .bak backup outside ~/.agents/skills preserving SKILL.md + companion assets, repeated overwrites, backup failure abort, Re-detect failure preservation & row installing spinner
+  {
+    const { root, homeDir, configDir, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["cursor"] });
+    const sharedDir = join(homeDir, ".agents", "skills", "alibai");
+    const companionDir = join(sharedDir, "scripts");
+    await mkdir(companionDir, { recursive: true });
+    await writeFile(join(sharedDir, "SKILL.md"), "---\nname: alibai\n---\nUser v1 custom skill\n", "utf8");
+    await writeFile(join(sharedDir, "notes.md"), "My companion notes v1\n", "utf8");
+    await writeFile(join(companionDir, "helper.sh"), "#!/bin/sh\necho hi\n", "utf8");
+
+    const backupsRoot = join(configDir, "skill-backups");
+    const cursorSkillsDir = join(homeDir, ".cursor", "skills");
+    await mkdir(cursorSkillsDir, { recursive: true });
+    try {
+
+    const loadWaiters = [];
+    const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+      if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    });
+    await send("Page.enable");
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__holdCursorInstall = false;
+        window.__releaseCursorInstall = null;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const u = typeof input === "string" ? input : input?.url || "";
+          if (u.includes("/api/skills/install") && window.__holdCursorInstall) {
+            window.__holdCursorInstall = false;
+            await new Promise((resolve) => { window.__releaseCursorInstall = resolve; });
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") return { appVersion: "0.1.0", desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, onboardingCompleted: false, onboardingSkipped: false, shouldShowOnboarding: true, autoCheckUpdates: true, reduceTransparency: false, pendingSettings: null };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              if (cmd === "get_cli_status") return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.1.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();`,
+    });
+
+    const loaded = new Promise((r) => loadWaiters.push(r));
+    await send("Page.navigate", { url: `${url}?lang=ko` });
+    await loaded;
+    await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+    await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+    await waitFor('Boolean(document.querySelector(\'[data-resolve-conflict="shared"]\'))');
+
+    // 2a. Explicit overwrite of shared conflict -> creates .bak OUTSIDE ~/.agents/skills preserving SKILL.md + companion files & shows UI notice!
+    await evaluate('document.querySelector(\'[data-resolve-conflict="shared"]\').click()');
+    await waitFor('document.querySelector(\'[data-ob-conflict-sheet="shared"]\')?.textContent.includes(".bak")');
+    await evaluate('document.querySelector(\'[data-ob-conflict-replace="shared"]\').click()');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-backup-notice="shared"]\'))');
+
+    const backupPath1 = await evaluate('document.querySelector(\'[data-ob-backup-notice="shared"]\')?.dataset?.backupPath');
+    assert.ok(backupPath1 && backupPath1.endsWith(".bak"), `Expected .bak path, got ${backupPath1}`);
+    assert.ok(backupPath1.startsWith(backupsRoot), "Backup MUST live under Alibai configDir/skill-backups, outside ~/.agents/skills");
+    assert.deepEqual(await readdir(join(homeDir, ".agents", "skills")), ["alibai"], "No .bak files may exist inside ~/.agents/skills");
+    assert.match(await readFile(join(backupPath1, "SKILL.md"), "utf8"), /User v1 custom skill/);
+    assert.equal(await readFile(join(backupPath1, "notes.md"), "utf8"), "My companion notes v1\n");
+    assert.equal(await readFile(join(backupPath1, "scripts", "helper.sh"), "utf8"), "#!/bin/sh\necho hi\n");
+    assert.doesNotMatch(await readFile(join(sharedDir, "SKILL.md"), "utf8"), /User v1 custom skill/);
+
+    // 2b. Repeated overwrite via Settings -> creates SECOND distinct .bak without clobbering first backup & shows notice in Settings!
+    await writeFile(join(sharedDir, "SKILL.md"), "---\nname: alibai\n---\nUser v2 custom skill\n", "utf8");
+    await evaluate('void window.AlibaiDesktopUI.openSettings("agents")');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-force-overwrite="true"]\'))');
+    await evaluate('document.querySelector(\'[data-ob-force-overwrite="true"]\').click()');
+    await evaluate('document.querySelector(".al-actions-end button").click()');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-backup-notice="shared"]\'))');
+    const backupPath2 = await evaluate('document.querySelector(\'[data-ob-backup-notice="shared"]\')?.dataset?.backupPath');
+    assert.ok(backupPath2 && backupPath2.endsWith(".bak") && backupPath2 !== backupPath1, "Second overwrite must create a distinct .bak backup");
+    assert.match(await readFile(join(backupPath1, "SKILL.md"), "utf8"), /User v1 custom skill/, "First backup must remain intact");
+    assert.match(await readFile(join(backupPath2, "SKILL.md"), "utf8"), /User v2 custom skill/, "Second backup must preserve v2");
+
+    // 2c. Backup failure (backupsRoot chmod 0500) -> aborts overwrite, keeps 3rd custom original & both prior backups intact, reports failure!
+    await writeFile(join(sharedDir, "SKILL.md"), "---\nname: alibai\n---\nUser v3 custom skill\n", "utf8");
+    await chmod(backupsRoot, 0o500);
+    await evaluate('window.AlibaiDesktopUI.closeOverlay()');
+    await waitFor('!document.querySelector(".al-desktop-overlay")');
+    await evaluate('void window.AlibaiDesktopUI.openOnboarding()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+    await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+    await waitFor('Boolean(document.querySelector(\'[data-resolve-conflict="shared"]\'))');
+    await evaluate('document.querySelector(\'[data-resolve-conflict="shared"]\').click()');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-conflict-replace="shared"]\'))');
+    await evaluate('document.querySelector(\'[data-ob-conflict-replace="shared"]\').click()');
+    await waitFor('!document.querySelector(\'[data-ob-conflict-sheet="shared"]\') && document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled === true');
+    assert.match(await readFile(join(sharedDir, "SKILL.md"), "utf8"), /User v3 custom skill/, "Original must stay untouched when backup fails");
+    assert.match(await readFile(join(backupPath1, "SKILL.md"), "utf8"), /User v1 custom skill/);
+    assert.match(await readFile(join(backupPath2, "SKILL.md"), "utf8"), /User v2 custom skill/);
+    assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+
+    // Restore backupsRoot & resolve conflict cleanly so shared is up_to_date for Part 2d (Re-detect preservation + row installing spinner)
+    await chmod(backupsRoot, 0o700);
+    await evaluate('document.querySelector(\'[data-resolve-conflict="shared"]\').click()');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-conflict-replace="shared"]\'))');
+    await evaluate('document.querySelector(\'[data-ob-conflict-replace="shared"]\').click()');
+    await waitFor('!document.querySelector(\'[data-resolve-conflict="shared"]\') && !document.querySelector("[data-step-jump=\\"4\\"]")?.disabled');
+
+    // 2d. Cursor write failure + manual undetected selection -> row "설치 중" spinner while held -> fail -> Re-detect preserves error, selections, expanded state & retry!
+    await chmod(cursorSkillsDir, 0o500);
+    await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').click()');
+    await evaluate('document.querySelector(\'[data-ob-undetected-toggle="true"]\').click()');
+    await evaluate('document.querySelector(\'input[data-agent-id="muse"]\').click()');
+    await evaluate('window.__holdCursorInstall = true');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('typeof window.__releaseCursorInstall === "function"');
+    // Recommended check: target row shows spinner + "설치 중" while request is held!
+    assert.equal(await evaluate('document.querySelector(\'[data-installing-target="cursor"]\')?.textContent'), "설치 중");
+    await evaluate('window.__releaseCursorInstall(); window.__releaseCursorInstall = null;');
+    await waitFor('Boolean(document.querySelector(\'[data-retry-agent="cursor"]\'))');
+
+    // Also manually select an undetected agent (qwen) after Cursor failed, then click "다시 감지" BEFORE fixing permissions ->
+    // failure, error text, Cursor selection, manual undetected qwen selection, disclosure expanded, and retry MUST all stay intact!
+    await evaluate('document.querySelector(\'input[data-agent-id="qwen"]\').click()');
+    await evaluate('document.querySelector(\'[data-ob-agents-redetect="true"]\').click()');
+    await waitFor('!document.querySelector(\'[data-ob-agents-redetect="true"]\')?.disabled');
+    const afterRedetect = await evaluate(`(() => ({
+      cursorChecked: document.querySelector('input[data-agent-id="cursor"]')?.checked,
+      cursorRetry: Boolean(document.querySelector('[data-retry-agent="cursor"]')),
+      cursorErrors: [...document.querySelectorAll(".ob-card .al-row__error")].map((el) => el.textContent),
+      qwenChecked: document.querySelector('input[data-agent-id="qwen"]')?.checked,
+      ariaExpanded: document.querySelector('[data-ob-undetected-toggle="true"]')?.getAttribute("aria-expanded"),
+    }))()`);
+    assert.equal(afterRedetect.cursorChecked, true);
+    assert.equal(afterRedetect.cursorRetry, true);
+    assert.ok(afterRedetect.cursorErrors.some((e) => /EACCES|permission/i.test(e)));
+    assert.equal(afterRedetect.qwenChecked, true, "Re-detect must preserve manual undetected selection");
+    assert.equal(afterRedetect.ariaExpanded, "true", "Re-detect must preserve expanded disclosure state");
+
+    // Restore cursor permissions and click preserved targeted retry -> succeeds cleanly!
+    await chmod(cursorSkillsDir, 0o700);
+    await evaluate('document.querySelector(\'[data-retry-agent="cursor"]\').click()');
+    await waitFor('!document.querySelector(\'[data-retry-agent="cursor"]\') && document.querySelector(\'input[data-agent-id="cursor"]\')?.closest(".ob-agent-row")?.textContent.includes("설치됨")');
+    } finally {
+      await chmod(backupsRoot, 0o700).catch(() => {});
+      await chmod(cursorSkillsDir, 0o700).catch(() => {});
+    }
+  }
 });
