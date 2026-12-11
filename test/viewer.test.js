@@ -966,9 +966,51 @@ test("record cleanup keeps filtered and failed selections and announces actual d
   assert.equal(await evaluate('app.querySelector(".run-delete-toggle, .run-cleanup-toggle")'), null);
   await evaluate('app.querySelector(".case-back").click()');
   await waitFor('app.querySelector(".run-cleanup-toggle")');
+  assert.equal(await evaluate('app.querySelector(".case-list-heading .run-cleanup-toggle")'), null);
+  assert.deepEqual(await evaluate(`(() => {
+    const search = app.querySelector(".filters .filter-search-group .search");
+    const toggle = app.querySelector(".filters .filter-search-group .run-cleanup-toggle");
+    const svg = toggle?.querySelector("svg");
+    return {
+      adjacent: search?.nextElementSibling === toggle,
+      label: toggle?.textContent.trim(),
+      hasEmptyBox: Boolean(svg?.querySelector("rect") && !svg?.querySelector("path, polyline")),
+    };
+  })()`), { adjacent: true, label: "Select records", hasEmptyBox: true });
   await evaluate('app.querySelector(".run-cleanup-toggle").click(); window.trigger = app.querySelector(".run-delete-bulk");');
+  assert.deepEqual(await evaluate(`(() => ({
+    toggleHidden: app.querySelector(".run-cleanup-toggle").hidden,
+    status: app.querySelector(".run-cleanup [role=status]").textContent,
+    cancelLabel: app.querySelector(".run-cleanup-cancel").textContent,
+    cancelFocused: document.activeElement === app.querySelector(".run-cleanup-cancel"),
+    deleteHidden: trigger.hidden,
+    deleteDisplay: getComputedStyle(trigger).display,
+  }))()`), {
+    toggleHidden: true,
+    status: "0 selected",
+    cancelLabel: "Cancel",
+    cancelFocused: true,
+    deleteHidden: true,
+    deleteDisplay: "none",
+  });
+  assert.equal(requests.filter((path) => path.includes("/api/runs/delete")).length, 0);
+  await evaluate('runRow("' + run.id + '").querySelector(".run-select").click()');
+  assert.deepEqual(await evaluate('[trigger.hidden, trigger.textContent]'), [false, "Delete 1 selected"]);
+  await evaluate('app.querySelector(".run-cleanup-cancel").click()');
+  assert.deepEqual(await evaluate(`(() => ({
+    cleanupHidden: app.querySelector(".run-cleanup").hidden,
+    toggleHidden: app.querySelector(".run-cleanup-toggle").hidden,
+    toggleFocused: document.activeElement === app.querySelector(".run-cleanup-toggle"),
+    checkboxes: app.querySelectorAll(".run-select").length,
+  }))()`), { cleanupHidden: true, toggleHidden: false, toggleFocused: true, checkboxes: 0 });
+  assert.equal(requests.filter((path) => path.includes("/api/runs/delete")).length, 0);
+  await evaluate('app.querySelector(".run-cleanup-toggle").click()');
   assert.equal(await evaluate('runRow("' + openId + '").querySelector(".run-select").disabled'), true);
   assert.match(await evaluate('runRow("' + openId + '").querySelector(".run-protected").textContent'), /cannot be deleted/);
+  await evaluate('runRow("' + run.id + '").querySelector(".run-select").click();');
+  assert.equal(await evaluate('trigger.hidden'), false);
+  await evaluate('runRow("' + run.id + '").querySelector(".run-select").click();');
+  assert.equal(await evaluate('trigger.hidden'), true);
   await evaluate('runRow("' + run.id + '").querySelector(".run-select").click(); trigger.click();');
   await waitFor('!app.querySelector(".run-delete-submit").disabled');
   assert.deepEqual(await evaluate('[...app.querySelectorAll(".run-delete-names li")].map(item => item.textContent)'), [run.title]);
@@ -1007,6 +1049,162 @@ test("record cleanup keeps filtered and failed selections and announces actual d
   assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 2);
 });
 
+test("run selection button sits beside search with progressive disclosure, keyboard focus, WCAG AA contrast, and narrow layout", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, runs, run } = await fixture(t);
+  const secondRun = { ...run, id: otherId, title: "Checkout totals" };
+  await mkdir(join(runs, secondRun.id));
+  await saveJson(join(runs, secondRun.id), "run.json", secondRun);
+  const requests = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Network.requestWillBeSent") requests.push(params.request.url);
+  });
+  await send("Network.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: url + "?lang=ko" });
+  await waitFor('app.querySelectorAll("tbody tr").length === 2');
+
+  const initialKo = await evaluate(`(() => {
+    const heading = app.querySelector(".case-list-heading");
+    const search = app.querySelector(".filters .filter-search-group .search");
+    const toggle = app.querySelector(".filters .filter-search-group .run-cleanup-toggle");
+    const rootStyle = getComputedStyle(document.documentElement);
+    const toggleStyle = getComputedStyle(toggle);
+    return {
+      headingHasToggle: Boolean(heading.querySelector(".run-cleanup-toggle")),
+      hasOldCopy: document.body.textContent.includes("기록 정리"),
+      adjacent: search.nextElementSibling === toggle,
+      label: toggle.textContent.trim(),
+      hasEmptyCheckbox: Boolean(toggle.querySelector("svg rect") && !toggle.querySelector("svg path, svg polyline")),
+      bg: toggleStyle.backgroundColor,
+      failBg: rootStyle.getPropertyValue("--al-fail").trim(),
+      accentBg: rootStyle.getPropertyValue("--al-accent").trim(),
+    };
+  })()`);
+  assert.equal(initialKo.headingHasToggle, false);
+  assert.equal(initialKo.hasOldCopy, false);
+  assert.equal(initialKo.adjacent, true);
+  assert.equal(initialKo.label, "기록 선택");
+  assert.equal(initialKo.hasEmptyCheckbox, true);
+  assert.notEqual(initialKo.bg, "rgb(215, 0, 21)");
+  assert.notEqual(initialKo.bg, "rgb(224, 88, 46)");
+
+  // Keyboard Tab from search reaches 기록 선택, and Enter opens selection mode with 0 selected and NO red delete button.
+  await evaluate('app.querySelector(".search").focus()');
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  assert.equal(await evaluate('document.activeElement === app.querySelector(".run-cleanup-toggle")'), true);
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor('!app.querySelector(".run-cleanup").hidden');
+  assert.deepEqual(await evaluate(`(() => ({
+    status: app.querySelector(".run-cleanup [role=status]").textContent,
+    cancelLabel: app.querySelector(".run-cleanup-cancel").textContent,
+    cancelFocused: document.activeElement === app.querySelector(".run-cleanup-cancel"),
+    deleteHidden: app.querySelector(".run-delete-bulk").hidden,
+    deleteDisplay: getComputedStyle(app.querySelector(".run-delete-bulk")).display,
+  }))()`), {
+    status: "0건 선택",
+    cancelLabel: "취소",
+    cancelFocused: true,
+    deleteHidden: true,
+    deleteDisplay: "none",
+  });
+  assert.equal(requests.filter((path) => path.includes("/api/runs/delete")).length, 0);
+
+  // Selecting runs reveals red destructive button with exact Korean count.
+  await evaluate('app.querySelectorAll("tbody .run-select")[0].click()');
+  assert.deepEqual(await evaluate('[app.querySelector(".run-cleanup [role=status]").textContent, app.querySelector(".run-delete-bulk").hidden, app.querySelector(".run-delete-bulk").textContent]'),
+    ["1건 선택", false, "선택한 1건 삭제"]);
+  await evaluate('app.querySelectorAll("tbody .run-select")[1].click()');
+  assert.deepEqual(await evaluate('[app.querySelector(".run-cleanup [role=status]").textContent, app.querySelector(".run-delete-bulk").textContent]'),
+    ["2건 선택", "선택한 2건 삭제"]);
+
+  // WCAG AA contrast check in both Light and Dark themes for selection button, cancel, and red delete button.
+  const contrastHelper = `(() => {
+    const parseRgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number);
+    const lum = ([r, g, b]) => [r, g, b].map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const ratio = (fg, bg) => {
+      const l1 = lum(parseRgb(fg));
+      const l2 = lum(parseRgb(bg));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const cancel = app.querySelector(".run-cleanup-cancel");
+    const del = app.querySelector(".run-delete-bulk");
+    const status = app.querySelector(".run-cleanup [role=status]");
+    const bar = app.querySelector(".run-cleanup");
+    return {
+      cancel: ratio(getComputedStyle(cancel).color, getComputedStyle(cancel).backgroundColor),
+      del: ratio(getComputedStyle(del).color, getComputedStyle(del).backgroundColor),
+      status: ratio(getComputedStyle(status).color, getComputedStyle(bar).backgroundColor),
+    };
+  })()`;
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}"; document.getAnimations().forEach((a) => a.finish());`);
+    const ratios = await evaluate(contrastHelper);
+    assert.ok(ratios.cancel >= 4.5, `${theme} cancel contrast ${ratios.cancel}`);
+    assert.ok(ratios.del >= 4.5, `${theme} delete contrast ${ratios.del}`);
+    assert.ok(ratios.status >= 4.5, `${theme} status contrast ${ratios.status}`);
+  }
+
+  // Keyboard Enter on 취소 exits selection mode cleanly and restores focus to 기록 선택.
+  await evaluate('app.querySelector(".run-cleanup-cancel").focus()');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor('app.querySelector(".run-cleanup").hidden');
+  assert.equal(await evaluate('document.activeElement === app.querySelector(".run-cleanup-toggle")'), true);
+  assert.equal(requests.filter((path) => path.includes("/api/runs/delete")).length, 0);
+
+  // Check resting toggle WCAG AA contrast in Light & Dark themes and responsive alignment across widths.
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}"; document.getAnimations().forEach((a) => a.finish());`);
+    const toggleRatio = await evaluate(`(() => {
+      const parseRgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number);
+      const lum = ([r, g, b]) => [r, g, b].map((c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const toggle = app.querySelector(".run-cleanup-toggle");
+      const s = getComputedStyle(toggle);
+      const l1 = lum(parseRgb(s.color));
+      const l2 = lum(parseRgb(s.backgroundColor));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    })()`);
+    assert.ok(toggleRatio >= 4.5, `${theme} toggle contrast ${toggleRatio}`);
+  }
+
+  for (const [width, height] of [[1280, 840], [850, 556], [640, 480]]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    const layout = await evaluate(`(() => {
+      const search = app.querySelector(".search").getBoundingClientRect();
+      const toggle = app.querySelector(".run-cleanup-toggle").getBoundingClientRect();
+      const main = document.querySelector("main").getBoundingClientRect();
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        sameRow: Math.abs((search.top + search.height / 2) - (toggle.top + toggle.height / 2)) <= 2,
+        noOverlap: search.right <= toggle.left + 0.5,
+        withinMain: toggle.right <= main.right + 0.5 && search.left >= main.left - 0.5,
+        heightDelta: Math.abs(search.height - toggle.height),
+      };
+    })()`);
+    assert.deepEqual(layout, { overflowX: false, sameRow: true, noOverlap: true, withinMain: true, heightDelta: 0 },
+      `layout check failed at ${width}x${height}`);
+  }
+
+  // Verify ja locale labels as well.
+  await send("Page.navigate", { url: url + "?lang=ja" });
+  await waitFor('app.querySelector(".run-cleanup-toggle")?.textContent.includes("記録を選択")');
+  await evaluate('app.querySelector(".run-cleanup-toggle").click()');
+  assert.deepEqual(await evaluate('[app.querySelector(".run-cleanup [role=status]").textContent, app.querySelector(".run-cleanup-cancel").textContent, app.querySelector(".run-delete-bulk").hidden]'),
+    ["0件を選択中", "キャンセル", true]);
+  await evaluate('app.querySelector("tbody .run-select").click()');
+  assert.equal(await evaluate('app.querySelector(".run-delete-bulk").textContent'), "選択した1件を削除");
+});
+
 test("Pages exposes neither record deletion nor local storage usage", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-static-cleanup-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1021,7 +1219,7 @@ test("Pages exposes neither record deletion nor local storage usage", { skip: !c
   await send("Network.enable");
   await send("Page.navigate", { url: site });
   await waitFor('app.querySelector("tbody tr")');
-  assert.equal(await evaluate('settings.showPopover(); document.querySelector(".run-select, .run-cleanup-toggle, .run-delete-bulk, .settings-usage")'), null);
+  assert.equal(await evaluate('settings.showPopover(); document.querySelector(".run-select, .run-cleanup, .run-cleanup-toggle, .run-cleanup-cancel, .run-delete-bulk, .settings-usage")'), null);
   await evaluate('settings.hidePopover(); app.querySelector(".case-title a").click()');
   await waitFor('app.querySelector(".summary")');
   assert.equal(await evaluate('app.querySelector(".summary .run-delete-toggle")'), null);
@@ -3476,7 +3674,8 @@ test("viewer renders project selector, branch/worktree stack, disambiguated dupl
     return {
       triggerName: trigger.querySelector(".project-selector-name").textContent,
       triggerCount: trigger.querySelector(".project-selector-count").textContent,
-      headingOrder: children.map((node) => node.tagName.toLowerCase() === "h1" ? "h1" : node.classList.contains("project-selector") ? "project" : "cleanup"),
+      headingOrder: children.map((node) => node.tagName.toLowerCase() === "h1" ? "h1" : node.classList.contains("project-selector") ? "project" : "other"),
+      toggleInFilters: Boolean(document.querySelector(".filters .filter-search-group .run-cleanup-toggle")),
       branchTh,
       chips,
       rows,
@@ -3484,7 +3683,8 @@ test("viewer renders project selector, branch/worktree stack, disambiguated dupl
   })()`);
   assert.equal(initialState.triggerName, "app");
   assert.equal(initialState.triggerCount, "2");
-  assert.deepEqual(initialState.headingOrder, ["h1", "project", "cleanup"]);
+  assert.deepEqual(initialState.headingOrder, ["h1", "project"]);
+  assert.equal(initialState.toggleInFilters, true);
   assert.equal(initialState.branchTh, "Branch / Worktree");
   assert.deepEqual(initialState.chips, ["All 2", "Failed 1", "Passed 1"]);
   assert.deepEqual(initialState.rows, [

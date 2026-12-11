@@ -139,6 +139,21 @@ function icon(path) {
   return svg;
 }
 
+function emptyCheckboxIcon() {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  const box = document.createElementNS(namespace, "rect");
+  box.setAttribute("x", "2.25");
+  box.setAttribute("y", "2.25");
+  box.setAttribute("width", "11.5");
+  box.setAttribute("height", "11.5");
+  box.setAttribute("rx", "2.75");
+  svg.append(box);
+  return svg;
+}
+
 const deviceIconPaths = {
   desktop: "M3 4h18v13H3zM8 21h8m-4-4v4",
   phone: "M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Zm4 17h2",
@@ -683,20 +698,25 @@ function showList() {
   projectTrigger.setAttribute("aria-haspopup", "dialog");
   projectTrigger.setAttribute("aria-expanded", "false");
   projectTrigger.hidden = true;
-  const manage = targetButton(t("recordCleanup"), "run-cleanup-toggle", () => setCleanup(!cleaning));
-  const listHeading = el("header", "case-list-heading", title, projectTrigger, projectOutlet, ...(!demoRunsUrl ? [manage] : []));
+  const manage = targetButton("", "run-cleanup-toggle", () => setCleanup(true));
+  manage.append(emptyCheckboxIcon(), el("span", "", t("selectRecords")));
+  const listHeading = el("header", "case-list-heading", title, projectTrigger, projectOutlet);
   const selected = el("strong", "");
   selected.setAttribute("role", "status");
+  const cancelCleanup = targetButton(t("cancel"), "run-cleanup-cancel", () => setCleanup(false));
   const bulkDelete = targetButton("", "comment-submit danger run-delete-bulk", () => {
     const runs = [...selection.values()];
     if (runs.length) runDeletionDialog(bulkDelete, runs, finishDeletion);
   });
   bulkDelete.setAttribute("aria-haspopup", "dialog");
+  bulkDelete.hidden = true;
+  bulkDelete.disabled = true;
+  const cleanupActions = el("div", "run-cleanup-actions", cancelCleanup, bulkDelete);
   const failures = el("ul", "run-delete-errors");
   failures.setAttribute("role", "status");
   const cleanup = el("section", "run-cleanup",
-    el("div", "run-cleanup-bar", el("div", "", selected, el("p", "muted", t("cleanupHint"))), bulkDelete), failures);
-  cleanup.setAttribute("aria-label", t("recordCleanup"));
+    el("div", "run-cleanup-bar", el("div", "run-cleanup-summary", selected, el("p", "muted", t("cleanupHint"))), cleanupActions), failures);
+  cleanup.setAttribute("aria-label", t("selectRecords"));
   cleanup.hidden = true;
   const receipt = el("p", "run-delete-receipt");
   receipt.setAttribute("role", "status");
@@ -724,8 +744,7 @@ function showList() {
   function setCleanup(active, focus = true) {
     cleaning = active;
     cleanup.hidden = !active;
-    manage.textContent = t(active ? "finishCleanup" : "recordCleanup");
-    manage.setAttribute("aria-pressed", String(active));
+    manage.hidden = active;
     if (active) {
       header.prepend(selectionHeader);
       receipt.textContent = "";
@@ -737,7 +756,7 @@ function showList() {
     }
     cachedRows.clear();
     refreshView();
-    if (focus) manage.focus({ preventScroll: true });
+    if (focus) (active ? cancelCleanup : (manage.disabled ? title : manage)).focus({ preventScroll: true });
   }
   const status = el("p", "empty");
   status.setAttribute("role", "status");
@@ -754,7 +773,8 @@ function showList() {
     verdictSegment.append(button);
     return { key, label, button };
   });
-  controls.append(verdictSegment, search);
+  const searchGroup = el("div", "filter-search-group", search, ...(!demoRunsUrl ? [manage] : []));
+  controls.append(verdictSegment, searchGroup);
 
   function updateSelection() {
     const eligible = visibleRuns().filter(({ verdict }) => verdict);
@@ -763,8 +783,10 @@ function showList() {
     const count = formats.count.format(selection.size);
     const message = t(hidden ? "cleanupHiddenSelection" : "cleanupSelected", { count, hidden: formats.count.format(hidden) });
     if (selected.textContent !== message) selected.textContent = message;
-    bulkDelete.disabled = selection.size === 0;
-    bulkDelete.textContent = t("deleteSelectedRuns", { count });
+    const hasSelection = selection.size > 0;
+    bulkDelete.hidden = !hasSelection;
+    bulkDelete.disabled = !hasSelection;
+    bulkDelete.textContent = hasSelection ? t("deleteSelectedRuns", { count }) : "";
     selectVisible.disabled = eligible.length === 0;
     selectVisible.checked = visible > 0 && visible === eligible.length;
     selectVisible.indeterminate = visible > 0 && visible < eligible.length;
