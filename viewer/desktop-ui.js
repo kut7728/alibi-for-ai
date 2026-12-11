@@ -357,14 +357,6 @@
         agentTooltipEl.id = "al-ob-agent-tooltip";
         agentTooltipEl.setAttribute("role", "tooltip");
         agentTooltipEl.hidden = true;
-        agentTooltipEl.addEventListener("mouseenter", () => {
-          clearTimeout(agentTooltipHideTimer);
-        });
-        agentTooltipEl.addEventListener("mouseleave", () => {
-          if (!agentTooltipPinned && document.activeElement !== agentTooltipTrigger) {
-            hideAgentTooltip(true);
-          }
-        });
         document.body.append(agentTooltipEl);
       }
       return agentTooltipEl;
@@ -414,7 +406,7 @@
         top = rect.top - gap - tipRect.height;
       }
       top = Math.max(margin, Math.min(vh - margin - tipRect.height, top));
-      let left = rect.left + rect.width / 2 - tipRect.width / 2;
+      let left = rect.left - 8;
       left = Math.max(margin, Math.min(vw - margin - tipRect.width, left));
       agentTooltipEl.style.top = `${Math.round(top)}px`;
       agentTooltipEl.style.left = `${Math.round(left)}px`;
@@ -465,7 +457,7 @@
       btn.addEventListener("mouseleave", () => {
         clearTimeout(agentTooltipHideTimer);
         agentTooltipHideTimer = setTimeout(() => {
-          if (!agentTooltipPinned && document.activeElement !== btn && !agentTooltipEl?.matches?.(":hover")) {
+          if (!agentTooltipPinned && document.activeElement !== btn) {
             hideAgentTooltip(true);
           }
         }, 90);
@@ -476,7 +468,7 @@
       btn.addEventListener("blur", () => {
         clearTimeout(agentTooltipHideTimer);
         agentTooltipHideTimer = setTimeout(() => {
-          if (document.activeElement !== btn && !agentTooltipEl?.matches?.(":hover")) {
+          if (document.activeElement !== btn) {
             hideAgentTooltip(true);
           }
         }, 40);
@@ -708,14 +700,26 @@
       }
     }
 
-    function mergeSkillsSnapshot(nextSnap, activeSet, isLatestRequest) {
+    function mergeSkillsSnapshot(nextSnap, activeSet, { allowShared = false } = {}) {
       if (!nextSnap) return;
-      if (!state.skillsSnapshot || (isLatestRequest && skillsInFlightCount <= 1)) {
-        state.skillsSnapshot = nextSnap;
+      if (!state.skillsSnapshot) {
+        const sharedVal = allowShared ? (nextSnap.shared ?? null) : null;
+        const agentsVal = (nextSnap.agents ?? []).filter((a) => activeSet.has(a.id));
+        const outdatedCount =
+          (sharedVal?.status === "outdated" ? 1 : 0) +
+          agentsVal.filter((a) => a.status === "outdated" && (!sharedVal || a.path !== sharedVal.path)).length;
+        state.skillsSnapshot = allowShared
+          ? nextSnap
+          : {
+            ...nextSnap,
+            shared: sharedVal,
+            agents: nextSnap.agents ?? [],
+            outdatedCount,
+          };
         return;
       }
       const prev = state.skillsSnapshot;
-      const mergedShared = activeSet.has(SHARED_SKILL_ID) && nextSnap.shared ? nextSnap.shared : prev.shared;
+      const mergedShared = allowShared && nextSnap.shared ? nextSnap.shared : prev.shared;
       const nextById = new Map((nextSnap.agents ?? []).map((a) => [a.id, a]));
       const mergedAgents = (prev.agents ?? []).map((a) => (activeSet.has(a.id) && nextById.has(a.id) ? nextById.get(a.id) : a));
       const outdatedCount =
@@ -734,6 +738,7 @@
       const unique = [...new Set(agentIds)].filter(Boolean);
       if (!unique.length) return { ok: true, stale: false, installed: [], failed: [] };
       const reqSeq = ++skillsInstallSeq;
+      const loadSeqAtStart = skillsLoadSeq;
       const navToken = state.obNavToken;
       const sessionSeq = state.obSessionSeq;
       const startMode = state.mode;
@@ -753,7 +758,11 @@
       );
       const installedAgentId = (entry) => (typeof entry === "string" ? entry : entry?.agent || "");
       const applyInstallOutcome = (installedEntries, failed, snapshot) => {
-        const activeTargets = unique.filter((id) => skillsTargetInstallSeq.get(id) === reqSeq);
+        const loadGenerationCurrent = loadSeqAtStart === skillsLoadSeq && !state.skillsLoading;
+        const activeTargets = unique.filter((id) => (
+          skillsTargetInstallSeq.get(id) === reqSeq &&
+          (id !== SHARED_SKILL_ID || loadGenerationCurrent)
+        ));
         if (!activeTargets.length) {
           return { staleTargets: true, installed: [], failed: [] };
         }
@@ -761,9 +770,12 @@
         const effectiveInstalledEntries = installedEntries.filter((entry) => activeSet.has(installedAgentId(entry)));
         const effectiveInstalled = effectiveInstalledEntries.map(installedAgentId);
         const effectiveFailed = failed.filter((f) => activeSet.has(f.agent));
+        const canUpdateShared = activeSet.has(SHARED_SKILL_ID) && loadGenerationCurrent;
         if (snapshot) {
-          mergeSkillsSnapshot(snapshot, activeSet, reqSeq === skillsInstallSeq);
-          state.skillsVerified = true;
+          mergeSkillsSnapshot(snapshot, activeSet, { allowShared: canUpdateShared });
+          if (canUpdateShared) {
+            state.skillsVerified = true;
+          }
         }
 
         const newBackups = effectiveInstalledEntries
@@ -807,8 +819,12 @@
             state.skillsUndetectedExpanded = true;
           }
         } else if (skillsInFlightCount <= 1) {
-          state.skillsForceOverwriteTargets.clear();
-          state.skillsConflictTarget = null;
+          for (const id of activeSet) {
+            state.skillsForceOverwriteTargets.delete(id);
+            if (state.skillsConflictTarget === id) {
+              state.skillsConflictTarget = null;
+            }
+          }
           if (isSameStep() && effectiveInstalled.length > 0) {
             showToast(
               newBackups.length > 0
@@ -866,7 +882,7 @@
             }
           }
           skillsInFlightCount = Math.max(0, skillsInFlightCount - 1);
-          if (skillsInFlightCount === 0 || isSameStep()) {
+          if (!state.skillsLoading && (skillsInFlightCount === 0 || isSameStep())) {
             state.skillsBusy = false;
           }
           if (isSameStep() || (startMode === "onboarding" && state.obStep === 3)) {
@@ -2237,6 +2253,7 @@
         // 4) Individual failure while shared is NOT yet installed -> NO "Continue Anyway"; Retry runs shared + failed targets
         // 5) Normal -> Back + Next (installs shared if needed + selected; advances only when shared is satisfied)
         const sharedReady = isSharedSkillSatisfied();
+        const skillsLocked = state.skillsBusy || state.skillsLoading;
         if (sharedConflict) {
           const hint = node("span", "ob-footer-hint--fail", t("obAgentsSharedConflictFooterHint"));
           hint.dataset.obSharedConflictHint = "true";
@@ -2249,7 +2266,7 @@
           const retryTargets = [...new Set([SHARED_SKILL_ID, ...failedIndividualIds])];
           const retryBtn = node("button", "ob-btn ob-btn--primary", t("obRetry"));
           retryBtn.type = "button";
-          retryBtn.disabled = state.skillsBusy;
+          retryBtn.disabled = skillsLocked;
           retryBtn.dataset.obNav = "retry-shared";
           retryBtn.addEventListener("click", async () => {
             const navToken = state.obNavToken;
@@ -2263,12 +2280,12 @@
           footer.append(makeBackBtn(2));
           const continueBtn = node("button", "ob-btn ob-btn--quiet", t("obAgentsContinueAnyway"));
           continueBtn.type = "button";
-          continueBtn.disabled = state.skillsBusy;
+          continueBtn.disabled = skillsLocked;
           continueBtn.dataset.obNav = "continue-anyway";
           continueBtn.addEventListener("click", () => void goObStep(4));
           const retryFailedBtn = node("button", "ob-btn ob-btn--primary", t("obAgentsRetryFailedBtn"));
           retryFailedBtn.type = "button";
-          retryFailedBtn.disabled = state.skillsBusy;
+          retryFailedBtn.disabled = skillsLocked;
           retryFailedBtn.dataset.obNav = "retry-failed";
           retryFailedBtn.addEventListener("click", async () => {
             const navToken = state.obNavToken;
@@ -2284,7 +2301,7 @@
           const retryAllTargets = [...new Set([SHARED_SKILL_ID, ...failedIndividualIds])];
           const retryBtn = node("button", "ob-btn ob-btn--primary", t("obAgentsRetryFailedBtn"));
           retryBtn.type = "button";
-          retryBtn.disabled = state.skillsBusy;
+          retryBtn.disabled = skillsLocked;
           retryBtn.dataset.obNav = "retry-shared";
           retryBtn.addEventListener("click", async () => {
             const navToken = state.obNavToken;
@@ -2296,7 +2313,7 @@
           footerRight.append(retryBtn);
         } else {
           footerRight.append(makeBackBtn(2));
-          const nextBtn = makePrimaryNextBtn(t("obNext"), () => void handleStep3Next(), state.skillsBusy);
+          const nextBtn = makePrimaryNextBtn(t("obNext"), () => void handleStep3Next(), skillsLocked);
           nextBtn.dataset.obNav = "next";
           footerRight.append(nextBtn);
         }

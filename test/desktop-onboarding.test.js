@@ -3832,3 +3832,309 @@ test("b84c120 cross-review: universal shared gate on all screens + Step 3 re-ent
     await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")');
   }
 });
+
+test("re-review Fix 1: delayed individual install response never overwrites newer shared conflict/not_installed/in-flight reload state", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, homeDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    desktop: true,
+    onboardingCompleted: false,
+  });
+
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") {
+      while (loadWaiters.length) loadWaiters.shift()();
+    }
+  });
+
+  await send("Page.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__race = {
+        failNextClaudeInstall: false,
+        holdNextInstall: false,
+        overrideHeldInstallResult: null,
+        releaseHeldInstall: null,
+        holdNextSkillsGet: false,
+        releaseSkillsGet: null,
+      };
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const u = typeof input === "string" ? input : (input && input.url) || "";
+        const method = ((init && init.method) || "GET").toUpperCase();
+        if (u.includes("/api/skills/install") && method === "POST") {
+          const body = JSON.parse(String(init?.body || "{}"));
+          if (window.__race.failNextClaudeInstall && Array.isArray(body.agents) && body.agents.includes("claude")) {
+            window.__race.failNextClaudeInstall = false;
+            const onlyShared = body.agents.filter((a) => a !== "claude");
+            const res = await origFetch(input, { ...init, body: JSON.stringify({ ...body, agents: onlyShared }) });
+            const data = await res.json();
+            data.failed = [...(data.failed || []), { agent: "claude", error: "Simulated write failure" }];
+            return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+          }
+          if (window.__race.holdNextInstall) {
+            window.__race.holdNextInstall = false;
+            let data;
+            if (window.__race.overrideHeldInstallResult === "fail-claude") {
+              window.__race.overrideHeldInstallResult = null;
+              const snapRes = await origFetch("./api/skills", { cache: "no-store", headers: init?.headers });
+              const snapshot = await snapRes.json();
+              data = { installed: [], failed: [{ agent: "claude", error: "Delayed simulated failure" }], snapshot };
+            } else {
+              const res = await origFetch(input, init);
+              data = await res.json();
+            }
+            await new Promise((resolve) => { window.__race.releaseHeldInstall = resolve; });
+            return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+          }
+        }
+        if (u.includes("/api/skills") && !u.includes("/install") && method === "GET" && window.__race.holdNextSkillsGet) {
+          window.__race.holdNextSkillsGet = false;
+          await new Promise((resolve) => { window.__race.releaseSkillsGet = resolve; });
+        }
+        return origFetch(input, init);
+      };
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_desktop_state") return { appVersion: "0.1.0", desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, onboardingCompleted: false, onboardingSkipped: false, shouldShowOnboarding: true, autoCheckUpdates: true, reduceTransparency: false, pendingSettings: null };
+            if (cmd === "set_onboarding_state") return { ok: true };
+            if (cmd === "get_cli_status") return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+            if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+            return {};
+          },
+        },
+        event: { listen: async () => () => {} },
+      };
+    })();`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Enter Step 3 -> install shared cleanly while Claude fails so Claude has a targeted Retry button.
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('window.__race.failNextClaudeInstall = true; document.querySelector("[data-ob-nav=\\"next\\"]").click();');
+  await waitFor('document.querySelector("[data-retry-agent=\\"claude\\"]")');
+
+  // Scenario 1A: Start individual Claude retry (delayed response carries stale snapshot where shared=up_to_date).
+  // While delayed, user modifies shared SKILL.md -> re-enters Step 3 -> fresh reload reports shared=custom (conflict)!
+  // Then delayed Claude retry resolves -> MUST NOT overwrite shared conflict or unlock Steps 4/5, while Claude itself updates!
+  await evaluate('window.__race.holdNextInstall = true; document.querySelector("[data-retry-agent=\\"claude\\"]").click();');
+  await waitFor('typeof window.__race.releaseHeldInstall === "function"');
+
+  await writeFile(join(homeDir, ".agents", "skills", "alibai", "SKILL.md"), "---\nname: alibai\n---\ncustom user edits\n", "utf8");
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-resolve-conflict=\\"shared\\"]")');
+
+  // Release the older delayed individual Claude install response (which still has shared=up_to_date in its JSON snapshot!)
+  await evaluate('window.__race.releaseHeldInstall(); window.__race.releaseHeldInstall = null;');
+  await waitFor('!document.querySelector("[data-installing-target=\\"claude\\"]") && !document.querySelector("[data-retry-agent=\\"claude\\"]")');
+
+  const after1A = await evaluate(`(() => ({
+    hasSharedConflictBtn: Boolean(document.querySelector('[data-resolve-conflict="shared"]')),
+    seg4Disabled: document.querySelector('[data-step-jump="4"]')?.disabled,
+    seg5Disabled: document.querySelector('[data-step-jump="5"]')?.disabled,
+    nextDisabled: document.querySelector('[data-ob-nav="next"]')?.disabled,
+    claudeInstalled: Boolean(document.querySelector('input[data-agent-id="claude"]')?.closest('.ob-agent-row')?.querySelector('.ob-agent-state--pass')),
+  }))()`);
+  assert.equal(after1A.hasSharedConflictBtn, true, "delayed individual install MUST NOT overwrite newer shared conflict");
+  assert.equal(after1A.seg4Disabled, true, "Step 4 segment MUST stay blocked while shared is conflicted");
+  assert.equal(after1A.seg5Disabled, true, "Step 5 segment MUST stay blocked while shared is conflicted");
+  assert.equal(after1A.nextDisabled, true, "Next CTA MUST stay disabled while shared is conflicted");
+  assert.equal(after1A.claudeInstalled, true, "Claude's own install result MUST still be reflected");
+
+  // Scenario 1B: Restore clean shared -> remove Claude skill -> start delayed individual Claude install (returning failure + stale shared=up_to_date)
+  // -> delete shared externally & start held GET /api/skills -> release delayed Claude install WHILE reload is STILL in flight!
+  await evaluate('document.querySelector("[data-resolve-conflict=\\"shared\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-conflict-replace=\\"shared\\"]")');
+  await evaluate('document.querySelector("[data-ob-conflict-replace=\\"shared\\"]").click()');
+  await waitFor('!document.querySelector("[data-resolve-conflict=\\"shared\\"]") && !document.querySelector("[data-step-jump=\\"4\\"]")?.disabled');
+
+  await rm(join(homeDir, ".claude", "skills", "alibai"), { recursive: true, force: true });
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("input[data-agent-id=\\"claude\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  // Ensure Claude is selected, then click Next (shared is already up_to_date so pending = ["claude"] only!)
+  await evaluate(`(() => {
+    const cb = document.querySelector('input[data-agent-id="claude"]');
+    if (!cb.checked) cb.click();
+    window.__race.holdNextInstall = true;
+    window.__race.overrideHeldInstallResult = "fail-claude";
+    document.querySelector('[data-ob-nav="next"]').click();
+  })()`);
+  await waitFor('typeof window.__race.releaseHeldInstall === "function"');
+
+  // Delete shared on disk & re-enter Step 3 with GET /api/skills held in flight
+  await rm(join(homeDir, ".agents", "skills", "alibai"), { recursive: true, force: true });
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('window.__race.holdNextSkillsGet = true; document.querySelector("[data-ob-nav=\\"next\\"]").click();');
+  await waitFor('typeof window.__race.releaseSkillsGet === "function"');
+
+  // Resolve delayed individual Claude install WHILE GET /api/skills is STILL in flight!
+  await evaluate('window.__race.releaseHeldInstall(); window.__race.releaseHeldInstall = null;');
+  await waitFor('document.querySelector("[data-retry-agent=\\"claude\\"]")');
+
+  const whileReloadInFlight = await evaluate(`(() => ({
+    seg4Disabled: document.querySelector('[data-step-jump="4"]')?.disabled,
+    seg5Disabled: document.querySelector('[data-step-jump="5"]')?.disabled,
+    hasContinueAnyway: Boolean(document.querySelector('[data-ob-nav="continue-anyway"]')),
+    retrySharedDisabled: document.querySelector('[data-ob-nav="retry-shared"]')?.disabled,
+    hasClaudeRetry: Boolean(document.querySelector('[data-retry-agent="claude"]')),
+  }))()`);
+  assert.equal(whileReloadInFlight.seg4Disabled, true, "Step 4 MUST stay blocked when delayed individual install finishes during in-flight reload");
+  assert.equal(whileReloadInFlight.seg5Disabled, true, "Step 5 MUST stay blocked when delayed individual install finishes during in-flight reload");
+  assert.equal(whileReloadInFlight.hasContinueAnyway, false, "Continue Anyway MUST NOT appear while reload is in flight");
+  assert.equal(whileReloadInFlight.retrySharedDisabled, true, "Footer CTA MUST stay disabled while reload is in flight");
+  assert.equal(whileReloadInFlight.hasClaudeRetry, true, "Claude's individual failure & targeted retry MUST still be reflected");
+
+  // Release reload (shared is now not_installed) -> Steps 4 & 5 stay blocked, Retry installs shared+Claude & advances to Step 4!
+  await evaluate('window.__race.releaseSkillsGet(); window.__race.releaseSkillsGet = null;');
+  await waitFor('Boolean(document.querySelector("[data-ob-nav=\\"retry-shared\\"]")) && !document.querySelector("[data-ob-nav=\\"retry-shared\\"]").disabled');
+  assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"4\\"]")?.disabled'), true);
+  assert.equal(await evaluate('document.querySelector("[data-step-jump=\\"5\\"]")?.disabled'), true);
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-nav=\\"continue-anyway\\"]"))'), false);
+  await evaluate('document.querySelector("[data-ob-nav=\\"retry-shared\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")');
+});
+
+test("re-review Fix 2: open i help popover never blocks real pointer clicks on checkboxes across 1280x840, 640x480, and 2-col undetected grid", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude", "codex", "cursor", "antigravity"],
+    desktop: true,
+    onboardingCompleted: false,
+  });
+
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") {
+      while (loadWaiters.length) loadWaiters.shift()();
+    }
+  });
+
+  await send("Page.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_desktop_state") return { appVersion: "0.1.0", desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, onboardingCompleted: false, onboardingSkipped: false, shouldShowOnboarding: true, autoCheckUpdates: true, reduceTransparency: false, pendingSettings: null };
+            if (cmd === "set_onboarding_state") return { ok: true };
+            if (cmd === "get_cli_status") return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+            if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+            return {};
+          },
+        },
+        event: { listen: async () => () => {} },
+      };
+    })();`,
+  });
+
+  const realClickSelector = async (selector) => {
+    const pt = await evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      const hit = document.elementFromPoint(x, y);
+      return { x, y, hitIsTooltip: Boolean(hit && hit.closest('#al-ob-agent-tooltip')), hitTag: hit?.tagName || null };
+    })()`);
+    assert.ok(pt, `element not found for real click: ${selector}`);
+    assert.equal(pt.hitIsTooltip, false, `tooltip MUST NOT intercept pointer hits on ${selector}`);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+  };
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] .ob-agent-info-btn")');
+
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+    await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+    if (await evaluate('document.querySelector(\'[data-ob-undetected-toggle="true"]\')?.getAttribute("aria-expanded") === "true"')) {
+      await evaluate('document.querySelector(\'[data-ob-undetected-toggle="true"]\').click()');
+    }
+    await evaluate('document.querySelector(".ob-stage").scrollTop = 0');
+
+    // 1. 1280x840: Open Cursor's i help via real click -> Cursor checkbox stays unchecked -> real click on Antigravity checkbox toggles it!
+    const cursorBefore = await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').checked');
+    const antiBefore = await evaluate('document.querySelector(\'input[data-agent-id="antigravity"]\').checked');
+    await realClickSelector('button[data-agent-info="cursor"]');
+    await waitFor('!document.getElementById("al-ob-agent-tooltip").hidden');
+    assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').checked'), cursorBefore, "clicking Cursor i MUST NOT toggle Cursor checkbox");
+
+    await realClickSelector('input[data-agent-id="antigravity"]');
+    assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="antigravity"]\').checked'), !antiBefore, `Antigravity checkbox MUST toggle on real click while Cursor tooltip is open (${theme})`);
+    assert.equal(await evaluate('document.getElementById("al-ob-agent-tooltip").hidden'), true, "outside click on Antigravity dismisses tooltip");
+    // Restore Antigravity state
+    await realClickSelector('input[data-agent-id="antigravity"]');
+    assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="antigravity"]\').checked'), antiBefore);
+
+    // Keyboard focus & Escape dismiss still work
+    await evaluate('document.querySelector(\'button[data-agent-info="codex"]\').focus()');
+    await waitFor('!document.getElementById("al-ob-agent-tooltip").hidden');
+    await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))');
+    await waitFor('document.getElementById("al-ob-agent-tooltip").hidden');
+
+    // 2. 640x480: Open Codex's i help (visually over lower row) -> zero clipping + real click on Cursor checkbox toggles it!
+    await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+    await evaluate('document.querySelector(".ob-stage").scrollTop = 0');
+    await realClickSelector('button[data-agent-info="codex"]');
+    await waitFor('!document.getElementById("al-ob-agent-tooltip").hidden');
+    const tip640 = await evaluate(`(() => {
+      const r = document.getElementById("al-ob-agent-tooltip").getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, vw: window.innerWidth, vh: window.innerHeight };
+    })()`);
+    assert.ok(tip640.left >= 0 && tip640.top >= 0 && tip640.right <= tip640.vw && tip640.bottom <= tip640.vh, "640x480 tooltip must stay within viewport");
+    await realClickSelector('input[data-agent-id="cursor"]');
+    assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').checked'), !cursorBefore, `640x480 Cursor checkbox MUST toggle via real click while Codex tooltip is open (${theme})`);
+    await realClickSelector('input[data-agent-id="cursor"]');
+    assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').checked'), cursorBefore);
+
+    // 3. Expanded 2-column undetected grid (1280x840): left & right column lower checkboxes remain clickable with scrollTop preserved!
+    await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+    await evaluate('document.querySelector(\'[data-ob-undetected-toggle="true"]\').click()');
+    await waitFor('document.querySelector(\'[data-ob-undetected-toggle="true"]\')?.getAttribute("aria-expanded") === "true"');
+    await evaluate('document.querySelector(".ob-stage").scrollTop = 180');
+    const scrollBefore = await evaluate('document.querySelector(".ob-stage").scrollTop');
+
+    // Left column: OpenCode i -> real click Gemini CLI checkbox below
+    const geminiBefore = await evaluate('document.querySelector(\'input[data-agent-id="gemini"]\').checked');
+    await realClickSelector('button[data-agent-info="opencode"]');
+    await waitFor('!document.getElementById("al-ob-agent-tooltip").hidden');
+    await realClickSelector('input[data-agent-id="gemini"]');
+    assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="gemini"]\').checked'), !geminiBefore, `2-col left column checkbox MUST toggle (${theme})`);
+    assert.equal(await evaluate('document.querySelector(".ob-stage").scrollTop'), scrollBefore, "scrollTop MUST be preserved on left-col toggle");
+    await realClickSelector('input[data-agent-id="gemini"]');
+
+    // Right column: GitHub Copilot CLI i -> real click Cline checkbox below
+    const clineBefore = await evaluate('document.querySelector(\'input[data-agent-id="cline"]\').checked');
+    await realClickSelector('button[data-agent-info="copilot"]');
+    await waitFor('!document.getElementById("al-ob-agent-tooltip").hidden');
+    await realClickSelector('input[data-agent-id="cline"]');
+    assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="cline"]\').checked'), !clineBefore, `2-col right column checkbox MUST toggle (${theme})`);
+    assert.equal(await evaluate('document.querySelector(".ob-stage").scrollTop'), scrollBefore, "scrollTop MUST be preserved on right-col toggle");
+    await realClickSelector('input[data-agent-id="cline"]');
+  }
+});

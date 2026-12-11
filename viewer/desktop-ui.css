@@ -943,7 +943,7 @@ label.ob-agent-row__name {
   word-break: keep-all;
   overflow-wrap: anywhere;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.08);
-  pointer-events: auto;
+  pointer-events: none;
 }
 
 .ob-agent-tooltip[hidden] {
