@@ -418,6 +418,10 @@ test("first-run onboarding card end-to-end: centered card, progress bar geometry
                 };
               }
               if (cmd === "set_onboarding_state") {
+                if (window.__mockState.failNextOnboardingSave) {
+                  window.__mockState.failNextOnboardingSave = false;
+                  return { ok: false };
+                }
                 window.__mockState.onboardingCompleted = Boolean(args?.completed);
                 window.__mockState.onboardingSkipped = Boolean(args?.skipped);
                 sessionStorage.setItem("__mockDesktopPrefs", JSON.stringify({
@@ -495,6 +499,7 @@ test("first-run onboarding card end-to-end: centered card, progress bar geometry
     const style = getComputedStyle(primary);
     return {
       hasProgress: Boolean(document.querySelector(".ob-progress")),
+      hasOuterBrand: Boolean(document.querySelector(".ob-brand")),
       hasWelcomeMark: Boolean(document.querySelector(".ob-welcome-mark")),
       subText: document.querySelector(".ob-step-heading p")?.textContent,
       cardWidth: Math.round(card.getBoundingClientRect().width),
@@ -505,6 +510,7 @@ test("first-run onboarding card end-to-end: centered card, progress bar geometry
     };
   })()`);
   assert.equal(welcomeCheck.hasProgress, false);
+  assert.equal(welcomeCheck.hasOuterBrand, false);
   assert.equal(welcomeCheck.hasWelcomeMark, true);
   assert.match(welcomeCheck.subText, /2분 안에 준비해 드립니다/);
   assert.equal(welcomeCheck.cardWidth, 620);
@@ -641,7 +647,16 @@ test("first-run onboarding card end-to-end: centered card, progress bar geometry
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
 
-  // Click "알리바이 시작하기 →" -> immediately persists onboardingCompleted and enters main viewer even with 0 runs!
+  // Verify save failure ({ ok: false }) with 0 runs stays on Step 5, shows error alert, and re-enables CTA for retry!
+  await evaluate('window.__mockState.failNextOnboardingSave = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]").click()');
+  await waitFor('document.querySelector(".ob-card .al-banner--fail[role=\\"alert\\"]")');
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().mode'), "onboarding");
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 5);
+  assert.equal(await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]")?.disabled'), false);
+  assert.equal(await evaluate('window.__mockState.onboardingCompleted'), false);
+
+  // Retry "알리바이 시작하기 →" -> immediately persists onboardingCompleted and enters main viewer even with 0 runs!
   await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]").click()');
   await waitFor('!document.querySelector(".al-desktop-overlay")');
   assert.equal(await evaluate('window.__mockState.onboardingCompleted'), true);
@@ -1903,4 +1918,223 @@ test("Step 4 empty device list, rescan-while-editing with platform-qualified key
 
   const afterWebOnly = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.deepEqual(afterWebOnly.presets["웹 전용 프리셋"], { targets: [], web: { widths: [375, 1440] } });
+});
+
+test("PR #103 review fixes: Step 3 in-flight install does not clobber navigation/re-entry, 850x556 toast never overlaps Step 5 CTA, and Step 5 save failure stays on Step 5 until retry succeeds", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude", "codex"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") consoleErrors.push(JSON.stringify(params));
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", {
+    width: 850,
+    height: 556,
+    deviceScaleFactor: 2,
+    mobile: false,
+  });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__holdNextSkillInstall = false;
+        window.__releaseSkillInstall = null;
+        window.__failNextFinishCount = 0;
+        const persisted = JSON.parse(sessionStorage.getItem("__pr103FixPrefs") || "null") || {
+          onboardingCompleted: false,
+          onboardingSkipped: false,
+        };
+        window.__fixState = {
+          onboardingCompleted: persisted.onboardingCompleted,
+          onboardingSkipped: persisted.onboardingSkipped,
+          finishAttempts: 0,
+        };
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const urlStr = typeof input === "string" ? input : input.url;
+          const method = (init?.method || "GET").toUpperCase();
+          if (method === "POST" && urlStr.includes("/api/skills/install") && window.__holdNextSkillInstall) {
+            window.__holdNextSkillInstall = false;
+            await new Promise((resolve) => { window.__releaseSkillInstall = resolve; });
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd, args) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.1.0",
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  onboardingCompleted: window.__fixState.onboardingCompleted,
+                  onboardingSkipped: window.__fixState.onboardingSkipped,
+                  shouldShowOnboarding: !window.__fixState.onboardingCompleted && !window.__fixState.onboardingSkipped,
+                  autoCheckUpdates: true,
+                  reduceTransparency: false,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "set_onboarding_state") {
+                window.__fixState.finishAttempts++;
+                if (window.__failNextFinishCount > 0) {
+                  window.__failNextFinishCount--;
+                  throw new Error("Simulated desktop.json write failure (EIO)");
+                }
+                window.__fixState.onboardingCompleted = Boolean(args?.completed);
+                window.__fixState.onboardingSkipped = Boolean(args?.skipped);
+                sessionStorage.setItem("__pr103FixPrefs", JSON.stringify({
+                  onboardingCompleted: window.__fixState.onboardingCompleted,
+                  onboardingSkipped: window.__fixState.onboardingSkipped,
+                }));
+                return { ok: true };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "idle", currentVersion: "0.1.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // 0. Verify outer .ob-brand is removed on Welcome while card is centered and welcome icon/copy remain
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  const welcomeLayout = await evaluate(`(() => {
+    const card = document.querySelector(".ob-card").getBoundingClientRect();
+    return {
+      hasBrand: Boolean(document.querySelector(".ob-brand")),
+      hasWelcomeMark: Boolean(document.querySelector(".ob-welcome-mark")),
+      topGap: Math.round(card.top),
+      bottomGap: Math.round(window.innerHeight - card.bottom),
+    };
+  })()`);
+  assert.equal(welcomeLayout.hasBrand, false);
+  assert.equal(welcomeLayout.hasWelcomeMark, true);
+  assert.ok(Math.abs(welcomeLayout.topGap - welcomeLayout.bottomGap) <= 4, `Expected centered card, got gaps ${JSON.stringify(welcomeLayout)}`);
+
+  // 1a. Fix #1: Start delayed Step 3 install -> jump Step 3 -> Step 5 via progress bar -> resolve delayed install -> MUST stay on Step 5!
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('window.__holdNextSkillInstall = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('typeof window.__releaseSkillInstall === "function"');
+  // Jump to Step 5 while install is in-flight
+  await evaluate('document.querySelector("[data-step-jump=\\"5\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  // Resolve delayed install -> user MUST stay on Step 5!
+  await evaluate('window.__releaseSkillInstall(); window.__releaseSkillInstall = null;');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 5);
+  assert.equal(await evaluate('document.querySelector(".ob-card h1")?.textContent'), "시작하기");
+
+  // 1b. Fix #1: Start delayed Step 3 install -> close & re-enter onboarding -> resolve delayed install -> new session unaffected & buttons not stuck!
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  // Select an uninstalled agent (cursor) so clicking Next triggers /api/skills/install
+  await evaluate('document.querySelector(\'input[data-agent-id="cursor"]\').click()');
+  await evaluate('window.__holdNextSkillInstall = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('typeof window.__releaseSkillInstall === "function"');
+  // Jump to Step 1 -> skip onboarding -> reopen onboarding cleanly while install is still held
+  await evaluate('document.querySelector("[data-step-jump=\\"1\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"skip\\"]").click()');
+  await waitFor('!document.querySelector(".al-desktop-overlay")');
+  await evaluate('void window.AlibaiDesktopUI.openOnboarding()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('window.__releaseSkillInstall(); window.__releaseSkillInstall = null;');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 1);
+  // Returning to Step 3 must NOT be stuck disabled
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+
+  // 2. Fix #2: Save preset on Step 4 -> immediately land on Step 5 at 850x556 -> verify toast NEVER overlaps CTA or footer in Light & Dark!
+  await evaluate('document.querySelector("[data-step-jump=\\"4\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기" && document.querySelector(".al-toast")?.classList.contains("al-toast--show")');
+
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+    const overlap = await evaluate(`(() => {
+      const toast = document.querySelector(".al-toast.al-toast--show");
+      const btn = document.querySelector("[data-ob-nav=\\"start-app\\"]");
+      const footer = document.querySelector(".ob-card-footer");
+      const card = document.querySelector(".ob-card");
+      const tr = toast.getBoundingClientRect();
+      const br = btn.getBoundingClientRect();
+      const fr = footer.getBoundingClientRect();
+      const cr = card.getBoundingClientRect();
+      const intersects = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+      const pts = [
+        [br.left + br.width / 2, br.top + br.height / 2],
+        [br.left + 4, br.top + br.height / 2],
+        [br.right - 4, br.top + br.height / 2],
+        [br.left + br.width / 2, br.top + 4],
+        [br.left + br.width / 2, br.bottom - 4],
+      ];
+      const hitChecks = pts.map(([x, y]) => {
+        const el = document.elementFromPoint(x, y);
+        return Boolean(el && (el === btn || btn.contains(el)));
+      });
+      return {
+        toastVisible: tr.width > 0 && tr.height > 0,
+        intersectsBtn: intersects(tr, br),
+        intersectsFooter: intersects(tr, fr),
+        intersectsCard: intersects(tr, cr),
+        toastBottom: Math.round(tr.bottom),
+        cardTop: Math.round(cr.top),
+        allHitsReachBtn: hitChecks.every(Boolean),
+      };
+    })()`);
+    assert.equal(overlap.toastVisible, true, theme);
+    assert.equal(overlap.intersectsBtn, false, `${theme} toast must not intersect start-app button: ${JSON.stringify(overlap)}`);
+    assert.equal(overlap.intersectsFooter, false, `${theme} toast must not intersect footer: ${JSON.stringify(overlap)}`);
+    assert.equal(overlap.intersectsCard, false, `${theme} toast must not intersect onboarding card: ${JSON.stringify(overlap)}`);
+    assert.equal(overlap.allHitsReachBtn, true, `${theme} start-app button must be directly clickable across center & edges`);
+  }
+
+  // 3. Fix #3: Step 5 save failure -> MUST stay on Step 5, show error alert, re-enable CTA -> retry succeeds & persists across reload!
+  await evaluate('window.__failNextFinishCount = 1');
+  await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]").click()');
+  await waitFor('document.querySelector(".ob-card .al-banner--fail[role=\\"alert\\"]")?.textContent.includes("Simulated desktop.json write failure")');
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().mode'), "onboarding");
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 5);
+  assert.equal(await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]")?.disabled'), false);
+  assert.equal(await evaluate('window.__fixState.onboardingCompleted'), false);
+
+  // Retry succeeds -> immediately closes onboarding, enters main screen showing pre-existing run, and persists across reload!
+  await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]").click()');
+  await waitFor('!document.querySelector(".al-desktop-overlay") && document.getElementById("app")?.textContent.includes("Pre-existing run")');
+  assert.equal(await evaluate('window.__fixState.onboardingCompleted'), true);
+
+  const reloaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.reload");
+  await reloaded;
+  await waitFor('document.getElementById("app")?.textContent.includes("Pre-existing run")');
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-desktop-overlay"))'), false);
+  assert.deepEqual(consoleErrors, []);
 });

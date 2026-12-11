@@ -418,6 +418,8 @@ const messages = {
     obFirstPromptLogicWithPreset: "Update this logic and review it with alibai using the “{preset}” preset. Compare before-and-after outputs and errors with the same input.",
     obFirstSelectedPresetTag: "Preset: {preset}",
     obFirstStartAppCta: "Start Alibai",
+    obFinishSaveErrorTitle: "Could not save onboarding completion",
+    obFinishSaveErrorDesc: "Alibai could not persist your setup state. Please try again.",
     // Settings tabs
     stNavCli: "CLI",
     stNavAgents: "Agents",
@@ -915,6 +917,8 @@ const messages = {
     obFirstPromptLogicWithPreset: "이 로직을 수정한 뒤 “{preset}” 프리셋으로 alibai 검수해줘. 같은 입력으로 변경 전후의 출력과 오류를 비교해 남겨줘.",
     obFirstSelectedPresetTag: "프리셋: {preset}",
     obFirstStartAppCta: "알리바이 시작하기",
+    obFinishSaveErrorTitle: "온보딩 완료 상태를 저장하지 못했습니다",
+    obFinishSaveErrorDesc: "설정 저장 중 오류가 발생했습니다. 다시 시도해 주세요.",
     // Settings tabs
     stNavCli: "CLI",
     stNavAgents: "에이전트",
@@ -1412,6 +1416,8 @@ const messages = {
     obFirstPromptLogicWithPreset: "このロジックを修正してから「{preset}」プリセットで alibai 検証して。同じ入力で変更前後の出力とエラーを比較して残して。",
     obFirstSelectedPresetTag: "プリセット: {preset}",
     obFirstStartAppCta: "Alibai をはじめる",
+    obFinishSaveErrorTitle: "オンボーディング完了状態を保存できませんでした",
+    obFinishSaveErrorDesc: "設定の保存中にエラーが発生しました。もう一度お試しください。",
     // Settings tabs
     stNavCli: "CLI",
     stNavAgents: "エージェント",

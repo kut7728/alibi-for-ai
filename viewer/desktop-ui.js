@@ -194,12 +194,20 @@
     let overlayEl = null;
     let toastEl = null;
     let toastTimer = null;
+    let cliLoadSeq = 0;
+    let cliActionSeq = 0;
+    let skillsLoadSeq = 0;
+    let skillsInstallSeq = 0;
+    let devicesLoadSeq = 0;
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
       appVersion: "0.1.0",
       desktopSessionToken: "",
       obStep: 1, // 1..5
+      obNavToken: 0,
+      obFinishing: false,
+      obFinishError: null,
       settingsTab: "cli", // 'cli' | 'agents' | 'devices' | 'updates'
 
       // CLI state
@@ -274,6 +282,7 @@
         toastEl.setAttribute("aria-live", "polite");
         document.body.append(toastEl);
       }
+      toastEl.classList.toggle("al-toast--onboarding", state.mode === "onboarding");
       toastEl.replaceChildren(createIcon(tone === "fail" ? "alert" : "check"), node("span", "", text));
       toastEl.classList.add("al-toast--show");
       clearTimeout(toastTimer);
@@ -302,23 +311,38 @@
     }
 
     async function loadCliStatus() {
+      const seq = ++cliLoadSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
       state.cliBusy = true;
       render();
       try {
-        state.cliStatus = await host.desktopInvoke("get_cli_status");
+        const nextStatus = await host.desktopInvoke("get_cli_status");
+        if (seq !== cliLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
+        state.cliStatus = nextStatus;
         state.cliActionError = null;
         state.cliPermissionManualCmd = null;
         state.cliConfirmSwitch = false;
         state.cliPendingAction = null;
       } catch (err) {
+        if (seq !== cliLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.cliActionError = String(err?.message ?? err);
       } finally {
-        state.cliBusy = false;
-        render();
+        if (seq === cliLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+          state.cliBusy = false;
+          render();
+        }
       }
     }
 
     async function runCliInstall(replaceExisting) {
+      const seq = ++cliActionSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
       const replacing = Boolean(replaceExisting);
       state.cliPendingAction = { kind: replacing ? "switch" : "install" };
       state.cliBusy = true;
@@ -327,6 +351,9 @@
       render();
       try {
         const res = await host.desktopInvoke("install_cli_command", { replaceExisting: replacing });
+        if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         if (res?.status) state.cliStatus = res.status;
         if (res?.outcome === "installed" || res?.outcome === "already_installed") {
           state.cliConfirmSwitch = false;
@@ -349,14 +376,22 @@
           state.cliActionError = res.message || res.status?.error || "Failed to install CLI.";
         }
       } catch (err) {
+        if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.cliActionError = String(err?.message ?? err);
       } finally {
-        state.cliBusy = false;
-        render();
+        if (seq === cliActionSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+          state.cliBusy = false;
+          render();
+        }
       }
     }
 
     async function runCliRepair() {
+      const seq = ++cliActionSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
       state.cliPendingAction = { kind: "repair" };
       state.cliBusy = true;
       state.cliActionError = null;
@@ -364,6 +399,9 @@
       render();
       try {
         const res = await host.desktopInvoke("repair_cli_command");
+        if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         if (res?.status) state.cliStatus = res.status;
         if (res?.outcome === "repaired" || res?.outcome === "installed") {
           state.cliPendingAction = null;
@@ -374,10 +412,15 @@
           state.cliActionError = res.message || res.status?.error || "Failed to repair CLI.";
         }
       } catch (err) {
+        if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.cliActionError = String(err?.message ?? err);
       } finally {
-        state.cliBusy = false;
-        render();
+        if (seq === cliActionSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+          state.cliBusy = false;
+          render();
+        }
       }
     }
 
@@ -393,12 +436,18 @@
     }
 
     async function loadSkills(preserveSelection = false) {
+      const seq = ++skillsLoadSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
       state.skillsBusy = true;
       render();
       try {
         const res = await fetch("./api/skills", { cache: "no-store", headers: skillHeaders() });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const snap = await res.json();
+        if (seq !== skillsLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.skillsSnapshot = snap;
         if (!preserveSelection) {
           state.skillsSelected = new Set(
@@ -414,16 +463,29 @@
       } catch {
         // Keep previous snapshot if unavailable.
       } finally {
-        state.skillsBusy = false;
-        render();
+        if (seq === skillsLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+          state.skillsBusy = false;
+          render();
+        }
       }
     }
 
     async function installSelectedSkills(agentIds, forceOverride) {
       const unique = [...new Set(agentIds)].filter(Boolean);
-      if (!unique.length) return;
+      if (!unique.length) return { ok: true, stale: false, installed: [], failed: [] };
+      const seq = ++skillsInstallSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
+      const startStep = state.obStep;
+      const isStale = () => (
+        seq !== skillsInstallSeq ||
+        state.mode !== startMode ||
+        (startMode === "onboarding" && (state.obNavToken !== navToken || state.obStep !== startStep))
+      );
       state.skillsBusy = true;
       render();
+      let installed = [];
+      let failed = [];
       try {
         const res = await fetch("./api/skills/install", {
           method: "POST",
@@ -432,28 +494,31 @@
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (data.snapshot) state.skillsSnapshot = data.snapshot;
-        state.skillsLastResult = {
-          installed: Array.isArray(data.installed) ? data.installed : [],
-          failed: Array.isArray(data.failed) ? data.failed : [],
-        };
-        if (state.skillsLastResult.failed.length > 0) {
-          state.skillsSelected = new Set(state.skillsLastResult.failed.map((f) => f.agent));
+        if (data.snapshot && seq === skillsInstallSeq) state.skillsSnapshot = data.snapshot;
+        installed = Array.isArray(data.installed) ? data.installed : [];
+        failed = Array.isArray(data.failed) ? data.failed : [];
+        if (isStale()) return { ok: failed.length === 0, stale: true, installed, failed };
+        state.skillsLastResult = { installed, failed };
+        if (failed.length > 0) {
+          state.skillsSelected = new Set(failed.map((f) => f.agent));
         } else {
           state.skillsSelected = new Set();
           state.skillsForceOverwrite = false;
-          if (state.skillsLastResult.installed.length > 0) {
-            showToast(t("obAgentsToastInstalled", { count: state.skillsLastResult.installed.length }));
+          if (installed.length > 0) {
+            showToast(t("obAgentsToastInstalled", { count: installed.length }));
           }
         }
+        return { ok: failed.length === 0, stale: false, installed, failed };
       } catch (err) {
-        state.skillsLastResult = {
-          installed: [],
-          failed: unique.map((id) => ({ agent: id, error: String(err?.message ?? err) })),
-        };
+        failed = unique.map((id) => ({ agent: id, error: String(err?.message ?? err) }));
+        if (isStale()) return { ok: false, stale: true, installed: [], failed };
+        state.skillsLastResult = { installed: [], failed };
+        return { ok: false, stale: false, installed: [], failed };
       } finally {
-        state.skillsBusy = false;
-        render();
+        if (!isStale()) {
+          state.skillsBusy = false;
+          render();
+        }
       }
     }
 
@@ -523,6 +588,9 @@
     }
 
     async function loadDevices(resetDraft = false) {
+      const seq = ++devicesLoadSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
       state.devicesBusy = true;
       state.devicesError = null;
       render();
@@ -530,6 +598,9 @@
         const res = await fetch("./api/devices", { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (seq !== devicesLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.deviceData = data;
         const names = Object.keys(data?.presets ?? {});
         if (resetDraft) {
@@ -544,10 +615,15 @@
           }
         }
       } catch (err) {
+        if (seq !== devicesLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.devicesError = String(err?.message ?? err);
       } finally {
-        state.devicesBusy = false;
-        render();
+        if (seq === devicesLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+          state.devicesBusy = false;
+          render();
+        }
       }
     }
 
@@ -683,8 +759,18 @@
       render();
     }
 
+    function resetOnboardingTransientState() {
+      state.cliBusy = false;
+      state.skillsBusy = false;
+      state.devicesBusy = false;
+      state.obFinishing = false;
+      state.obFinishError = null;
+    }
+
     async function goObStep(step) {
       const target = Math.max(1, Math.min(5, step));
+      state.obNavToken++;
+      resetOnboardingTransientState();
       if (target !== 2) state.cliPendingAction = null;
       if (target === 5) {
         state.copiedPrompt = false;
@@ -703,20 +789,37 @@
     }
 
     async function finishOnboarding({ completed, skipped }) {
+      const navToken = state.obNavToken;
+      state.obFinishing = true;
+      state.obFinishError = null;
+      render();
       try {
-        await host.desktopInvoke("set_onboarding_state", {
+        const res = await host.desktopInvoke("set_onboarding_state", {
           completed: Boolean(completed),
           skipped: Boolean(skipped),
         });
-      } catch {
-        // Proceed to viewer even if persistence fails.
+        if (res && typeof res === "object" && res.ok === false) {
+          throw new Error(res.error || res.message || t("obFinishSaveErrorDesc"));
+        }
+      } catch (err) {
+        if (state.mode !== "onboarding" || state.obNavToken !== navToken) return;
+        state.obFinishing = false;
+        const msg = err && typeof err === "object" && "message" in err ? String(err.message || "") : String(err || "");
+        state.obFinishError = msg.trim() || t("obFinishSaveErrorDesc");
+        render();
+        return;
       }
+      if (state.mode !== "onboarding" || state.obNavToken !== navToken) return;
+      state.obNavToken++;
+      resetOnboardingTransientState();
       state.mode = null;
       render();
       await host.refreshRuns();
     }
 
     async function openOnboarding() {
+      state.obNavToken++;
+      resetOnboardingTransientState();
       state.mode = "onboarding";
       state.obStep = 1;
       state.copiedPrompt = false;
@@ -724,10 +827,13 @@
       state.obChosenPresetName = null;
       state.obValidationError = null;
       state.obOverwriteConflictName = null;
+      state.skillsLastResult = null;
       render();
     }
 
     async function openSettings(tab = "cli", triggerCheck = false) {
+      state.obNavToken++;
+      resetOnboardingTransientState();
       state.mode = "settings";
       state.settingsTab = ["cli", "agents", "devices", "updates"].includes(tab) ? tab : "cli";
       state.skillsShowAddDrawer = false;
@@ -746,6 +852,8 @@
 
     function closeOverlay() {
       if (state.mode === "settings") {
+        state.obNavToken++;
+        resetOnboardingTransientState();
         state.mode = null;
         render();
       }
@@ -1217,13 +1325,20 @@
           ),
         );
 
+        if (state.obFinishError) {
+          const errBanner = buildBanner("fail", "alert", t("obFinishSaveErrorTitle"), state.obFinishError);
+          errBanner.setAttribute("role", "alert");
+          content.append(errBanner);
+        }
+
         const skipBtn = node("button", "ob-btn ob-btn--quiet", t("obLaterInSettings"));
         skipBtn.type = "button";
+        skipBtn.disabled = state.obFinishing;
         skipBtn.dataset.obNav = "skip";
         skipBtn.addEventListener("click", () => void finishOnboarding({ completed: false, skipped: true }));
         footer.append(skipBtn);
 
-        const startBtn = makePrimaryNextBtn(t("obStart"), () => void goObStep(2));
+        const startBtn = makePrimaryNextBtn(t("obStart"), () => void goObStep(2), state.obFinishing);
         startBtn.dataset.obNav = "next";
         footerRight.append(startBtn);
       }
@@ -1494,8 +1609,15 @@
             await goObStep(4);
             return;
           }
-          await installSelectedSkills(pending);
-          if ((state.skillsLastResult?.failed?.length ?? 0) === 0) {
+          const navToken = state.obNavToken;
+          const result = await installSelectedSkills(pending);
+          if (
+            result?.ok &&
+            !result.stale &&
+            state.mode === "onboarding" &&
+            state.obStep === 3 &&
+            state.obNavToken === navToken
+          ) {
             await goObStep(4);
           }
         };
@@ -1532,6 +1654,8 @@
             render();
             return;
           }
+          const navToken = state.obNavToken;
+          const stillOnStep4 = () => state.mode === "onboarding" && state.obStep === 4 && state.obNavToken === navToken;
 
           if (isCreatingNew) {
             const presetName = (state.obPresetName || "").trim();
@@ -1564,6 +1688,7 @@
                 setDefault: state.obSetDefault,
                 createOnly: !allowOverwrite,
               });
+              if (!stillOnStep4()) return;
               state.obOverwriteConflictName = null;
               state.obPresetDirty = false;
               state.obChosenPresetName = presetName;
@@ -1571,6 +1696,7 @@
               state.devicesBusy = false;
               await goObStep(5);
             } catch (err) {
+              if (!stillOnStep4()) return;
               if (err?.status === 409 && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
                 state.obOverwriteConflictName = presetName;
                 state.devicesError = null;
@@ -1605,12 +1731,14 @@
               name: existingName,
               preset,
             });
+            if (!stillOnStep4()) return;
             state.obPresetDirty = false;
             state.obChosenPresetName = existingName;
             showToast(t("obDevicesToastSaved", { name: existingName }));
             state.devicesBusy = false;
             await goObStep(5);
           } catch (err) {
+            if (!stillOnStep4()) return;
             state.devicesError = String(err?.message ?? err);
             state.devicesBusy = false;
             render();
@@ -1948,10 +2076,17 @@
         composer.setAttribute("aria-label", t("obFirstComposerLabel"));
         content.append(composer);
 
+        if (state.obFinishError) {
+          const errBanner = buildBanner("fail", "alert", t("obFinishSaveErrorTitle"), state.obFinishError);
+          errBanner.setAttribute("role", "alert");
+          content.append(errBanner);
+        }
+
         footerRight.append(makeBackBtn(4));
         const enterAppBtn = makePrimaryNextBtn(
           t("obFirstStartAppCta"),
           () => void finishOnboarding({ completed: true, skipped: false }),
+          state.obFinishing,
         );
         enterAppBtn.dataset.obNav = "start-app";
         footerRight.append(enterAppBtn);
@@ -1960,8 +2095,7 @@
       footer.append(footerRight);
       card.append(stage, footer);
 
-      const brand = node("div", "ob-brand", createAppIcon(24), node("span", "", "Alibai"));
-      const shell = node("div", "ob-shell", brand, card);
+      const shell = node("div", "ob-shell", card);
       return node("div", "al-desktop-overlay al-desktop-overlay--onboarding", shell);
     }
 
@@ -2877,6 +3011,9 @@
 
     function render() {
       if (!active) return;
+      if (toastEl) {
+        toastEl.classList.toggle("al-toast--onboarding", state.mode === "onboarding");
+      }
       if (!state.mode) {
         if (overlayEl) {
           overlayEl.remove();
