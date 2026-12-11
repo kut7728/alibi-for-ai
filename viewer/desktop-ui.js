@@ -758,7 +758,9 @@
 
     async function goObStep(step) {
       const target = Math.max(1, Math.min(5, step));
-      if (target === 5 && state.obStep5Loading) return;
+      if (target === 5 && (state.obStep5Loading || (state.mode === "onboarding" && state.obStep === 5))) {
+        return;
+      }
       const token = ++state.obStepNavToken;
       stopFirstRunWatcher();
       state.step5BaselineReady = false;

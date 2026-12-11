@@ -1728,27 +1728,47 @@ test("edge-case #2 & #3: Step 5 freezes pre-entry baseline before rendering, han
   assert.equal(await evaluate('Boolean(document.querySelector(".al-run-arrival-card"))'), false);
   assert.equal(await evaluate('document.querySelector(".ob-footer").textContent.includes("검수 결과 열기")'), false);
 
-  // Finish earlyRunId (verdict + summary, NO endedAt) with a delayed follow-up check -> arrival card & "검수 결과 열기" appear!
+  // Re-click active Step 5 button while on Step 5 with in-progress run: MUST be a pure no-op (must NOT trigger a new baseline fetch or reset state)!
+  await evaluate('window.__delayNextRunsFetch = true');
+  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await evaluate('window.__releaseDelayedRunsFetch'), null);
+  assert.equal(await evaluate('window.__delayNextRunsFetch'), true);
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 5);
+
+  // Hold the follow-up check, complete earlyRunId (verdict + summary, NO endedAt), then release follow-up -> arrival card & "검수 결과 열기" appear!
+  await evaluate('window.__emitEvent("alibai://runs-changed", { added: [], modified: ["' + earlyRunId + '"], removed: [] })');
+  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
   await store.mutate(earlyRunId, async (run) => {
     run.verdict = "pass";
     run.summary = "Early run completed without endedAt.";
   });
-  await evaluate('window.__delayNextRunsFetch = true');
-  await evaluate('window.__emitEvent("alibai://runs-changed", { added: [], modified: ["' + earlyRunId + '"], removed: [] })');
-  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
   await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
   await waitFor('Boolean(document.querySelector(".al-run-arrival-card"))');
   assert.equal(await evaluate('document.querySelector(".al-run-arrival-title")?.textContent'), "2단계에서 시작된 진행 중 검수");
   assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
 
+  // Re-click active Step 5 button while arrival card & "검수 결과 열기" are already visible: MUST keep card & button intact!
+  await evaluate('window.__delayNextRunsFetch = true');
+  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await evaluate('window.__releaseDelayedRunsFetch'), null);
+  assert.equal(await evaluate('window.__delayNextRunsFetch'), true);
+  await evaluate('window.__delayNextRunsFetch = false');
+  assert.equal(await evaluate('document.querySelector(".al-run-arrival-title")?.textContent'), "2단계에서 시작된 진행 중 검수");
+  assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
+
   // (b) Re-enter Step 5 fresh (via Step 4 -> Step 5): earlyRunId is now already completed (excluded),
-  // and a brand-new run started right after Step 5 becomes active (without endedAt, with delayed follow-up check) arrives cleanly!
+  // and a brand-new run started right after Step 5 becomes active (without endedAt, while follow-up check is held) arrives cleanly!
   await evaluate('document.querySelectorAll(".ob-step-dot")[3].click()');
   await waitFor('document.querySelector(".step-title")?.textContent === "자주 검수할 기기와 웹 폭을 골라 두세요"');
   await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
   await waitFor('window.AlibaiDesktopUI.getState().obStep === 5 && document.querySelector(".ob-body")?.textContent.includes("새 검수 결과를 기다리는 중")');
 
   const freshRunId = randomUUID();
+  await evaluate('window.__delayNextRunsFetch = true');
+  await evaluate('window.__emitEvent("alibai://runs-changed", { added: ["' + freshRunId + '"], modified: [], removed: [] })');
+  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
   await store.start({
     formatVersion: 2,
     id: freshRunId,
@@ -1764,9 +1784,6 @@ test("edge-case #2 & #3: Step 5 freezes pre-entry baseline before rendering, han
     run.verdict = "pass";
     run.summary = "Fresh post-Step-5 run completed without endedAt.";
   });
-  await evaluate('window.__delayNextRunsFetch = true');
-  await evaluate('window.__emitEvent("alibai://runs-changed", { added: ["' + freshRunId + '"], modified: [], removed: [] })');
-  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
   await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
   await waitFor('document.querySelector(".al-run-arrival-title")?.textContent === "5단계 이후 시작된 새 검수"');
   assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
