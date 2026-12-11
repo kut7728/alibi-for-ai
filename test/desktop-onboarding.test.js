@@ -1574,7 +1574,7 @@ test("edge-case #1: platform-qualified target keys preserve iOS and Android targ
   assert.equal(saved.defaultPresets.web, "WebOnly");
 });
 
-test("edge-case #2 & #3: Step 5 excludes only already-completed runs, detects runs started during Step 2 on finish, and ignores stale delayed Step 5 baseline fetches", { skip: !chromium, timeout: 45000 }, async (t) => {
+test("edge-case #2 & #3: Step 5 freezes pre-entry baseline before rendering, handles delayed/failed baseline fetches, and never absorbs post-entry completions", { skip: !chromium, timeout: 45000 }, async (t) => {
   const { root, dataDir, url, desktopSessionToken } = await isolatedFixture(t, {
     agents: ["claude"],
     seedRun: true, // Pre-existing ALREADY-COMPLETED run must remain excluded!
@@ -1591,13 +1591,20 @@ test("edge-case #2 & #3: Step 5 excludes only already-completed runs, detects ru
       (() => {
         const listeners = new Map();
         window.__delayNextRunsFetch = false;
+        window.__failNextRunsFetch = false;
         window.__releaseDelayedRunsFetch = null;
         const origFetch = window.fetch.bind(window);
         window.fetch = async (input, init) => {
           const urlStr = typeof input === "string" ? input : input.url;
-          if (window.__delayNextRunsFetch && urlStr.includes("/api/runs")) {
-            window.__delayNextRunsFetch = false;
-            await new Promise((resolve) => { window.__releaseDelayedRunsFetch = resolve; });
+          if (urlStr.includes("/api/runs")) {
+            if (window.__delayNextRunsFetch) {
+              window.__delayNextRunsFetch = false;
+              await new Promise((resolve) => { window.__releaseDelayedRunsFetch = resolve; });
+            }
+            if (window.__failNextRunsFetch) {
+              window.__failNextRunsFetch = false;
+              return new Response("Simulated baseline failure", { status: 500 });
+            }
           }
           return origFetch(input, init);
         };
@@ -1652,21 +1659,49 @@ test("edge-case #2 & #3: Step 5 excludes only already-completed runs, detects ru
   await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
   await waitFor('document.querySelector(".ob-steps")');
 
-  // Edge case #3: Delay Step 5 /api/runs fetch -> click Step 5 -> immediately click Step 3 while fetch is in flight -> resolve delayed fetch -> MUST stay on Step 3!
+  // (d1) Delayed baseline fetch while user navigates to Step 3: Step 5 MUST NOT render before baseline resolves,
+  // and resolving the stale fetch MUST keep the UI on Step 3!
   await evaluate('window.__delayNextRunsFetch = true');
   await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
   await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 2);
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-prompt-quote"))'), false);
   await evaluate('document.querySelectorAll(".ob-step-dot")[2].click()');
   await waitFor('document.querySelector(".step-title")?.textContent === "사용 중인 AI 에이전트에 스킬을 설치하세요"');
-  await evaluate('window.__releaseDelayedRunsFetch()');
+  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 3);
-  assert.equal(
-    await evaluate('document.querySelector(".step-title")?.textContent'),
-    "사용 중인 AI 에이전트에 스킬을 설치하세요",
-  );
 
-  // Edge case #2: Start an UNFINISHED run while still before Step 5 (e.g. during Step 2/3)
+  // (d2) Delayed baseline fetch while user closes onboarding (via Welcome "나중에 설정에서 진행"):
+  // resolving delayed fetch MUST NOT reopen onboarding!
+  await evaluate('window.__delayNextRunsFetch = true');
+  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
+  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
+  await evaluate('document.querySelectorAll(".ob-step-dot")[0].click()');
+  await waitFor('Boolean(document.querySelector(".welcome-title"))');
+  await evaluate('document.querySelector(".ob-footer .al-btn--quiet").click()');
+  await waitFor('!document.querySelector(".al-desktop-overlay")');
+  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-desktop-overlay"))'), false);
+
+  // Reopen onboarding cleanly and navigate to Step 2
+  await evaluate('void window.AlibaiDesktopUI.openOnboarding()');
+  await waitFor('Boolean(document.querySelector(".welcome-title"))');
+  await evaluate('document.querySelector(".ob-footer .al-btn--prominent").click()');
+  await waitFor('document.querySelector(".ob-steps")');
+
+  // (c) Delayed baseline fetch fails (HTTP 500): UI stays un-wedged on Step 2 and user can retry cleanly!
+  await evaluate('window.__delayNextRunsFetch = true; window.__failNextRunsFetch = true;');
+  await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
+  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
+  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
+  await waitFor('!document.querySelectorAll(".ob-step-dot")[4].disabled');
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 2);
+  assert.equal(await evaluate('document.querySelector(".al-toast")?.classList.contains("al-toast--show")'), true);
+
+  // (a) Start an UNFINISHED run during Step 2, enter Step 5 with a delayed pre-entry baseline fetch:
+  // Step 5 stays hidden until baseline freezes, then shows in-progress, and finishing WITHOUT endedAt arrives cleanly!
   const store = new RunStore(dataDir);
   const earlyRunId = randomUUID();
   await store.start({
@@ -1681,27 +1716,37 @@ test("edge-case #2 & #3: Step 5 excludes only already-completed runs, detects ru
     checks: [],
   });
 
-  // Re-enter Step 5 cleanly: pre-existing completed run MUST be excluded, early unfinished run shows in-progress (NOT arrived yet)!
+  await evaluate('window.__delayNextRunsFetch = true');
   await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await waitFor('document.querySelector(".ob-body")?.textContent.includes("검수 기록 진행 중: 2단계에서 시작된 진행 중 검수")');
+  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 2);
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-prompt-quote"))'), false);
+  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
+
+  // Once baseline is frozen and Step 5 becomes active: pre-existing completed run is excluded, early run is in-progress!
+  await waitFor('window.AlibaiDesktopUI.getState().obStep === 5 && document.querySelector(".ob-body")?.textContent.includes("검수 기록 진행 중: 2단계에서 시작된 진행 중 검수")');
   assert.equal(await evaluate('Boolean(document.querySelector(".al-run-arrival-card"))'), false);
   assert.equal(await evaluate('document.querySelector(".ob-footer").textContent.includes("검수 결과 열기")'), false);
 
-  // Finish the early run with verdict + summary (NO endedAt) -> MUST transition to arrival card & "검수 결과 열기"!
+  // Finish earlyRunId (verdict + summary, NO endedAt) with a delayed follow-up check -> arrival card & "검수 결과 열기" appear!
   await store.mutate(earlyRunId, async (run) => {
     run.verdict = "pass";
     run.summary = "Early run completed without endedAt.";
   });
+  await evaluate('window.__delayNextRunsFetch = true');
   await evaluate('window.__emitEvent("alibai://runs-changed", { added: [], modified: ["' + earlyRunId + '"], removed: [] })');
+  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
+  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
   await waitFor('Boolean(document.querySelector(".al-run-arrival-card"))');
   assert.equal(await evaluate('document.querySelector(".al-run-arrival-title")?.textContent'), "2단계에서 시작된 진행 중 검수");
   assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
 
-  // Re-enter Step 5 fresh (via Step 4 -> Step 5): earlyRunId is now already completed (excluded), and a brand-new run started after Step 5 arrives cleanly!
+  // (b) Re-enter Step 5 fresh (via Step 4 -> Step 5): earlyRunId is now already completed (excluded),
+  // and a brand-new run started right after Step 5 becomes active (without endedAt, with delayed follow-up check) arrives cleanly!
   await evaluate('document.querySelectorAll(".ob-step-dot")[3].click()');
   await waitFor('document.querySelector(".step-title")?.textContent === "자주 검수할 기기와 웹 폭을 골라 두세요"');
   await evaluate('document.querySelectorAll(".ob-step-dot")[4].click()');
-  await waitFor('document.querySelector(".ob-body")?.textContent.includes("새 검수 결과를 기다리는 중")');
+  await waitFor('window.AlibaiDesktopUI.getState().obStep === 5 && document.querySelector(".ob-body")?.textContent.includes("새 검수 결과를 기다리는 중")');
 
   const freshRunId = randomUUID();
   await store.start({
@@ -1717,9 +1762,12 @@ test("edge-case #2 & #3: Step 5 excludes only already-completed runs, detects ru
   });
   await store.mutate(freshRunId, async (run) => {
     run.verdict = "pass";
-    run.summary = "Fresh post-Step-5 run completed.";
+    run.summary = "Fresh post-Step-5 run completed without endedAt.";
   });
+  await evaluate('window.__delayNextRunsFetch = true');
   await evaluate('window.__emitEvent("alibai://runs-changed", { added: ["' + freshRunId + '"], modified: [], removed: [] })');
+  await waitFor('typeof window.__releaseDelayedRunsFetch === "function"');
+  await evaluate('window.__releaseDelayedRunsFetch(); window.__releaseDelayedRunsFetch = null;');
   await waitFor('document.querySelector(".al-run-arrival-title")?.textContent === "5단계 이후 시작된 새 검수"');
   assert.equal(await evaluate('document.querySelector(".ob-footer .al-btn--prominent")?.textContent'), "검수 결과 열기");
 });

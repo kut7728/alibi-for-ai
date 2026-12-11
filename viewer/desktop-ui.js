@@ -176,6 +176,7 @@
       desktopSessionToken: "",
       obStep: 1, // 1..5
       obStepNavToken: 0,
+      obStep5Loading: false,
       settingsTab: "cli", // 'cli' | 'agents' | 'devices' | 'updates'
 
       // CLI state
@@ -227,7 +228,6 @@
       copiedPrompt: false,
       copyPromptFailed: false,
       step5BaselineReady: false,
-      step5PendingCheck: false,
       baselineCompletedRunIds: new Set(),
       inProgressRun: null,
       arrivedRun: null,
@@ -669,18 +669,28 @@
       }
     }
 
-    async function checkForArrivedRun() {
-      if (state.mode !== "onboarding" || state.obStep !== 5 || state.arrivedRun) return;
-      if (!state.step5BaselineReady) {
-        state.step5PendingCheck = true;
+    async function checkForArrivedRun(expectedToken = state.obStepNavToken) {
+      if (
+        expectedToken !== state.obStepNavToken ||
+        state.mode !== "onboarding" ||
+        state.obStep !== 5 ||
+        state.arrivedRun ||
+        !state.step5BaselineReady
+      ) {
         return;
       }
-      const token = state.obStepNavToken;
       try {
         const res = await fetch("./api/runs", { cache: "no-store" });
         if (!res.ok) return;
         const data = await res.json();
-        if (token !== state.obStepNavToken || state.mode !== "onboarding" || state.obStep !== 5 || state.arrivedRun) return;
+        if (
+          expectedToken !== state.obStepNavToken ||
+          state.mode !== "onboarding" ||
+          state.obStep !== 5 ||
+          state.arrivedRun
+        ) {
+          return;
+        }
         const runs = Array.isArray(data?.runs) ? data.runs : [];
         const candidateRuns = runs.filter((run) => !state.baselineCompletedRunIds.has(run.id));
         const completed = candidateRuns.find(isCompletedRun);
@@ -701,56 +711,63 @@
       }
     }
 
-    async function startFirstRunWatcher(token) {
+    async function enterStep5WithBaseline(token) {
       stopFirstRunWatcher();
+      state.obStep5Loading = true;
       state.step5BaselineReady = false;
+      render();
+
       const baselineCompleted = new Set(
         (host.getRuns() ?? []).filter(isCompletedRun).map((r) => r.id),
       );
-      let initialPending = (host.getRuns() ?? []).find((r) => !isCompletedRun(r)) || null;
+      let initialPending = null;
       try {
         const res = await fetch("./api/runs", { cache: "no-store" });
-        if (res.ok) {
-          const data = await res.json();
-          if (token !== state.obStepNavToken || state.mode !== "onboarding" || state.obStep !== 5) return;
-          const runs = Array.isArray(data?.runs) ? data.runs : [];
-          for (const run of runs) {
-            if (run?.id && isCompletedRun(run)) baselineCompleted.add(run.id);
-          }
-          initialPending = runs.find((run) => run?.id && !isCompletedRun(run)) || null;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (token !== state.obStepNavToken || state.mode !== "onboarding") return;
+        const runs = Array.isArray(data?.runs) ? data.runs : [];
+        for (const run of runs) {
+          if (run?.id && isCompletedRun(run)) baselineCompleted.add(run.id);
         }
+        initialPending = runs.find((run) => run?.id && !isCompletedRun(run)) || null;
       } catch {
-        // Fall back to host.getRuns() snapshot.
+        if (token !== state.obStepNavToken || state.mode !== "onboarding") return;
+        state.obStep5Loading = false;
+        showToast(t("loadError"), "fail");
+        render();
+        return;
       }
-      if (token !== state.obStepNavToken || state.mode !== "onboarding" || state.obStep !== 5) return;
+
+      if (token !== state.obStepNavToken || state.mode !== "onboarding") return;
+      state.obStep5Loading = false;
+      state.cliPendingAction = null;
+      state.copiedPrompt = false;
+      state.copyPromptFailed = false;
       state.baselineCompletedRunIds = baselineCompleted;
       state.inProgressRun = initialPending;
       state.arrivedRun = null;
       state.step5BaselineReady = true;
-      const shouldRecheck = state.step5PendingCheck;
-      state.step5PendingCheck = false;
+      state.obStep = 5;
       firstRunPollTimer = setInterval(() => {
-        void checkForArrivedRun();
+        void checkForArrivedRun(token);
       }, 1500);
       render();
-      if (shouldRecheck) {
-        void checkForArrivedRun();
-      }
+      void checkForArrivedRun(token);
     }
 
     async function goObStep(step) {
       const target = Math.max(1, Math.min(5, step));
+      if (target === 5 && state.obStep5Loading) return;
       const token = ++state.obStepNavToken;
       stopFirstRunWatcher();
       state.step5BaselineReady = false;
-      state.step5PendingCheck = false;
-      if (target !== 2) state.cliPendingAction = null;
       if (target === 5) {
-        state.copiedPrompt = false;
-        state.copyPromptFailed = false;
-        state.inProgressRun = null;
-        state.arrivedRun = null;
+        await enterStep5WithBaseline(token);
+        return;
       }
+      state.obStep5Loading = false;
+      if (target !== 2) state.cliPendingAction = null;
       state.obStep = target;
       render();
       if (target === 2) {
@@ -760,14 +777,13 @@
         await loadSkills(false);
       } else if (target === 4) {
         await loadDevices(true);
-      } else if (target === 5) {
-        await startFirstRunWatcher(token);
       }
     }
 
     async function finishOnboarding({ completed, skipped, openRunId = null }) {
       state.obStepNavToken++;
       stopFirstRunWatcher();
+      state.obStep5Loading = false;
       state.step5BaselineReady = false;
       try {
         await host.desktopInvoke("set_onboarding_state", {
@@ -788,6 +804,7 @@
     async function openOnboarding() {
       state.obStepNavToken++;
       stopFirstRunWatcher();
+      state.obStep5Loading = false;
       state.step5BaselineReady = false;
       state.mode = "onboarding";
       state.obStep = 1;
@@ -802,6 +819,7 @@
     async function openSettings(tab = "cli", triggerCheck = false) {
       state.obStepNavToken++;
       stopFirstRunWatcher();
+      state.obStep5Loading = false;
       state.step5BaselineReady = false;
       state.mode = "settings";
       state.settingsTab = ["cli", "agents", "devices", "updates"].includes(tab) ? tab : "cli";
@@ -823,6 +841,7 @@
       if (state.mode === "settings") {
         state.obStepNavToken++;
         stopFirstRunWatcher();
+        state.obStep5Loading = false;
         state.step5BaselineReady = false;
         state.mode = null;
         render();
@@ -1136,6 +1155,7 @@
           );
           btn.type = "button";
           if (isCurrent) btn.setAttribute("aria-current", "step");
+          if (stepNum === 5 && state.obStep5Loading) btn.disabled = true;
           btn.addEventListener("click", () => void goObStep(stepNum));
           nav.append(btn);
         });
@@ -1708,6 +1728,7 @@
         backBtn.addEventListener("click", () => void goObStep(3));
         const laterBtn = node("button", "al-btn al-btn--quiet", t("obDevicesLater"));
         laterBtn.type = "button";
+        laterBtn.disabled = state.obStep5Loading;
         laterBtn.addEventListener("click", () => {
           state.obChosenPresetName = null;
           void goObStep(5);
@@ -1717,6 +1738,7 @@
         if (isExistingTab) {
           const contBtn = node("button", "al-btn al-btn--prominent", t("obDevicesContinueExisting"));
           contBtn.type = "button";
+          contBtn.disabled = state.devicesBusy || state.obStep5Loading;
           contBtn.addEventListener("click", () => {
             state.obChosenPresetName = state.obSelectedExistingPreset || null;
             void goObStep(5);
@@ -1726,7 +1748,7 @@
           const totalSelected = state.obSelectedMobileIds.length + state.obSelectedWebWidths.length;
           const saveBtn = node("button", "al-btn al-btn--prominent", t("obDevicesSaveContinue"));
           saveBtn.type = "button";
-          saveBtn.disabled = state.devicesBusy || totalSelected === 0;
+          saveBtn.disabled = state.devicesBusy || state.obStep5Loading || totalSelected === 0;
           saveBtn.addEventListener("click", () => void saveOnboardingPreset(false));
           footerRight.append(saveBtn);
         }
