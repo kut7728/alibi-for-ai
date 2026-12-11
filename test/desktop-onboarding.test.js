@@ -947,7 +947,7 @@ test("onboarding failure & retry flows: npm keep vs confirmed switch, CLI permis
 });
 
 test("regressions #4 & #6: CLI permission retry preserves repair/switch action, Step 5 gates on finished run and truthful clipboard", { skip: !chromium, timeout: 45000 }, async (t) => {
-  const { root, dataDir, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["claude"] });
+  const { root, dataDir, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["claude"], seedRun: true });
   const loadWaiters = [];
   const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
     if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
@@ -1154,11 +1154,11 @@ test("regressions #4 & #6: CLI permission retry preserves repair/switch action, 
   assert.equal(await evaluate('Boolean(document.querySelector(".al-run-arrival-card"))'), false);
   assert.equal(await evaluate('document.querySelector(".ob-footer").textContent.includes("검수 결과 열기")'), false);
 
-  // Once finished (endedAt + verdict), arrival card & "검수 결과 열기" appear!
+  // Once finished with verdict + summary even when optional endedAt is omitted (matching RunStore/run.schema.json),
+  // arrival card & "검수 결과 열기" appear!
   await store.mutate(runId, async (run) => {
     run.verdict = "pass";
-    run.summary = "Finished cleanly.";
-    run.endedAt = new Date().toISOString();
+    run.summary = "Finished cleanly without optional endedAt.";
   });
   await evaluate('window.__emitEvent("alibai://runs-changed", { added: [], modified: ["' + runId + '"], removed: [] })');
   await waitFor('Boolean(document.querySelector(".al-run-arrival-card"))');
@@ -1308,4 +1308,127 @@ test("regression #5: shared presets collision protection, disconnected device & 
   await waitFor('document.querySelector(".al-banner--fail")?.textContent.includes("이미 있습니다")');
   const stillProtected = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.deepEqual(stillProtected.presets.WebOnly.web.widths, [1440]);
+});
+
+test("regression #5 rescan-while-editing: preserves detected mobile target when it disappears during device rescan before Save", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const iphoneTarget = {
+    id: "sim-iphone-16",
+    platform: "ios",
+    formFactor: "large-phone",
+    device: "iPhone 16 Pro",
+    os: "iOS 18.2",
+  };
+  const { root, configDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedPresets: {
+      presets: {
+        AppOnly: {
+          targets: [iphoneTarget],
+          web: { widths: [375] },
+        },
+        WebOnly: {
+          targets: [],
+          web: { widths: [1440] },
+        },
+      },
+      defaultPresets: {
+        app: "AppOnly",
+        web: "WebOnly",
+      },
+    },
+  });
+
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__mockPhoneVisible = true;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const urlStr = typeof input === "string" ? input : input.url;
+          const method = (init?.method || "GET").toUpperCase();
+          const res = await origFetch(input, init);
+          if (method === "GET" && urlStr.includes("/api/devices")) {
+            const data = await res.json();
+            data.targets = window.__mockPhoneVisible
+              ? [{
+                  id: "sim-iphone-16",
+                  platform: "ios",
+                  formFactor: "large-phone",
+                  kind: "simulator",
+                  device: "iPhone 16 Pro",
+                  os: "iOS 18.2",
+                  booted: true,
+                  available: true,
+                }]
+              : [];
+            return new Response(JSON.stringify(data), {
+              status: res.status,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return res;
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.1.0",
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  onboardingCompleted: true,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: false,
+                  autoCheckUpdates: true,
+                  reduceTransparency: false,
+                  pendingSettings: { tab: "devices", checkUpdates: false },
+                };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/tmp/bin/alibai", targetPath: "/app/sidecar", bundledPath: "/app/sidecar", bundledVersion: "0.10.0", pathConflict: false, canReplaceDirectly: true, isLegacyOutdated: false, manualInstallCommand: "", npmUninstallCommand: "npm uninstall -g alibai" };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "idle", currentVersion: "0.1.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              }
+              throw new Error("unexpected command: " + cmd);
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Wait for Test Devices list and open Edit for AppOnly while iPhone 16 Pro IS detected!
+  await waitFor('document.querySelector(".al-settings-pane-body")?.textContent.includes("AppOnly")');
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-row")).find((r) => r.textContent.includes("AppOnly")).querySelectorAll("button").forEach((b) => { if (b.textContent === "편집") b.click(); })');
+  await waitFor('Boolean(document.getElementById("al-st-preset-name"))');
+  await waitFor('!Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn--prominent")).find((b) => b.textContent.includes("변경 저장"))?.disabled');
+  assert.match(await evaluate('document.querySelector(".al-settings-pane-body").textContent'), /iPhone 16 Pro · iOS 18\.2/);
+  assert.doesNotMatch(await evaluate('document.querySelector(".al-settings-pane-body").textContent'), /연결 안 됨/);
+
+  // Remove iPhone from discovery and click "이 Mac 기기 다시 검색" WITHOUT touching any checkboxes!
+  await evaluate('window.__mockPhoneVisible = false');
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-actions .al-btn")).find((b) => b.textContent.includes("이 Mac 기기 다시 검색")).click()');
+  await waitFor('document.querySelector(".al-settings-pane-body")?.textContent.includes("iPhone 16 Pro · iOS 18.2 (연결 안 됨)")');
+
+  // Click Save without touching checkboxes -> saved preset MUST preserve iPhone 16 Pro AND both App/Web defaults!
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn--prominent")).find((b) => b.textContent.includes("변경 저장")).click()');
+  await waitFor('!document.getElementById("al-st-preset-name") && document.querySelector(".al-settings-pane-body").textContent.includes("AppOnly")');
+
+  const saved = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(saved.presets.AppOnly.targets, [iphoneTarget]);
+  assert.deepEqual(saved.presets.AppOnly.web.widths, [375]);
+  assert.equal(saved.defaultPresets.app, "AppOnly");
+  assert.equal(saved.defaultPresets.web, "WebOnly");
 });

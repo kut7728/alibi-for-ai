@@ -211,9 +211,8 @@
       stEditingOriginalName: null, // null when creating new
       stEditName: "",
       stOverwriteConflictName: null,
-      stEditMobileIds: [],
-      stEditPreservedTargets: [],
-      stEditPreservedKeys: [],
+      stEditTargetCatalog: new Map(),
+      stEditSelectedTargetKeys: [],
       stEditWebWidths: [],
       stEditCustomWidth: "",
       stEditAppDefault: false,
@@ -546,17 +545,30 @@
       return state.deviceData;
     }
 
-    function buildPresetPayload(mobileIds, webWidths, preservedTargets = [], preservedKeys = []) {
+    function buildPresetPayload(mobileIds, webWidths) {
       const byId = new Map(mobileTargetsFromData().map((d) => [d.id, d]));
-      const discovered = mobileIds
+      const targets = mobileIds
         .map((id) => byId.get(id))
         .filter(Boolean)
         .map(sanitizePresetTarget);
-      const keptKeys = new Set(preservedKeys);
-      const preserved = preservedTargets
-        .filter((target) => keptKeys.has(targetKey(target)))
-        .map(sanitizePresetTarget);
-      const targets = [...discovered, ...preserved];
+      const widths = [...new Set(webWidths.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+      return {
+        targets,
+        ...(widths.length ? { web: { widths } } : {}),
+      };
+    }
+
+    function buildEditorPresetPayload(selectedKeys, targetCatalog, webWidths) {
+      const discoveredByKey = new Map(mobileTargetsFromData().map((d) => [targetKey(d), d]));
+      const targets = [];
+      const seen = new Set();
+      for (const key of selectedKeys) {
+        if (seen.has(key)) continue;
+        const resolved = discoveredByKey.get(key) ?? targetCatalog.get(key);
+        if (!resolved) continue;
+        seen.add(key);
+        targets.push(sanitizePresetTarget(resolved));
+      }
       const widths = [...new Set(webWidths.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
       return {
         targets,
@@ -640,10 +652,9 @@
 
     function isCompletedRun(run) {
       if (!run || typeof run !== "object") return false;
-      const endedAt = typeof run.endedAt === "string" && run.endedAt.trim().length > 0;
-      const finishedAt = typeof run.finishedAt === "string" && run.finishedAt.trim().length > 0;
       const hasVerdict = run.verdict === "pass" || run.verdict === "fail" || run.verdict === "info";
-      return (endedAt || finishedAt) && hasVerdict;
+      const hasSummary = typeof run.summary === "string" && run.summary.trim().length > 0;
+      return hasVerdict && hasSummary;
     }
 
     function stopFirstRunWatcher() {
@@ -679,10 +690,21 @@
       }
     }
 
-    function startFirstRunWatcher() {
+    async function startFirstRunWatcher() {
       stopFirstRunWatcher();
-      const existing = host.getRuns() ?? [];
-      state.baselineRunIds = new Set(existing.map((r) => r.id));
+      const baseline = new Set((host.getRuns() ?? []).map((r) => r.id));
+      try {
+        const res = await fetch("./api/runs", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          for (const run of Array.isArray(data?.runs) ? data.runs : []) {
+            if (run?.id) baseline.add(run.id);
+          }
+        }
+      } catch {
+        // Fall back to host.getRuns() snapshot.
+      }
+      state.baselineRunIds = baseline;
       state.inProgressRun = null;
       state.arrivedRun = null;
       firstRunPollTimer = setInterval(() => {
@@ -692,13 +714,17 @@
 
     async function goObStep(step) {
       const target = Math.max(1, Math.min(5, step));
-      state.obStep = target;
+      stopFirstRunWatcher();
       if (target !== 2) state.cliPendingAction = null;
       if (target === 5) {
         state.copiedPrompt = false;
         state.copyPromptFailed = false;
+        await startFirstRunWatcher();
+        state.obStep = 5;
+        render();
+        return;
       }
-      stopFirstRunWatcher();
+      state.obStep = target;
       render();
       if (target === 2) {
         await loadCliStatus();
@@ -707,9 +733,6 @@
         await loadSkills(false);
       } else if (target === 4) {
         await loadDevices(true);
-      } else if (target === 5) {
-        startFirstRunWatcher();
-        render();
       }
     }
 
@@ -2193,15 +2216,11 @@
           state.stOverwriteConflictName = null;
           if (existingName && state.deviceData?.presets?.[existingName]) {
             const p = state.deviceData.presets[existingName];
-            const discoveredIds = new Set(mobiles.map((d) => d.id));
-            const savedTargets = Array.isArray(p.targets) ? p.targets : [];
+            const savedTargets = (Array.isArray(p.targets) ? p.targets : []).map(sanitizePresetTarget);
             state.stEditingOriginalName = existingName;
             state.stEditName = existingName;
-            state.stEditMobileIds = savedTargets
-              .filter((x) => x.id && discoveredIds.has(x.id))
-              .map((x) => x.id);
-            state.stEditPreservedTargets = savedTargets.filter((x) => !x.id || !discoveredIds.has(x.id));
-            state.stEditPreservedKeys = state.stEditPreservedTargets.map(targetKey);
+            state.stEditTargetCatalog = new Map(savedTargets.map((target) => [targetKey(target), target]));
+            state.stEditSelectedTargetKeys = [...state.stEditTargetCatalog.keys()];
             state.stEditWebWidths = [...(p.web?.widths ?? [])];
             const defApp = defaultForScreen(state.deviceData, "app");
             const defWeb = defaultForScreen(state.deviceData, "web");
@@ -2210,11 +2229,11 @@
             state.stEditInitialAppDefault = state.stEditAppDefault;
             state.stEditInitialWebDefault = state.stEditWebDefault;
           } else {
+            const initialMobiles = mobiles.filter((d) => d.booted).slice(0, 2).map(sanitizePresetTarget);
             state.stEditingOriginalName = null;
             state.stEditName = "";
-            state.stEditMobileIds = mobiles.filter((d) => d.booted).slice(0, 2).map((d) => d.id);
-            state.stEditPreservedTargets = [];
-            state.stEditPreservedKeys = [];
+            state.stEditTargetCatalog = new Map(initialMobiles.map((target) => [targetKey(target), target]));
+            state.stEditSelectedTargetKeys = [...state.stEditTargetCatalog.keys()];
             state.stEditWebWidths = [375, 1440];
             const autoDef = names.length === 0;
             state.stEditAppDefault = autoDef;
@@ -2261,11 +2280,10 @@
               await sendDeviceChange({
                 action: "save",
                 name: nextName,
-                preset: buildPresetPayload(
-                  state.stEditMobileIds,
+                preset: buildEditorPresetPayload(
+                  state.stEditSelectedTargetKeys,
+                  state.stEditTargetCatalog,
                   state.stEditWebWidths,
-                  state.stEditPreservedTargets,
-                  state.stEditPreservedKeys,
                 ),
                 createOnly: isNew && !allowOverwrite,
               });
@@ -2351,10 +2369,14 @@
             ),
           );
 
-          if (mobiles.length > 0 || state.stEditPreservedTargets.length > 0) {
+          const discoveredByKey = new Map(mobiles.map((d) => [targetKey(d), d]));
+          const offlineSaved = [...state.stEditTargetCatalog.values()].filter((saved) => !discoveredByKey.has(targetKey(saved)));
+
+          if (mobiles.length > 0 || offlineSaved.length > 0) {
             const mChips = node("div", "al-chip-wrap al-chip-wrap--bordered");
             for (const dev of mobiles) {
-              const activeChip = state.stEditMobileIds.includes(dev.id);
+              const key = targetKey(dev);
+              const activeChip = state.stEditSelectedTargetKeys.includes(key);
               const chip = node("button", `al-tag al-tag--btn${activeChip ? " al-tag--selected" : ""}`,
                 activeChip ? createIcon("check") : null,
                 `${dev.device} · ${dev.os}`,
@@ -2362,15 +2384,19 @@
               chip.type = "button";
               chip.setAttribute("aria-pressed", String(activeChip));
               chip.addEventListener("click", () => {
-                if (activeChip) state.stEditMobileIds = state.stEditMobileIds.filter((x) => x !== dev.id);
-                else state.stEditMobileIds = [...state.stEditMobileIds, dev.id];
+                if (activeChip) {
+                  state.stEditSelectedTargetKeys = state.stEditSelectedTargetKeys.filter((x) => x !== key);
+                } else {
+                  state.stEditTargetCatalog.set(key, sanitizePresetTarget(dev));
+                  state.stEditSelectedTargetKeys = [...state.stEditSelectedTargetKeys, key];
+                }
                 render();
               });
               mChips.append(chip);
             }
-            for (const saved of state.stEditPreservedTargets) {
+            for (const saved of offlineSaved) {
               const key = targetKey(saved);
-              const activeChip = state.stEditPreservedKeys.includes(key);
+              const activeChip = state.stEditSelectedTargetKeys.includes(key);
               const chip = node("button", `al-tag al-tag--btn${activeChip ? " al-tag--selected" : ""}`,
                 activeChip ? createIcon("check") : null,
                 `${saved.device} · ${saved.os} (${t("stDevicesOfflineBadge")})`,
@@ -2378,8 +2404,11 @@
               chip.type = "button";
               chip.setAttribute("aria-pressed", String(activeChip));
               chip.addEventListener("click", () => {
-                if (activeChip) state.stEditPreservedKeys = state.stEditPreservedKeys.filter((x) => x !== key);
-                else state.stEditPreservedKeys = [...state.stEditPreservedKeys, key];
+                if (activeChip) {
+                  state.stEditSelectedTargetKeys = state.stEditSelectedTargetKeys.filter((x) => x !== key);
+                } else {
+                  state.stEditSelectedTargetKeys = [...state.stEditSelectedTargetKeys, key];
+                }
                 render();
               });
               mChips.append(chip);
@@ -2449,7 +2478,7 @@
             render();
           });
 
-          const totalEditTargets = state.stEditMobileIds.length + state.stEditPreservedKeys.length + state.stEditWebWidths.length;
+          const totalEditTargets = state.stEditSelectedTargetKeys.length + state.stEditWebWidths.length;
           const saveBtn = node("button", "al-btn al-btn--prominent", t("stDevicesSaveChanges"));
           saveBtn.type = "button";
           saveBtn.disabled = state.devicesBusy || totalEditTargets === 0;
