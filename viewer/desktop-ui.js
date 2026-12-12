@@ -3,6 +3,46 @@
 (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STANDARD_WIDTHS = [375, 768, 1280, 1440];
+  const NEW_PRESET_OPTION = "__new__";
+  const SHARED_SKILL_ID = "shared";
+  // Official bundled local logos (zero external runtime network requests):
+  // - claude: Anthropic official Claude Code VS Code extension (https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code)
+  // - codex: OpenAI official Codex VS Code extension (https://marketplace.visualstudio.com/items?itemName=OpenAI.chatgpt)
+  // - cursor: Cursor official brand kit (https://cursor.com/en-US/brand, General Logos/Cube/SVG/CUBE_25D.svg)
+  // - antigravity: Google Antigravity official press kit (https://antigravity.google/press/)
+  // - opencode: https://opencode.ai/favicon-96x96-v3.png (MIT, anomalyco/opencode)
+  // - copilot: https://raw.githubusercontent.com/primer/octicons/main/icons/copilot-24.svg (MIT, primer/octicons)
+  // - gemini: https://geminicli.com/icon.png (Apache-2.0, google-gemini/gemini-cli)
+  // - cline: https://raw.githubusercontent.com/cline/cline/main/assets/icons/icon.png (Apache-2.0, cline/cline)
+  // - kiro: https://kiro.dev/icon.svg (Kiro / AWS brand asset)
+  // - pi: https://pi.dev/logo.svg (MIT, badlogic/pi-mono)
+  // - grok: https://grok.com/images/apple-touch-icon.png (xAI brand asset / xai-org/grok-build Apache-2.0)
+  // - kimi: https://raw.githubusercontent.com/MoonshotAI/kimi-code/main/apps/desktop/build/icon.png (MIT, MoonshotAI/kimi-code)
+  // - hermes: https://raw.githubusercontent.com/NousResearch/hermes-agent/main/apps/bootstrap-installer/src-tauri/icons/128x128.png (MIT, NousResearch/hermes-agent)
+  // - qwen: https://raw.githubusercontent.com/QwenLM/qwen-code/main/packages/desktop/src-tauri/icons/128x128.png (Apache-2.0, QwenLM/qwen-code)
+  // - dsh: https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/master/apps/web/public/icon-192.png (MIT, deepseek-ai/deepseek-harness)
+  // - muse: Meta Models official publisher/org avatar (https://avatars.githubusercontent.com/u/284106491?v=4, matches https://dev.meta.ai/favicon.ico);
+  //         no standalone Muse Code product-specific icon is published on dev.meta.ai or meta-models/muse-code-sdk.
+  const AGENT_LOGO_SRC = {
+    claude: "./agent-claude.png",
+    codex: "./agent-codex.png",
+    cursor: "./agent-cursor.svg",
+    antigravity: "./agent-antigravity.svg",
+    opencode: "./agent-opencode.png",
+    copilot: "./agent-copilot.svg",
+    gemini: "./agent-gemini.png",
+    cline: "./agent-cline.png",
+    kiro: "./agent-kiro.svg",
+    pi: "./agent-pi.svg",
+    grok: "./agent-grok.png",
+    kimi: "./agent-kimi.png",
+    hermes: "./agent-hermes.png",
+    qwen: "./agent-qwen.png",
+    dsh: "./agent-dsh.png",
+    muse: "./agent-muse.png",
+  };
+  const MONO_AGENT_LOGOS = new Set(["copilot"]);
+  const LIGHT_TILE_AGENT_LOGOS = new Set(["hermes"]);
   const DEFAULT_MANUAL_CLI_CMD =
     "sudo mkdir -p '/usr/local/bin' && sudo ln -s '/Applications/Alibai.app/Contents/MacOS/alibai-sidecar' '/usr/local/bin/alibai'";
 
@@ -154,7 +194,39 @@
         svgEl("path", { d: "M8.75 11.25L7.25 12.75a2.65 2.65 0 0 1-3.75-3.75L5 7.5" }),
       );
     }
+    if (name === "chevron") {
+      return svgEl("svg", { ...base, width: 12, height: 12, viewBox: "0 0 12 12", "stroke-width": 1.8 },
+        svgEl("path", { d: "M4.5 2.5L8 6L4.5 9.5" }),
+      );
+    }
+    if (name === "folder") {
+      return svgEl("svg", { ...base, width: 14, height: 14, viewBox: "0 0 16 16", "stroke-width": 1.5 },
+        svgEl("path", { d: "M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z" }),
+      );
+    }
     return svgEl("svg", base);
+  }
+
+  function createAgentMark(agentId) {
+    const src = Object.hasOwn(AGENT_LOGO_SRC, agentId) ? AGENT_LOGO_SRC[agentId] : null;
+    if (src) {
+      const classes = ["al-agent-mark"];
+      if (MONO_AGENT_LOGOS.has(agentId)) classes.push("al-agent-mark--mono");
+      if (LIGHT_TILE_AGENT_LOGOS.has(agentId)) classes.push("al-agent-mark--light-tile");
+      const img = node("img", classes.join(" "));
+      img.src = src;
+      img.alt = "";
+      img.width = 20;
+      img.height = 20;
+      img.decoding = "async";
+      img.setAttribute("aria-hidden", "true");
+      img.dataset.agentLogo = agentId;
+      return img;
+    }
+    const fallback = createIcon("sparkles");
+    fallback.setAttribute("class", "al-agent-mark");
+    fallback.dataset.agentLogo = String(agentId || "unknown");
+    return fallback;
   }
 
   function formatVersion(version) {
@@ -166,17 +238,30 @@
     let host = null;
     let active = false;
     let overlayEl = null;
+    let lastRenderedViewKey = "";
     let toastEl = null;
     let toastTimer = null;
-    let firstRunPollTimer = null;
+    let agentTooltipEl = null;
+    let agentTooltipTrigger = null;
+    let agentTooltipPinned = false;
+    let agentTooltipHideTimer = null;
+    let cliLoadSeq = 0;
+    let cliActionSeq = 0;
+    let skillsLoadSeq = 0;
+    let skillsInstallSeq = 0;
+    let skillsTargetInstallSeq = new Map();
+    let skillsInFlightCount = 0;
+    let devicesLoadSeq = 0;
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
       appVersion: "0.1.0",
       desktopSessionToken: "",
       obStep: 1, // 1..5
-      obStepNavToken: 0,
-      obStep5Loading: false,
+      obNavToken: 0,
+      obSessionSeq: 0,
+      obFinishing: false,
+      obFinishError: null,
       settingsTab: "cli", // 'cli' | 'agents' | 'devices' | 'updates'
 
       // CLI state
@@ -189,10 +274,16 @@
 
       // Agents / Skills state
       skillsSnapshot: null,
+      skillsLoading: false,
+      skillsVerified: false,
       skillsBusy: false,
+      skillsInstallingTargets: new Set(),
       skillsSelected: new Set(),
       skillsManualPick: false,
-      skillsForceOverwrite: false,
+      skillsUndetectedExpanded: false,
+      skillsForceOverwriteTargets: new Set(),
+      skillsConflictTarget: null,
+      skillsLastBackups: [], // Array<{ agent, backupPath }>
       skillsLastResult: null, // { installed: [], failed: [] }
       skillsShowAddDrawer: false,
 
@@ -200,13 +291,15 @@
       deviceData: null,
       devicesBusy: false,
       devicesError: null,
-      obPresetMode: "new", // 'existing' | 'new'
-      obSelectedExistingPreset: "",
+      obPresetSelection: NEW_PRESET_OPTION, // existing preset name or NEW_PRESET_OPTION
       obChosenPresetName: null,
       obPresetName: "",
       obOverwriteConflictName: null,
+      obValidationError: null,
+      obPresetDirty: false,
       obSetDefault: true,
-      obSelectedMobileIds: [],
+      obTargetCatalog: new Map(),
+      obSelectedTargetKeys: [],
       obSelectedWebWidths: [375, 1440],
       obCustomWidth: "",
       stDevicesMode: "list", // 'list' | 'edit'
@@ -223,14 +316,10 @@
       stEditInitialWebDefault: false,
       stSelectedPresetName: "",
 
-      // First review step (Step 5)
+      // Start step (Step 5)
       promptVariant: "ui", // 'ui' | 'logic'
       copiedPrompt: false,
       copyPromptFailed: false,
-      step5BaselineReady: false,
-      baselineCompletedRunIds: new Set(),
-      inProgressRun: null,
-      arrivedRun: null,
 
       // Updater state
       updaterStatus: null,
@@ -253,12 +342,147 @@
         toastEl.setAttribute("aria-live", "polite");
         document.body.append(toastEl);
       }
+      toastEl.classList.toggle("al-toast--onboarding", state.mode === "onboarding");
       toastEl.replaceChildren(createIcon(tone === "fail" ? "alert" : "check"), node("span", "", text));
       toastEl.classList.add("al-toast--show");
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {
         toastEl?.classList.remove("al-toast--show");
       }, 2400);
+    }
+
+    function ensureAgentTooltip() {
+      if (!agentTooltipEl) {
+        agentTooltipEl = node("div", "ob-agent-tooltip");
+        agentTooltipEl.id = "al-ob-agent-tooltip";
+        agentTooltipEl.setAttribute("role", "tooltip");
+        agentTooltipEl.hidden = true;
+        document.body.append(agentTooltipEl);
+      }
+      return agentTooltipEl;
+    }
+
+    function hideAgentTooltip(force = false) {
+      clearTimeout(agentTooltipHideTimer);
+      if (!force && agentTooltipPinned) return;
+      if (agentTooltipTrigger) {
+        agentTooltipTrigger.setAttribute("aria-expanded", "false");
+        agentTooltipTrigger.removeAttribute("aria-describedby");
+      }
+      agentTooltipTrigger = null;
+      agentTooltipPinned = false;
+      if (agentTooltipEl) {
+        agentTooltipEl.hidden = true;
+        delete agentTooltipEl.dataset.forAgent;
+      }
+    }
+
+    function positionAgentTooltip(trigger) {
+      if (!trigger || !agentTooltipEl || agentTooltipEl.hidden) return;
+      if (!trigger.isConnected) {
+        hideAgentTooltip(true);
+        return;
+      }
+      const rect = trigger.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        hideAgentTooltip(true);
+        return;
+      }
+      const stage = trigger.closest(".ob-stage");
+      if (stage) {
+        const stageRect = stage.getBoundingClientRect();
+        if (rect.bottom < stageRect.top || rect.top > stageRect.bottom) {
+          hideAgentTooltip(true);
+          return;
+        }
+      }
+      const margin = 10;
+      const gap = 8;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const tipRect = agentTooltipEl.getBoundingClientRect();
+      let top = rect.bottom + gap;
+      if (top + tipRect.height > vh - margin && rect.top - gap - tipRect.height >= margin) {
+        top = rect.top - gap - tipRect.height;
+      }
+      top = Math.max(margin, Math.min(vh - margin - tipRect.height, top));
+      let left = rect.left - 8;
+      left = Math.max(margin, Math.min(vw - margin - tipRect.width, left));
+      agentTooltipEl.style.top = `${Math.round(top)}px`;
+      agentTooltipEl.style.left = `${Math.round(left)}px`;
+    }
+
+    function showAgentTooltip(trigger, text, { pin = false } = {}) {
+      if (!trigger || !text) return;
+      clearTimeout(agentTooltipHideTimer);
+      const tip = ensureAgentTooltip();
+      if (agentTooltipTrigger && agentTooltipTrigger !== trigger) {
+        agentTooltipTrigger.setAttribute("aria-expanded", "false");
+        agentTooltipTrigger.removeAttribute("aria-describedby");
+      }
+      agentTooltipTrigger = trigger;
+      agentTooltipPinned = Boolean(pin);
+      tip.textContent = text;
+      tip.dataset.forAgent = trigger.dataset.agentInfo || "";
+      tip.hidden = false;
+      trigger.setAttribute("aria-expanded", "true");
+      trigger.setAttribute("aria-describedby", tip.id);
+      positionAgentTooltip(trigger);
+    }
+
+    function getStep3AgentHelpText(agent) {
+      if (!agent) return "";
+      if (agent.usesSharedPathOnly) {
+        return t("obAgentsSharedOnlyHelp");
+      }
+      if (agent.supportsSharedSkills) {
+        return agent.id === "kiro"
+          ? t("obAgentsSharedSupportedKiroSub", { path: agent.displayPath })
+          : t("obAgentsSharedSupportedSub", { path: agent.displayPath });
+      }
+      return "";
+    }
+
+    function createAgentInfoButton(agent) {
+      const helpText = getStep3AgentHelpText(agent);
+      if (!helpText) return null;
+      const btn = node("button", "ob-agent-info-btn", "i");
+      btn.type = "button";
+      btn.dataset.agentInfo = agent.id;
+      btn.setAttribute("aria-label", t("obAgentsInfoAriaLabel", { name: agent.name }));
+      btn.setAttribute("aria-expanded", "false");
+      btn.addEventListener("mouseenter", () => {
+        showAgentTooltip(btn, helpText, { pin: agentTooltipPinned && agentTooltipTrigger === btn });
+      });
+      btn.addEventListener("mouseleave", () => {
+        clearTimeout(agentTooltipHideTimer);
+        agentTooltipHideTimer = setTimeout(() => {
+          if (!agentTooltipPinned && document.activeElement !== btn) {
+            hideAgentTooltip(true);
+          }
+        }, 90);
+      });
+      btn.addEventListener("focus", () => {
+        showAgentTooltip(btn, helpText, { pin: agentTooltipPinned && agentTooltipTrigger === btn });
+      });
+      btn.addEventListener("blur", () => {
+        clearTimeout(agentTooltipHideTimer);
+        agentTooltipHideTimer = setTimeout(() => {
+          if (document.activeElement !== btn) {
+            hideAgentTooltip(true);
+          }
+        }, 40);
+      });
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (agentTooltipPinned && agentTooltipTrigger === btn && agentTooltipEl && !agentTooltipEl.hidden) {
+          hideAgentTooltip(true);
+        } else {
+          showAgentTooltip(btn, helpText, { pin: true });
+        }
+      });
+      return btn;
     }
 
     async function copyToClipboard(text, toastLabel) {
@@ -281,23 +505,38 @@
     }
 
     async function loadCliStatus() {
+      const seq = ++cliLoadSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
       state.cliBusy = true;
       render();
       try {
-        state.cliStatus = await host.desktopInvoke("get_cli_status");
+        const nextStatus = await host.desktopInvoke("get_cli_status");
+        if (seq !== cliLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
+        state.cliStatus = nextStatus;
         state.cliActionError = null;
         state.cliPermissionManualCmd = null;
         state.cliConfirmSwitch = false;
         state.cliPendingAction = null;
       } catch (err) {
+        if (seq !== cliLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.cliActionError = String(err?.message ?? err);
       } finally {
-        state.cliBusy = false;
-        render();
+        if (seq === cliLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+          state.cliBusy = false;
+          render();
+        }
       }
     }
 
     async function runCliInstall(replaceExisting) {
+      const seq = ++cliActionSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
       const replacing = Boolean(replaceExisting);
       state.cliPendingAction = { kind: replacing ? "switch" : "install" };
       state.cliBusy = true;
@@ -306,6 +545,9 @@
       render();
       try {
         const res = await host.desktopInvoke("install_cli_command", { replaceExisting: replacing });
+        if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         if (res?.status) state.cliStatus = res.status;
         if (res?.outcome === "installed" || res?.outcome === "already_installed") {
           state.cliConfirmSwitch = false;
@@ -328,14 +570,22 @@
           state.cliActionError = res.message || res.status?.error || "Failed to install CLI.";
         }
       } catch (err) {
+        if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.cliActionError = String(err?.message ?? err);
       } finally {
-        state.cliBusy = false;
-        render();
+        if (seq === cliActionSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+          state.cliBusy = false;
+          render();
+        }
       }
     }
 
     async function runCliRepair() {
+      const seq = ++cliActionSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
       state.cliPendingAction = { kind: "repair" };
       state.cliBusy = true;
       state.cliActionError = null;
@@ -343,6 +593,9 @@
       render();
       try {
         const res = await host.desktopInvoke("repair_cli_command");
+        if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         if (res?.status) state.cliStatus = res.status;
         if (res?.outcome === "repaired" || res?.outcome === "installed") {
           state.cliPendingAction = null;
@@ -353,10 +606,15 @@
           state.cliActionError = res.message || res.status?.error || "Failed to repair CLI.";
         }
       } catch (err) {
+        if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.cliActionError = String(err?.message ?? err);
       } finally {
-        state.cliBusy = false;
-        render();
+        if (seq === cliActionSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+          state.cliBusy = false;
+          render();
+        }
       }
     }
 
@@ -372,67 +630,265 @@
     }
 
     async function loadSkills(preserveSelection = false) {
+      const seq = ++skillsLoadSeq;
+      const navToken = state.obNavToken;
+      const sessionSeq = state.obSessionSeq;
+      const startMode = state.mode;
+      state.skillsLoading = true;
+      state.skillsVerified = false;
       state.skillsBusy = true;
       render();
       try {
         const res = await fetch("./api/skills", { cache: "no-store", headers: skillHeaders() });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const snap = await res.json();
+        if (
+          seq !== skillsLoadSeq ||
+          (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken || state.obSessionSeq !== sessionSeq))
+        ) {
+          return;
+        }
         state.skillsSnapshot = snap;
-        if (!preserveSelection) {
+        state.skillsVerified = true;
+        // Reconcile unresolved failures against disk snapshot: keep every failure whose target is NOT up_to_date.
+        if (state.skillsLastResult?.failed?.length) {
+          const stillFailed = state.skillsLastResult.failed.filter((f) => {
+            if (f.agent === SHARED_SKILL_ID) return snap.shared?.status !== "up_to_date";
+            const a = (snap.agents ?? []).find((item) => item.id === f.agent);
+            return !a || a.status !== "up_to_date";
+          });
+          state.skillsLastResult = {
+            installed: state.skillsLastResult.installed ?? [],
+            failed: stillFailed,
+          };
+        }
+        if (state.skillsConflictTarget) {
+          const conflictCleared = state.skillsConflictTarget === SHARED_SKILL_ID
+            ? snap.shared?.status !== "custom"
+            : (snap.agents ?? []).find((a) => a.id === state.skillsConflictTarget)?.status !== "custom";
+          if (conflictCleared) state.skillsConflictTarget = null;
+        }
+        const hasPendingFailures = (state.skillsLastResult?.failed?.length ?? 0) > 0;
+        if (!preserveSelection && !hasPendingFailures) {
           state.skillsSelected = new Set(
             snap.agents
               .filter((a) => (
                 state.mode === "settings"
-                  ? a.status === "outdated"
-                  : a.detected && a.status !== "custom" && a.status !== "error"
+                  ? a.status === "outdated" && !a.usesSharedPathOnly
+                  : a.detected && !a.supportsSharedSkills && a.status !== "custom" && a.status !== "error"
               ))
               .map((a) => a.id),
           );
+        } else if (hasPendingFailures) {
+          for (const item of state.skillsLastResult.failed) {
+            if (item.agent !== SHARED_SKILL_ID) {
+              state.skillsSelected.add(item.agent);
+            }
+          }
         }
       } catch {
         // Keep previous snapshot if unavailable.
       } finally {
-        state.skillsBusy = false;
-        render();
+        if (
+          seq === skillsLoadSeq &&
+          (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken && state.obSessionSeq === sessionSeq))
+        ) {
+          state.skillsLoading = false;
+          state.skillsBusy = false;
+          render();
+        }
       }
+    }
+
+    function mergeSkillsSnapshot(nextSnap, activeSet, { allowShared = false } = {}) {
+      if (!nextSnap) return;
+      if (!state.skillsSnapshot) {
+        const sharedVal = allowShared ? (nextSnap.shared ?? null) : null;
+        const agentsVal = (nextSnap.agents ?? []).filter((a) => activeSet.has(a.id));
+        const outdatedCount =
+          (sharedVal?.status === "outdated" ? 1 : 0) +
+          agentsVal.filter((a) => a.status === "outdated" && (!sharedVal || a.path !== sharedVal.path)).length;
+        state.skillsSnapshot = allowShared
+          ? nextSnap
+          : {
+            ...nextSnap,
+            shared: sharedVal,
+            agents: nextSnap.agents ?? [],
+            outdatedCount,
+          };
+        return;
+      }
+      const prev = state.skillsSnapshot;
+      const mergedShared = allowShared && nextSnap.shared ? nextSnap.shared : prev.shared;
+      const nextById = new Map((nextSnap.agents ?? []).map((a) => [a.id, a]));
+      const mergedAgents = (prev.agents ?? []).map((a) => (activeSet.has(a.id) && nextById.has(a.id) ? nextById.get(a.id) : a));
+      const outdatedCount =
+        (mergedShared?.status === "outdated" ? 1 : 0) +
+        mergedAgents.filter((a) => a.status === "outdated" && (!mergedShared || a.path !== mergedShared.path)).length;
+      state.skillsSnapshot = {
+        ...prev,
+        bundledVersion: nextSnap.bundledVersion || prev.bundledVersion,
+        shared: mergedShared,
+        agents: mergedAgents,
+        outdatedCount,
+      };
     }
 
     async function installSelectedSkills(agentIds, forceOverride) {
       const unique = [...new Set(agentIds)].filter(Boolean);
-      if (!unique.length) return;
-      state.skillsBusy = true;
-      render();
-      try {
-        const res = await fetch("./api/skills/install", {
-          method: "POST",
-          headers: skillHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ agents: unique, force: Boolean(forceOverride ?? state.skillsForceOverwrite) }),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (data.snapshot) state.skillsSnapshot = data.snapshot;
-        state.skillsLastResult = {
-          installed: Array.isArray(data.installed) ? data.installed : [],
-          failed: Array.isArray(data.failed) ? data.failed : [],
-        };
-        if (state.skillsLastResult.failed.length > 0) {
-          state.skillsSelected = new Set(state.skillsLastResult.failed.map((f) => f.agent));
-        } else {
-          state.skillsSelected = new Set();
-          state.skillsForceOverwrite = false;
-          if (state.skillsLastResult.installed.length > 0) {
-            showToast(t("obAgentsToastInstalled", { count: state.skillsLastResult.installed.length }));
+      if (!unique.length) return { ok: true, stale: false, installed: [], failed: [] };
+      const reqSeq = ++skillsInstallSeq;
+      const loadSeqAtStart = skillsLoadSeq;
+      const navToken = state.obNavToken;
+      const sessionSeq = state.obSessionSeq;
+      const startMode = state.mode;
+      const startStep = state.obStep;
+      for (const id of unique) {
+        skillsTargetInstallSeq.set(id, reqSeq);
+        state.skillsInstallingTargets.add(id);
+      }
+      skillsInFlightCount++;
+      const isSameSession = () => (
+        state.mode === startMode &&
+        state.obSessionSeq === sessionSeq
+      );
+      const isSameStep = () => (
+        isSameSession() &&
+        (startMode !== "onboarding" || (state.obNavToken === navToken && state.obStep === startStep))
+      );
+      const installedAgentId = (entry) => (typeof entry === "string" ? entry : entry?.agent || "");
+      const applyInstallOutcome = (installedEntries, failed, snapshot) => {
+        const loadGenerationCurrent = loadSeqAtStart === skillsLoadSeq && !state.skillsLoading;
+        const activeTargets = unique.filter((id) => (
+          skillsTargetInstallSeq.get(id) === reqSeq &&
+          (id !== SHARED_SKILL_ID || loadGenerationCurrent)
+        ));
+        if (!activeTargets.length) {
+          return { staleTargets: true, installed: [], failed: [] };
+        }
+        const activeSet = new Set(activeTargets);
+        const effectiveInstalledEntries = installedEntries.filter((entry) => activeSet.has(installedAgentId(entry)));
+        const effectiveInstalled = effectiveInstalledEntries.map(installedAgentId);
+        const effectiveFailed = failed.filter((f) => activeSet.has(f.agent));
+        const canUpdateShared = activeSet.has(SHARED_SKILL_ID) && loadGenerationCurrent;
+        if (snapshot) {
+          mergeSkillsSnapshot(snapshot, activeSet, { allowShared: canUpdateShared });
+          if (canUpdateShared) {
+            state.skillsVerified = true;
           }
         }
-      } catch (err) {
-        state.skillsLastResult = {
-          installed: [],
-          failed: unique.map((id) => ({ agent: id, error: String(err?.message ?? err) })),
-        };
+
+        const newBackups = effectiveInstalledEntries
+          .filter((entry) => entry && typeof entry === "object" && typeof entry.backupPath === "string" && entry.backupPath.trim())
+          .map((entry) => ({ agent: entry.agent, backupPath: entry.backupPath }));
+        if (newBackups.length > 0) {
+          const replacedAgents = new Set(newBackups.map((b) => b.agent));
+          state.skillsLastBackups = [
+            ...state.skillsLastBackups.filter((b) => !replacedAgents.has(b.agent)),
+            ...newBackups,
+          ];
+        }
+
+        const prevInstalled = state.skillsLastResult?.installed ?? [];
+        const prevFailed = state.skillsLastResult?.failed ?? [];
+        const remainingFailed = prevFailed.filter((f) => !activeSet.has(f.agent));
+        const mergedFailed = [...remainingFailed, ...effectiveFailed];
+        const failedIds = new Set(mergedFailed.map((f) => f.agent));
+        const mergedInstalled = [...new Set([
+          ...prevInstalled.filter((id) => !failedIds.has(id)),
+          ...effectiveInstalled.filter((id) => !failedIds.has(id)),
+        ])];
+        state.skillsLastResult = { installed: mergedInstalled, failed: mergedFailed };
+
+        for (const id of effectiveInstalled) {
+          state.skillsSelected.delete(id);
+          state.skillsForceOverwriteTargets.delete(id);
+          if (state.skillsConflictTarget === id) {
+            state.skillsConflictTarget = null;
+          }
+        }
+        for (const item of mergedFailed) {
+          if (item.agent !== SHARED_SKILL_ID) {
+            state.skillsSelected.add(item.agent);
+          }
+        }
+
+        const agents = state.skillsSnapshot?.agents ?? [];
+        if (mergedFailed.length > 0) {
+          if (agents.some((a) => !a.detected && failedIds.has(a.id))) {
+            state.skillsUndetectedExpanded = true;
+          }
+        } else if (skillsInFlightCount <= 1) {
+          for (const id of activeSet) {
+            state.skillsForceOverwriteTargets.delete(id);
+            if (state.skillsConflictTarget === id) {
+              state.skillsConflictTarget = null;
+            }
+          }
+          if (isSameStep() && effectiveInstalled.length > 0) {
+            showToast(
+              newBackups.length > 0
+                ? t("obAgentsBackupNotice", {
+                  path: newBackups[newBackups.length - 1].backupPath.split(/[\\/]/).pop()
+                    || newBackups[newBackups.length - 1].backupPath,
+                })
+                : t("obAgentsToastInstalled", { count: effectiveInstalled.length }),
+            );
+          }
+        }
+        return { staleTargets: false, installed: mergedInstalled, failed: mergedFailed };
+      };
+
+      // Partition targets strictly by explicit per-target overwrite consent so unconsented custom copies stay protected.
+      const forcedIds = unique.filter((id) => forceOverride === true || (forceOverride !== false && state.skillsForceOverwriteTargets.has(id)));
+      const safeIds = unique.filter((id) => !forcedIds.includes(id));
+      const batches = [];
+      if (safeIds.length) batches.push({ targets: safeIds, force: false });
+      if (forcedIds.length) batches.push({ targets: forcedIds, force: true });
+
+      state.skillsBusy = true;
+      render();
+      const allInstalled = [];
+      const allFailed = [];
+      let latestSnapshot = null;
+      try {
+        for (const batch of batches) {
+          try {
+            const res = await fetch("./api/skills/install", {
+              method: "POST",
+              headers: skillHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ agents: batch.targets, force: batch.force }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            if (Array.isArray(data.installed)) allInstalled.push(...data.installed);
+            if (Array.isArray(data.failed)) allFailed.push(...data.failed);
+            if (data.snapshot) latestSnapshot = data.snapshot;
+          } catch (err) {
+            for (const id of batch.targets) {
+              allFailed.push({ agent: id, error: String(err?.message ?? err) });
+            }
+          }
+        }
+        if (!isSameSession()) return { ok: allFailed.length === 0, stale: true, installed: allInstalled, failed: allFailed };
+        const merged = applyInstallOutcome(allInstalled, allFailed, latestSnapshot);
+        if (merged.staleTargets) return { ok: true, stale: true, installed: [], failed: [] };
+        return { ok: merged.failed.length === 0, stale: !isSameStep(), installed: merged.installed, failed: merged.failed };
       } finally {
-        state.skillsBusy = false;
-        render();
+        if (isSameSession()) {
+          for (const id of unique) {
+            if (skillsTargetInstallSeq.get(id) === reqSeq) {
+              state.skillsInstallingTargets.delete(id);
+            }
+          }
+          skillsInFlightCount = Math.max(0, skillsInFlightCount - 1);
+          if (!state.skillsLoading && (skillsInFlightCount === 0 || isSameStep())) {
+            state.skillsBusy = false;
+          }
+          if (isSameStep() || (startMode === "onboarding" && state.obStep === 3)) {
+            render();
+          }
+        }
       }
     }
 
@@ -474,7 +930,37 @@
       };
     }
 
+    function applyObPresetSelection(selection, data = state.deviceData) {
+      state.obOverwriteConflictName = null;
+      state.obValidationError = null;
+      state.obPresetDirty = false;
+      const presets = data?.presets ?? {};
+      if (selection && selection !== NEW_PRESET_OPTION && Object.hasOwn(presets, selection)) {
+        const preset = presets[selection];
+        const savedTargets = (Array.isArray(preset.targets) ? preset.targets : []).map(sanitizePresetTarget);
+        state.obPresetSelection = selection;
+        state.obTargetCatalog = new Map(savedTargets.map((target) => [targetKey(target), target]));
+        state.obSelectedTargetKeys = [...state.obTargetCatalog.keys()];
+        state.obSelectedWebWidths = [...(preset.web?.widths ?? [])];
+        state.obCustomWidth = "";
+        return;
+      }
+      state.obPresetSelection = NEW_PRESET_OPTION;
+      const mobiles = mobileTargetsFromData();
+      const booted = mobiles.filter((d) => d.booted);
+      const initial = (booted.length ? booted.slice(0, 2) : mobiles.slice(0, 1)).map(sanitizePresetTarget);
+      state.obTargetCatalog = new Map(initial.map((target) => [targetKey(target), target]));
+      state.obSelectedTargetKeys = [...state.obTargetCatalog.keys()];
+      state.obSelectedWebWidths = [375, 1440];
+      state.obPresetName = t("obDevicesDefaultPresetName");
+      state.obSetDefault = true;
+      state.obCustomWidth = "";
+    }
+
     async function loadDevices(resetDraft = false) {
+      const seq = ++devicesLoadSeq;
+      const navToken = state.obNavToken;
+      const startMode = state.mode;
       state.devicesBusy = true;
       state.devicesError = null;
       render();
@@ -482,31 +968,32 @@
         const res = await fetch("./api/devices", { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (seq !== devicesLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.deviceData = data;
         const names = Object.keys(data?.presets ?? {});
         if (resetDraft) {
-          state.obOverwriteConflictName = null;
           if (names.length > 0) {
-            state.obPresetMode = "existing";
             const defName = defaultForScreen(data, "app") || defaultForScreen(data, "web") || names[0];
-            state.obSelectedExistingPreset = names.includes(defName) ? defName : names[0];
-            state.stSelectedPresetName = state.obSelectedExistingPreset;
+            const chosen = names.includes(defName) ? defName : names[0];
+            state.stSelectedPresetName = chosen;
+            applyObPresetSelection(chosen, data);
           } else {
-            state.obPresetMode = "new";
             state.stSelectedPresetName = "";
+            applyObPresetSelection(NEW_PRESET_OPTION, data);
           }
-          const mobiles = mobileTargetsFromData();
-          const booted = mobiles.filter((d) => d.booted).map(targetKey);
-          state.obSelectedMobileIds = booted.length ? booted.slice(0, 2) : mobiles.slice(0, 1).map(targetKey);
-          state.obSelectedWebWidths = [375, 1440];
-          state.obPresetName = t("obDevicesDefaultPresetName");
-          state.obSetDefault = true;
         }
       } catch (err) {
+        if (seq !== devicesLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
+          return;
+        }
         state.devicesError = String(err?.message ?? err);
       } finally {
-        state.devicesBusy = false;
-        render();
+        if (seq === devicesLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
+          state.devicesBusy = false;
+          render();
+        }
       }
     }
 
@@ -548,19 +1035,6 @@
         revision: next.revision,
       };
       return state.deviceData;
-    }
-
-    function buildPresetPayload(mobileKeys, webWidths) {
-      const byKey = new Map(mobileTargetsFromData().map((d) => [targetKey(d), d]));
-      const targets = mobileKeys
-        .map((key) => byKey.get(key))
-        .filter(Boolean)
-        .map(sanitizePresetTarget);
-      const widths = [...new Set(webWidths.map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
-      return {
-        targets,
-        ...(widths.length ? { web: { widths } } : {}),
-      };
     }
 
     function buildEditorPresetPayload(selectedKeys, targetCatalog, webWidths) {
@@ -655,176 +1129,145 @@
       render();
     }
 
-    function isCompletedRun(run) {
-      if (!run || typeof run !== "object") return false;
-      const hasVerdict = run.verdict === "pass" || run.verdict === "fail" || run.verdict === "info";
-      const hasSummary = typeof run.summary === "string" && run.summary.trim().length > 0;
-      return hasVerdict && hasSummary;
+    function resetOnboardingTransientState() {
+      state.cliBusy = false;
+      state.skillsBusy = false;
+      state.devicesBusy = false;
+      state.obFinishing = false;
+      state.obFinishError = null;
     }
 
-    function stopFirstRunWatcher() {
-      if (firstRunPollTimer) {
-        clearInterval(firstRunPollTimer);
-        firstRunPollTimer = null;
-      }
+    function resetSkillsSessionTransient() {
+      skillsTargetInstallSeq = new Map();
+      skillsInFlightCount = 0;
+      state.skillsLoading = false;
+      state.skillsVerified = false;
+      state.skillsInstallingTargets = new Set();
+      state.skillsForceOverwriteTargets = new Set();
+      state.skillsConflictTarget = null;
+      state.skillsLastBackups = [];
+      hideAgentTooltip(true);
     }
 
-    async function checkForArrivedRun(expectedToken = state.obStepNavToken) {
-      if (
-        expectedToken !== state.obStepNavToken ||
-        state.mode !== "onboarding" ||
-        state.obStep !== 5 ||
-        state.arrivedRun ||
-        !state.step5BaselineReady
-      ) {
-        return;
+    function isSharedSkillSatisfied() {
+      if (!state.skillsVerified || state.skillsLoading || state.skillsInstallingTargets.has(SHARED_SKILL_ID)) {
+        return false;
       }
-      try {
-        const res = await fetch("./api/runs", { cache: "no-store" });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (
-          expectedToken !== state.obStepNavToken ||
-          state.mode !== "onboarding" ||
-          state.obStep !== 5 ||
-          state.arrivedRun
-        ) {
-          return;
-        }
-        const runs = Array.isArray(data?.runs) ? data.runs : [];
-        const candidateRuns = runs.filter((run) => !state.baselineCompletedRunIds.has(run.id));
-        const completed = candidateRuns.find(isCompletedRun);
-        if (completed) {
-          state.arrivedRun = completed;
-          state.inProgressRun = null;
-          stopFirstRunWatcher();
-          render();
-          return;
-        }
-        const pending = candidateRuns.find((run) => !isCompletedRun(run)) || null;
-        if ((pending?.id ?? null) !== (state.inProgressRun?.id ?? null)) {
-          state.inProgressRun = pending;
-          render();
-        }
-      } catch {
-        // Keep watching silently.
-      }
-    }
-
-    async function enterStep5WithBaseline(token) {
-      stopFirstRunWatcher();
-      state.obStep5Loading = true;
-      state.step5BaselineReady = false;
-      render();
-
-      const baselineCompleted = new Set(
-        (host.getRuns() ?? []).filter(isCompletedRun).map((r) => r.id),
-      );
-      let initialPending = null;
-      try {
-        const res = await fetch("./api/runs", { cache: "no-store" });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (token !== state.obStepNavToken || state.mode !== "onboarding") return;
-        const runs = Array.isArray(data?.runs) ? data.runs : [];
-        for (const run of runs) {
-          if (run?.id && isCompletedRun(run)) baselineCompleted.add(run.id);
-        }
-        initialPending = runs.find((run) => run?.id && !isCompletedRun(run)) || null;
-      } catch {
-        if (token !== state.obStepNavToken || state.mode !== "onboarding") return;
-        state.obStep5Loading = false;
-        showToast(t("loadError"), "fail");
-        render();
-        return;
-      }
-
-      if (token !== state.obStepNavToken || state.mode !== "onboarding") return;
-      state.obStep5Loading = false;
-      state.cliPendingAction = null;
-      state.copiedPrompt = false;
-      state.copyPromptFailed = false;
-      state.baselineCompletedRunIds = baselineCompleted;
-      state.inProgressRun = initialPending;
-      state.arrivedRun = null;
-      state.step5BaselineReady = true;
-      state.obStep = 5;
-      firstRunPollTimer = setInterval(() => {
-        void checkForArrivedRun(token);
-      }, 1500);
-      render();
-      void checkForArrivedRun(token);
+      const shared = state.skillsSnapshot?.shared ?? null;
+      const failedShared = (state.skillsLastResult?.failed ?? []).some((f) => f.agent === SHARED_SKILL_ID);
+      return Boolean(shared && shared.status === "up_to_date" && !failedShared);
     }
 
     async function goObStep(step) {
       const target = Math.max(1, Math.min(5, step));
-      if (target === 5 && (state.obStep5Loading || (state.mode === "onboarding" && state.obStep === 5))) {
+      // Universal forward gate across ALL onboarding screens: entering Step 4 or 5 requires verified shared skill install.
+      // Normal back navigation (target < state.obStep) and skipping/closing remain allowed.
+      if (state.mode === "onboarding" && target >= 4 && target > state.obStep && !isSharedSkillSatisfied()) {
         return;
       }
-      const token = ++state.obStepNavToken;
-      stopFirstRunWatcher();
-      state.step5BaselineReady = false;
-      if (target === 5) {
-        await enterStep5WithBaseline(token);
-        return;
-      }
-      state.obStep5Loading = false;
+      hideAgentTooltip(true);
+      state.obNavToken++;
+      resetOnboardingTransientState();
       if (target !== 2) state.cliPendingAction = null;
+      if (target !== 3) {
+        state.skillsLoading = false;
+        state.skillsBusy = false;
+        state.skillsForceOverwriteTargets.clear();
+        state.skillsConflictTarget = null;
+      } else {
+        // Re-entering Step 3 must re-verify disk state before any forward progress opens (never trust stale prior success).
+        state.skillsVerified = false;
+        state.skillsLoading = true;
+        state.skillsBusy = true;
+      }
+      if (target === 5) {
+        state.copiedPrompt = false;
+        state.copyPromptFailed = false;
+      }
       state.obStep = target;
       render();
       if (target === 2) {
         await loadCliStatus();
       } else if (target === 3) {
-        state.skillsLastResult = null;
-        await loadSkills(false);
+        const hasPendingFailures = (state.skillsLastResult?.failed?.length ?? 0) > 0;
+        if (!hasPendingFailures) {
+          state.skillsLastResult = null;
+        } else {
+          const failedIds = new Set((state.skillsLastResult?.failed ?? []).map((f) => f.agent));
+          if ((state.skillsSnapshot?.agents ?? []).some((a) => !a.detected && failedIds.has(a.id))) {
+            state.skillsUndetectedExpanded = true;
+          }
+        }
+        await loadSkills(hasPendingFailures);
       } else if (target === 4) {
         await loadDevices(true);
       }
     }
 
-    async function finishOnboarding({ completed, skipped, openRunId = null }) {
-      state.obStepNavToken++;
-      stopFirstRunWatcher();
-      state.obStep5Loading = false;
-      state.step5BaselineReady = false;
+    async function finishOnboarding({ completed, skipped }) {
+      const navToken = state.obNavToken;
+      state.obFinishing = true;
+      state.obFinishError = null;
+      render();
       try {
-        await host.desktopInvoke("set_onboarding_state", {
+        const res = await host.desktopInvoke("set_onboarding_state", {
           completed: Boolean(completed),
           skipped: Boolean(skipped),
         });
-      } catch {
-        // Proceed to viewer even if persistence fails.
+        if (res && typeof res === "object" && res.ok === false) {
+          throw new Error(res.error || res.message || t("obFinishSaveErrorDesc"));
+        }
+      } catch (err) {
+        if (state.mode !== "onboarding" || state.obNavToken !== navToken) return;
+        state.obFinishing = false;
+        const msg = err && typeof err === "object" && "message" in err ? String(err.message || "") : String(err || "");
+        state.obFinishError = msg.trim() || t("obFinishSaveErrorDesc");
+        render();
+        return;
       }
+      if (state.mode !== "onboarding" || state.obNavToken !== navToken) return;
+      state.obSessionSeq++;
+      state.obNavToken++;
+      state.skillsLastResult = null;
+      state.skillsSelected = new Set();
+      state.skillsManualPick = false;
+      state.skillsUndetectedExpanded = false;
+      resetSkillsSessionTransient();
+      resetOnboardingTransientState();
       state.mode = null;
       render();
       await host.refreshRuns();
-      if (openRunId) {
-        host.openRun(openRunId);
-      }
     }
 
     async function openOnboarding() {
-      state.obStepNavToken++;
-      stopFirstRunWatcher();
-      state.obStep5Loading = false;
-      state.step5BaselineReady = false;
+      state.obSessionSeq++;
+      state.obNavToken++;
+      resetSkillsSessionTransient();
+      resetOnboardingTransientState();
       state.mode = "onboarding";
       state.obStep = 1;
       state.copiedPrompt = false;
       state.copyPromptFailed = false;
       state.obChosenPresetName = null;
-      state.inProgressRun = null;
-      state.arrivedRun = null;
+      state.obValidationError = null;
+      state.obOverwriteConflictName = null;
+      state.skillsSnapshot = null;
+      state.skillsLastResult = null;
+      state.skillsSelected = new Set();
+      state.skillsManualPick = false;
+      state.skillsUndetectedExpanded = false;
       render();
     }
 
     async function openSettings(tab = "cli", triggerCheck = false) {
-      state.obStepNavToken++;
-      stopFirstRunWatcher();
-      state.obStep5Loading = false;
-      state.step5BaselineReady = false;
+      state.obSessionSeq++;
+      state.obNavToken++;
+      resetSkillsSessionTransient();
+      resetOnboardingTransientState();
       state.mode = "settings";
       state.settingsTab = ["cli", "agents", "devices", "updates"].includes(tab) ? tab : "cli";
+      state.skillsLastResult = null;
+      state.skillsManualPick = false;
       state.skillsShowAddDrawer = false;
       state.stDevicesMode = "list";
       render();
@@ -841,10 +1284,10 @@
 
     function closeOverlay() {
       if (state.mode === "settings") {
-        state.obStepNavToken++;
-        stopFirstRunWatcher();
-        state.obStep5Loading = false;
-        state.step5BaselineReady = false;
+        state.obSessionSeq++;
+        state.obNavToken++;
+        resetSkillsSessionTransient();
+        resetOnboardingTransientState();
         state.mode = null;
         render();
       }
@@ -1129,8 +1572,115 @@
     }
 
     // ------------------------------------------------------------------------
-    // Onboarding renderer (Steps 1–5)
+    // Onboarding renderer (Steps 1–5 centered card layout)
     // ------------------------------------------------------------------------
+
+    function formatDeviceKindSubtitle(dev, offline = false) {
+      let platformKind;
+      if (dev.platform === "ios") {
+        platformKind = t("obDevicesIosSimulator");
+      } else if (dev.kind === "android-device") {
+        platformKind = t("obDevicesAndroidDevice");
+      } else {
+        platformKind = t("obDevicesAndroidEmulator");
+      }
+      const parts = [platformKind];
+      if (dev.os) parts.push(dev.os);
+      if (offline) parts.push(t("stDevicesOfflineBadge"));
+      else if (dev.booted) parts.push(t("obDevicesBooted"));
+      return parts.join(" · ");
+    }
+
+    function renderOnboardingCliBanners() {
+      const cli = state.cliStatus;
+      const status = cli?.status ?? "not_installed";
+      const hasPerm = Boolean(state.cliPermissionManualCmd);
+      const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
+      const parts = [];
+
+      if (hasPerm) {
+        const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
+        retryBtn.type = "button";
+        retryBtn.disabled = state.cliBusy;
+        retryBtn.addEventListener("click", () => void retryPendingCliAction());
+        parts.push(buildBanner(
+          "fail",
+          "alert",
+          t("obCliPermTitle"),
+          t("obCliPermDesc", { path: cli?.linkPath || "/usr/local/bin/alibai" }),
+          [retryBtn],
+        ));
+        parts.push(buildCodeCard(state.cliPermissionManualCmd));
+      } else if (hasFail) {
+        const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
+        retryBtn.type = "button";
+        retryBtn.disabled = state.cliBusy;
+        retryBtn.addEventListener("click", () => void retryPendingCliAction());
+        parts.push(buildBanner(
+          "fail",
+          "alert",
+          t("obCliFailTitle"),
+          state.cliActionError || cli?.error || t("obCliFailDesc"),
+          [retryBtn],
+        ));
+      } else if (status === "installed_bundled") {
+        if (cli?.shadowedPath) {
+          parts.push(buildBanner("info", "info", null, t("obCliShadowedNote", { path: cli.shadowedPath })));
+        }
+      } else if (status === "broken_symlink") {
+        parts.push(buildBanner("fail", "alert", t("obCliBrokenTitle"), t("obCliBrokenDesc")));
+      } else if (status === "existing_npm" || status === "existing_other") {
+        const npmCmd = cli.npmUninstallCommand || "npm uninstall -g alibai";
+        if (cli.pathConflict || !cli.canReplaceDirectly) {
+          const copyBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("copy"), t("obCliCopyNpmUninstall"));
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", () => void copyToClipboard(npmCmd));
+          const recheckBtn = node("button", "al-btn al-btn--sm", createIcon("refresh"), t("obRecheck"));
+          recheckBtn.type = "button";
+          recheckBtn.disabled = state.cliBusy;
+          recheckBtn.addEventListener("click", () => void loadCliStatus());
+          const keepBtn = node("button", "al-btn al-btn--sm", t("obCliKeepNpm"));
+          keepBtn.type = "button";
+          keepBtn.addEventListener("click", () => void goObStep(3));
+          parts.push(buildBanner(
+            "info",
+            "info",
+            t("obCliNpmTitle"),
+            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: "/usr/local/bin/alibai" }),
+            [copyBtn, recheckBtn, keepBtn],
+          ));
+          parts.push(buildCodeCard(npmCmd));
+        } else if (state.cliConfirmSwitch) {
+          const confirmBtn = node("button", "al-btn al-btn--prominent al-btn--sm", t("obCliSwitchConfirm"));
+          confirmBtn.type = "button";
+          confirmBtn.disabled = state.cliBusy;
+          confirmBtn.addEventListener("click", () => void runCliInstall(true));
+          const cancelBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stDevicesCancel"));
+          cancelBtn.type = "button";
+          cancelBtn.addEventListener("click", () => { state.cliConfirmSwitch = false; render(); });
+          parts.push(buildBanner(
+            "info",
+            "info",
+            t("obCliNpmTitle"),
+            t("obCliSwitchConfirmHint", { path: cli.existingPath || cli.linkPath }),
+            [confirmBtn, cancelBtn],
+          ));
+        } else {
+          const copyBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("copy"), t("obCliCopyNpmUninstall"));
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", () => void copyToClipboard(npmCmd));
+          const keepBtn = node("button", "al-btn al-btn--sm", t("obCliKeepNpm"));
+          keepBtn.type = "button";
+          keepBtn.addEventListener("click", () => void goObStep(3));
+          parts.push(buildBanner("info", "info", t("obCliNpmTitle"), t("obCliNpmDesc"), [copyBtn, keepBtn]));
+        }
+        if (cli.isLegacyOutdated) {
+          parts.push(buildLegacyImportBanner());
+        }
+      }
+
+      return parts;
+    }
 
     function renderOnboarding() {
       const stepLabels = [
@@ -1141,567 +1691,809 @@
         t("obStepFirstRun"),
       ];
 
-      // Header: Step 1 (Welcome v2) has NO step indicators!
-      const headerLeft = node("div", "ob-header__left", node("span", "ob-window-title", t("obWindowTitle")));
-      const header = node("div", "ob-header al-glass", headerLeft);
-      if (state.obStep > 1) {
-        const nav = node("nav", "ob-steps");
-        nav.setAttribute("aria-label", t("obStepNavLabel"));
+      const card = node("section", "ob-card");
+      card.dataset.step = String(state.obStep);
+      card.setAttribute("role", "dialog");
+      card.setAttribute("aria-modal", "true");
+      card.setAttribute("aria-label", t("obWindowTitle"));
+
+      // Steps 2-5 progress indicator (NO progress indicator on Step 1)
+      if (state.obStep >= 2) {
+        const lines = node("div", "ob-progress-lines");
+        const sharedReady = isSharedSkillSatisfied();
         stepLabels.forEach((label, idx) => {
           const stepNum = idx + 1;
-          const isCurrent = stepNum === state.obStep;
-          const isDone = stepNum < state.obStep;
-          const btn = node("button", `ob-step-dot${isDone ? " ob-step-dot--done" : ""}`,
-            node("span", "", isDone ? "✓" : String(stepNum)),
-            node("span", "", label),
-          );
-          btn.type = "button";
-          if (isCurrent) btn.setAttribute("aria-current", "step");
-          if (stepNum === 5 && state.obStep5Loading) btn.disabled = true;
-          btn.addEventListener("click", () => void goObStep(stepNum));
-          nav.append(btn);
+          const seg = node("button", "ob-progress-seg");
+          seg.type = "button";
+          seg.dataset.stepJump = String(stepNum);
+          seg.setAttribute("aria-label", `${stepNum} / 5 · ${label}`);
+          if (stepNum < state.obStep) seg.setAttribute("data-past", "");
+          if (stepNum === state.obStep) seg.setAttribute("aria-current", "step");
+          if (stepNum >= 4 && stepNum > state.obStep && !sharedReady) {
+            seg.disabled = true;
+            seg.setAttribute("aria-disabled", "true");
+            seg.title = t("obAgentsSharedRequiredHint");
+          }
+          seg.addEventListener("click", () => void goObStep(stepNum));
+          lines.append(seg);
         });
-        header.append(nav);
+        const progressNav = node("nav", "ob-progress",
+          lines,
+          node("span", "ob-progress-number", `${state.obStep} / 5`),
+        );
+        progressNav.setAttribute("aria-label", t("obStepNavLabel"));
+        card.append(progressNav);
       }
 
-      const body = node("div", `ob-body${state.obStep === 1 ? " ob-body--center" : ""}`);
-      const footerLeft = node("div", "ob-footer__group");
-      const footerRight = node("div", "ob-footer__group");
+      const content = node("div", "ob-step-content");
+      const stage = node("main", "ob-stage", content);
+      stage.addEventListener("scroll", () => {
+        if (agentTooltipTrigger) positionAgentTooltip(agentTooltipTrigger);
+      }, { passive: true });
+      const footer = node("footer", "ob-card-footer");
+      const footerRight = node("div", "ob-card-footer__right");
 
-      // ── Step 1: Welcome (v2 centered icon + headline/copy, NO step indicator, NO install-order card) ──
+      const makePrimaryNextBtn = (label, onClick, disabled = false) => {
+        const btn = node("button", "ob-btn ob-btn--primary",
+          node("span", "", label),
+          (() => {
+            const arrow = node("span", "ob-arrow", "→");
+            arrow.setAttribute("aria-hidden", "true");
+            return arrow;
+          })(),
+        );
+        btn.type = "button";
+        btn.disabled = Boolean(disabled);
+        btn.addEventListener("click", onClick);
+        return btn;
+      };
+
+      const makeBackBtn = (targetStep) => {
+        const btn = node("button", "ob-btn ob-btn--quiet", `‹ ${t("obBack")}`);
+        btn.type = "button";
+        btn.dataset.obNav = "back";
+        btn.addEventListener("click", () => void goObStep(targetStep));
+        return btn;
+      };
+
+      // ── Step 1: Welcome (centered card, Proof app icon, restored welcome copy, NO progress bar) ──
       if (state.obStep === 1) {
-        body.append(
-          node("div", "welcome-hero",
-            createAppIcon(84),
-            node("h1", "welcome-title", t("obWelcomeTitle")),
-            node("p", "welcome-sub", t("obWelcomeSub")),
+        const mark = createAppIcon(69);
+        mark.setAttribute("class", "ob-welcome-mark");
+        content.append(
+          node("div", "ob-step-heading",
+            mark,
+            node("h1", "", t("obWelcomeTitle")),
+            node("p", "", t("obWelcomeSub")),
           ),
         );
 
-        const skipBtn = node("button", "al-btn al-btn--quiet", t("obLaterInSettings"));
-        skipBtn.type = "button";
-        skipBtn.addEventListener("click", () => void finishOnboarding({ completed: false, skipped: true }));
-        footerLeft.append(skipBtn);
+        if (state.obFinishError) {
+          const errBanner = buildBanner("fail", "alert", t("obFinishSaveErrorTitle"), state.obFinishError);
+          errBanner.setAttribute("role", "alert");
+          content.append(errBanner);
+        }
 
-        const startBtn = node("button", "al-btn al-btn--prominent al-btn--lg", t("obStart"));
-        startBtn.type = "button";
-        startBtn.addEventListener("click", () => void goObStep(2));
+        const skipBtn = node("button", "ob-btn ob-btn--quiet", t("obLaterInSettings"));
+        skipBtn.type = "button";
+        skipBtn.disabled = state.obFinishing;
+        skipBtn.dataset.obNav = "skip";
+        skipBtn.addEventListener("click", () => void finishOnboarding({ completed: false, skipped: true }));
+        footer.append(skipBtn);
+
+        const startBtn = makePrimaryNextBtn(t("obStart"), () => void goObStep(2), state.obFinishing);
+        startBtn.dataset.obNav = "next";
         footerRight.append(startBtn);
       }
 
-      // ── Step 2: CLI Install ──
+      // ── Step 2: CLI Setup ──
       else if (state.obStep === 2) {
-        body.append(
-          node("div", "step-head",
-            node("span", "step-eyebrow", t("obCliEyebrow")),
-            node("h1", "step-title", t("obCliTitle")),
-            node("p", "step-desc", t("obCliDesc")),
-          ),
-          ...renderCliSection(false),
-        );
-
         const cli = state.cliStatus;
         const status = cli?.status ?? "not_installed";
         const hasPerm = Boolean(state.cliPermissionManualCmd);
         const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
 
-        const backBtn = node("button", "al-btn al-btn--quiet", t("obBack"));
-        backBtn.type = "button";
-        backBtn.addEventListener("click", () => void goObStep(1));
-        footerLeft.append(backBtn);
+        const descParts = t("obCliDesc").split("alibai");
+        const descP = node("p", "");
+        descParts.forEach((part, idx) => {
+          if (part) descP.append(document.createTextNode(part));
+          if (idx < descParts.length - 1) descP.append(node("code", "al-inline-code", "alibai"));
+        });
 
-        if (status !== "installed_bundled") {
-          const skipBtn = node("button", "al-btn al-btn--quiet", t("obSkip"));
-          skipBtn.type = "button";
-          skipBtn.addEventListener("click", () => void goObStep(3));
-          footerLeft.append(skipBtn);
-        }
-
-        if (status === "installed_bundled" && !hasPerm && !hasFail) {
-          const nextBtn = node("button", "al-btn al-btn--prominent", t("obNext"));
-          nextBtn.type = "button";
-          nextBtn.addEventListener("click", () => void goObStep(3));
-          footerRight.append(nextBtn);
-        } else if (hasPerm || hasFail) {
-          const retryBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obRetry"));
-          retryBtn.type = "button";
-          retryBtn.disabled = state.cliBusy;
-          retryBtn.addEventListener("click", () => void retryPendingCliAction());
-          footerRight.append(retryBtn);
-        } else if (status === "broken_symlink") {
-          const repairBtn = node("button", "al-btn al-btn--prominent", createIcon("link"), t("obCliRepairCta"));
-          repairBtn.type = "button";
-          repairBtn.disabled = state.cliBusy;
-          repairBtn.addEventListener("click", () => void runCliRepair());
-          footerRight.append(repairBtn);
-        } else if (status === "existing_npm" || status === "existing_other") {
-          if (cli.pathConflict || !cli.canReplaceDirectly) {
-            const recheckBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obRecheck"));
-            recheckBtn.type = "button";
-            recheckBtn.disabled = state.cliBusy;
-            recheckBtn.addEventListener("click", () => void loadCliStatus());
-            footerRight.append(recheckBtn);
-          } else if (!state.cliConfirmSwitch) {
-            const switchBtn = node("button", "al-btn al-btn--prominent", t("obCliSwitchCta"));
-            switchBtn.type = "button";
-            switchBtn.disabled = state.cliBusy;
-            switchBtn.addEventListener("click", () => { state.cliConfirmSwitch = true; render(); });
-            footerRight.append(switchBtn);
-          }
-        } else {
-          const installBtn = node("button", "al-btn al-btn--prominent", t("obCliInstallCta"));
-          installBtn.type = "button";
-          installBtn.disabled = state.cliBusy;
-          installBtn.addEventListener("click", () => void runCliInstall(false));
-          footerRight.append(installBtn);
-        }
-      }
-
-      // ── Step 3: Agent Detection & Skill Install ──
-      else if (state.obStep === 3) {
-        const agents = state.skillsSnapshot?.agents ?? [];
-        const detected = agents.filter((a) => a.detected);
-        const undetected = agents.filter((a) => !a.detected);
-        const failedMap = new Map((state.skillsLastResult?.failed ?? []).map((f) => [f.agent, f.error]));
-        const installedCount = state.skillsLastResult?.installed?.length ?? 0;
-        const failedCount = failedMap.size;
-        const allInstalled = agents.some((a) => a.status === "up_to_date") && failedCount === 0 && state.skillsLastResult && installedCount > 0;
-        const isEmpty = detected.length === 0 && !state.skillsManualPick && !state.skillsLastResult;
-
-        body.append(
-          node("div", "step-head",
-            node("span", "step-eyebrow", t("obAgentsEyebrow")),
-            node("h1", "step-title", t("obAgentsTitle")),
-            node("p", "step-desc", t("obAgentsDesc")),
+        content.append(
+          node("div", "ob-step-heading",
+            node("h1", "", t("obCliTitle")),
+            descP,
           ),
         );
 
-        if (isEmpty) {
-          const redetectBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obAgentsRedetect"));
-          redetectBtn.type = "button";
-          redetectBtn.disabled = state.skillsBusy;
-          redetectBtn.addEventListener("click", async () => {
-            await loadSkills(false);
-            const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
-            showToast(t("obAgentsToastRedetected", { count }));
-          });
-          const manualBtn = node("button", "al-btn al-btn--outline", t("obAgentsManualPick"));
-          manualBtn.type = "button";
-          manualBtn.addEventListener("click", () => {
-            state.skillsManualPick = true;
-            state.skillsSelected = new Set(["claude"]);
-            render();
-          });
-          body.append(
-            node("div", "al-empty-box",
-              node("div", "al-empty-box__icon", createIcon("sparkles")),
-              node("h2", "al-empty-box__title", t("obAgentsEmptyTitle")),
-              node("p", "al-empty-box__desc", t("obAgentsEmptyDesc")),
-              node("div", "al-inline-actions", redetectBtn, manualBtn),
-            ),
-          );
+        let statusText;
+        if (hasPerm) statusText = t("obCliStatusPermDenied");
+        else if (hasFail) statusText = t("obCliStatusFailed");
+        else if (status === "installed_bundled") statusText = t("obCliStatusConnected");
+        else if (status === "broken_symlink") statusText = t("obCliStatusBroken");
+        else if (status === "existing_npm") statusText = t("obCliStatusNpm");
+        else if (status === "existing_other") statusText = t("obCliStatusOther");
+        else statusText = t("obCliStatusNotInstalled");
+
+        let cliActionBtn = null;
+        if (hasPerm || hasFail) {
+          cliActionBtn = node("button", "ob-btn", createIcon("refresh"), t("obRetry"));
+          cliActionBtn.type = "button";
+          cliActionBtn.disabled = state.cliBusy;
+          cliActionBtn.dataset.obCliAction = "retry";
+          cliActionBtn.addEventListener("click", () => void retryPendingCliAction());
+        } else if (status === "installed_bundled") {
+          cliActionBtn = node("button", "ob-btn", t("obCliInstalledCta"));
+          cliActionBtn.type = "button";
+          cliActionBtn.disabled = true;
+          cliActionBtn.dataset.obCliAction = "installed";
+        } else if (status === "broken_symlink") {
+          cliActionBtn = node("button", "ob-btn", createIcon("link"), t("obCliRepairCta"));
+          cliActionBtn.type = "button";
+          cliActionBtn.disabled = state.cliBusy;
+          cliActionBtn.dataset.obCliAction = "repair";
+          cliActionBtn.addEventListener("click", () => void runCliRepair());
+        } else if (status === "existing_npm" || status === "existing_other") {
+          if (cli.pathConflict || !cli.canReplaceDirectly) {
+            cliActionBtn = node("button", "ob-btn", createIcon("refresh"), t("obRecheck"));
+            cliActionBtn.type = "button";
+            cliActionBtn.disabled = state.cliBusy;
+            cliActionBtn.dataset.obCliAction = "recheck";
+            cliActionBtn.addEventListener("click", () => void loadCliStatus());
+          } else if (!state.cliConfirmSwitch) {
+            cliActionBtn = node("button", "ob-btn", t("obCliSwitchCta"));
+            cliActionBtn.type = "button";
+            cliActionBtn.disabled = state.cliBusy;
+            cliActionBtn.dataset.obCliAction = "switch";
+            cliActionBtn.addEventListener("click", () => { state.cliConfirmSwitch = true; render(); });
+          }
         } else {
-          if (failedCount > 0) {
-            body.append(buildBanner(
-              "fail",
-              "alert",
-              t("obAgentsPartialTitle", { installed: installedCount, failed: failedCount }),
-              t("obAgentsPartialDesc"),
-            ));
-          } else if (allInstalled) {
-            body.append(buildBanner("pass", "check", t("obAgentsDoneTitle"), t("obAgentsDoneDesc")));
-          }
+          cliActionBtn = node("button", "ob-btn", t("obCliInstallCta"));
+          cliActionBtn.type = "button";
+          cliActionBtn.disabled = state.cliBusy;
+          cliActionBtn.dataset.obCliAction = "install";
+          cliActionBtn.addEventListener("click", () => void runCliInstall(false));
+        }
 
-          const renderAgentRow = (agent) => {
-            const checked = state.skillsSelected.has(agent.id);
-            const rowErr = failedMap.get(agent.id) || agent.error;
-            let badge;
-            if (rowErr || agent.status === "error") badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
-            else if (agent.status === "up_to_date") badge = buildBadge("pass", "check", t("obAgentsStatusInstalled"));
-            else if (agent.status === "outdated") badge = buildBadge("accent", null, t("obAgentsStatusOutdated"));
-            else if (agent.status === "custom") badge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
-            else if (!agent.detected) badge = buildBadge("skip", null, t("obAgentsStatusNotDetected"));
-            else badge = buildBadge("skip", null, t("obAgentsStatusReady"));
+        const linkPathDisplay = cli?.existingPath || cli?.linkPath || "/usr/local/bin/alibai";
+        const versionTag = formatVersion(cli?.bundledVersion || "0.10.0");
+        const cliRows = node("div", "ob-rows",
+          node("div", "ob-row",
+            node("div", "ob-row__info",
+              node("span", "ob-row__name", "Alibai CLI"),
+              node("span", "ob-row__sub", `${statusText} · ${linkPathDisplay} (${versionTag})`),
+            ),
+            cliActionBtn ? node("div", "ob-row__end", cliActionBtn) : null,
+          ),
+        );
+        content.append(cliRows, ...renderOnboardingCliBanners());
 
-            const checkbox = node("input", "al-check");
-            checkbox.type = "checkbox";
-            checkbox.checked = checked;
-            checkbox.setAttribute("aria-label", agent.name);
-            checkbox.addEventListener("change", () => {
-              if (checkbox.checked) state.skillsSelected.add(agent.id);
-              else state.skillsSelected.delete(agent.id);
-              render();
-            });
+        footerRight.append(makeBackBtn(1));
+        const nextBtn = makePrimaryNextBtn(t("obNext"), () => void goObStep(3), state.cliBusy);
+        nextBtn.dataset.obNav = "next";
+        footerRight.append(nextBtn);
+      }
 
-            const main = node("div", "al-row__main",
-              node("div", "al-row__title", agent.name),
-              node("div", "al-row__sub", node("span", "al-inline-code", agent.displayPath)),
-            );
-            if (rowErr) main.append(node("div", "al-row__error", rowErr));
-            else if (agent.status === "custom") main.append(node("div", "al-row__sub", t("obAgentsCustomHint")));
+      // ── Step 3: Connect Agents v2 (fixed header, sticky toolbar, neutral shared row, 2-col/1-col collapsible grid) ──
+      else if (state.obStep === 3) {
+        const agents = state.skillsSnapshot?.agents ?? [];
+        const shared = state.skillsSnapshot?.shared ?? null;
+        const detected = agents.filter((a) => a.detected);
+        const undetected = agents.filter((a) => !a.detected);
+        const failedMap = new Map((state.skillsLastResult?.failed ?? []).map((f) => [f.agent, f.error]));
+        const sharedConflict = shared?.status === "custom";
+        const sharedErr = failedMap.get(SHARED_SKILL_ID) || shared?.error || null;
+        const sharedWriteFail = !sharedConflict && (Boolean(sharedErr) || shared?.status === "error");
+        const failedIndividualIds = [...failedMap.keys()].filter((id) => id !== SHARED_SKILL_ID);
+        const hasIndividualFailure = failedIndividualIds.length > 0;
+        const selectableDetected = detected.filter((a) => !a.usesSharedPathOnly);
 
-            return node("label", `al-row al-row--selectable${checked ? " al-row--selected" : ""}`,
-              checkbox, main, node("div", "al-row__end", badge),
-            );
-          };
+        const fixedHeading = node("div", "ob-step-heading ob-step-heading--fixed",
+          node("h1", "", t("obAgentsTitle")),
+          node("p", "", t("obAgentsDesc")),
+        );
+        fixedHeading.dataset.obFixedHeader = "true";
+        card.append(fixedHeading);
+        stage.dataset.obAgentsScroll = "true";
 
-          const primaryList = state.skillsManualPick && detected.length === 0 ? agents : detected;
-          const allPrimarySelected = primaryList.length > 0 && primaryList.every((a) => state.skillsSelected.has(a.id));
+        // Sticky toolbar (top of scrollable list)
+        const redetectBtn = node("button", "ob-linkbtn", createIcon("refresh"), t("obAgentsRedetect"));
+        redetectBtn.type = "button";
+        redetectBtn.disabled = state.skillsBusy;
+        redetectBtn.dataset.obAgentsRedetect = "true";
+        redetectBtn.addEventListener("click", async () => {
+          // Refresh detection ONLY: preserve unresolved failures, user selections (including manual undetected), retry UI, and disclosure state.
+          await loadSkills(true);
+          const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
+          showToast(t("obAgentsToastRedetected", { count }));
+        });
 
-          const selectAllBtn = node("button", "al-btn al-btn--quiet al-btn--sm",
-            allPrimarySelected ? t("obAgentsDeselectAll") : t("obAgentsSelectAll"));
-          selectAllBtn.type = "button";
-          selectAllBtn.addEventListener("click", () => {
-            if (allPrimarySelected) primaryList.forEach((a) => state.skillsSelected.delete(a.id));
-            else primaryList.forEach((a) => state.skillsSelected.add(a.id));
+        let toolbarLeft;
+        if (detected.length > 0) {
+          const checkedDetectedCount = selectableDetected.filter((a) => state.skillsSelected.has(a.id)).length;
+          const allDetectedChecked = selectableDetected.length > 0 && checkedDetectedCount === selectableDetected.length;
+          const selectAllCb = node("input", "al-check");
+          selectAllCb.type = "checkbox";
+          selectAllCb.checked = allDetectedChecked;
+          selectAllCb.indeterminate = checkedDetectedCount > 0 && checkedDetectedCount < selectableDetected.length;
+          selectAllCb.disabled = selectableDetected.length === 0;
+          selectAllCb.dataset.obSelectAllAgents = "true";
+          selectAllCb.addEventListener("change", () => {
+            if (document.activeElement !== selectAllCb) {
+              selectAllCb.focus({ preventScroll: true });
+            }
+            if (selectAllCb.checked) {
+              selectableDetected.forEach((a) => state.skillsSelected.add(a.id));
+            } else {
+              selectableDetected.forEach((a) => {
+                state.skillsSelected.delete(a.id);
+                state.skillsForceOverwriteTargets.delete(a.id);
+              });
+            }
+            render();
+          });
+          toolbarLeft = node("label", "ob-agents-toolbar__all", selectAllCb, node("span", "", t("obAgentsSelectAllDetected")));
+        } else {
+          toolbarLeft = node("span", "ob-agents-toolbar__empty", t("obAgentsNoneDetected"));
+        }
+        content.append(node("div", "ob-agents-toolbar", toolbarLeft, redetectBtn));
+
+        // Scoped inline conflict resolution sheet (opens ONLY when user clicks "충돌 해결" on a specific target)
+        if (state.skillsConflictTarget) {
+          const targetId = state.skillsConflictTarget;
+          const isSharedTarget = targetId === SHARED_SKILL_ID;
+          const targetObj = isSharedTarget ? shared : agents.find((a) => a.id === targetId);
+          const targetLabel = isSharedTarget ? t("obAgentsSharedTitle") : (targetObj?.name || targetId);
+          const targetPath = isSharedTarget ? (shared?.fileDisplayPath || "~/.agents/skills/alibai/SKILL.md") : (targetObj?.displayPath || targetId);
+
+          const replaceBtn = node("button", "al-btn al-btn--prominent al-btn--sm", t("obAgentsConflictReplaceCta"));
+          replaceBtn.type = "button";
+          replaceBtn.disabled = state.skillsBusy;
+          replaceBtn.dataset.obConflictReplace = targetId;
+          replaceBtn.addEventListener("click", async () => {
+            state.skillsConflictTarget = null;
+            await installSelectedSkills([targetId], true);
+          });
+
+          const cancelBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stDevicesCancel"));
+          cancelBtn.type = "button";
+          cancelBtn.disabled = state.skillsBusy;
+          cancelBtn.dataset.obConflictCancel = "true";
+          cancelBtn.addEventListener("click", () => {
+            state.skillsConflictTarget = null;
             render();
           });
 
-          const redetectBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("refresh"), t("obAgentsRedetect"));
-          redetectBtn.type = "button";
-          redetectBtn.disabled = state.skillsBusy;
-          redetectBtn.addEventListener("click", async () => {
-            state.skillsLastResult = null;
-            await loadSkills(false);
-            const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
-            showToast(t("obAgentsToastRedetected", { count }));
+          const sheet = node("div", "ob-conflict-sheet",
+            node("p", "ob-conflict-sheet__desc", t("obAgentsConflictPrompt", { target: targetLabel, path: targetPath })),
+            node("div", "ob-conflict-sheet__actions", replaceBtn, cancelBtn),
+          );
+          sheet.setAttribute("role", "alert");
+          sheet.dataset.obConflictSheet = targetId;
+          content.append(sheet);
+        }
+
+        // Show truthful .bak backup location notice(s) after explicit overwrite
+        if (state.skillsLastBackups.length > 0) {
+          for (const bk of state.skillsLastBackups) {
+            const notice = node("div", "ob-backup-notice",
+              node("span", "ob-backup-notice__icon", createIcon("check")),
+              node("span", "",
+                t("obAgentsBackupNotice", { path: "" }),
+                node("code", "", bk.backupPath),
+              ),
+            );
+            notice.setAttribute("role", "status");
+            notice.dataset.obBackupNotice = bk.agent;
+            notice.dataset.backupPath = bk.backupPath;
+            content.append(notice);
+          }
+        }
+
+        // Primary list: Mandatory shared row (always top, neutral style) + detected individual rows
+        const primaryListEl = node("div", "ob-agents-list");
+
+        const sharedSubId = "al-ob-shared-desc";
+        const sharedInstalling = state.skillsInstallingTargets.has(SHARED_SKILL_ID);
+        let sharedSubEl;
+        let sharedStateEl;
+        if (sharedInstalling) {
+          sharedSubEl = node("span", "ob-agent-row__sub", t("obAgentsSharedSub"));
+          sharedStateEl = node("span", "ob-agent-state", node("span", "ob-spinner"), t("obAgentsStatusInstalling"));
+          sharedStateEl.dataset.installingTarget = SHARED_SKILL_ID;
+        } else if (sharedConflict) {
+          sharedSubEl = node("span", "ob-agent-row__sub ob-agent-row__sub--fail al-row__error", t("obAgentsSharedConflictHint"));
+          sharedSubEl.id = sharedSubId;
+          const resolveBtn = node("button", "ob-linkbtn", t("obAgentsResolveConflict"));
+          resolveBtn.type = "button";
+          resolveBtn.disabled = state.skillsBusy;
+          resolveBtn.dataset.resolveConflict = SHARED_SKILL_ID;
+          resolveBtn.addEventListener("click", () => {
+            state.skillsConflictTarget = SHARED_SKILL_ID;
+            render();
+          });
+          sharedStateEl = node("span", "ob-agent-state ob-agent-state--fail", t("obAgentsConflictStatus"), resolveBtn);
+        } else if (sharedWriteFail) {
+          sharedSubEl = node("span", "ob-agent-row__sub ob-agent-row__sub--fail al-row__error", sharedErr || t("obAgentsStatusFailed"));
+          sharedSubEl.id = sharedSubId;
+          const retryShared = node("button", "ob-linkbtn", t("obRetry"));
+          retryShared.type = "button";
+          retryShared.disabled = state.skillsBusy;
+          retryShared.dataset.retryAgent = SHARED_SKILL_ID;
+          retryShared.addEventListener("click", () => void installSelectedSkills([SHARED_SKILL_ID]));
+          sharedStateEl = node("span", "ob-agent-state ob-agent-state--fail", `! ${t("obAgentsStatusFailed")}`, retryShared);
+        } else {
+          sharedSubEl = node("span", "ob-agent-row__sub", t("obAgentsSharedSub"));
+          if (shared?.status === "up_to_date") {
+            sharedStateEl = node("span", "ob-agent-state ob-agent-state--pass", `✓ ${t("obAgentsStatusInstalled")}`);
+          } else if (shared?.status === "outdated") {
+            sharedStateEl = node("span", "ob-agent-state ob-agent-state--accent", t("obAgentsStatusOutdated"));
+          } else {
+            sharedStateEl = node("span", "ob-agent-state", t("obAgentsSharedDefaultBadge"));
+          }
+        }
+
+        const sharedCb = node("input", "al-check");
+        sharedCb.type = "checkbox";
+        sharedCb.checked = true;
+        sharedCb.disabled = true;
+        sharedCb.dataset.sharedSkill = "true";
+        sharedCb.setAttribute("aria-label", t("obAgentsSharedTitle"));
+
+        const sharedRow = node("div", "ob-agent-row ob-agent-row--locked",
+          sharedCb,
+          node("span", "ob-folder-tile", createIcon("folder")),
+          node("span", "ob-agent-row__info",
+            node("span", "ob-agent-row__name", t("obAgentsSharedTitle")),
+            sharedSubEl,
+          ),
+          sharedStateEl,
+        );
+        sharedRow.dataset.sharedSkillRow = "true";
+        if (sharedConflict || sharedWriteFail) {
+          sharedRow.setAttribute("aria-describedby", sharedSubId);
+        }
+        primaryListEl.append(sharedRow);
+
+        const renderStep3AgentRow = (agent) => {
+          const rowErr = failedMap.get(agent.id) || agent.error || null;
+          const isCustomConflict = agent.status === "custom";
+          const isWriteFail = !isCustomConflict && (Boolean(rowErr) || agent.status === "error");
+          const descId = `al-ob-agent-desc-${agent.id}`;
+          const infoBtn = createAgentInfoButton(agent);
+
+          // Shared-path-only agent (Codex): checked & disabled, zero duplicate install
+          if (agent.usesSharedPathOnly) {
+            const lockedCb = node("input", "al-check");
+            lockedCb.type = "checkbox";
+            lockedCb.checked = true;
+            lockedCb.disabled = true;
+            lockedCb.dataset.agentId = agent.id;
+            lockedCb.dataset.sharedOnlyAgent = "true";
+            lockedCb.setAttribute("aria-label", `${agent.name}: ${t("obAgentsSharedConnectedBadge")}`);
+            return node("div", "ob-agent-row ob-agent-row--locked",
+              lockedCb,
+              createAgentMark(agent.id),
+              node("span", "ob-agent-row__info",
+                node("span", "ob-agent-row__name-line",
+                  node("span", "ob-agent-row__name", agent.name),
+                  infoBtn,
+                ),
+              ),
+              node("span", "ob-agent-state", agent.detected ? t("obAgentsSharedConnectedBadge") : t("obAgentsStatusNotDetected")),
+            );
+          }
+
+          const checked = state.skillsSelected.has(agent.id);
+          const checkboxId = `al-ob-agent-cb-${agent.id}`;
+          const checkbox = node("input", "al-check");
+          checkbox.id = checkboxId;
+          checkbox.type = "checkbox";
+          checkbox.checked = checked;
+          checkbox.dataset.agentId = agent.id;
+          checkbox.setAttribute("aria-label", agent.name);
+          checkbox.addEventListener("change", () => {
+            if (document.activeElement !== checkbox) {
+              checkbox.focus({ preventScroll: true });
+            }
+            if (checkbox.checked) {
+              state.skillsSelected.add(agent.id);
+            } else {
+              state.skillsSelected.delete(agent.id);
+              state.skillsForceOverwriteTargets.delete(agent.id);
+            }
+            render();
           });
 
-          body.append(
-            node("div", "",
-              node("div", "al-group-header",
-                node("p", "al-group-title", t("obAgentsDetectedGroup", { count: primaryList.length })),
-                node("div", "al-inline-actions", selectAllBtn, redetectBtn),
-              ),
-              node("div", "al-group", ...primaryList.map(renderAgentRow)),
-            ),
-          );
-
-          if (!state.skillsManualPick && undetected.length > 0) {
-            body.append(
-              node("div", "",
-                node("div", "al-group-header",
-                  node("p", "al-group-title", t("obAgentsUndetectedGroup")),
-                ),
-                node("div", "al-group", ...undetected.map(renderAgentRow)),
-              ),
-            );
-          }
-
-          const hasSelectedCustom = agents.some((a) => state.skillsSelected.has(a.id) && a.status === "custom");
-          if (hasSelectedCustom) {
-            const forceCheck = node("input", "al-check");
-            forceCheck.type = "checkbox";
-            forceCheck.checked = state.skillsForceOverwrite;
-            forceCheck.addEventListener("change", () => {
-              state.skillsForceOverwrite = forceCheck.checked;
+          let subEl = null;
+          let stateEl;
+          const isInstalling = state.skillsInstallingTargets.has(agent.id);
+          if (isInstalling) {
+            stateEl = node("span", "ob-agent-state", node("span", "ob-spinner"), t("obAgentsStatusInstalling"));
+            stateEl.dataset.installingTarget = agent.id;
+          } else if (isCustomConflict) {
+            subEl = node("span", "ob-agent-row__sub ob-agent-row__sub--fail al-row__error", rowErr || t("obAgentsSharedConflictHint"));
+            subEl.id = descId;
+            const resolveBtn = node("button", "ob-linkbtn", t("obAgentsResolveConflict"));
+            resolveBtn.type = "button";
+            resolveBtn.disabled = state.skillsBusy;
+            resolveBtn.dataset.resolveConflict = agent.id;
+            resolveBtn.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              state.skillsConflictTarget = agent.id;
               render();
             });
-            body.append(
-              node("div", "al-group",
-                node("label", "al-row al-row--selectable",
-                  forceCheck,
-                  node("div", "al-row__main", node("div", "al-row__title", t("obAgentsForceOverwrite"))),
-                ),
-              ),
-            );
+            stateEl = node("span", "ob-agent-state ob-agent-state--fail", t("obAgentsConflictStatus"), resolveBtn);
+          } else if (isWriteFail) {
+            subEl = node("span", "ob-agent-row__sub ob-agent-row__sub--fail al-row__error", rowErr || t("obAgentsStatusFailed"));
+            subEl.id = descId;
+            const retryOne = node("button", "ob-linkbtn", t("obRetry"));
+            retryOne.type = "button";
+            retryOne.disabled = state.skillsBusy;
+            retryOne.dataset.retryAgent = agent.id;
+            retryOne.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              void installSelectedSkills([agent.id]);
+            });
+            stateEl = node("span", "ob-agent-state ob-agent-state--fail", `! ${t("obAgentsStatusFailed")}`, retryOne);
+          } else {
+            if (agent.status === "up_to_date") {
+              stateEl = node("span", "ob-agent-state ob-agent-state--pass", `✓ ${t("obAgentsStatusInstalled")}`);
+            } else if (agent.status === "outdated") {
+              stateEl = node("span", "ob-agent-state ob-agent-state--accent", t("obAgentsStatusOutdated"));
+            } else {
+              stateEl = node("span", "ob-agent-state", agent.detected ? t("obAgentsStatusDetected") : t("obAgentsStatusNotDetected"));
+            }
           }
+
+          const nameLabel = node("label", "ob-agent-row__name", agent.name);
+          nameLabel.htmlFor = checkboxId;
+
+          const row = node("div", "ob-agent-row",
+            checkbox,
+            createAgentMark(agent.id),
+            node("span", "ob-agent-row__info",
+              node("span", "ob-agent-row__name-line",
+                nameLabel,
+                infoBtn,
+              ),
+              subEl,
+            ),
+            stateEl,
+          );
+          row.addEventListener("click", (ev) => {
+            if (ev.target.closest("button, a, input, label")) return;
+            checkbox.click();
+          });
+          if (isCustomConflict || isWriteFail) {
+            row.setAttribute("aria-describedby", descId);
+          }
+          return row;
+        };
+
+        for (const agent of detected) {
+          primaryListEl.append(renderStep3AgentRow(agent));
+        }
+        content.append(primaryListEl);
+
+        // Collapsible undetected supported agents (collapsed by default even when 0 detected; 2-col grid / 1-col narrow)
+        if (undetected.length > 0) {
+          const expanded = Boolean(state.skillsUndetectedExpanded);
+          const pickedUndetectedCount = undetected.filter((a) => !a.usesSharedPathOnly && state.skillsSelected.has(a.id)).length;
+          const failedUndetectedCount = undetected.filter((a) => failedMap.has(a.id) || a.status === "error" || a.status === "custom").length;
+
+          let rightMeta = null;
+          if (!expanded && failedUndetectedCount > 0) {
+            rightMeta = node("span", "ob-disclosure__failed", `! ${t("obAgentsStatusFailed")} ${failedUndetectedCount}`);
+          } else if (pickedUndetectedCount > 0) {
+            rightMeta = node("span", "ob-disclosure__picked", t("obAgentsSelectedCount", { count: pickedUndetectedCount }));
+          }
+
+          const discBtn = node("button", "ob-disclosure",
+            node("span", "ob-disclosure__chevron", createIcon("chevron")),
+            node("span", "", expanded ? t("obAgentsMoreHide", { count: undetected.length }) : t("obAgentsMoreShow", { count: undetected.length })),
+            rightMeta,
+          );
+          discBtn.type = "button";
+          discBtn.dataset.obUndetectedToggle = "true";
+          discBtn.setAttribute("aria-expanded", String(expanded));
+          discBtn.setAttribute("aria-controls", "al-ob-undetected-panel");
+          discBtn.addEventListener("click", () => {
+            state.skillsUndetectedExpanded = !state.skillsUndetectedExpanded;
+            render();
+          });
+
+          const moreGrid = node("div", "ob-agents-more",
+            ...undetected.map((a) => renderStep3AgentRow(a)),
+          );
+          moreGrid.id = "al-ob-undetected-panel";
+          moreGrid.dataset.obUndetectedPanel = "true";
+          moreGrid.hidden = !expanded;
+
+          content.append(discBtn, moreGrid);
         }
 
-        const backBtn = node("button", "al-btn al-btn--quiet", t("obBack"));
-        backBtn.type = "button";
-        backBtn.addEventListener("click", () => void goObStep(2));
-        footerLeft.append(backBtn);
+        const handleStep3Next = async () => {
+          if (sharedConflict || state.skillsBusy || state.skillsLoading) return;
+          const pending = [];
+          const sharedNeedsInstall = !isSharedSkillSatisfied();
+          if (sharedNeedsInstall) {
+            pending.push(SHARED_SKILL_ID);
+          }
+          for (const id of state.skillsSelected) {
+            const agent = agents.find((a) => a.id === id);
+            if (!agent || agent.usesSharedPathOnly || agent.status === "up_to_date") continue;
+            if (shared && agent.path === shared.path && pending.includes(SHARED_SKILL_ID)) continue;
+            pending.push(id);
+          }
+          if (!pending.length) {
+            await goObStep(4);
+            return;
+          }
+          const navToken = state.obNavToken;
+          const result = await installSelectedSkills(pending);
+          if (
+            result?.ok &&
+            !result.stale &&
+            state.mode === "onboarding" &&
+            state.obStep === 3 &&
+            state.obNavToken === navToken
+          ) {
+            await goObStep(4);
+          }
+        };
 
-        if (!allInstalled) {
-          const skipBtn = node("button", "al-btn al-btn--quiet", t("obSkip"));
-          skipBtn.type = "button";
-          skipBtn.addEventListener("click", () => void goObStep(4));
-          footerLeft.append(skipBtn);
-        }
-
-        if (isEmpty) {
-          const laterBtn = node("button", "al-btn", t("obAgentsLater"));
-          laterBtn.type = "button";
-          laterBtn.addEventListener("click", () => void goObStep(4));
-          footerRight.append(laterBtn);
-        } else if (failedCount > 0) {
-          const contBtn = node("button", "al-btn", t("obAgentsContinuePartial"));
-          contBtn.type = "button";
-          contBtn.addEventListener("click", () => void goObStep(4));
-          const retryBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obAgentsRetryFailed", { count: failedCount }));
-          retryBtn.type = "button";
-          retryBtn.disabled = state.skillsBusy;
-          retryBtn.addEventListener("click", () => void installSelectedSkills([...failedMap.keys()]));
-          footerRight.append(contBtn, retryBtn);
-        } else if (allInstalled) {
-          const nextBtn = node("button", "al-btn al-btn--prominent", t("obNext"));
-          nextBtn.type = "button";
-          nextBtn.addEventListener("click", () => void goObStep(4));
+        // Footer gating strictly enforces shared skill install success before advancing:
+        // 1) Shared conflict -> cannot continue; hint + disabled Next
+        // 2) Shared write failure -> cannot continue; Retry primary CTA (NO "Continue Anyway")
+        // 3) Shared succeeded AND individual failure -> ONLY case with "Continue Anyway" + "Retry Failed"
+        // 4) Individual failure while shared is NOT yet installed -> NO "Continue Anyway"; Retry runs shared + failed targets
+        // 5) Normal -> Back + Next (installs shared if needed + selected; advances only when shared is satisfied)
+        const sharedReady = isSharedSkillSatisfied();
+        const skillsLocked = state.skillsBusy || state.skillsLoading;
+        if (sharedConflict) {
+          const hint = node("span", "ob-footer-hint--fail", t("obAgentsSharedConflictFooterHint"));
+          hint.dataset.obSharedConflictHint = "true";
+          footerRight.append(hint, makeBackBtn(2));
+          const nextBtn = makePrimaryNextBtn(t("obNext"), () => {}, true);
+          nextBtn.dataset.obNav = "next";
           footerRight.append(nextBtn);
+        } else if (sharedWriteFail) {
+          footerRight.append(makeBackBtn(2));
+          const retryTargets = [...new Set([SHARED_SKILL_ID, ...failedIndividualIds])];
+          const retryBtn = node("button", "ob-btn ob-btn--primary", t("obRetry"));
+          retryBtn.type = "button";
+          retryBtn.disabled = skillsLocked;
+          retryBtn.dataset.obNav = "retry-shared";
+          retryBtn.addEventListener("click", async () => {
+            const navToken = state.obNavToken;
+            const res = await installSelectedSkills(retryTargets);
+            if (res?.ok && !res.stale && isSharedSkillSatisfied() && state.mode === "onboarding" && state.obStep === 3 && state.obNavToken === navToken) {
+              await goObStep(4);
+            }
+          });
+          footerRight.append(retryBtn);
+        } else if (hasIndividualFailure && sharedReady) {
+          footer.append(makeBackBtn(2));
+          const continueBtn = node("button", "ob-btn ob-btn--quiet", t("obAgentsContinueAnyway"));
+          continueBtn.type = "button";
+          continueBtn.disabled = skillsLocked;
+          continueBtn.dataset.obNav = "continue-anyway";
+          continueBtn.addEventListener("click", () => void goObStep(4));
+          const retryFailedBtn = node("button", "ob-btn ob-btn--primary", t("obAgentsRetryFailedBtn"));
+          retryFailedBtn.type = "button";
+          retryFailedBtn.disabled = skillsLocked;
+          retryFailedBtn.dataset.obNav = "retry-failed";
+          retryFailedBtn.addEventListener("click", async () => {
+            const navToken = state.obNavToken;
+            const res = await installSelectedSkills(failedIndividualIds);
+            if (res?.ok && !res.stale && isSharedSkillSatisfied() && state.mode === "onboarding" && state.obStep === 3 && state.obNavToken === navToken) {
+              await goObStep(4);
+            }
+          });
+          footerRight.append(continueBtn, retryFailedBtn);
+        } else if (hasIndividualFailure && !sharedReady) {
+          // Shared skill is still not installed: MUST NOT offer Continue Anyway!
+          footerRight.append(makeBackBtn(2));
+          const retryAllTargets = [...new Set([SHARED_SKILL_ID, ...failedIndividualIds])];
+          const retryBtn = node("button", "ob-btn ob-btn--primary", t("obAgentsRetryFailedBtn"));
+          retryBtn.type = "button";
+          retryBtn.disabled = skillsLocked;
+          retryBtn.dataset.obNav = "retry-shared";
+          retryBtn.addEventListener("click", async () => {
+            const navToken = state.obNavToken;
+            const res = await installSelectedSkills(retryAllTargets);
+            if (res?.ok && !res.stale && isSharedSkillSatisfied() && state.mode === "onboarding" && state.obStep === 3 && state.obNavToken === navToken) {
+              await goObStep(4);
+            }
+          });
+          footerRight.append(retryBtn);
         } else {
-          const selectedCount = state.skillsSelected.size;
-          const installBtn = node("button", "al-btn al-btn--prominent", t("obAgentsInstallCta", { count: selectedCount }));
-          installBtn.type = "button";
-          installBtn.disabled = state.skillsBusy || selectedCount === 0;
-          installBtn.addEventListener("click", () => void installSelectedSkills([...state.skillsSelected]));
-          footerRight.append(installBtn);
+          footerRight.append(makeBackBtn(2));
+          const nextBtn = makePrimaryNextBtn(t("obNext"), () => void handleStep3Next(), skillsLocked);
+          nextBtn.dataset.obNav = "next";
+          footerRight.append(nextBtn);
         }
       }
 
-      // ── Step 4: Shared Test Device Presets ──
+      // ── Step 4: Real Test Devices & Web Widths + Presets ──
       else if (state.obStep === 4) {
         const names = presetNamesFromData();
-        const hasExisting = names.length > 0;
-        const isExistingTab = hasExisting && state.obPresetMode === "existing";
         const mobiles = mobileTargetsFromData();
+        const isCreatingNew = state.obPresetSelection === NEW_PRESET_OPTION || !names.includes(state.obPresetSelection);
+        const discoveredByKey = new Map(mobiles.map((d) => [targetKey(d), d]));
+        const offlineSaved = [...state.obTargetCatalog.values()].filter((saved) => !discoveredByKey.has(targetKey(saved)));
 
-        body.append(
-          node("div", "step-head",
-            node("span", "step-eyebrow", t("obDevicesEyebrow")),
-            node("h1", "step-title", t("obDevicesTitle")),
-            node("p", "step-desc", t("obDevicesDesc")),
+        content.append(
+          node("div", "ob-step-heading",
+            node("h1", "", t("obDevicesTitle")),
+            node("p", "", t("obDevicesDesc")),
           ),
         );
 
         if (state.devicesError) {
-          body.append(buildBanner("fail", "alert", null, state.devicesError));
+          content.append(buildBanner("fail", "alert", null, state.devicesError));
         }
 
-        if (hasExisting) {
-          const existingTabBtn = node("button", "", t("obDevicesTabExisting"));
-          existingTabBtn.type = "button";
-          existingTabBtn.setAttribute("role", "tab");
-          existingTabBtn.setAttribute("aria-selected", String(isExistingTab));
-          existingTabBtn.addEventListener("click", () => {
-            state.obPresetMode = "existing";
-            state.obOverwriteConflictName = null;
+        const saveOrContinueStep4 = async (allowOverwrite = false) => {
+          const totalSelected = state.obSelectedTargetKeys.length + state.obSelectedWebWidths.length;
+          if (totalSelected === 0) {
+            state.obValidationError = t("obDevicesSelectAtLeastOne");
             render();
-          });
+            return;
+          }
+          const navToken = state.obNavToken;
+          const stillOnStep4 = () => state.mode === "onboarding" && state.obStep === 4 && state.obNavToken === navToken;
 
-          const newTabBtn = node("button", "", t("obDevicesTabNew"));
-          newTabBtn.type = "button";
-          newTabBtn.setAttribute("role", "tab");
-          newTabBtn.setAttribute("aria-selected", String(!isExistingTab));
-          newTabBtn.addEventListener("click", () => {
-            state.obPresetMode = "new";
-            state.obOverwriteConflictName = null;
-            render();
-          });
-
-          const seg = node("div", "al-seg", existingTabBtn, newTabBtn);
-          seg.setAttribute("role", "tablist");
-          body.append(seg);
-        }
-
-        const saveOnboardingPreset = async (allowOverwrite) => {
-          const presetName = (state.obPresetName || "").trim() || t("obDevicesDefaultPresetName");
-          if (!allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
-            state.obOverwriteConflictName = presetName;
+          if (isCreatingNew) {
+            const presetName = (state.obPresetName || "").trim();
+            if (!presetName) {
+              state.obValidationError = t("obDevicesEnterName");
+              render();
+              return;
+            }
+            if (!allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+              state.obOverwriteConflictName = presetName;
+              state.obValidationError = null;
+              state.devicesError = null;
+              render();
+              return;
+            }
+            state.devicesBusy = true;
             state.devicesError = null;
+            state.obValidationError = null;
             render();
+            try {
+              const preset = buildEditorPresetPayload(
+                state.obSelectedTargetKeys,
+                state.obTargetCatalog,
+                state.obSelectedWebWidths,
+              );
+              await sendDeviceChange({
+                action: "save",
+                name: presetName,
+                preset,
+                setDefault: state.obSetDefault,
+                createOnly: !allowOverwrite,
+              });
+              if (!stillOnStep4()) return;
+              state.obOverwriteConflictName = null;
+              state.obPresetDirty = false;
+              state.obChosenPresetName = presetName;
+              showToast(t("obDevicesToastSaved", { name: presetName }));
+              state.devicesBusy = false;
+              await goObStep(5);
+            } catch (err) {
+              if (!stillOnStep4()) return;
+              if (err?.status === 409 && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+                state.obOverwriteConflictName = presetName;
+                state.devicesError = null;
+              } else {
+                state.devicesError = String(err?.message ?? err);
+              }
+              state.devicesBusy = false;
+              render();
+            }
+            return;
+          }
+
+          // Existing preset selected
+          const existingName = state.obPresetSelection;
+          if (!state.obPresetDirty) {
+            state.obChosenPresetName = existingName;
+            await goObStep(5);
             return;
           }
           state.devicesBusy = true;
           state.devicesError = null;
+          state.obValidationError = null;
           render();
           try {
-            const preset = buildPresetPayload(state.obSelectedMobileIds, state.obSelectedWebWidths);
+            const preset = buildEditorPresetPayload(
+              state.obSelectedTargetKeys,
+              state.obTargetCatalog,
+              state.obSelectedWebWidths,
+            );
             await sendDeviceChange({
               action: "save",
-              name: presetName,
+              name: existingName,
               preset,
-              setDefault: state.obSetDefault,
-              createOnly: !allowOverwrite,
             });
-            state.obOverwriteConflictName = null;
-            state.obChosenPresetName = presetName;
-            showToast(t("obDevicesToastSaved", { name: presetName }));
+            if (!stillOnStep4()) return;
+            state.obPresetDirty = false;
+            state.obChosenPresetName = existingName;
+            showToast(t("obDevicesToastSaved", { name: existingName }));
             state.devicesBusy = false;
             await goObStep(5);
           } catch (err) {
-            if (err?.status === 409 && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
-              state.obOverwriteConflictName = presetName;
-              state.devicesError = null;
-            } else {
-              state.devicesError = String(err?.message ?? err);
-            }
+            if (!stillOnStep4()) return;
+            state.devicesError = String(err?.message ?? err);
             state.devicesBusy = false;
             render();
           }
         };
 
-        if (isExistingTab) {
-          const config = state.deviceData;
-          const listGroup = node("div", "al-group");
-          for (const name of names) {
-            const preset = config.presets[name];
-            const selected = state.obSelectedExistingPreset === name;
-            const defLabel = defaultBadgeLabel(config, name);
-            const summaryParts = [];
-            if (preset.targets?.length) {
-              summaryParts.push(preset.targets.map((d) => `${d.device} · ${d.os}`).join(", "));
-            }
-            if (preset.web?.widths?.length) {
-              summaryParts.push(t("stDevicesWebShort", { widths: preset.web.widths.map((w) => `${w}px`).join(" · ") }));
-            }
+        if (state.obOverwriteConflictName) {
+          const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
+          overwriteBtn.type = "button";
+          overwriteBtn.disabled = state.devicesBusy;
+          overwriteBtn.addEventListener("click", () => void saveOrContinueStep4(true));
+          content.append(buildBanner(
+            "fail",
+            "alert",
+            null,
+            t("obDevicesNameConflict", { name: state.obOverwriteConflictName }),
+            [overwriteBtn],
+          ));
+        }
 
-            const radio = node("input", "al-radio");
-            radio.type = "radio";
-            radio.name = "ob-existing-preset";
-            radio.checked = selected;
-            radio.addEventListener("change", () => { state.obSelectedExistingPreset = name; render(); });
+        // Preset selector row + optional new preset name & default toggle rows
+        const presetSelect = node("select", "ob-select");
+        presetSelect.id = "al-ob-preset-select";
+        for (const name of names) {
+          const defLabel = defaultBadgeLabel(state.deviceData, name);
+          const opt = new Option(defLabel ? `${name} · ${defLabel}` : name, name);
+          presetSelect.append(opt);
+        }
+        presetSelect.append(new Option(t("obDevicesPresetNewOption"), NEW_PRESET_OPTION));
+        presetSelect.value = isCreatingNew ? NEW_PRESET_OPTION : state.obPresetSelection;
+        presetSelect.addEventListener("change", () => {
+          applyObPresetSelection(presetSelect.value);
+          render();
+        });
 
-            const titleEl = node("div", "al-row__title", name);
-            if (defLabel) titleEl.append(buildBadge("accent", null, defLabel));
+        const presetLabel = node("label", "ob-row__name", t("obDevicesPresetLabel"));
+        presetLabel.htmlFor = "al-ob-preset-select";
 
-            listGroup.append(
-              node("label", `al-row al-row--selectable${selected ? " al-row--selected" : ""}`,
-                radio,
-                node("div", "al-row__main", titleEl, node("div", "al-row__sub", summaryParts.join("  /  ") || "—")),
-              ),
-            );
-          }
+        const presetRows = node("div", "ob-rows",
+          node("div", "ob-row", presetLabel, presetSelect),
+        );
 
-          body.append(
-            node("div", "",
-              node("div", "al-group-header", node("p", "al-group-title", t("obDevicesFoundGroup"))),
-              listGroup,
-            ),
-            buildSharedPresetNotice(),
-          );
-        } else {
-          if (state.obOverwriteConflictName) {
-            const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
-            overwriteBtn.type = "button";
-            overwriteBtn.disabled = state.devicesBusy;
-            overwriteBtn.addEventListener("click", () => void saveOnboardingPreset(true));
-            body.append(buildBanner(
-              "fail",
-              "alert",
-              null,
-              t("obDevicesNameConflict", { name: state.obOverwriteConflictName }),
-              [overwriteBtn],
-            ));
-          }
-          if (mobiles.length === 0) {
-            body.append(
-              node("div", "al-group",
-                node("div", "al-row",
-                  node("div", "al-row__main",
-                    node("div", "al-row__title", t("obDevicesNoMobileTitle")),
-                    node("div", "al-row__sub", t("obDevicesNoMobileDesc")),
-                  ),
-                  node("div", "al-row__end", buildBadge("skip", null, t("obDevicesWebOnlyBadge"))),
-                ),
-              ),
-            );
-          } else {
-            const grid = node("div", "al-device-grid");
-            for (const dev of mobiles) {
-              const key = targetKey(dev);
-              const checked = state.obSelectedMobileIds.includes(key);
-              const cb = node("input", "al-check");
-              cb.type = "checkbox";
-              cb.checked = checked;
-              cb.addEventListener("change", () => {
-                if (cb.checked) state.obSelectedMobileIds = [...state.obSelectedMobileIds, key];
-                else state.obSelectedMobileIds = state.obSelectedMobileIds.filter((x) => x !== key);
-                render();
-              });
-              grid.append(
-                node("label", `al-device-card${checked ? " al-device-card--selected" : ""}`,
-                  cb,
-                  node("div", "al-device-card__body",
-                    node("div", "al-device-card__title", dev.device),
-                    node("div", "al-device-card__sub", `${dev.os} · ${dev.formFactor}`),
-                  ),
-                  dev.booted
-                    ? buildBadge("pass", null, t("obDevicesBooted"))
-                    : buildBadge("skip", null, t("obDevicesInstalled")),
-                ),
-              );
-            }
-            body.append(
-              node("div", "al-preset-section",
-                node("div", "al-group-header",
-                  node("p", "al-group-title", t("obDevicesMobileGroup")),
-                  node("span", "al-count-label", t("obDevicesSelectedCount", { count: state.obSelectedMobileIds.length })),
-                ),
-                grid,
-              ),
-            );
-          }
-
-          const allWidths = [...new Set([...STANDARD_WIDTHS, ...state.obSelectedWebWidths])].sort((a, b) => a - b);
-          const chipGroup = node("div", "al-chip-group");
-          for (const w of allWidths) {
-            const activeChip = state.obSelectedWebWidths.includes(w);
-            const btn = node("button", `al-tag al-tag--btn${activeChip ? " al-tag--selected" : ""}`,
-              activeChip ? createIcon("check") : null,
-              `${w}px`,
-            );
-            btn.type = "button";
-            btn.setAttribute("aria-pressed", String(activeChip));
-            btn.addEventListener("click", () => {
-              if (activeChip) state.obSelectedWebWidths = state.obSelectedWebWidths.filter((x) => x !== w);
-              else state.obSelectedWebWidths = [...state.obSelectedWebWidths, w].sort((a, b) => a - b);
-              render();
-            });
-            chipGroup.append(btn);
-          }
-
-          const widthInput = node("input", "al-input al-input--sm");
-          widthInput.type = "number";
-          widthInput.min = "240";
-          widthInput.max = "3840";
-          widthInput.placeholder = t("obDevicesCustomWidthPlaceholder");
-          widthInput.value = state.obCustomWidth;
-          widthInput.addEventListener("input", () => { state.obCustomWidth = widthInput.value; });
-
-          const addWidthBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("plus"), t("obDevicesAddWidth"));
-          addWidthBtn.type = "button";
-          addWidthBtn.addEventListener("click", () => {
-            const val = Number.parseInt(state.obCustomWidth, 10);
-            if (!Number.isInteger(val) || val < 240 || val > 3840) {
-              showToast(t("obDevicesWidthError"));
-              return;
-            }
-            if (!state.obSelectedWebWidths.includes(val)) {
-              state.obSelectedWebWidths = [...state.obSelectedWebWidths, val].sort((a, b) => a - b);
-            }
-            state.obCustomWidth = "";
-            render();
-          });
-
-          body.append(
-            node("div", "al-preset-section",
-              node("div", "al-group-header",
-                node("p", "al-group-title", t("obDevicesWebWidthsGroup")),
-                node("span", "al-count-label", t("obDevicesSelectedCount", { count: state.obSelectedWebWidths.length })),
-              ),
-              node("div", "al-group",
-                node("div", "al-chip-bar",
-                  chipGroup,
-                  node("div", "al-inline-actions", widthInput, addWidthBtn),
-                ),
-              ),
-            ),
-          );
-
-          const nameInput = node("input", "al-input al-input--name");
+        if (isCreatingNew) {
+          const nameInput = node("input", "ob-text-input");
           nameInput.id = "al-ob-preset-name";
           nameInput.type = "text";
+          nameInput.maxLength = 64;
+          nameInput.placeholder = t("obDevicesPresetPlaceholder");
           nameInput.value = state.obPresetName;
           nameInput.addEventListener("input", () => {
+            const pos = nameInput.selectionStart;
             state.obPresetName = nameInput.value;
-            if (state.obOverwriteConflictName) {
+            if (state.obOverwriteConflictName || state.obValidationError) {
               state.obOverwriteConflictName = null;
+              state.obValidationError = null;
               render();
+              const nextInput = overlayEl?.querySelector("#al-ob-preset-name");
+              if (nextInput) {
+                nextInput.focus();
+                if (typeof pos === "number") nextInput.setSelectionRange(pos, pos);
+              }
             }
           });
-
-          const nameLabel = node("label", "al-row__title", t("obDevicesPresetNameLabel"));
+          const nameLabel = node("label", "", t("obDevicesPresetNameLabel"));
           nameLabel.htmlFor = "al-ob-preset-name";
 
           const defSwitch = node("button", "al-switch");
@@ -1711,55 +2503,182 @@
           defSwitch.setAttribute("aria-label", t("obDevicesSetDefaultLabel"));
           defSwitch.addEventListener("click", () => { state.obSetDefault = !state.obSetDefault; render(); });
 
-          body.append(
-            node("div", "al-group",
-              node("div", "al-preset-meta-row",
-                node("div", "al-preset-meta-field", nameLabel, nameInput),
-                node("div", "al-preset-meta-field",
-                  node("span", "al-row__title", t("obDevicesSetDefaultLabel")),
-                  defSwitch,
-                ),
-              ),
-            ),
-            buildSharedPresetNotice(),
+          presetRows.append(
+            node("div", "ob-row", nameLabel, nameInput),
+            node("div", "ob-row", node("span", "ob-row__sub", t("obDevicesSetDefaultLabel")), defSwitch),
           );
         }
 
-        const backBtn = node("button", "al-btn al-btn--quiet", t("obBack"));
-        backBtn.type = "button";
-        backBtn.addEventListener("click", () => void goObStep(3));
-        const laterBtn = node("button", "al-btn al-btn--quiet", t("obDevicesLater"));
+        content.append(presetRows);
+
+        // Two-column targets grid: Mobile devices (real discovery + offline saved) | Web widths
+        const rescanBtn = node("button", "ob-legend-action", createIcon("refresh"), t("obDevicesRescanShort"));
+        rescanBtn.type = "button";
+        rescanBtn.disabled = state.devicesBusy;
+        rescanBtn.addEventListener("click", async () => {
+          await loadDevices(false);
+          showToast(t("stDevicesRescanToast"));
+        });
+
+        const mobileFieldset = node("fieldset", "",
+          node("legend", "", node("span", "", t("obDevicesMobileLegend")), rescanBtn),
+        );
+
+        if (mobiles.length === 0 && offlineSaved.length === 0) {
+          mobileFieldset.append(
+            node("div", "ob-device-empty",
+              node("p", "ob-device-empty__title", t("obDevicesNoMobileTitle")),
+              node("p", "ob-device-empty__desc", t("obDevicesNoMobileDesc")),
+            ),
+          );
+        } else {
+          const deviceList = node("div", "ob-device-list");
+          for (const dev of mobiles) {
+            const key = targetKey(dev);
+            const checked = state.obSelectedTargetKeys.includes(key);
+            const cb = node("input", "al-check");
+            cb.type = "checkbox";
+            cb.checked = checked;
+            cb.dataset.deviceKey = key;
+            cb.addEventListener("change", () => {
+              if (cb.checked) {
+                state.obTargetCatalog.set(key, sanitizePresetTarget(dev));
+                if (!state.obSelectedTargetKeys.includes(key)) {
+                  state.obSelectedTargetKeys = [...state.obSelectedTargetKeys, key];
+                }
+              } else {
+                state.obSelectedTargetKeys = state.obSelectedTargetKeys.filter((x) => x !== key);
+              }
+              state.obPresetDirty = true;
+              state.obValidationError = null;
+              render();
+            });
+            deviceList.append(
+              node("label", "ob-device-option",
+                cb,
+                node("span", "ob-device-option__text",
+                  dev.device,
+                  node("small", "", formatDeviceKindSubtitle(dev, false)),
+                ),
+              ),
+            );
+          }
+          for (const saved of offlineSaved) {
+            const key = targetKey(saved);
+            const checked = state.obSelectedTargetKeys.includes(key);
+            const cb = node("input", "al-check");
+            cb.type = "checkbox";
+            cb.checked = checked;
+            cb.dataset.deviceKey = key;
+            cb.addEventListener("change", () => {
+              if (cb.checked) {
+                if (!state.obSelectedTargetKeys.includes(key)) {
+                  state.obSelectedTargetKeys = [...state.obSelectedTargetKeys, key];
+                }
+              } else {
+                state.obSelectedTargetKeys = state.obSelectedTargetKeys.filter((x) => x !== key);
+              }
+              state.obPresetDirty = true;
+              state.obValidationError = null;
+              render();
+            });
+            deviceList.append(
+              node("label", "ob-device-option",
+                cb,
+                node("span", "ob-device-option__text",
+                  saved.device,
+                  node("small", "", formatDeviceKindSubtitle(saved, true)),
+                ),
+              ),
+            );
+          }
+          mobileFieldset.append(deviceList);
+        }
+
+        const allWidths = [...new Set([...STANDARD_WIDTHS, ...state.obSelectedWebWidths])].sort((a, b) => a - b);
+        const sizesWrap = node("div", "ob-target-sizes");
+        for (const w of allWidths) {
+          const checked = state.obSelectedWebWidths.includes(w);
+          const cb = node("input", "");
+          cb.type = "checkbox";
+          cb.checked = checked;
+          cb.value = String(w);
+          cb.dataset.webWidth = String(w);
+          cb.addEventListener("change", () => {
+            if (cb.checked) {
+              if (!state.obSelectedWebWidths.includes(w)) {
+                state.obSelectedWebWidths = [...state.obSelectedWebWidths, w].sort((a, b) => a - b);
+              }
+            } else {
+              state.obSelectedWebWidths = state.obSelectedWebWidths.filter((x) => x !== w);
+            }
+            state.obPresetDirty = true;
+            state.obValidationError = null;
+            render();
+          });
+          sizesWrap.append(
+            node("label", "ob-width-chip", cb, node("span", "", `${w}px`)),
+          );
+        }
+
+        const customWidthInput = node("input", "ob-text-input");
+        customWidthInput.type = "number";
+        customWidthInput.min = "240";
+        customWidthInput.max = "3840";
+        customWidthInput.placeholder = t("obDevicesCustomWidthPlaceholder");
+        customWidthInput.value = state.obCustomWidth;
+        customWidthInput.addEventListener("input", () => { state.obCustomWidth = customWidthInput.value; });
+
+        const addWidthBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("plus"), t("obDevicesAddWidth"));
+        addWidthBtn.type = "button";
+        addWidthBtn.addEventListener("click", () => {
+          const val = Number.parseInt(state.obCustomWidth, 10);
+          if (!Number.isInteger(val) || val < 240 || val > 3840) {
+            showToast(t("obDevicesWidthError"), "fail");
+            return;
+          }
+          if (!state.obSelectedWebWidths.includes(val)) {
+            state.obSelectedWebWidths = [...state.obSelectedWebWidths, val].sort((a, b) => a - b);
+            state.obPresetDirty = true;
+            state.obValidationError = null;
+          }
+          state.obCustomWidth = "";
+          render();
+        });
+
+        const webFieldset = node("fieldset", "",
+          node("legend", "", t("obDevicesWebWidthsLegend")),
+          sizesWrap,
+          node("div", "ob-custom-width-row", customWidthInput, addWidthBtn),
+        );
+
+        content.append(node("div", "ob-targets", mobileFieldset, webFieldset));
+
+        if (state.obValidationError) {
+          const errEl = node("p", "ob-error", state.obValidationError);
+          errEl.setAttribute("role", "alert");
+          content.append(errEl);
+        }
+
+        content.append(node("p", "ob-detail", t("obDevicesSharedNotice")));
+
+        const laterBtn = node("button", "ob-btn ob-btn--quiet", t("obDevicesLater"));
         laterBtn.type = "button";
-        laterBtn.disabled = state.obStep5Loading;
+        laterBtn.dataset.obNav = "skip";
         laterBtn.addEventListener("click", () => {
           state.obChosenPresetName = null;
           void goObStep(5);
         });
-        footerLeft.append(backBtn, laterBtn);
+        footer.append(laterBtn);
 
-        if (isExistingTab) {
-          const contBtn = node("button", "al-btn al-btn--prominent", t("obDevicesContinueExisting"));
-          contBtn.type = "button";
-          contBtn.disabled = state.devicesBusy || state.obStep5Loading;
-          contBtn.addEventListener("click", () => {
-            state.obChosenPresetName = state.obSelectedExistingPreset || null;
-            void goObStep(5);
-          });
-          footerRight.append(contBtn);
-        } else {
-          const totalSelected = state.obSelectedMobileIds.length + state.obSelectedWebWidths.length;
-          const saveBtn = node("button", "al-btn al-btn--prominent", t("obDevicesSaveContinue"));
-          saveBtn.type = "button";
-          saveBtn.disabled = state.devicesBusy || state.obStep5Loading || totalSelected === 0;
-          saveBtn.addEventListener("click", () => void saveOnboardingPreset(false));
-          footerRight.append(saveBtn);
-        }
+        footerRight.append(makeBackBtn(3));
+        const nextBtn = makePrimaryNextBtn(t("obNext"), () => void saveOrContinueStep4(false), state.devicesBusy);
+        nextBtn.dataset.obNav = "next";
+        footerRight.append(nextBtn);
       }
 
-      // ── Step 5: First Review Prompt & Live Arrival ──
+      // ── Step 5: 시작하기 (chat-input prompt box + instant entry to main viewer) ──
       else if (state.obStep === 5) {
-        const arrived = state.arrivedRun;
-        const inProgress = state.inProgressRun;
         const chosenPreset = state.obChosenPresetName;
         const promptText = chosenPreset
           ? (state.promptVariant === "ui"
@@ -1767,167 +2686,108 @@
               : t("obFirstPromptLogicWithPreset", { preset: chosenPreset }))
           : (state.promptVariant === "ui" ? t("obFirstPromptUi") : t("obFirstPromptLogic"));
 
-        body.append(
-          node("div", "step-head",
-            node("span", "step-eyebrow", t("obFirstEyebrow")),
-            node("h1", "step-title", t("obFirstTitle")),
-            node("p", "step-desc", t("obFirstDesc")),
+        content.append(
+          node("div", "ob-step-heading",
+            node("h1", "", t("obFirstTitle")),
+            node("p", "", t("obFirstDesc")),
           ),
         );
 
-        const uiTab = node("button", "", t("obFirstTabUi"));
-        uiTab.type = "button";
-        uiTab.setAttribute("role", "tab");
-        uiTab.setAttribute("aria-selected", String(state.promptVariant === "ui"));
-        uiTab.addEventListener("click", () => {
+        const uiModeBtn = node("button", "", t("obFirstTabUi"));
+        uiModeBtn.type = "button";
+        uiModeBtn.dataset.promptMode = "ui";
+        uiModeBtn.setAttribute("aria-pressed", String(state.promptVariant === "ui"));
+        uiModeBtn.addEventListener("click", () => {
           state.promptVariant = "ui";
           state.copiedPrompt = false;
           state.copyPromptFailed = false;
           render();
         });
 
-        const logicTab = node("button", "", t("obFirstTabLogic"));
-        logicTab.type = "button";
-        logicTab.setAttribute("role", "tab");
-        logicTab.setAttribute("aria-selected", String(state.promptVariant === "logic"));
-        logicTab.addEventListener("click", () => {
+        const logicModeBtn = node("button", "", t("obFirstTabLogic"));
+        logicModeBtn.type = "button";
+        logicModeBtn.dataset.promptMode = "logic";
+        logicModeBtn.setAttribute("aria-pressed", String(state.promptVariant === "logic"));
+        logicModeBtn.addEventListener("click", () => {
           state.promptVariant = "logic";
           state.copiedPrompt = false;
           state.copyPromptFailed = false;
           render();
         });
 
-        const seg = node("div", "al-seg", uiTab, logicTab);
-        seg.setAttribute("role", "tablist");
+        const modeGroup = node("div", "ob-prompt-modes", uiModeBtn, logicModeBtn);
+        modeGroup.setAttribute("role", "group");
+        modeGroup.setAttribute("aria-label", t("obFirstModesLabel"));
 
-        const copyBtn = node("button", `al-btn${arrived ? "" : " al-btn--prominent"}`,
+        const composerTop = node("div", "ob-composer-top",
+          modeGroup,
+          chosenPreset ? node("span", "al-tag", t("obFirstSelectedPresetTag", { preset: chosenPreset })) : null,
+        );
+
+        const promptEl = node("p", "ob-prompt-text", promptText);
+
+        const feedbackEl = node("p", `ob-copy-feedback${state.copyPromptFailed ? " ob-copy-feedback--fail" : ""}`);
+        feedbackEl.setAttribute("role", "status");
+        if (state.copiedPrompt) {
+          feedbackEl.textContent = t("obCopied");
+        } else if (state.copyPromptFailed) {
+          feedbackEl.textContent = t("obCopyFailedHint");
+        } else {
+          feedbackEl.hidden = true;
+        }
+
+        const copyBtn = node("button", "ob-copy-btn",
           state.copiedPrompt ? createIcon("check") : createIcon("copy"),
-          state.copiedPrompt ? t("obCopied") : t("obFirstCopyPrompt"),
+          node("span", "", state.copiedPrompt ? t("obCopied") : t("obCopy")),
         );
         copyBtn.type = "button";
+        copyBtn.dataset.obCopyPrompt = "true";
         copyBtn.addEventListener("click", async () => {
           const ok = await copyToClipboard(promptText);
           state.copiedPrompt = ok;
           state.copyPromptFailed = !ok;
           render();
+          if (!ok) {
+            const livePrompt = overlayEl?.querySelector(".ob-prompt-text");
+            if (livePrompt && typeof document.createRange === "function") {
+              const range = document.createRange();
+              range.selectNodeContents(livePrompt);
+              const selection = window.getSelection?.();
+              selection?.removeAllRanges?.();
+              selection?.addRange?.(range);
+            }
+          }
         });
 
-        body.append(
-          node("div", "al-prompt-card",
-            node("div", "al-prompt-bar", seg, copyBtn),
-            chosenPreset ? node("div", "al-inline-actions", node("span", "al-tag", t("obFirstSelectedPresetTag", { preset: chosenPreset }))) : null,
-            node("p", "al-prompt-quote", promptText),
-          ),
+        const composer = node("div", "ob-composer",
+          composerTop,
+          promptEl,
+          node("div", "ob-composer-actions", feedbackEl, copyBtn),
         );
+        composer.setAttribute("aria-label", t("obFirstComposerLabel"));
+        content.append(composer);
 
-        if (state.copyPromptFailed) {
-          body.append(buildBanner("fail", "alert", null, t("obCopyFailedHint")));
+        if (state.obFinishError) {
+          const errBanner = buildBanner("fail", "alert", t("obFinishSaveErrorTitle"), state.obFinishError);
+          errBanner.setAttribute("role", "alert");
+          content.append(errBanner);
         }
 
-        const step1State = state.copiedPrompt || arrived ? "done" : "active";
-        const step2State = arrived ? "done" : (state.copiedPrompt || inProgress ? "active" : "");
-        const step3State = arrived ? "done" : "";
-
-        body.append(
-          node("div", "al-live-pipeline",
-            node("div", `al-pipe-step${step1State ? ` al-pipe-step--${step1State}` : ""}`,
-              node("span", "al-pipe-step__num", step1State === "done" ? t("obFirstPipe1Done") : t("obFirstPipe1")),
-              node("span", "al-pipe-step__title", t("obFirstPipe1Title")),
-            ),
-            node("div", `al-pipe-step${step2State ? ` al-pipe-step--${step2State}` : ""}`,
-              node("span", "al-pipe-step__num", step2State === "done" ? t("obFirstPipe2Done") : t("obFirstPipe2")),
-              node("span", "al-pipe-step__title", t("obFirstPipe2Title")),
-            ),
-            node("div", `al-pipe-step${step3State ? ` al-pipe-step--${step3State}` : ""}`,
-              node("span", "al-pipe-step__num", step3State === "done" ? t("obFirstPipe3Done") : t("obFirstPipe3")),
-              node("span", "al-pipe-step__title", t("obFirstPipe3Title")),
-            ),
-          ),
+        footerRight.append(makeBackBtn(4));
+        const enterAppBtn = makePrimaryNextBtn(
+          t("obFirstStartAppCta"),
+          () => void finishOnboarding({ completed: true, skipped: false }),
+          state.obFinishing,
         );
-
-        if (arrived) {
-          const verdict = arrived.verdict || "info";
-          const vBadge = verdict === "pass"
-            ? buildBadge("pass", "check", t("holdsVerdict"))
-            : verdict === "fail"
-              ? buildBadge("fail", "alert", t("brokenVerdict"))
-              : buildBadge("skip", null, t("informational"));
-          const meta = node("div", "al-run-arrival-meta");
-          if (arrived.git?.branch) meta.append(node("span", "al-tag", arrived.git.branch));
-          if (arrived.agent) meta.append(node("span", "", arrived.agent));
-          const stepsCount = Array.isArray(arrived.steps) ? arrived.steps.length : 0;
-          const checksCount = Array.isArray(arrived.checks) ? arrived.checks.length : 0;
-          if (stepsCount) meta.append(node("span", "", "·"), node("span", "", t("obFirstStepsCount", { count: stepsCount })));
-          if (checksCount) meta.append(node("span", "", "·"), node("span", "", t("obFirstChecksCount", { count: checksCount })));
-
-          body.append(
-            node("div", `al-run-arrival-card${verdict === "fail" ? " al-run-arrival-card--fail" : ""}`,
-              node("div", "al-run-arrival-top",
-                vBadge,
-                node("span", "al-count-label", t("obFirstArrivedMeta")),
-              ),
-              node("div", "",
-                node("p", "al-run-arrival-title", arrived.title || arrived.id),
-                meta,
-              ),
-            ),
-          );
-        } else if (inProgress) {
-          body.append(
-            node("div", "al-group",
-              node("div", "al-row",
-                node("div", "al-row__main",
-                  node("div", "al-row__title", node("span", "al-pulse-dot"), t("obFirstInProgressTitle", { title: inProgress.title || inProgress.id })),
-                  node("div", "al-row__sub", t("obFirstInProgressDesc")),
-                ),
-              ),
-            ),
-          );
-        } else {
-          body.append(
-            node("div", "al-group",
-              node("div", "al-row",
-                node("div", "al-row__main",
-                  node("div", "al-row__title", node("span", "al-pulse-dot"), t("obFirstWaitingTitle")),
-                  node("div", "al-row__sub", t("obFirstWaitingDesc")),
-                ),
-              ),
-            ),
-          );
-        }
-
-        const backBtn = node("button", "al-btn al-btn--quiet", t("obBack"));
-        backBtn.type = "button";
-        backBtn.addEventListener("click", () => void goObStep(4));
-        footerLeft.append(backBtn);
-
-        if (!arrived) {
-          const goAppBtn = node("button", "al-btn al-btn--quiet", t("obFirstGoToApp"));
-          goAppBtn.type = "button";
-          goAppBtn.addEventListener("click", () => void finishOnboarding({ completed: true, skipped: false }));
-          footerLeft.append(goAppBtn);
-
-          const openSettingsBtn = node("button", "al-btn", t("obFirstOpenSettings"));
-          openSettingsBtn.type = "button";
-          openSettingsBtn.addEventListener("click", async () => {
-            await finishOnboarding({ completed: true, skipped: false });
-            await openSettings("cli");
-          });
-          footerRight.append(openSettingsBtn);
-        } else {
-          const openRunBtn = node("button", "al-btn al-btn--prominent", t("obFirstOpenRun"));
-          openRunBtn.type = "button";
-          openRunBtn.addEventListener("click", () => void finishOnboarding({ completed: true, skipped: false, openRunId: arrived.id }));
-          footerRight.append(openRunBtn);
-        }
+        enterAppBtn.dataset.obNav = "start-app";
+        footerRight.append(enterAppBtn);
       }
 
-      const footer = node("div", "ob-footer al-glass", footerLeft, footerRight);
-      const win = node("section", "al-mac-window al-mac-window--onboarding", header, body, footer);
-      win.setAttribute("role", "dialog");
-      win.setAttribute("aria-modal", "true");
-      win.setAttribute("aria-label", t("obWindowTitle"));
-      return node("div", "al-desktop-overlay", win);
+      footer.append(footerRight);
+      card.append(stage, footer);
+
+      const shell = node("div", "ob-shell", card);
+      return node("div", "al-desktop-overlay al-desktop-overlay--onboarding", shell);
     }
 
     // ------------------------------------------------------------------------
@@ -1938,13 +2798,14 @@
       const cli = state.cliStatus;
       const cliAlert = cli?.status === "broken_symlink" || Boolean(state.cliPermissionManualCmd);
       const outdatedAgents = (state.skillsSnapshot?.agents ?? []).filter((a) => a.status === "outdated");
+      const outdatedCount = state.skillsSnapshot?.outdatedCount ?? outdatedAgents.length;
       const failedSkillsCount = state.skillsLastResult?.failed?.length ?? 0;
-      const agentAlert = outdatedAgents.length > 0 || failedSkillsCount > 0;
-      const updateAlert = state.updaterStatus?.phase === "available" || outdatedAgents.length > 0;
+      const agentAlert = outdatedCount > 0 || failedSkillsCount > 0;
+      const updateAlert = state.updaterStatus?.phase === "available" || outdatedCount > 0;
 
       const navItems = [
         { id: "cli", label: t("stNavCli"), icon: "terminal", badge: cliAlert ? buildBadge("fail", null, t("stBadgeRepair")) : null },
-        { id: "agents", label: t("stNavAgents"), icon: "sparkles", badge: agentAlert ? buildBadge("accent", null, `${outdatedAgents.length || failedSkillsCount}+`) : null },
+        { id: "agents", label: t("stNavAgents"), icon: "sparkles", badge: agentAlert ? buildBadge("accent", null, `${outdatedCount || failedSkillsCount}+`) : null },
         { id: "devices", label: t("stNavDevices"), icon: "devices", badge: null },
         { id: "updates", label: t("stNavUpdates"), icon: "update", badge: updateAlert ? buildBadge("accent", null, t("stBadgeNewVersion")) : null },
       ];
@@ -1959,6 +2820,10 @@
         btn.dataset.settingsTab = item.id;
         if (state.settingsTab === item.id) btn.setAttribute("aria-current", "page");
         btn.addEventListener("click", () => {
+          if (state.settingsTab !== item.id) {
+            state.skillsForceOverwriteTargets.clear();
+            state.skillsConflictTarget = null;
+          }
           state.settingsTab = item.id;
           state.skillsShowAddDrawer = false;
           state.stDevicesMode = "list";
@@ -2083,30 +2948,36 @@
       else if (state.settingsTab === "agents") {
         paneTitle = t("stNavAgents");
         const agents = state.skillsSnapshot?.agents ?? [];
+        const shared = state.skillsSnapshot?.shared ?? null;
         const bundledVer = state.skillsSnapshot?.bundledVersion || "0.10.0";
         const failedMap = new Map((state.skillsLastResult?.failed ?? []).map((f) => [f.agent, f.error]));
         const activeAgents = agents.filter((a) => a.detected || a.status !== "not_installed" || failedMap.has(a.id));
-        const addableAgents = agents.filter((a) => !activeAgents.includes(a));
+        const undetectedAgents = agents.filter((a) => !activeAgents.includes(a));
 
         const redetectBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("refresh"), t("obAgentsRedetect"));
         redetectBtn.type = "button";
         redetectBtn.disabled = state.skillsBusy;
         redetectBtn.addEventListener("click", async () => {
-          state.skillsLastResult = null;
-          await loadSkills(false);
+          await loadSkills(true);
           const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
           showToast(t("obAgentsToastRedetected", { count }));
         });
         headerActions.push(redetectBtn);
 
-        if (addableAgents.length > 0) {
-          const addBtn = node("button", "al-btn al-btn--sm", createIcon("plus"), t("stAgentsAdd"));
-          addBtn.type = "button";
-          addBtn.addEventListener("click", () => {
-            state.skillsShowAddDrawer = !state.skillsShowAddDrawer;
-            render();
-          });
-          headerActions.push(addBtn);
+        if (state.skillsLastBackups.length > 0) {
+          for (const bk of state.skillsLastBackups) {
+            const notice = node("div", "ob-backup-notice",
+              node("span", "ob-backup-notice__icon", createIcon("check")),
+              node("span", "",
+                t("obAgentsBackupNotice", { path: "" }),
+                node("code", "", bk.backupPath),
+              ),
+            );
+            notice.setAttribute("role", "status");
+            notice.dataset.obBackupNotice = bk.agent;
+            notice.dataset.backupPath = bk.backupPath;
+            paneBody.append(notice);
+          }
         }
 
         if (failedMap.size > 0) {
@@ -2116,147 +2987,227 @@
           retryBtn.disabled = state.skillsBusy;
           retryBtn.addEventListener("click", () => void installSelectedSkills([...failedMap.keys()]));
           paneBody.append(buildBanner("fail", "alert", t("stAgentsPartialFailTitle"), t("stAgentsPartialFailDesc"), [retryBtn]));
-        } else if (outdatedAgents.length > 0) {
+        } else if (outdatedCount > 0) {
           paneBody.append(buildBanner(
             "info",
             "info",
             t("stAgentsUpdateBannerTitle", { version: bundledVer }),
-            t("stAgentsUpdateBannerDesc", { count: outdatedAgents.length }),
+            t("stAgentsUpdateBannerDesc", { count: outdatedCount }),
           ));
         }
 
-        if (state.skillsShowAddDrawer && addableAgents.length > 0) {
-          const closeDrawerBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("stAgentsCloseDrawer"));
-          closeDrawerBtn.type = "button";
-          closeDrawerBtn.addEventListener("click", () => { state.skillsShowAddDrawer = false; render(); });
-          const drawer = node("div", "al-group",
-            node("div", "al-row al-drawer-head",
-              node("div", "al-row__main", node("div", "al-row__title", t("stAgentsAddTitle"))),
-              node("div", "al-row__end", closeDrawerBtn),
-            ),
-          );
-          for (const agent of addableAgents) {
-            const installOneBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("plus"), t("stAgentsInstallOne"));
-            installOneBtn.type = "button";
-            installOneBtn.disabled = state.skillsBusy;
-            installOneBtn.addEventListener("click", async () => {
-              state.skillsShowAddDrawer = false;
-              await installSelectedSkills([agent.id], false);
-            });
-            drawer.append(
-              node("div", "al-row",
-                node("div", "al-row__main",
-                  node("div", "al-row__title", agent.name),
-                  node("div", "al-row__sub", node("span", "al-inline-code", agent.displayPath)),
-                ),
-                node("div", "al-row__end", installOneBtn),
-              ),
-            );
-          }
-          paneBody.append(drawer);
+        // Mandatory shared skill path row (always checked & disabled)
+        const sharedErr = failedMap.get(SHARED_SKILL_ID) || shared?.error || null;
+        let sharedBadge;
+        if (sharedErr || shared?.status === "error") sharedBadge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
+        else if (shared?.status === "up_to_date") sharedBadge = buildBadge("pass", "check", `${t("obAgentsStatusInstalled")} · ${formatVersion(shared.installedVersion || bundledVer)}`);
+        else if (shared?.status === "outdated") sharedBadge = buildBadge("accent", null, shared.installedVersion ? `${t("obAgentsStatusOutdated")} · ${formatVersion(shared.installedVersion)}` : t("obAgentsStatusOutdated"));
+        else if (shared?.status === "custom") sharedBadge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
+        else sharedBadge = buildBadge("accent", null, t("obAgentsSharedDefaultBadge"));
+
+        const sharedCb = node("input", "al-check");
+        sharedCb.type = "checkbox";
+        sharedCb.checked = true;
+        sharedCb.disabled = true;
+        sharedCb.dataset.sharedSkill = "true";
+        sharedCb.setAttribute("aria-label", t("obAgentsSharedTitle"));
+
+        const sharedMain = node("div", "al-row__main",
+          node("div", "al-row__title", node("span", "ob-shared-icon", createIcon("sparkles")), t("obAgentsSharedTitle")),
+          node("div", "al-row__sub", node("span", "al-inline-code", shared?.displayPath || "~/.agents/skills")),
+        );
+        if (sharedErr) sharedMain.append(node("div", "al-row__error", sharedErr));
+        else if (shared?.status === "custom") sharedMain.append(node("div", "al-row__sub", t("obAgentsCustomHint")));
+
+        const sharedEnd = node("div", "al-row__end", sharedBadge);
+        if (sharedErr) {
+          const retrySharedBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("obRetry"));
+          retrySharedBtn.type = "button";
+          retrySharedBtn.disabled = state.skillsBusy;
+          retrySharedBtn.dataset.retryAgent = SHARED_SKILL_ID;
+          retrySharedBtn.addEventListener("click", () => void installSelectedSkills([SHARED_SKILL_ID]));
+          sharedEnd.append(retrySharedBtn);
+        } else if (shared && shared.status !== "up_to_date") {
+          const sharedActionBtn = node("button", "al-btn al-btn--outline al-btn--sm",
+            shared.status === "outdated" ? t("stAgentsUpdateSharedCta") : t("stAgentsInstallSharedCta"));
+          sharedActionBtn.type = "button";
+          sharedActionBtn.disabled = state.skillsBusy;
+          sharedActionBtn.addEventListener("click", () => void installSelectedSkills([SHARED_SKILL_ID]));
+          sharedEnd.append(sharedActionBtn);
         }
 
-        if (activeAgents.length === 0) {
-          const cta = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("stAgentsRedetectCta"));
-          cta.type = "button";
-          cta.disabled = state.skillsBusy;
-          cta.addEventListener("click", () => void loadSkills(false));
-          paneBody.append(
-            node("div", "al-empty-box",
-              node("div", "al-empty-box__icon", createIcon("sparkles")),
-              node("h2", "al-empty-box__title", t("stAgentsEmptyTitle")),
-              node("p", "al-empty-box__desc", t("stAgentsEmptyDesc")),
-              cta,
-            ),
-          );
-        } else {
-          const allSelected = activeAgents.every((a) => state.skillsSelected.has(a.id));
-          const toggleAllBtn = node("button", "al-btn al-btn--quiet al-btn--sm",
-            allSelected ? t("obAgentsDeselectAll") : t("obAgentsSelectAll"));
-          toggleAllBtn.type = "button";
-          toggleAllBtn.addEventListener("click", () => {
-            if (allSelected) activeAgents.forEach((a) => state.skillsSelected.delete(a.id));
-            else activeAgents.forEach((a) => state.skillsSelected.add(a.id));
+        const sharedRowEl = node("div", "al-row al-row--shared", sharedCb, sharedMain, sharedEnd);
+        sharedRowEl.dataset.sharedSkillRow = "true";
+        paneBody.append(
+          node("div", "",
+            node("div", "al-group-header", node("p", "al-group-title", t("stAgentsSharedGroupTitle"))),
+            node("div", "al-group", sharedRowEl),
+          ),
+        );
+
+        const formatSettingsSub = (agent) => {
+          if (agent.usesSharedPathOnly) return t("obAgentsSharedCoveredOnly");
+          if (agent.supportsSharedSkills) {
+            return agent.id === "kiro"
+              ? t("obAgentsSharedSupportedKiroSub", { path: agent.displayPath })
+              : t("obAgentsSharedSupportedSub", { path: agent.displayPath });
+          }
+          return t("obAgentsDedicatedSub", { path: agent.displayPath });
+        };
+
+        const renderSettingsAgentRow = (agent) => {
+          const checked = state.skillsSelected.has(agent.id);
+          const rowErr = failedMap.get(agent.id) || agent.error;
+          let badge;
+          if (rowErr || agent.status === "error") badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
+          else if (agent.status === "up_to_date") badge = buildBadge("pass", "check", `${t("obAgentsStatusInstalled")} · ${formatVersion(agent.installedVersion || bundledVer)}`);
+          else if (agent.status === "outdated") badge = buildBadge("accent", null, agent.installedVersion ? `${t("obAgentsStatusOutdated")} · ${formatVersion(agent.installedVersion)}` : t("obAgentsStatusOutdated"));
+          else if (agent.status === "custom") badge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
+          else if (!agent.detected) badge = buildBadge("skip", null, t("obAgentsStatusNotDetected"));
+          else badge = buildBadge("skip", null, t("obAgentsStatusReady"));
+
+          const cb = node("input", "al-check");
+          cb.type = "checkbox";
+          cb.checked = checked;
+          cb.dataset.agentId = agent.id;
+          cb.setAttribute("aria-label", agent.name);
+          cb.addEventListener("change", () => {
+            if (document.activeElement !== cb) {
+              cb.focus({ preventScroll: true });
+            }
+            if (cb.checked) state.skillsSelected.add(agent.id);
+            else {
+              state.skillsSelected.delete(agent.id);
+              state.skillsForceOverwriteTargets.delete(agent.id);
+            }
             render();
           });
 
-          const group = node("div", "al-group");
-          for (const agent of activeAgents) {
-            const checked = state.skillsSelected.has(agent.id);
-            const rowErr = failedMap.get(agent.id) || agent.error;
-            let badge;
-            if (rowErr || agent.status === "error") badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
-            else if (agent.status === "up_to_date") badge = buildBadge("pass", "check", `${t("obAgentsStatusInstalled")} · ${formatVersion(agent.installedVersion || bundledVer)}`);
-            else if (agent.status === "outdated") badge = buildBadge("accent", null, agent.installedVersion ? `${t("obAgentsStatusOutdated")} · ${formatVersion(agent.installedVersion)}` : t("obAgentsStatusOutdated"));
-            else if (agent.status === "custom") badge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
-            else badge = buildBadge("skip", null, t("obAgentsStatusReady"));
+          const main = node("div", "al-row__main",
+            node("div", "al-row__title", createAgentMark(agent.id), agent.name),
+            node("div", "al-row__sub", formatSettingsSub(agent)),
+          );
+          if (rowErr) main.append(node("div", "al-row__error", rowErr));
+          else if (agent.status === "custom") main.append(node("div", "al-row__sub", t("obAgentsCustomHint")));
 
-            const cb = node("input", "al-check");
-            cb.type = "checkbox";
-            cb.checked = checked;
-            cb.setAttribute("aria-label", agent.name);
-            cb.addEventListener("change", () => {
-              if (cb.checked) state.skillsSelected.add(agent.id);
-              else state.skillsSelected.delete(agent.id);
-              render();
-            });
-
-            const main = node("div", "al-row__main",
-              node("div", "al-row__title", agent.name),
-              node("div", "al-row__sub", node("span", "al-inline-code", agent.displayPath)),
-            );
-            if (rowErr) main.append(node("div", "al-row__error", rowErr));
-            else if (agent.status === "custom") main.append(node("div", "al-row__sub", t("obAgentsCustomHint")));
-
-            group.append(
-              node("label", `al-row al-row--selectable${checked ? " al-row--selected" : ""}`,
-                cb, main, node("div", "al-row__end", badge),
-              ),
-            );
+          const end = node("div", "al-row__end", badge);
+          if (rowErr) {
+            const retryOne = node("button", "al-btn al-btn--outline al-btn--sm", t("obRetry"));
+            retryOne.type = "button";
+            retryOne.disabled = state.skillsBusy;
+            retryOne.dataset.retryAgent = agent.id;
+            retryOne.addEventListener("click", () => void installSelectedSkills([agent.id]));
+            end.append(retryOne);
           }
 
+          return node("label", `al-row al-row--selectable${checked ? " al-row--selected" : ""}`, cb, main, end);
+        };
+
+        const selectableAgents = activeAgents.length > 0 ? activeAgents : agents;
+        const allSelected = selectableAgents.length > 0 && selectableAgents.every((a) => state.skillsSelected.has(a.id));
+        const toggleAllBtn = node("button", "al-btn al-btn--quiet al-btn--sm",
+          allSelected ? t("obAgentsDeselectAll") : t("obAgentsSelectAll"));
+        toggleAllBtn.type = "button";
+        toggleAllBtn.dataset.stSelectAllAgents = "true";
+        toggleAllBtn.addEventListener("click", () => {
+          if (allSelected) {
+            selectableAgents.forEach((a) => {
+              state.skillsSelected.delete(a.id);
+              state.skillsForceOverwriteTargets.delete(a.id);
+            });
+          } else {
+            selectableAgents.forEach((a) => state.skillsSelected.add(a.id));
+          }
+          render();
+        });
+
+        if (activeAgents.length > 0) {
+          const activeGroup = node("div", "al-group", ...activeAgents.map(renderSettingsAgentRow));
           paneBody.append(
             node("div", "",
               node("div", "al-group-header",
                 node("p", "al-group-title", t("stAgentsGroupTitle", { count: activeAgents.length, version: bundledVer })),
                 toggleAllBtn,
               ),
-              group,
+              activeGroup,
             ),
           );
+        }
 
-          const hasSelectedCustom = activeAgents.some((a) => state.skillsSelected.has(a.id) && a.status === "custom");
-          if (hasSelectedCustom) {
-            const forceCheck = node("input", "al-check");
-            forceCheck.type = "checkbox";
-            forceCheck.checked = state.skillsForceOverwrite;
-            forceCheck.addEventListener("change", () => {
-              state.skillsForceOverwrite = forceCheck.checked;
-              render();
-            });
-            paneBody.append(
-              node("div", "al-group",
-                node("label", "al-row al-row--selectable",
-                  forceCheck,
-                  node("div", "al-row__main", node("div", "al-row__title", t("obAgentsForceOverwrite"))),
+        if (undetectedAgents.length > 0) {
+          const undetectedGroup = node("div", "al-group", ...undetectedAgents.map(renderSettingsAgentRow));
+          paneBody.append(
+            node("div", "",
+              node("div", "al-group-header",
+                node("p", "al-group-title", t("obAgentsUndetectedGroup")),
+                activeAgents.length === 0 ? toggleAllBtn : null,
+              ),
+              undetectedGroup,
+            ),
+          );
+        }
+
+        const customConsentTargets = [];
+        if (shared?.status === "custom") {
+          customConsentTargets.push({ id: SHARED_SKILL_ID, label: t("obAgentsSharedTitle") });
+        }
+        for (const a of agents) {
+          if ((state.skillsSelected.has(a.id) || failedMap.has(a.id)) && a.status === "custom" && (!shared || a.path !== shared.path)) {
+            customConsentTargets.push({ id: a.id, label: a.name });
+          }
+        }
+        if (customConsentTargets.length > 0) {
+          const allConsented = customConsentTargets.every((item) => state.skillsForceOverwriteTargets.has(item.id));
+          const forceCheck = node("input", "al-check");
+          forceCheck.type = "checkbox";
+          forceCheck.checked = allConsented;
+          forceCheck.dataset.obForceOverwrite = "true";
+          forceCheck.addEventListener("change", () => {
+            if (document.activeElement !== forceCheck) {
+              forceCheck.focus({ preventScroll: true });
+            }
+            state.skillsForceOverwriteTargets.clear();
+            if (forceCheck.checked) {
+              for (const item of customConsentTargets) {
+                state.skillsForceOverwriteTargets.add(item.id);
+              }
+            }
+            render();
+          });
+          paneBody.append(
+            node("div", "al-group",
+              node("label", "al-row al-row--selectable",
+                forceCheck,
+                node("div", "al-row__main",
+                  node("div", "al-row__title", t("obAgentsForceOverwrite")),
+                  node("div", "al-row__sub", t("obAgentsForceScope", { targets: customConsentTargets.map((i) => i.label).join(", ") })),
                 ),
               ),
-            );
-          }
-
-          const selectedIds = activeAgents.filter((a) => state.skillsSelected.has(a.id)).map((a) => a.id);
-          const hasOutdatedOrMissing = activeAgents.some((a) => state.skillsSelected.has(a.id) && (a.status === "outdated" || a.status === "not_installed"));
-          const useProminent = failedMap.size === 0 && outdatedAgents.length > 0 && selectedIds.length > 0;
-          const submitBtn = node("button", `al-btn${useProminent ? " al-btn--prominent" : ""}`,
-            hasOutdatedOrMissing
-              ? t("stAgentsUpdateSelected", { count: selectedIds.length })
-              : t("stAgentsReinstallSelected", { count: selectedIds.length }),
+            ),
           );
-          submitBtn.type = "button";
-          submitBtn.disabled = state.skillsBusy || selectedIds.length === 0;
-          submitBtn.addEventListener("click", () => void installSelectedSkills(selectedIds));
-          paneBody.append(node("div", "al-actions-end", submitBtn));
         }
+
+        const selectedIds = agents.filter((a) => state.skillsSelected.has(a.id)).map((a) => a.id);
+        const sharedNeedsInstall = Boolean(shared && shared.status !== "up_to_date");
+        const submitTargets = [];
+        if (sharedNeedsInstall) submitTargets.push(SHARED_SKILL_ID);
+        for (const id of selectedIds) {
+          const agent = agents.find((a) => a.id === id);
+          if (shared && agent && agent.path === shared.path && submitTargets.includes(SHARED_SKILL_ID)) continue;
+          submitTargets.push(id);
+        }
+        const hasOutdatedOrMissing = sharedNeedsInstall ||
+          agents.some((a) => state.skillsSelected.has(a.id) && (a.status === "outdated" || a.status === "not_installed"));
+        const useProminent = failedMap.size === 0 && outdatedCount > 0 && submitTargets.length > 0;
+        const submitBtn = node("button", `al-btn${useProminent ? " al-btn--prominent" : ""}`,
+          hasOutdatedOrMissing
+            ? t("stAgentsUpdateSelected", { count: submitTargets.length })
+            : t("stAgentsReinstallSelected", { count: submitTargets.length }),
+        );
+        submitBtn.type = "button";
+        submitBtn.disabled = state.skillsBusy || submitTargets.length === 0;
+        submitBtn.addEventListener("click", () => void installSelectedSkills(submitTargets));
+        paneBody.append(node("div", "al-actions-end", submitBtn));
       }
 
       // ── Tab: Test Devices ──
@@ -2668,7 +3619,7 @@
           ? new Date(up.lastCheckedAt).toLocaleString()
           : t("stUpdatesNeverChecked");
 
-        const checkBtn = node("button", `al-btn${(phase === "idle" || phase === "up_to_date") && outdatedAgents.length === 0 ? " al-btn--prominent" : ""}`,
+        const checkBtn = node("button", `al-btn${(phase === "idle" || phase === "up_to_date") && outdatedCount === 0 ? " al-btn--prominent" : ""}`,
           phase === "checking" ? t("stUpdatesChecking") : t("stUpdatesCheckCta"),
         );
         checkBtn.type = "button";
@@ -2769,15 +3720,22 @@
         }
 
         // Outdated skill alert banner -> jumps directly to Agents tab with outdated agents pre-selected!
-        if (outdatedAgents.length > 0) {
+        if (outdatedCount > 0) {
           const bundledVer = state.skillsSnapshot?.bundledVersion || "0.10.0";
+          const outdatedNames = [];
+          if (state.skillsSnapshot?.shared?.status === "outdated") {
+            outdatedNames.push(t("obAgentsSharedTitle"));
+          }
+          for (const a of outdatedAgents) {
+            if (!a.usesSharedPathOnly) outdatedNames.push(a.name);
+          }
           const jumpBtn = node("button",
             `al-btn${phase !== "available" && phase !== "error" ? " al-btn--prominent" : " al-btn--outline"} al-btn--sm`,
             t("stUpdatesSkillNoticeCta"),
           );
           jumpBtn.type = "button";
           jumpBtn.addEventListener("click", () => {
-            state.skillsSelected = new Set(outdatedAgents.map((a) => a.id));
+            state.skillsSelected = new Set(outdatedAgents.filter((a) => !a.usesSharedPathOnly).map((a) => a.id));
             state.settingsTab = "agents";
             render();
           });
@@ -2786,8 +3744,8 @@
             "sparkles",
             t("stUpdatesSkillNoticeTitle", { version: bundledVer }),
             t("stUpdatesSkillNoticeDesc", {
-              count: outdatedAgents.length,
-              names: outdatedAgents.map((a) => a.name).join(", "),
+              count: outdatedCount,
+              names: outdatedNames.join(", "),
             }),
             [jumpBtn],
           ));
@@ -2840,15 +3798,63 @@
       return backdrop;
     }
 
+    function captureFocusSelector(el) {
+      if (!el || el === document.body) return null;
+      const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
+      const d = el.dataset || {};
+      if (d.focusKey) return `[data-focus-key="${esc(d.focusKey)}"]`;
+      if (d.agentId) return `input[data-agent-id="${esc(d.agentId)}"]`;
+      if (d.agentInfo) return `button[data-agent-info="${esc(d.agentInfo)}"]`;
+      if (d.obSelectAllAgents) return `input[data-ob-select-all-agents="true"]`;
+      if (d.obUndetectedToggle) return `button[data-ob-undetected-toggle="true"]`;
+      if (d.retryAgent) return `button[data-retry-agent="${esc(d.retryAgent)}"]`;
+      if (d.resolveConflict) return `button[data-resolve-conflict="${esc(d.resolveConflict)}"]`;
+      if (d.obConflictReplace) return `button[data-ob-conflict-replace="${esc(d.obConflictReplace)}"]`;
+      if (d.obConflictCancel) return `button[data-ob-conflict-cancel="true"]`;
+      if (d.obForceOverwrite) return `input[data-ob-force-overwrite="true"]`;
+      if (d.obAgentsRedetect) return `button[data-ob-agents-redetect="true"]`;
+      if (d.obAgentsRetryAll) return `button[data-ob-agents-retry-all="true"]`;
+      if (d.deviceKey) return `input[data-device-key="${esc(d.deviceKey)}"]`;
+      if (d.webWidth) return `input[data-web-width="${esc(d.webWidth)}"]`;
+      if (d.promptMode) return `button[data-prompt-mode="${esc(d.promptMode)}"]`;
+      if (d.obNav) return `button[data-ob-nav="${esc(d.obNav)}"]`;
+      if (d.stepJump) return `button[data-step-jump="${esc(d.stepJump)}"]`;
+      if (el.id) return `#${esc(el.id)}`;
+      return null;
+    }
+
     function render() {
       if (!active) return;
+      if (toastEl) {
+        toastEl.classList.toggle("al-toast--onboarding", state.mode === "onboarding");
+      }
       if (!state.mode) {
         if (overlayEl) {
           overlayEl.remove();
           overlayEl = null;
         }
+        lastRenderedViewKey = "";
         return;
       }
+      const nextViewKey = state.mode === "onboarding"
+        ? `ob:${state.obStep}`
+        : state.mode === "settings"
+          ? `st:${state.settingsTab}`
+          : "";
+      const sameView = Boolean(overlayEl && nextViewKey && nextViewKey === lastRenderedViewKey);
+      const savedScrolls = sameView
+        ? [
+            [".ob-stage", overlayEl.querySelector(".ob-stage")?.scrollTop ?? null],
+            [".ob-device-list", overlayEl.querySelector(".ob-device-list")?.scrollTop ?? null],
+            [".al-settings-pane-body", overlayEl.querySelector(".al-settings-pane-body")?.scrollTop ?? null],
+          ]
+        : [];
+      const activeEl = sameView && overlayEl.contains(document.activeElement) ? document.activeElement : null;
+      const focusSelector = activeEl ? captureFocusSelector(activeEl) : null;
+      const selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+      const selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+
+      hideAgentTooltip(true);
       const next = state.mode === "onboarding" ? renderOnboarding() : renderSettings();
       if (overlayEl) {
         overlayEl.replaceWith(next);
@@ -2856,6 +3862,31 @@
         document.body.append(next);
       }
       overlayEl = next;
+      lastRenderedViewKey = nextViewKey;
+
+      if (sameView) {
+        for (const [sel, top] of savedScrolls) {
+          if (typeof top === "number" && top > 0) {
+            const target = overlayEl.querySelector(sel);
+            if (target) target.scrollTop = top;
+          }
+        }
+        if (focusSelector) {
+          const focusTarget = overlayEl.querySelector(focusSelector);
+          if (focusTarget && !focusTarget.disabled && typeof focusTarget.focus === "function") {
+            focusTarget.focus({ preventScroll: true });
+            if (typeof selStart === "number" && typeof focusTarget.setSelectionRange === "function") {
+              try { focusTarget.setSelectionRange(selStart, selEnd ?? selStart); } catch { /* ignore */ }
+            }
+          }
+        }
+        for (const [sel, top] of savedScrolls) {
+          if (typeof top === "number" && top > 0) {
+            const target = overlayEl.querySelector(sel);
+            if (target) target.scrollTop = top;
+          }
+        }
+      }
     }
 
     async function init(options) {
@@ -2898,8 +3929,14 @@
         desktopSection.append(openBtn);
       }
 
-      // Keyboard shortcut: Cmd+, (macOS) / Ctrl+, opens Settings; Escape closes Settings.
+      // Keyboard shortcut: Cmd+, (macOS) / Ctrl+, opens Settings; Escape dismisses agent tooltip first, then closes Settings.
       document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && agentTooltipEl && !agentTooltipEl.hidden) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          hideAgentTooltip(true);
+          return;
+        }
         if ((ev.metaKey || ev.ctrlKey) && ev.key === ",") {
           ev.preventDefault();
           if (state.mode === "settings") closeOverlay();
@@ -2907,6 +3944,19 @@
         } else if (ev.key === "Escape" && state.mode === "settings") {
           ev.preventDefault();
           closeOverlay();
+        }
+      });
+
+      document.addEventListener("pointerdown", (ev) => {
+        if (!agentTooltipEl || agentTooltipEl.hidden) return;
+        if (agentTooltipEl.contains(ev.target)) return;
+        if (agentTooltipTrigger && agentTooltipTrigger.contains(ev.target)) return;
+        hideAgentTooltip(true);
+      });
+
+      window.addEventListener("resize", () => {
+        if (agentTooltipTrigger && agentTooltipEl && !agentTooltipEl.hidden) {
+          positionAgentTooltip(agentTooltipTrigger);
         }
       });
 
@@ -2924,12 +3974,6 @@
           if (event?.payload && typeof event.payload === "object") {
             state.updaterStatus = event.payload;
             render();
-          }
-        }).catch(() => {});
-
-        host.desktopListen("alibai://runs-changed", () => {
-          if (state.mode === "onboarding" && state.obStep === 5) {
-            void checkForArrivedRun();
           }
         }).catch(() => {});
       }

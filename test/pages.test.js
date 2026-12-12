@@ -36,7 +36,10 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
   assert.match(html, /<link rel="icon" type="image\/png" sizes="32x32" href="\.\/favicon-32x32\.png">/);
   assert.match(html, /<link rel="icon" type="image\/png" sizes="16x16" href="\.\/favicon-16x16\.png">/);
   assert.match(html, /<link rel="apple-touch-icon" sizes="180x180" href="\.\/apple-touch-icon\.png">/);
-  for (const brandAsset of ["favicon.ico", "favicon.svg", "favicon-16x16.png", "favicon-32x32.png", "apple-touch-icon.png", "symbol.svg"]) {
+  for (const brandAsset of [
+    "favicon.ico", "favicon.svg", "favicon-16x16.png", "favicon-32x32.png", "apple-touch-icon.png", "symbol.svg",
+    "agent-claude.png", "agent-codex.png", "agent-cursor.svg", "agent-antigravity.svg",
+  ]) {
     assert.deepEqual(await readFile(join(output, brandAsset)), await readFile(join(root, "viewer", brandAsset)), brandAsset);
   }
   const data = JSON.parse(await readFile(join(output, "runs.json"), "utf8"));
@@ -103,7 +106,7 @@ test("Pages builds the public run and only its referenced evidence", async (t) =
     .filter((entry) => entry.isFile())
     .map((entry) => relative(output, join(entry.parentPath, entry.name)));
   assert.deepEqual(outputFiles.filter((name) => name.startsWith("screenshots")).sort(), expected.sort());
-  assert.equal(outputFiles.length, 21 + expected.length);
+  assert.equal(outputFiles.length, 37 + expected.length);
 
   const sidecar = join(root, "examples/workshop-booking/comments.json");
   await writeFile(sidecar, JSON.stringify({ unknown: [] }));
