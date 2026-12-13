@@ -5170,3 +5170,277 @@ test("PR #105 Re-Review Fix #1 & #2: persistent external-delete guard across rep
   assert.equal(afterDirB.defaultPresets.app, "BothApp");
   assert.equal(afterDirB.defaultPresets.web, "BothWeb");
 });
+
+test("PR #105 Boundary Fixes #1 & #2: durable external-delete block survives edit-revert and reuse/Step3 round-trips, and Web-only collision checks full persisted mobile fields (os, device, formFactor)", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const existingMobile = {
+    id: "sim-ios-1",
+    platform: "ios",
+    formFactor: "large-phone",
+    device: "iPhone 17 Pro",
+    os: "iOS 26.4",
+  };
+  const initialConfig = {
+    presets: {
+      AppDefault: {
+        targets: [existingMobile],
+        web: { widths: [375] },
+      },
+      WebDefaultSameId: {
+        targets: [existingMobile],
+        web: { widths: [375, 1440] },
+      },
+    },
+    defaultPresets: { app: "AppDefault", web: "WebDefaultSameId" },
+  };
+  const { root, configDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedPresets: initialConfig,
+  });
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__putLog = [];
+        window.__failNextSetDefault = false;
+        window.__discoveredMobile = {
+          id: "sim-ios-1",
+          platform: "ios",
+          formFactor: "large-phone",
+          device: "iPhone 17 Pro",
+          os: "iOS 27.2",
+          kind: "simulator",
+          booted: true,
+          available: true,
+        };
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const reqUrl = typeof input === "string" ? input : input?.url || "";
+          const method = (init?.method || "GET").toUpperCase();
+          if (reqUrl.includes("/api/devices") && method === "GET") {
+            const res = await origFetch(input, init);
+            const data = await res.json();
+            data.targets = [window.__discoveredMobile];
+            return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+          }
+          if (reqUrl.includes("/api/devices") && method === "PUT") {
+            const body = init?.body ? JSON.parse(init.body) : null;
+            window.__putLog.push(body);
+            if (body?.action === "set-default" && window.__failNextSetDefault) {
+              window.__failNextSetDefault = false;
+              return new Response("Simulated set-default failure", { status: 500, headers: { "Content-Type": "text/plain" } });
+            }
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_desktop_state") {
+                return { appVersion: "0.10.0", shouldShowOnboarding: true, onboardingCompleted: false, onboardingSkipped: false, reduceTransparency: false, desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, pendingSettings: null };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/usr/local/bin/alibai", bundledVersion: "0.10.0", canReplaceDirectly: true, pathConflict: false };
+              }
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Reach Step 4
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+
+  // ── Boundary Fix #1: Durable external-delete write block (zero bypass paths!) ──
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "DurableDel";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="web"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="web"]\').click()');
+  await evaluate('window.__putLog = []; window.__failNextSetDefault = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("Simulated set-default failure")');
+
+  // External delete of DurableDel
+  const cfgDel = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  delete cfgDel.presets.DurableDel;
+  await writeFile(join(configDir, "config.json"), JSON.stringify(cfgDel, null, 2));
+
+  // First retry detects external delete (0 PUTs)
+  await evaluate('window.__putLog = []');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]"))');
+  assert.equal(await evaluate('window.__putLog.length'), 0);
+
+  // Bypass A: Edit name DurableDel -> DurableDel2 (banner hides) -> revert to DurableDel -> click Save -> STILL 0 PUTs & alert reappears!
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "DurableDel2";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await waitFor('!document.querySelector("[data-ob-external-deleted=\\"true\\"]")');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "DurableDel";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]"))');
+  assert.equal(await evaluate('window.__putLog.length'), 0, "Edit-and-revert MUST NOT bypass durable external-delete block");
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets, "DurableDel"), false);
+
+  // Bypass B: Switch to reuse list -> switch back to create -> click Save with DurableDel -> STILL 0 PUTs & alert reappears!
+  await evaluate('document.querySelector(\'[data-ob-preset-back="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\'))');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('document.getElementById("al-ob-preset-name")?.value === "DurableDel"');
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]"))'), false);
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]"))');
+  assert.equal(await evaluate('window.__putLog.length'), 0, "Reuse<->Create round-trip MUST NOT bypass durable external-delete block");
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets, "DurableDel"), false);
+
+  // Bypass C: Step 3 <-> Step 4 round-trip -> click Save -> STILL 0 PUTs & alert reappears!
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.getElementById("al-ob-preset-name")?.value === "DurableDel" && !document.querySelector("[data-ob-nav=\\"skip\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]"))');
+  assert.equal(await evaluate('window.__putLog.length'), 0, "Step 3<->Step 4 round-trip MUST NOT bypass durable external-delete block");
+
+  // Normal path 1: Explicit affirmative recreate button succeeds cleanly!
+  await evaluate('document.querySelector(\'[data-ob-external-delete-recreate="true"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  assert.deepEqual((await evaluate('window.__putLog')).map((p) => p.action), ["save", "set-default"]);
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets, "DurableDel"), true);
+
+  // Normal path 2: External delete on DurableDelB -> saving genuinely different name succeeds cleanly!
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "DurableDelB";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="web"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="web"]\').click()');
+  await evaluate('window.__putLog = []; window.__failNextSetDefault = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("Simulated set-default failure")');
+
+  const cfgDelB = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  delete cfgDelB.presets.DurableDelB;
+  await writeFile(join(configDir, "config.json"), JSON.stringify(cfgDelB, null, 2));
+
+  await evaluate('window.__putLog = []');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]"))');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "GenuinelyDifferent";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const afterDiffName = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.equal(Object.hasOwn(afterDiffName.presets, "DurableDelB"), false);
+  assert.equal(Object.hasOwn(afterDiffName.presets, "GenuinelyDifferent"), true);
+
+  // Restore defaults for Boundary Fix #2 checks
+  afterDiffName.defaultPresets = { app: "AppDefault", web: "WebDefaultSameId" };
+  await writeFile(join(configDir, "config.json"), JSON.stringify(afterDiffName, null, 2));
+
+  // ── Boundary Fix #2: Full persisted mobile target comparison when Web-only default collides with same platform+id ──
+  const testWebOnlySameIdCollision = async (discoveredOverride, label) => {
+    await evaluate(`window.__discoveredMobile = ${JSON.stringify({ ...existingMobile, kind: "simulator", booted: true, available: true, ...discoveredOverride })}`);
+    await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+    await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+    await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+    // Pick WebDefaultSameId, add 1280px, select Web default ONLY (App default OFF)
+    await evaluate('document.querySelector(\'[data-web-width="1280"]\').click()');
+    await evaluate(`(() => {
+      const inp = document.getElementById("al-ob-preset-name");
+      inp.value = "WebDefaultSameId";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+    await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="app"]\'))');
+    await evaluate('document.querySelector(\'input[data-ob-default-scope="app"]\').click()');
+    await waitFor('document.querySelector(\'input[data-ob-default-scope="app"]\')?.checked === false');
+
+    await evaluate('window.__putLog = []');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector("[data-ob-overwrite-blocked]")?.dataset?.obOverwriteBlocked === "app"');
+    assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-overwrite-confirm]"))'), false, `${label}: MUST block with NO overwrite button`);
+    assert.equal(await evaluate('window.__putLog.length'), 0, `${label}: MUST send 0 PUT writes`);
+    assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets.WebDefaultSameId.targets, [existingMobile]);
+    // Return to reuse so next iteration starts fresh on Step 5/4
+    await evaluate('document.querySelector(\'[data-ob-preset-back="true"]\').click()');
+    await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\'))');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  };
+
+  // Case 2A: Same platform+id, different os ("iOS 26.4" -> "iOS 27.2") -> BLOCKED ("app", 0 writes)
+  await testWebOnlySameIdCollision({ os: "iOS 27.2" }, "os mismatch");
+  // Case 2B: Same platform+id+os, different device name -> BLOCKED ("app", 0 writes)
+  await testWebOnlySameIdCollision({ device: "iPhone 17 Pro Max" }, "device name mismatch");
+  // Case 2C: Same platform+id+os+device, different formFactor -> BLOCKED ("app", 0 writes)
+  await testWebOnlySameIdCollision({ formFactor: "small-phone" }, "formFactor mismatch");
+
+  // Case 2D: ALL persisted mobile fields truly identical -> explicit overwrite confirmation succeeds cleanly!
+  await evaluate(`window.__discoveredMobile = ${JSON.stringify({ ...existingMobile, kind: "simulator", booted: true, available: true })}`);
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate('document.querySelector(\'[data-web-width="1280"]\').click()');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "WebDefaultSameId";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="app"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="app"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-default-scope="app"]\')?.checked === false');
+
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-overwrite-confirm="true"]\'))');
+  await evaluate('document.querySelector(\'[data-ob-overwrite-confirm="true"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const finalCfg = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(finalCfg.presets.WebDefaultSameId.targets, [existingMobile]);
+  assert.deepEqual(finalCfg.presets.WebDefaultSameId.web.widths, [375, 1280, 1440]);
+  assert.equal(finalCfg.defaultPresets.app, "AppDefault");
+  assert.equal(finalCfg.defaultPresets.web, "WebDefaultSameId");
+});
