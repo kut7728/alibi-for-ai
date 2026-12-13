@@ -297,6 +297,7 @@
       obOverwriteConflictName: null,
       obOverwriteBlockedReason: null, // null | 'web' | 'app' | 'default'
       obPartialSaveRetry: null, // null | { name, presetSignature, remainingScreens }
+      obExternalDeleteGuard: null, // null | { name }
       obValidationError: null,
       obWidthError: null,
       obStep4DraftInitialized: false,
@@ -993,24 +994,46 @@
       }
     }
 
+    function normalizedMobileKeys(preset) {
+      return [...new Set((Array.isArray(preset?.targets) ? preset.targets : []).map((d) => targetKey(sanitizePresetTarget(d))))]
+        .sort();
+    }
+
+    function normalizedWebWidths(preset) {
+      return [...new Set((preset?.web?.widths ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0))]
+        .sort((a, b) => a - b);
+    }
+
+    function arraysEqual(a, b) {
+      return a.length === b.length && a.every((v, i) => v === b[i]);
+    }
+
     function presetSignature(preset) {
       const targets = Array.isArray(preset?.targets) ? preset.targets.map(sanitizePresetTarget) : [];
-      const widths = [...new Set((preset?.web?.widths ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0))]
-        .sort((a, b) => a - b);
+      const widths = normalizedWebWidths(preset);
       return JSON.stringify({ targets, ...(widths.length ? { web: { widths } } : {}) });
     }
 
     function getUnsafeObCollisionReason(data, name, draftPreset, wantApp, wantWeb) {
       const existing = data?.presets?.[name];
       if (!existing) return null;
-      const existingHasMobile = Array.isArray(existing.targets) && existing.targets.length > 0;
-      const existingHasWeb = (existing.web?.widths?.length ?? 0) > 0;
+      const existingMobileKeys = normalizedMobileKeys(existing);
+      const draftMobileKeys = normalizedMobileKeys(draftPreset);
+      const existingWebWidths = normalizedWebWidths(existing);
+      const draftWebWidths = normalizedWebWidths(draftPreset);
+      const existingHasMobile = existingMobileKeys.length > 0;
+      const existingHasWeb = existingWebWidths.length > 0;
       const isExistingAppDef = defaultForScreen(data, "app") === name;
       const isExistingWebDef = defaultForScreen(data, "web") === name;
-      const draftHasMobile = Array.isArray(draftPreset?.targets) && draftPreset.targets.length > 0;
-      const draftHasWeb = (draftPreset?.web?.widths?.length ?? 0) > 0;
+      const draftHasMobile = draftMobileKeys.length > 0;
+      const draftHasWeb = draftWebWidths.length > 0;
+      const mobileDiffers = !arraysEqual(existingMobileKeys, draftMobileKeys);
+      const webDiffers = !arraysEqual(existingWebWidths, draftWebWidths);
+
       if (!draftHasWeb && (isExistingWebDef || existingHasWeb)) return "web";
       if (!draftHasMobile && (isExistingAppDef || existingHasMobile)) return "app";
+      if (((wantApp && !wantWeb) || (isExistingWebDef && !wantWeb)) && webDiffers) return "web";
+      if (((wantWeb && !wantApp) || (isExistingAppDef && !wantApp)) && mobileDiffers) return "app";
       if ((isExistingAppDef && !wantApp) || (isExistingWebDef && !wantWeb)) return "default";
       return null;
     }
@@ -1024,6 +1047,7 @@
       state.obOverwriteConflictName = null;
       state.obOverwriteBlockedReason = null;
       state.obPartialSaveRetry = null;
+      state.obExternalDeleteGuard = null;
       state.obValidationError = null;
       state.obWidthError = null;
       state.devicesError = null;
@@ -1061,6 +1085,7 @@
             state.obReuseSelection = preferred;
             state.obOverwriteConflictName = null;
             state.obOverwriteBlockedReason = null;
+            state.obExternalDeleteGuard = null;
             state.obValidationError = null;
             state.obWidthError = null;
           }
@@ -1372,6 +1397,7 @@
       state.obOverwriteConflictName = null;
       state.obOverwriteBlockedReason = null;
       state.obPartialSaveRetry = null;
+      state.obExternalDeleteGuard = null;
       state.obStep4DraftInitialized = false;
       state.obStep4DraftDirty = false;
       state.obSetDefault = false;
@@ -2578,6 +2604,7 @@
                 if (!selectedReuse) return;
                 state.obStep4DraftDirty = false;
                 state.obStep4DraftInitialized = false;
+                state.obExternalDeleteGuard = null;
                 clearObPartialSaveRetry();
                 state.obChosenPresetName = selectedReuse;
                 void goObStep(5);
@@ -2594,7 +2621,7 @@
           const existingWebDefault = defaultForScreen(state.deviceData, "web");
           const isFirstPreset = !hasExistingPresets && !existingAppDefault && !existingWebDefault;
 
-          const saveNewPreset = async (allowOverwrite = false) => {
+          const saveNewPreset = async (allowOverwrite = false, { allowRecreate = false } = {}) => {
             const currentTotal = state.obSelectedTargetKeys.length + state.obSelectedWebWidths.length;
             if (currentTotal === 0) {
               state.obValidationError = t("obDevicesSelectAtLeastOne");
@@ -2607,6 +2634,20 @@
               render();
               overlayEl?.querySelector("#al-ob-preset-name")?.focus();
               return;
+            }
+            // Persistent external-delete guard: repeated Save clicks with the same externally deleted preset name
+            // MUST stay at 0 writes and keep the external-deletion notice visible until the user explicitly opts in
+            // (clicks "Save Again as New Preset") or changes the preset name to a different name.
+            if (state.obExternalDeleteGuard && state.obExternalDeleteGuard.name === presetName) {
+              if (!allowRecreate) {
+                state.obValidationError = null;
+                state.devicesError = null;
+                render();
+                return;
+              }
+              state.obExternalDeleteGuard = null;
+            } else if (state.obExternalDeleteGuard) {
+              state.obExternalDeleteGuard = null;
             }
             const navToken = state.obNavToken;
             const stillOnStep4 = () => state.mode === "onboarding" && state.obStep === 4 && state.obNavToken === navToken;
@@ -2647,7 +2688,8 @@
                 const latestPreset = latestData?.presets?.[pendingRetry.name];
                 if (!latestPreset) {
                   state.obPartialSaveRetry = null;
-                  state.devicesError = t("obDevicesExternalDeleted", { name: pendingRetry.name });
+                  state.obExternalDeleteGuard = { name: pendingRetry.name };
+                  state.devicesError = null;
                   state.devicesBusy = false;
                   render();
                   return;
@@ -2688,7 +2730,8 @@
                   const latestPreset = state.deviceData?.presets?.[pendingRetry.name];
                   if (!latestPreset) {
                     state.obPartialSaveRetry = null;
-                    state.devicesError = t("obDevicesExternalDeleted", { name: pendingRetry.name });
+                    state.obExternalDeleteGuard = { name: pendingRetry.name };
+                    state.devicesError = null;
                   } else if (presetSignature(latestPreset) !== pendingRetry.presetSignature) {
                     state.obPartialSaveRetry = null;
                     state.devicesError = t("obDevicesExternalModified", { name: pendingRetry.name });
@@ -2772,7 +2815,8 @@
                 const latestPreset = state.deviceData?.presets?.[presetName];
                 if (!latestPreset) {
                   state.obPartialSaveRetry = null;
-                  state.devicesError = t("obDevicesExternalDeleted", { name: presetName });
+                  state.obExternalDeleteGuard = { name: presetName };
+                  state.devicesError = null;
                 } else if (presetSignature(latestPreset) !== currentSig) {
                   state.obPartialSaveRetry = null;
                   state.devicesError = t("obDevicesExternalModified", { name: presetName });
@@ -2800,6 +2844,7 @@
               state.obStep4Mode = "reuse";
               state.obOverwriteConflictName = null;
               state.obOverwriteBlockedReason = null;
+              state.obExternalDeleteGuard = null;
               state.obValidationError = null;
               state.obWidthError = null;
               state.devicesError = null;
@@ -2813,6 +2858,56 @@
               render();
             });
             content.append(node("div", "ob-step4-back", backToListBtn));
+          }
+
+          if (state.obExternalDeleteGuard) {
+            const recreateBtn = node("button", "al-btn al-btn--prominent al-btn--sm", t("obDevicesRecreateCta"));
+            recreateBtn.type = "button";
+            recreateBtn.disabled = state.devicesBusy;
+            recreateBtn.dataset.obExternalDeleteRecreate = "true";
+            recreateBtn.addEventListener("click", () => void saveNewPreset(false, { allowRecreate: true }));
+
+            const renameBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("obDevicesRenameCta"));
+            renameBtn.type = "button";
+            renameBtn.disabled = state.devicesBusy;
+            renameBtn.dataset.obExternalDeleteRename = "true";
+            renameBtn.addEventListener("click", () => {
+              const inp = overlayEl?.querySelector("#al-ob-preset-name");
+              if (inp) { inp.focus(); inp.select?.(); }
+            });
+
+            const actions = [recreateBtn, renameBtn];
+            if (hasExistingPresets) {
+              const useExistingBtn = node("button", "al-btn al-btn--sm", t("obDevicesUseExistingCta"));
+              useExistingBtn.type = "button";
+              useExistingBtn.disabled = state.devicesBusy;
+              useExistingBtn.dataset.obExternalDeleteUseExisting = "true";
+              useExistingBtn.addEventListener("click", () => {
+                state.obStep4Mode = "reuse";
+                state.obExternalDeleteGuard = null;
+                state.obOverwriteConflictName = null;
+                state.obOverwriteBlockedReason = null;
+                state.devicesError = null;
+                clearObPartialSaveRetry();
+                if (!state.obReuseSelection || !sortedNames.includes(state.obReuseSelection)) {
+                  state.obReuseSelection = sortedNames[0] ?? null;
+                }
+                render();
+              });
+              actions.push(useExistingBtn);
+            }
+
+            const delBanner = buildBanner(
+              "fail",
+              "alert",
+              null,
+              t("obDevicesExternalDeleted", { name: state.obExternalDeleteGuard.name }),
+              actions,
+            );
+            delBanner.setAttribute("role", "alert");
+            delBanner.dataset.obExternalDeleted = "true";
+            delBanner.dataset.obStep4FooterAlert = "error";
+            footerAlertNodes.push(delBanner);
           }
 
           if (state.devicesError) {
@@ -3101,7 +3196,13 @@
             state.obPresetName = nameInput.value;
             state.obStep4DraftDirty = true;
             clearObPartialSaveRetry();
-            if (state.obOverwriteConflictName || state.obValidationError) {
+            const clearedExternalDelete = Boolean(
+              state.obExternalDeleteGuard && state.obPresetName.trim() !== state.obExternalDeleteGuard.name,
+            );
+            if (clearedExternalDelete) {
+              state.obExternalDeleteGuard = null;
+            }
+            if (clearedExternalDelete || state.obOverwriteConflictName || state.obValidationError) {
               state.obOverwriteConflictName = null;
               state.obOverwriteBlockedReason = null;
               state.obValidationError = null;
@@ -4385,6 +4486,9 @@
       if (d.obOverwriteCancel) return `button[data-ob-overwrite-cancel="true"]`;
       if (d.obOverwriteRename) return `button[data-ob-overwrite-rename="true"]`;
       if (d.obOverwriteUseExisting) return `button[data-ob-overwrite-use-existing="true"]`;
+      if (d.obExternalDeleteRecreate) return `button[data-ob-external-delete-recreate="true"]`;
+      if (d.obExternalDeleteRename) return `button[data-ob-external-delete-rename="true"]`;
+      if (d.obExternalDeleteUseExisting) return `button[data-ob-external-delete-use-existing="true"]`;
       if (d.promptMode) return `button[data-prompt-mode="${esc(d.promptMode)}"]`;
       if (d.obNav) return `button[data-ob-nav="${esc(d.obNav)}"]`;
       if (d.stepJump) return `button[data-step-jump="${esc(d.stepJump)}"]`;
