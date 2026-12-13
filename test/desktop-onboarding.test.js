@@ -4911,3 +4911,262 @@ test("PR #105 Fix #3 & #4: preserves initial auto-selected draft across save fai
   assert.deepEqual(savedCfg.presets["기본 검수"].targets.map((d) => d.id), ["sim-ios-1"]);
   assert.deepEqual(savedCfg.presets["기본 검수"].web.widths, [375, 1440]);
 });
+
+test("PR #105 Re-Review Fix #1 & #2: persistent external-delete guard across repeated Save clicks and single-scope differing opposite-scope overwrite protection in both directions", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const iphone = { id: "sim-ios-1", platform: "ios", formFactor: "large-phone", device: "iPhone 17 Pro", os: "iOS 27.2" };
+  const initialConfig = {
+    presets: {
+      BothApp: {
+        targets: [iphone],
+        web: { widths: [375, 1280] },
+      },
+      BothWeb: {
+        targets: [iphone],
+        web: { widths: [375, 1440] },
+      },
+    },
+    defaultPresets: { app: "BothApp", web: "BothWeb" },
+  };
+  const { root, configDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedPresets: initialConfig,
+  });
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__putLog = [];
+        window.__failNextSetDefault = false;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const reqUrl = typeof input === "string" ? input : input?.url || "";
+          const method = (init?.method || "GET").toUpperCase();
+          if (reqUrl.includes("/api/devices") && method === "GET") {
+            const res = await origFetch(input, init);
+            const data = await res.json();
+            data.targets = [
+              { id: "sim-ios-1", platform: "ios", formFactor: "large-phone", device: "iPhone 17 Pro", os: "iOS 27.2", kind: "simulator", booted: true, available: true },
+              { id: "avd-android-1", platform: "android", formFactor: "large-phone", device: "Pixel 9", os: "Android API 35", kind: "android-emulator", booted: false, available: true },
+            ];
+            return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+          }
+          if (reqUrl.includes("/api/devices") && method === "PUT") {
+            const body = init?.body ? JSON.parse(init.body) : null;
+            window.__putLog.push(body);
+            if (body?.action === "set-default" && window.__failNextSetDefault) {
+              window.__failNextSetDefault = false;
+              return new Response("Simulated set-default failure", { status: 500, headers: { "Content-Type": "text/plain" } });
+            }
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_desktop_state") {
+                return { appVersion: "0.10.0", shouldShowOnboarding: true, onboardingCompleted: false, onboardingSkipped: false, reduceTransparency: false, desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, pendingSettings: null };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/usr/local/bin/alibai", bundledVersion: "0.10.0", canReplaceDirectly: true, pathConflict: false };
+              }
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Reach Step 4
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+
+  // ── Re-Review Fix #1: Persistent external-delete guard across 3 repeated Save clicks -> 0 writes! ──
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "GuardDelPreset";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="web"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="web"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-default-scope="web"]\')?.checked === false');
+
+  // Save succeeds, set-default fails
+  await evaluate('window.__putLog = []; window.__failNextSetDefault = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("Simulated set-default failure")');
+
+  // External process deletes GuardDelPreset
+  const cfgDel1 = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  delete cfgDel1.presets.GuardDelPreset;
+  await writeFile(join(configDir, "config.json"), JSON.stringify(cfgDel1, null, 2));
+
+  // Click "저장하고 다음" 3 times with unchanged draft -> MUST be 0 PUTs across all 3 clicks and alert stays visible!
+  await evaluate('window.__putLog = []');
+  for (let clickIdx = 1; clickIdx <= 3; clickIdx++) {
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]")) && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+    assert.equal(await evaluate('window.__putLog.length'), 0, `Click #${clickIdx} after external delete MUST perform 0 PUTs`);
+    assert.equal(Object.hasOwn(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets, "GuardDelPreset"), false, `Click #${clickIdx} MUST NOT recreate deleted preset`);
+  }
+
+  // Clicking "다른 이름 입력" without changing the name still keeps the guard active (0 PUTs on next click)!
+  await evaluate('document.querySelector(\'[data-ob-external-delete-rename="true"]\').click()');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]"))');
+  assert.equal(await evaluate('window.__putLog.length'), 0, "Rename button without changing name MUST still block with 0 PUTs");
+
+  // Explicitly clicking "새 프리셋으로 다시 저장" opts into a fresh save cleanly!
+  await evaluate('document.querySelector(\'[data-ob-external-delete-recreate="true"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const recreatePuts = await evaluate('window.__putLog');
+  assert.deepEqual(recreatePuts.map((p) => p.action), ["save", "set-default"]);
+  const afterRecreate = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.equal(Object.hasOwn(afterRecreate.presets, "GuardDelPreset"), true);
+  assert.equal(afterRecreate.defaultPresets.app, "GuardDelPreset");
+  assert.equal(afterRecreate.defaultPresets.web, "BothWeb");
+
+  // Also verify renaming to a DIFFERENT name after external delete clears guard & saves cleanly under the new name!
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "GuardRenameDel";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="web"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="web"]\').click()');
+  await evaluate('window.__putLog = []; window.__failNextSetDefault = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("Simulated set-default failure")');
+
+  const cfgDel2 = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  delete cfgDel2.presets.GuardRenameDel;
+  await writeFile(join(configDir, "config.json"), JSON.stringify(cfgDel2, null, 2));
+
+  await evaluate('window.__putLog = []');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]"))');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector("[data-ob-external-deleted=\\"true\\"]"))');
+  assert.equal(await evaluate('window.__putLog.length'), 0);
+
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "RenamedFresh";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await waitFor('!document.querySelector("[data-ob-external-deleted=\\"true\\"]")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const afterRenameSave = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.equal(Object.hasOwn(afterRenameSave.presets, "GuardRenameDel"), false);
+  assert.equal(Object.hasOwn(afterRenameSave.presets, "RenamedFresh"), true);
+
+  // Restore initial App default = BothApp, Web default = BothWeb for Fix #2 checks
+  afterRenameSave.defaultPresets = { app: "BothApp", web: "BothWeb" };
+  await writeFile(join(configDir, "config.json"), JSON.stringify(afterRenameSave, null, 2));
+
+  // ── Re-Review Fix #2: Single-scope default overwrite protects differing opposite-scope values in BOTH directions ──
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+
+  // Direction A (App-only default selected, BOTH sides have mobile + web):
+  // Existing BothApp has [iPhone 17 Pro] + [375, 1280]. Draft has [iPhone 17 Pro, Pixel 9] + [375, 1440] (differing web widths!).
+  await evaluate('document.querySelector(\'input[data-device-key="android:id:avd-android-1"]\').click()');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "BothApp";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="web"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="web"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-default-scope="web"]\')?.checked === false');
+
+  await evaluate('window.__putLog = []');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-overwrite-blocked]")?.dataset?.obOverwriteBlocked === "web"');
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-overwrite-confirm]"))'), false, "App-only default with differing web widths MUST block overwrite");
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-overwrite-rename]")) && Boolean(document.querySelector("[data-ob-overwrite-use-existing]"))'), true);
+  assert.equal(await evaluate('window.__putLog.length'), 0);
+  assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets.BothApp.web.widths, [375, 1280]);
+
+  // Now align web widths to [375, 1280] (identical!) -> explicit overwrite MUST pass safely!
+  await evaluate('document.querySelector(\'[data-web-width="1440"]\').click()');
+  await evaluate('document.querySelector(\'[data-web-width="1280"]\').click()');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-overwrite-confirm="true"]\'))');
+  await evaluate('document.querySelector(\'[data-ob-overwrite-confirm="true"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const afterDirA = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(afterDirA.presets.BothApp.targets.map((d) => d.id).sort(), ["avd-android-1", "sim-ios-1"]);
+  assert.deepEqual(afterDirA.presets.BothApp.web.widths, [375, 1280]);
+  assert.equal(afterDirA.defaultPresets.app, "BothApp");
+  assert.equal(afterDirA.defaultPresets.web, "BothWeb");
+
+  // Direction B (Web-only default selected, BOTH sides have mobile + web):
+  // Existing BothWeb has [iPhone 17 Pro] + [375, 1440]. Draft has [Pixel 9] + [375, 1280, 1440] (differing mobile targets!).
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate('document.querySelector(\'input[data-device-key="ios:id:sim-ios-1"]\').click()');
+  await evaluate('document.querySelector(\'input[data-device-key="android:id:avd-android-1"]\').click()');
+  await evaluate('document.querySelector(\'[data-web-width="1280"]\').click()');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "BothWeb";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="app"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="app"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-default-scope="app"]\')?.checked === false');
+
+  await evaluate('window.__putLog = []');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-overwrite-blocked]")?.dataset?.obOverwriteBlocked === "app"');
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-overwrite-confirm]"))'), false, "Web-only default with differing mobile targets MUST block overwrite");
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-overwrite-rename]")) && Boolean(document.querySelector("[data-ob-overwrite-use-existing]"))'), true);
+  assert.equal(await evaluate('window.__putLog.length'), 0);
+  assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets.BothWeb.targets.map((d) => d.id), ["sim-ios-1"]);
+
+  // Now align mobile targets to [iPhone 17 Pro] (identical!) -> explicit overwrite MUST pass safely!
+  await evaluate('document.querySelector(\'input[data-device-key="android:id:avd-android-1"]\').click()');
+  await evaluate('document.querySelector(\'input[data-device-key="ios:id:sim-ios-1"]\').click()');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-overwrite-confirm="true"]\'))');
+  await evaluate('document.querySelector(\'[data-ob-overwrite-confirm="true"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const afterDirB = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(afterDirB.presets.BothWeb.targets.map((d) => d.id), ["sim-ios-1"]);
+  assert.deepEqual(afterDirB.presets.BothWeb.web.widths, [375, 1280, 1440]);
+  assert.equal(afterDirB.defaultPresets.app, "BothApp");
+  assert.equal(afterDirB.defaultPresets.web, "BothWeb");
+});
