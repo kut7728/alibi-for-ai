@@ -3,7 +3,6 @@
 (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STANDARD_WIDTHS = [375, 768, 1280, 1440];
-  const NEW_PRESET_OPTION = "__new__";
   const SHARED_SKILL_ID = "shared";
   // Official bundled local logos (zero external runtime network requests):
   // - claude: Anthropic official Claude Code VS Code extension (https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code)
@@ -291,16 +290,23 @@
       deviceData: null,
       devicesBusy: false,
       devicesError: null,
-      obPresetSelection: NEW_PRESET_OPTION, // existing preset name or NEW_PRESET_OPTION
+      obStep4Mode: null, // null | 'reuse' | 'create'
+      obReuseSelection: null,
       obChosenPresetName: null,
       obPresetName: "",
       obOverwriteConflictName: null,
+      obPendingDefaultSaveName: null,
       obValidationError: null,
-      obPresetDirty: false,
-      obSetDefault: true,
+      obWidthError: null,
+      obStep4DraftDirty: false,
+      obSetDefault: false,
+      obSetAppDefault: false,
+      obSetWebDefault: false,
       obTargetCatalog: new Map(),
       obSelectedTargetKeys: [],
       obSelectedWebWidths: [375, 1440],
+      obCustomAddedWidths: [],
+      obCustomWidthOpen: false,
       obCustomWidth: "",
       stDevicesMode: "list", // 'list' | 'edit'
       stEditingOriginalName: null, // null when creating new
@@ -930,31 +936,120 @@
       };
     }
 
-    function applyObPresetSelection(selection, data = state.deviceData) {
-      state.obOverwriteConflictName = null;
-      state.obValidationError = null;
-      state.obPresetDirty = false;
-      const presets = data?.presets ?? {};
-      if (selection && selection !== NEW_PRESET_OPTION && Object.hasOwn(presets, selection)) {
-        const preset = presets[selection];
-        const savedTargets = (Array.isArray(preset.targets) ? preset.targets : []).map(sanitizePresetTarget);
-        state.obPresetSelection = selection;
-        state.obTargetCatalog = new Map(savedTargets.map((target) => [targetKey(target), target]));
-        state.obSelectedTargetKeys = [...state.obTargetCatalog.keys()];
-        state.obSelectedWebWidths = [...(preset.web?.widths ?? [])];
-        state.obCustomWidth = "";
-        return;
+    function obReuseBadgeLabel(data, name) {
+      const isAppDef = defaultForScreen(data, "app") === name;
+      const isWebDef = defaultForScreen(data, "web") === name;
+      if (isAppDef && isWebDef) return t("obDevicesDefaultBadge");
+      if (isAppDef) return t("stDevicesDefaultApp");
+      if (isWebDef) return t("stDevicesDefaultWeb");
+      return null;
+    }
+
+    function sortedReusePresetNames(data = state.deviceData) {
+      const names = Object.keys(data?.presets ?? {});
+      const appDef = defaultForScreen(data, "app");
+      const webDef = defaultForScreen(data, "web");
+      const rank = (name) => {
+        const isApp = appDef === name;
+        const isWeb = webDef === name;
+        if (isApp && isWeb) return 0;
+        if (isApp) return 1;
+        if (isWeb) return 2;
+        return 3;
+      };
+      return names
+        .map((name, idx) => ({ name, idx, rank: rank(name) }))
+        .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+        .map((item) => item.name);
+    }
+
+    function formatObPresetSummary(preset, discoveredByKey) {
+      const parts = [];
+      const targets = Array.isArray(preset?.targets) ? preset.targets : [];
+      for (const target of targets) {
+        const key = targetKey(target);
+        const online = discoveredByKey.has(key);
+        parts.push(online ? target.device : `${target.device} (${t("stDevicesOfflineBadge")})`);
       }
-      state.obPresetSelection = NEW_PRESET_OPTION;
-      const mobiles = mobileTargetsFromData();
+      const widths = [...new Set((preset?.web?.widths ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0))]
+        .sort((a, b) => a - b);
+      if (widths.length === 1) {
+        parts.push(`${widths[0]}px`);
+      } else if (widths.length > 1) {
+        parts.push(`${widths.slice(0, -1).join(" · ")} · ${widths[widths.length - 1]}px`);
+      }
+      return parts.length ? parts.join(" · ") : t("stDevicesEmptySummary");
+    }
+
+    function syncObDefaultScopesForTargets() {
+      const hasMobile = state.obSelectedTargetKeys.length > 0;
+      const hasWeb = state.obSelectedWebWidths.length > 0;
+      if (!hasMobile) state.obSetAppDefault = false;
+      if (!hasWeb) state.obSetWebDefault = false;
+      if (state.obSetDefault && !state.obSetAppDefault && !state.obSetWebDefault) {
+        state.obSetDefault = false;
+      }
+    }
+
+    function initObNewPresetDraft(data = state.deviceData, { fromList = false } = {}) {
+      state.obStep4Mode = "create";
+      state.obOverwriteConflictName = null;
+      state.obPendingDefaultSaveName = null;
+      state.obValidationError = null;
+      state.obWidthError = null;
+      state.devicesError = null;
+      state.obStep4DraftDirty = false;
+      const mobiles = (data?.targets ?? []).filter((d) => d.platform === "ios" || d.platform === "android");
       const booted = mobiles.filter((d) => d.booted);
-      const initial = (booted.length ? booted.slice(0, 2) : mobiles.slice(0, 1)).map(sanitizePresetTarget);
+      const initial = (booted.length ? booted.slice(0, 1) : mobiles.slice(0, 1)).map(sanitizePresetTarget);
       state.obTargetCatalog = new Map(initial.map((target) => [targetKey(target), target]));
       state.obSelectedTargetKeys = [...state.obTargetCatalog.keys()];
       state.obSelectedWebWidths = [375, 1440];
-      state.obPresetName = t("obDevicesDefaultPresetName");
-      state.obSetDefault = true;
+      state.obCustomAddedWidths = [];
+      state.obCustomWidthOpen = false;
       state.obCustomWidth = "";
+      state.obPresetName = fromList ? t("obDevicesNewPresetDefaultName") : t("obDevicesDefaultPresetName");
+      state.obSetDefault = false;
+      state.obSetAppDefault = false;
+      state.obSetWebDefault = false;
+    }
+
+    function applyObStep4OnLoad(data, resetDraft) {
+      const names = sortedReusePresetNames(data);
+      if (resetDraft) {
+        if (names.length > 0) {
+          const defName = defaultForScreen(data, "app") || defaultForScreen(data, "web") || names[0];
+          const chosen = names.includes(defName) ? defName : names[0];
+          state.stSelectedPresetName = chosen;
+          if (!(state.obStep4Mode === "create" && state.obStep4DraftDirty)) {
+            state.obStep4Mode = "reuse";
+            const preferred = (state.obReuseSelection && names.includes(state.obReuseSelection))
+              ? state.obReuseSelection
+              : (state.obChosenPresetName && names.includes(state.obChosenPresetName))
+                ? state.obChosenPresetName
+                : chosen;
+            state.obReuseSelection = preferred;
+            state.obOverwriteConflictName = null;
+            state.obValidationError = null;
+            state.obWidthError = null;
+          }
+        } else {
+          state.stSelectedPresetName = "";
+          state.obReuseSelection = null;
+          if (!(state.obStep4Mode === "create" && state.obStep4DraftDirty)) {
+            initObNewPresetDraft(data, { fromList: false });
+          }
+        }
+        return;
+      }
+      if (state.obStep4Mode === "reuse") {
+        if (names.length === 0) {
+          state.obReuseSelection = null;
+          initObNewPresetDraft(data, { fromList: false });
+        } else if (!state.obReuseSelection || !names.includes(state.obReuseSelection)) {
+          state.obReuseSelection = names[0];
+        }
+      }
     }
 
     async function loadDevices(resetDraft = false) {
@@ -972,18 +1067,7 @@
           return;
         }
         state.deviceData = data;
-        const names = Object.keys(data?.presets ?? {});
-        if (resetDraft) {
-          if (names.length > 0) {
-            const defName = defaultForScreen(data, "app") || defaultForScreen(data, "web") || names[0];
-            const chosen = names.includes(defName) ? defName : names[0];
-            state.stSelectedPresetName = chosen;
-            applyObPresetSelection(chosen, data);
-          } else {
-            state.stSelectedPresetName = "";
-            applyObPresetSelection(NEW_PRESET_OPTION, data);
-          }
-        }
+        applyObStep4OnLoad(data, resetDraft);
       } catch (err) {
         if (seq !== devicesLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
           return;
@@ -1248,9 +1332,24 @@
       state.obStep = 1;
       state.copiedPrompt = false;
       state.copyPromptFailed = false;
+      state.obStep4Mode = null;
+      state.obReuseSelection = null;
       state.obChosenPresetName = null;
+      state.obPresetName = "";
       state.obValidationError = null;
+      state.obWidthError = null;
       state.obOverwriteConflictName = null;
+      state.obPendingDefaultSaveName = null;
+      state.obStep4DraftDirty = false;
+      state.obSetDefault = false;
+      state.obSetAppDefault = false;
+      state.obSetWebDefault = false;
+      state.obTargetCatalog = new Map();
+      state.obSelectedTargetKeys = [];
+      state.obSelectedWebWidths = [375, 1440];
+      state.obCustomAddedWidths = [];
+      state.obCustomWidthOpen = false;
+      state.obCustomWidth = "";
       state.skillsSnapshot = null;
       state.skillsLastResult = null;
       state.skillsSelected = new Set();
@@ -2319,76 +2418,213 @@
         }
       }
 
-      // ── Step 4: Real Test Devices & Web Widths + Presets ──
+      // ── Step 4: Test Devices (Reuse existing preset list OR Create new preset; NO top dropdown) ──
       else if (state.obStep === 4) {
-        const names = presetNamesFromData();
+        const sortedNames = sortedReusePresetNames(state.deviceData);
+        const hasExistingPresets = sortedNames.length > 0;
+        const effectiveMode = state.obStep4Mode === "create" || !hasExistingPresets ? "create" : "reuse";
         const mobiles = mobileTargetsFromData();
-        const isCreatingNew = state.obPresetSelection === NEW_PRESET_OPTION || !names.includes(state.obPresetSelection);
         const discoveredByKey = new Map(mobiles.map((d) => [targetKey(d), d]));
         const offlineSaved = [...state.obTargetCatalog.values()].filter((saved) => !discoveredByKey.has(targetKey(saved)));
 
-        content.append(
-          node("div", "ob-step-heading",
-            node("h1", "", t("obDevicesTitle")),
-            node("p", "", t("obDevicesDesc")),
-          ),
+        const fixedHeading = node("div", "ob-step-heading ob-step-heading--fixed",
+          node("h1", "", t("obDevicesTitle")),
+          node("p", "", effectiveMode === "reuse" ? t("obDevicesReuseDesc") : t("obDevicesDesc")),
         );
+        fixedHeading.dataset.obFixedHeader = "true";
+        card.append(fixedHeading);
+        stage.dataset.obStep4Mode = effectiveMode;
 
-        if (state.devicesError) {
-          content.append(buildBanner("fail", "alert", null, state.devicesError));
-        }
+        const makeStep4PrimaryBtn = (label, onClick, disabled = false) => {
+          const btn = node("button", "ob-btn ob-btn--primary", node("span", "", label));
+          btn.type = "button";
+          btn.disabled = Boolean(disabled);
+          btn.dataset.obNav = "next";
+          btn.addEventListener("click", onClick);
+          return btn;
+        };
 
-        const saveOrContinueStep4 = async (allowOverwrite = false) => {
-          const totalSelected = state.obSelectedTargetKeys.length + state.obSelectedWebWidths.length;
-          if (totalSelected === 0) {
-            state.obValidationError = t("obDevicesSelectAtLeastOne");
-            render();
-            return;
+        const laterBtn = node("button", "ob-btn ob-btn--quiet", t("obDevicesLater"));
+        laterBtn.type = "button";
+        laterBtn.disabled = state.devicesBusy;
+        laterBtn.dataset.obNav = "skip";
+        laterBtn.addEventListener("click", () => {
+          state.obChosenPresetName = null;
+          void goObStep(5);
+        });
+        footer.append(laterBtn);
+        footerRight.append(makeBackBtn(3));
+
+        if (effectiveMode === "reuse") {
+          const selectedReuse = (state.obReuseSelection && sortedNames.includes(state.obReuseSelection))
+            ? state.obReuseSelection
+            : sortedNames[0];
+          if (selectedReuse && state.obReuseSelection !== selectedReuse) {
+            state.obReuseSelection = selectedReuse;
           }
-          const navToken = state.obNavToken;
-          const stillOnStep4 = () => state.mode === "onboarding" && state.obStep === 4 && state.obNavToken === navToken;
 
-          if (isCreatingNew) {
+          if (state.devicesError) {
+            const errBanner = buildBanner("fail", "alert", null, state.devicesError);
+            errBanner.setAttribute("role", "alert");
+            content.append(node("div", "ob-step4-banner-wrap", errBanner));
+          }
+
+          const radioGroup = node("div", "ob-preset-list");
+          radioGroup.setAttribute("role", "radiogroup");
+          radioGroup.setAttribute("aria-label", t("obDevicesReuseListLabel"));
+
+          for (const name of sortedNames) {
+            const preset = state.deviceData?.presets?.[name];
+            const isSelected = name === selectedReuse;
+            const badgeText = obReuseBadgeLabel(state.deviceData, name);
+            const radio = node("input", "ob-preset-card__radio");
+            radio.type = "radio";
+            radio.name = "al-ob-reuse-preset";
+            radio.value = name;
+            radio.checked = isSelected;
+            radio.dataset.obReusePreset = name;
+            radio.addEventListener("change", () => {
+              if (!radio.checked) return;
+              state.obReuseSelection = name;
+              state.devicesError = null;
+              render();
+            });
+
+            const nameRow = node("span", "ob-preset-card__name",
+              node("span", "ob-preset-card__title", name),
+              badgeText ? node("span", "ob-preset-card__badge", badgeText) : null,
+            );
+            const sumEl = node("span", "ob-preset-card__sum", formatObPresetSummary(preset, discoveredByKey));
+            const cardLabel = node("label", `ob-preset-card${isSelected ? " is-selected" : ""}`,
+              radio,
+              node("span", "ob-preset-card__main", nameRow, sumEl),
+            );
+            cardLabel.dataset.obPresetCard = name;
+            radioGroup.append(cardLabel);
+          }
+
+          const newPresetBtn = node("button", "ob-preset-card ob-preset-card--new",
+            (() => {
+              const plus = node("span", "ob-preset-card__plus", "+");
+              plus.setAttribute("aria-hidden", "true");
+              return plus;
+            })(),
+            node("span", "", t("obDevicesPresetNewOption")),
+          );
+          newPresetBtn.type = "button";
+          newPresetBtn.disabled = state.devicesBusy;
+          newPresetBtn.dataset.obPresetNew = "true";
+          newPresetBtn.addEventListener("click", () => {
+            if (!state.obStep4DraftDirty) {
+              initObNewPresetDraft(state.deviceData, { fromList: true });
+            } else {
+              state.obStep4Mode = "create";
+              state.obOverwriteConflictName = null;
+              state.obValidationError = null;
+              state.obWidthError = null;
+              state.devicesError = null;
+            }
+            render();
+          });
+
+          content.append(
+            radioGroup,
+            newPresetBtn,
+            node("p", "ob-step4-hint ob-step4-hint--reuse", t("obDevicesSharedNotice")),
+          );
+
+          // Reuse continuation is strictly read-only: ZERO write API calls, ZERO preset/default mutations.
+          footerRight.append(
+            makeStep4PrimaryBtn(
+              t("obDevicesContinueWithPreset"),
+              () => {
+                if (!selectedReuse) return;
+                state.obChosenPresetName = selectedReuse;
+                void goObStep(5);
+              },
+              state.devicesBusy || !selectedReuse,
+            ),
+          );
+        } else {
+          // Create new preset mode (first-run with 0 presets OR switched from reuse list)
+          const totalSelected = state.obSelectedTargetKeys.length + state.obSelectedWebWidths.length;
+          const hasMobileSelected = state.obSelectedTargetKeys.length > 0;
+          const hasWebSelected = state.obSelectedWebWidths.length > 0;
+          const existingAppDefault = defaultForScreen(state.deviceData, "app");
+          const existingWebDefault = defaultForScreen(state.deviceData, "web");
+          const isFirstPreset = !hasExistingPresets && !existingAppDefault && !existingWebDefault;
+
+          const saveNewPreset = async (allowOverwrite = false) => {
+            const currentTotal = state.obSelectedTargetKeys.length + state.obSelectedWebWidths.length;
+            if (currentTotal === 0) {
+              state.obValidationError = t("obDevicesSelectAtLeastOne");
+              render();
+              return;
+            }
             const presetName = (state.obPresetName || "").trim();
             if (!presetName) {
               state.obValidationError = t("obDevicesEnterName");
               render();
+              overlayEl?.querySelector("#al-ob-preset-name")?.focus();
               return;
             }
-            if (!allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+            const effectiveAllowOverwrite = allowOverwrite || state.obPendingDefaultSaveName === presetName;
+            if (!effectiveAllowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
               state.obOverwriteConflictName = presetName;
               state.obValidationError = null;
               state.devicesError = null;
               render();
               return;
             }
+            const navToken = state.obNavToken;
+            const stillOnStep4 = () => state.mode === "onboarding" && state.obStep === 4 && state.obNavToken === navToken;
+            const preset = buildEditorPresetPayload(
+              state.obSelectedTargetKeys,
+              state.obTargetCatalog,
+              state.obSelectedWebWidths,
+            );
+            const hasMobilePayload = preset.targets.length > 0;
+            const hasWebPayload = (preset.web?.widths?.length ?? 0) > 0;
+            const wantApp = isFirstPreset ? true : Boolean(state.obSetDefault && state.obSetAppDefault && hasMobilePayload);
+            const wantWeb = isFirstPreset ? true : Boolean(state.obSetDefault && state.obSetWebDefault && hasWebPayload);
+
             state.devicesBusy = true;
             state.devicesError = null;
             state.obValidationError = null;
+            state.obWidthError = null;
             render();
+            let savedPresetThisAttempt = false;
             try {
-              const preset = buildEditorPresetPayload(
-                state.obSelectedTargetKeys,
-                state.obTargetCatalog,
-                state.obSelectedWebWidths,
-              );
+              const setUnifiedDefault = isFirstPreset || (wantApp && wantWeb);
               await sendDeviceChange({
                 action: "save",
                 name: presetName,
                 preset,
-                setDefault: state.obSetDefault,
-                createOnly: !allowOverwrite,
+                setDefault: setUnifiedDefault,
+                createOnly: !effectiveAllowOverwrite,
               });
+              savedPresetThisAttempt = true;
+              if (!setUnifiedDefault && wantApp) {
+                await sendDeviceChange({ action: "set-default", name: presetName, screen: "app" });
+              }
+              if (!setUnifiedDefault && wantWeb) {
+                await sendDeviceChange({ action: "set-default", name: presetName, screen: "web" });
+              }
               if (!stillOnStep4()) return;
               state.obOverwriteConflictName = null;
-              state.obPresetDirty = false;
+              state.obPendingDefaultSaveName = null;
+              state.obStep4DraftDirty = false;
+              state.obReuseSelection = presetName;
               state.obChosenPresetName = presetName;
               showToast(t("obDevicesToastSaved", { name: presetName }));
               state.devicesBusy = false;
               await goObStep(5);
             } catch (err) {
               if (!stillOnStep4()) return;
-              if (err?.status === 409 && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+              if (savedPresetThisAttempt) {
+                state.obPendingDefaultSaveName = presetName;
+              }
+              if (err?.status === 409 && !effectiveAllowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
                 state.obOverwriteConflictName = presetName;
                 state.devicesError = null;
               } else {
@@ -2397,83 +2633,235 @@
               state.devicesBusy = false;
               render();
             }
-            return;
-          }
+          };
 
-          // Existing preset selected
-          const existingName = state.obPresetSelection;
-          if (!state.obPresetDirty) {
-            state.obChosenPresetName = existingName;
-            await goObStep(5);
-            return;
-          }
-          state.devicesBusy = true;
-          state.devicesError = null;
-          state.obValidationError = null;
-          render();
-          try {
-            const preset = buildEditorPresetPayload(
-              state.obSelectedTargetKeys,
-              state.obTargetCatalog,
-              state.obSelectedWebWidths,
-            );
-            await sendDeviceChange({
-              action: "save",
-              name: existingName,
-              preset,
+          if (hasExistingPresets) {
+            const backToListBtn = node("button", "ob-linkbtn", `‹ ${t("obDevicesBackToSaved")}`);
+            backToListBtn.type = "button";
+            backToListBtn.disabled = state.devicesBusy;
+            backToListBtn.dataset.obPresetBack = "true";
+            backToListBtn.addEventListener("click", () => {
+              state.obStep4Mode = "reuse";
+              state.obOverwriteConflictName = null;
+              state.obValidationError = null;
+              state.obWidthError = null;
+              state.devicesError = null;
+              if (!state.obReuseSelection || !sortedNames.includes(state.obReuseSelection)) {
+                state.obReuseSelection = sortedNames[0] ?? null;
+              }
+              render();
             });
-            if (!stillOnStep4()) return;
-            state.obPresetDirty = false;
-            state.obChosenPresetName = existingName;
-            showToast(t("obDevicesToastSaved", { name: existingName }));
-            state.devicesBusy = false;
-            await goObStep(5);
-          } catch (err) {
-            if (!stillOnStep4()) return;
-            state.devicesError = String(err?.message ?? err);
-            state.devicesBusy = false;
-            render();
+            content.append(node("div", "ob-step4-back", backToListBtn));
           }
-        };
 
-        if (state.obOverwriteConflictName) {
-          const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
-          overwriteBtn.type = "button";
-          overwriteBtn.disabled = state.devicesBusy;
-          overwriteBtn.addEventListener("click", () => void saveOrContinueStep4(true));
-          content.append(buildBanner(
-            "fail",
-            "alert",
-            null,
-            t("obDevicesNameConflict", { name: state.obOverwriteConflictName }),
-            [overwriteBtn],
-          ));
-        }
+          if (state.devicesError) {
+            const errBanner = buildBanner("fail", "alert", null, state.devicesError);
+            errBanner.setAttribute("role", "alert");
+            content.append(node("div", "ob-step4-banner-wrap", errBanner));
+          }
 
-        // Preset selector row + optional new preset name & default toggle rows
-        const presetSelect = node("select", "ob-select");
-        presetSelect.id = "al-ob-preset-select";
-        for (const name of names) {
-          const defLabel = defaultBadgeLabel(state.deviceData, name);
-          const opt = new Option(defLabel ? `${name} · ${defLabel}` : name, name);
-          presetSelect.append(opt);
-        }
-        presetSelect.append(new Option(t("obDevicesPresetNewOption"), NEW_PRESET_OPTION));
-        presetSelect.value = isCreatingNew ? NEW_PRESET_OPTION : state.obPresetSelection;
-        presetSelect.addEventListener("change", () => {
-          applyObPresetSelection(presetSelect.value);
-          render();
-        });
+          if (state.obOverwriteConflictName) {
+            const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
+            overwriteBtn.type = "button";
+            overwriteBtn.disabled = state.devicesBusy;
+            overwriteBtn.dataset.obOverwriteConfirm = "true";
+            overwriteBtn.addEventListener("click", () => void saveNewPreset(true));
 
-        const presetLabel = node("label", "ob-row__name", t("obDevicesPresetLabel"));
-        presetLabel.htmlFor = "al-ob-preset-select";
+            const cancelBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stDevicesCancel"));
+            cancelBtn.type = "button";
+            cancelBtn.disabled = state.devicesBusy;
+            cancelBtn.dataset.obOverwriteCancel = "true";
+            cancelBtn.addEventListener("click", () => {
+              state.obOverwriteConflictName = null;
+              render();
+              overlayEl?.querySelector("#al-ob-preset-name")?.focus();
+            });
 
-        const presetRows = node("div", "ob-rows",
-          node("div", "ob-row", presetLabel, presetSelect),
-        );
+            const conflictBanner = buildBanner(
+              "fail",
+              "alert",
+              null,
+              t("obDevicesNameConflict", { name: state.obOverwriteConflictName }),
+              [overwriteBtn, cancelBtn],
+            );
+            conflictBanner.setAttribute("role", "alert");
+            conflictBanner.dataset.obOverwriteBanner = "true";
+            content.append(node("div", "ob-step4-banner-wrap", conflictBanner));
+          }
 
-        if (isCreatingNew) {
-          const nameInput = node("input", "ob-text-input");
+          // Left column: Mobile devices (flat hairline list + rescan)
+          const rescanBtn = node("button", "ob-linkbtn", t("obDevicesRescanShort"));
+          rescanBtn.type = "button";
+          rescanBtn.disabled = state.devicesBusy;
+          rescanBtn.dataset.obDevicesRescan = "true";
+          rescanBtn.addEventListener("click", async () => {
+            await loadDevices(false);
+            if (!state.devicesError) showToast(t("stDevicesRescanToast"));
+          });
+
+          const mobileGroup = node("div", "ob-step4-group",
+            node("h4", "ob-step4-group__head",
+              node("span", "", t("obDevicesMobileLegend")),
+              rescanBtn,
+            ),
+          );
+
+          if (mobiles.length === 0 && offlineSaved.length === 0) {
+            mobileGroup.append(node("p", "ob-step4-empty", t("obDevicesNoMobileInline")));
+          } else {
+            const deviceList = node("div", "ob-step4-device-list");
+            const appendDeviceRow = (dev, offline) => {
+              const key = targetKey(dev);
+              const checked = state.obSelectedTargetKeys.includes(key);
+              const cb = node("input", "al-check");
+              cb.type = "checkbox";
+              cb.checked = checked;
+              cb.dataset.deviceKey = key;
+              cb.addEventListener("change", () => {
+                if (cb.checked) {
+                  if (!offline) state.obTargetCatalog.set(key, sanitizePresetTarget(dev));
+                  if (!state.obSelectedTargetKeys.includes(key)) {
+                    state.obSelectedTargetKeys = [...state.obSelectedTargetKeys, key];
+                  }
+                } else {
+                  state.obSelectedTargetKeys = state.obSelectedTargetKeys.filter((x) => x !== key);
+                }
+                state.obStep4DraftDirty = true;
+                state.obValidationError = null;
+                syncObDefaultScopesForTargets();
+                render();
+              });
+              deviceList.append(
+                node("label", "ob-step4-device-row",
+                  cb,
+                  node("span", "ob-step4-device-row__text",
+                    dev.device,
+                    node("small", "ob-step4-device-row__sub", formatDeviceKindSubtitle(dev, offline)),
+                  ),
+                ),
+              );
+            };
+            for (const dev of mobiles) appendDeviceRow(dev, false);
+            for (const saved of offlineSaved) appendDeviceRow(saved, true);
+            mobileGroup.append(deviceList);
+          }
+
+          // Right column: Web viewport width pills + inline "+ 직접 입력"
+          const allWidths = [...new Set([...STANDARD_WIDTHS, ...state.obCustomAddedWidths, ...state.obSelectedWebWidths])]
+            .sort((a, b) => a - b);
+          const chipsWrap = node("div", "ob-step4-chips");
+          for (const w of allWidths) {
+            const selected = state.obSelectedWebWidths.includes(w);
+            const pill = node("button", "ob-width-pill", `${w}px`);
+            pill.type = "button";
+            pill.setAttribute("aria-pressed", String(selected));
+            pill.dataset.webWidth = String(w);
+            pill.addEventListener("click", () => {
+              if (state.obSelectedWebWidths.includes(w)) {
+                state.obSelectedWebWidths = state.obSelectedWebWidths.filter((x) => x !== w);
+              } else {
+                state.obSelectedWebWidths = [...state.obSelectedWebWidths, w].sort((a, b) => a - b);
+              }
+              state.obStep4DraftDirty = true;
+              state.obValidationError = null;
+              syncObDefaultScopesForTargets();
+              render();
+            });
+            chipsWrap.append(pill);
+          }
+
+          const submitCustomWidth = () => {
+            const raw = (state.obCustomWidth || "").trim();
+            const val = /^\d+$/.test(raw) ? Number(raw) : NaN;
+            if (!Number.isSafeInteger(val) || val < 240 || val > 3840) {
+              state.obWidthError = t("obDevicesWidthError");
+              render();
+              overlayEl?.querySelector("#al-ob-custom-width")?.focus();
+              return;
+            }
+            if (!state.obSelectedWebWidths.includes(val)) {
+              state.obSelectedWebWidths = [...state.obSelectedWebWidths, val].sort((a, b) => a - b);
+            }
+            if (!STANDARD_WIDTHS.includes(val) && !state.obCustomAddedWidths.includes(val)) {
+              state.obCustomAddedWidths = [...state.obCustomAddedWidths, val].sort((a, b) => a - b);
+            }
+            state.obStep4DraftDirty = true;
+            state.obValidationError = null;
+            state.obWidthError = null;
+            state.obCustomWidth = "";
+            state.obCustomWidthOpen = false;
+            render();
+            overlayEl?.querySelector(`[data-web-width="${val}"]`)?.focus();
+          };
+
+          if (state.obCustomWidthOpen) {
+            const customInput = node("input", "ob-custom-width-inline__input");
+            customInput.id = "al-ob-custom-width";
+            customInput.type = "number";
+            customInput.min = "240";
+            customInput.max = "3840";
+            customInput.inputMode = "numeric";
+            customInput.placeholder = t("obDevicesCustomWidthPlaceholder");
+            customInput.setAttribute("aria-label", t("obDevicesCustomWidthPlaceholder"));
+            customInput.value = state.obCustomWidth;
+            customInput.addEventListener("input", () => {
+              state.obCustomWidth = customInput.value;
+              if (state.obWidthError) {
+                state.obWidthError = null;
+                render();
+                overlayEl?.querySelector("#al-ob-custom-width")?.focus();
+              }
+            });
+            customInput.addEventListener("keydown", (ev) => {
+              if (ev.key === "Enter") {
+                ev.preventDefault();
+                submitCustomWidth();
+              } else if (ev.key === "Escape") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                state.obCustomWidthOpen = false;
+                state.obCustomWidth = "";
+                state.obWidthError = null;
+                render();
+                overlayEl?.querySelector('[data-ob-custom-width-open="true"]')?.focus();
+              }
+            });
+
+            const addBtn = node("button", "ob-custom-width-inline__add", t("obDevicesAddWidth"));
+            addBtn.type = "button";
+            addBtn.dataset.obCustomWidthAdd = "true";
+            addBtn.addEventListener("click", submitCustomWidth);
+
+            chipsWrap.append(node("div", "ob-custom-width-inline", customInput, addBtn));
+          } else {
+            const openCustomBtn = node("button", "ob-width-pill ob-width-pill--add", t("obDevicesCustomWidthAddChip"));
+            openCustomBtn.type = "button";
+            openCustomBtn.dataset.obCustomWidthOpen = "true";
+            openCustomBtn.addEventListener("click", () => {
+              state.obCustomWidthOpen = true;
+              state.obWidthError = null;
+              render();
+              overlayEl?.querySelector("#al-ob-custom-width")?.focus();
+            });
+            chipsWrap.append(openCustomBtn);
+          }
+
+          const webGroup = node("div", "ob-step4-group",
+            node("h4", "ob-step4-group__head", node("span", "", t("obDevicesWebWidthsLegend"))),
+            chipsWrap,
+            state.obWidthError
+              ? (() => {
+                  const err = node("p", "ob-step4-error", state.obWidthError);
+                  err.setAttribute("role", "alert");
+                  return err;
+                })()
+              : null,
+          );
+
+          content.append(node("div", "ob-step4-split", mobileGroup, webGroup));
+
+          // Bottom single-line meta row: Preset Name + Default info or switch
+          const nameInput = node("input", "ob-step4-input");
           nameInput.id = "al-ob-preset-name";
           nameInput.type = "text";
           nameInput.maxLength = 64;
@@ -2482,6 +2870,10 @@
           nameInput.addEventListener("input", () => {
             const pos = nameInput.selectionStart;
             state.obPresetName = nameInput.value;
+            state.obStep4DraftDirty = true;
+            if (state.obPendingDefaultSaveName && state.obPendingDefaultSaveName !== state.obPresetName.trim()) {
+              state.obPendingDefaultSaveName = null;
+            }
             if (state.obOverwriteConflictName || state.obValidationError) {
               state.obOverwriteConflictName = null;
               state.obValidationError = null;
@@ -2493,188 +2885,110 @@
               }
             }
           });
-          const nameLabel = node("label", "", t("obDevicesPresetNameLabel"));
-          nameLabel.htmlFor = "al-ob-preset-name";
 
-          const defSwitch = node("button", "al-switch");
-          defSwitch.type = "button";
-          defSwitch.setAttribute("role", "switch");
-          defSwitch.setAttribute("aria-checked", String(state.obSetDefault));
-          defSwitch.setAttribute("aria-label", t("obDevicesSetDefaultLabel"));
-          defSwitch.addEventListener("click", () => { state.obSetDefault = !state.obSetDefault; render(); });
-
-          presetRows.append(
-            node("div", "ob-row", nameLabel, nameInput),
-            node("div", "ob-row", node("span", "ob-row__sub", t("obDevicesSetDefaultLabel")), defSwitch),
+          const nameField = node("label", "ob-step4-meta__field",
+            node("span", "", t("obDevicesPresetNameLabel")),
+            nameInput,
           );
-        }
+          nameField.htmlFor = "al-ob-preset-name";
 
-        content.append(presetRows);
+          let defaultControl;
+          if (isFirstPreset) {
+            defaultControl = node("span", "ob-step4-meta__hint", t("obDevicesFirstDefaultHint"));
+          } else {
+            const defSwitch = node("button", "al-switch");
+            defSwitch.type = "button";
+            defSwitch.id = "al-ob-default-switch";
+            defSwitch.setAttribute("role", "switch");
+            defSwitch.setAttribute("aria-checked", String(state.obSetDefault));
+            defSwitch.disabled = totalSelected === 0;
+            defSwitch.dataset.obDefaultSwitch = "true";
+            defSwitch.addEventListener("click", () => {
+              if (state.obSetDefault) {
+                state.obSetDefault = false;
+                state.obSetAppDefault = false;
+                state.obSetWebDefault = false;
+              } else {
+                if (!hasMobileSelected && !hasWebSelected) return;
+                state.obSetDefault = true;
+                state.obSetAppDefault = hasMobileSelected;
+                state.obSetWebDefault = hasWebSelected;
+              }
+              state.obStep4DraftDirty = true;
+              render();
+            });
 
-        // Two-column targets grid: Mobile devices (real discovery + offline saved) | Web widths
-        const rescanBtn = node("button", "ob-legend-action", createIcon("refresh"), t("obDevicesRescanShort"));
-        rescanBtn.type = "button";
-        rescanBtn.disabled = state.devicesBusy;
-        rescanBtn.addEventListener("click", async () => {
-          await loadDevices(false);
-          showToast(t("stDevicesRescanToast"));
-        });
+            const switchLabel = node("label", "", t("obDevicesSetDefaultLabel"));
+            switchLabel.htmlFor = "al-ob-default-switch";
+            defaultControl = node("div", "ob-step4-switch-wrap", defSwitch, switchLabel);
+          }
 
-        const mobileFieldset = node("fieldset", "",
-          node("legend", "", node("span", "", t("obDevicesMobileLegend")), rescanBtn),
-        );
+          content.append(node("div", "ob-step4-meta", nameField, defaultControl));
 
-        if (mobiles.length === 0 && offlineSaved.length === 0) {
-          mobileFieldset.append(
-            node("div", "ob-device-empty",
-              node("p", "ob-device-empty__title", t("obDevicesNoMobileTitle")),
-              node("p", "ob-device-empty__desc", t("obDevicesNoMobileDesc")),
+          // Explicit App / Web default scope isolation when default switch is enabled with existing presets
+          if (!isFirstPreset && state.obSetDefault) {
+            const scopesRow = node("div", "ob-step4-scopes");
+            scopesRow.setAttribute("role", "group");
+            scopesRow.setAttribute("aria-label", t("obDevicesDefaultScopeGroupLabel"));
+
+            const appCb = node("input", "al-check");
+            appCb.type = "checkbox";
+            appCb.checked = Boolean(state.obSetAppDefault && hasMobileSelected);
+            appCb.disabled = !hasMobileSelected;
+            appCb.dataset.obDefaultScope = "app";
+            appCb.addEventListener("change", () => {
+              state.obSetAppDefault = appCb.checked;
+              if (!state.obSetAppDefault && !state.obSetWebDefault) state.obSetDefault = false;
+              state.obStep4DraftDirty = true;
+              render();
+            });
+            const appScopeLabel = node("label", `ob-step4-scope${hasMobileSelected ? "" : " is-disabled"}`,
+              appCb,
+              node("span", "", t("obDevicesDefaultScopeApp")),
+              existingAppDefault && hasMobileSelected
+                ? node("span", "ob-step4-scope__note", `(${t("obDevicesDefaultReplaces", { name: existingAppDefault })})`)
+                : null,
+            );
+
+            const webCb = node("input", "al-check");
+            webCb.type = "checkbox";
+            webCb.checked = Boolean(state.obSetWebDefault && hasWebSelected);
+            webCb.disabled = !hasWebSelected;
+            webCb.dataset.obDefaultScope = "web";
+            webCb.addEventListener("change", () => {
+              state.obSetWebDefault = webCb.checked;
+              if (!state.obSetAppDefault && !state.obSetWebDefault) state.obSetDefault = false;
+              state.obStep4DraftDirty = true;
+              render();
+            });
+            const webScopeLabel = node("label", `ob-step4-scope${hasWebSelected ? "" : " is-disabled"}`,
+              webCb,
+              node("span", "", t("obDevicesDefaultScopeWeb")),
+              existingWebDefault && hasWebSelected
+                ? node("span", "ob-step4-scope__note", `(${t("obDevicesDefaultReplaces", { name: existingWebDefault })})`)
+                : null,
+            );
+
+            scopesRow.append(appScopeLabel, webScopeLabel);
+            content.append(scopesRow);
+          }
+
+          if (state.obValidationError) {
+            const errEl = node("p", "ob-step4-error", state.obValidationError);
+            errEl.setAttribute("role", "alert");
+            content.append(errEl);
+          }
+
+          content.append(node("p", "ob-step4-hint", t("obDevicesSharedNotice")));
+
+          footerRight.append(
+            makeStep4PrimaryBtn(
+              t("obDevicesSaveAndNext"),
+              () => void saveNewPreset(false),
+              state.devicesBusy || totalSelected === 0,
             ),
           );
-        } else {
-          const deviceList = node("div", "ob-device-list");
-          for (const dev of mobiles) {
-            const key = targetKey(dev);
-            const checked = state.obSelectedTargetKeys.includes(key);
-            const cb = node("input", "al-check");
-            cb.type = "checkbox";
-            cb.checked = checked;
-            cb.dataset.deviceKey = key;
-            cb.addEventListener("change", () => {
-              if (cb.checked) {
-                state.obTargetCatalog.set(key, sanitizePresetTarget(dev));
-                if (!state.obSelectedTargetKeys.includes(key)) {
-                  state.obSelectedTargetKeys = [...state.obSelectedTargetKeys, key];
-                }
-              } else {
-                state.obSelectedTargetKeys = state.obSelectedTargetKeys.filter((x) => x !== key);
-              }
-              state.obPresetDirty = true;
-              state.obValidationError = null;
-              render();
-            });
-            deviceList.append(
-              node("label", "ob-device-option",
-                cb,
-                node("span", "ob-device-option__text",
-                  dev.device,
-                  node("small", "", formatDeviceKindSubtitle(dev, false)),
-                ),
-              ),
-            );
-          }
-          for (const saved of offlineSaved) {
-            const key = targetKey(saved);
-            const checked = state.obSelectedTargetKeys.includes(key);
-            const cb = node("input", "al-check");
-            cb.type = "checkbox";
-            cb.checked = checked;
-            cb.dataset.deviceKey = key;
-            cb.addEventListener("change", () => {
-              if (cb.checked) {
-                if (!state.obSelectedTargetKeys.includes(key)) {
-                  state.obSelectedTargetKeys = [...state.obSelectedTargetKeys, key];
-                }
-              } else {
-                state.obSelectedTargetKeys = state.obSelectedTargetKeys.filter((x) => x !== key);
-              }
-              state.obPresetDirty = true;
-              state.obValidationError = null;
-              render();
-            });
-            deviceList.append(
-              node("label", "ob-device-option",
-                cb,
-                node("span", "ob-device-option__text",
-                  saved.device,
-                  node("small", "", formatDeviceKindSubtitle(saved, true)),
-                ),
-              ),
-            );
-          }
-          mobileFieldset.append(deviceList);
         }
-
-        const allWidths = [...new Set([...STANDARD_WIDTHS, ...state.obSelectedWebWidths])].sort((a, b) => a - b);
-        const sizesWrap = node("div", "ob-target-sizes");
-        for (const w of allWidths) {
-          const checked = state.obSelectedWebWidths.includes(w);
-          const cb = node("input", "");
-          cb.type = "checkbox";
-          cb.checked = checked;
-          cb.value = String(w);
-          cb.dataset.webWidth = String(w);
-          cb.addEventListener("change", () => {
-            if (cb.checked) {
-              if (!state.obSelectedWebWidths.includes(w)) {
-                state.obSelectedWebWidths = [...state.obSelectedWebWidths, w].sort((a, b) => a - b);
-              }
-            } else {
-              state.obSelectedWebWidths = state.obSelectedWebWidths.filter((x) => x !== w);
-            }
-            state.obPresetDirty = true;
-            state.obValidationError = null;
-            render();
-          });
-          sizesWrap.append(
-            node("label", "ob-width-chip", cb, node("span", "", `${w}px`)),
-          );
-        }
-
-        const customWidthInput = node("input", "ob-text-input");
-        customWidthInput.type = "number";
-        customWidthInput.min = "240";
-        customWidthInput.max = "3840";
-        customWidthInput.placeholder = t("obDevicesCustomWidthPlaceholder");
-        customWidthInput.value = state.obCustomWidth;
-        customWidthInput.addEventListener("input", () => { state.obCustomWidth = customWidthInput.value; });
-
-        const addWidthBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("plus"), t("obDevicesAddWidth"));
-        addWidthBtn.type = "button";
-        addWidthBtn.addEventListener("click", () => {
-          const val = Number.parseInt(state.obCustomWidth, 10);
-          if (!Number.isInteger(val) || val < 240 || val > 3840) {
-            showToast(t("obDevicesWidthError"), "fail");
-            return;
-          }
-          if (!state.obSelectedWebWidths.includes(val)) {
-            state.obSelectedWebWidths = [...state.obSelectedWebWidths, val].sort((a, b) => a - b);
-            state.obPresetDirty = true;
-            state.obValidationError = null;
-          }
-          state.obCustomWidth = "";
-          render();
-        });
-
-        const webFieldset = node("fieldset", "",
-          node("legend", "", t("obDevicesWebWidthsLegend")),
-          sizesWrap,
-          node("div", "ob-custom-width-row", customWidthInput, addWidthBtn),
-        );
-
-        content.append(node("div", "ob-targets", mobileFieldset, webFieldset));
-
-        if (state.obValidationError) {
-          const errEl = node("p", "ob-error", state.obValidationError);
-          errEl.setAttribute("role", "alert");
-          content.append(errEl);
-        }
-
-        content.append(node("p", "ob-detail", t("obDevicesSharedNotice")));
-
-        const laterBtn = node("button", "ob-btn ob-btn--quiet", t("obDevicesLater"));
-        laterBtn.type = "button";
-        laterBtn.dataset.obNav = "skip";
-        laterBtn.addEventListener("click", () => {
-          state.obChosenPresetName = null;
-          void goObStep(5);
-        });
-        footer.append(laterBtn);
-
-        footerRight.append(makeBackBtn(3));
-        const nextBtn = makePrimaryNextBtn(t("obNext"), () => void saveOrContinueStep4(false), state.devicesBusy);
-        nextBtn.dataset.obNav = "next";
-        footerRight.append(nextBtn);
       }
 
       // ── Step 5: 시작하기 (chat-input prompt box + instant entry to main viewer) ──
@@ -3815,7 +4129,17 @@
       if (d.obAgentsRedetect) return `button[data-ob-agents-redetect="true"]`;
       if (d.obAgentsRetryAll) return `button[data-ob-agents-retry-all="true"]`;
       if (d.deviceKey) return `input[data-device-key="${esc(d.deviceKey)}"]`;
-      if (d.webWidth) return `input[data-web-width="${esc(d.webWidth)}"]`;
+      if (d.webWidth) return `[data-web-width="${esc(d.webWidth)}"]`;
+      if (d.obReusePreset) return `input[data-ob-reuse-preset="${esc(d.obReusePreset)}"]`;
+      if (d.obPresetNew) return `button[data-ob-preset-new="true"]`;
+      if (d.obPresetBack) return `button[data-ob-preset-back="true"]`;
+      if (d.obDevicesRescan) return `button[data-ob-devices-rescan="true"]`;
+      if (d.obCustomWidthOpen) return `button[data-ob-custom-width-open="true"]`;
+      if (d.obCustomWidthAdd) return `button[data-ob-custom-width-add="true"]`;
+      if (d.obDefaultSwitch) return `button[data-ob-default-switch="true"]`;
+      if (d.obDefaultScope) return `input[data-ob-default-scope="${esc(d.obDefaultScope)}"]`;
+      if (d.obOverwriteConfirm) return `button[data-ob-overwrite-confirm="true"]`;
+      if (d.obOverwriteCancel) return `button[data-ob-overwrite-cancel="true"]`;
       if (d.promptMode) return `button[data-prompt-mode="${esc(d.promptMode)}"]`;
       if (d.obNav) return `button[data-ob-nav="${esc(d.obNav)}"]`;
       if (d.stepJump) return `button[data-step-jump="${esc(d.stepJump)}"]`;
@@ -3837,7 +4161,7 @@
         return;
       }
       const nextViewKey = state.mode === "onboarding"
-        ? `ob:${state.obStep}`
+        ? (state.obStep === 4 ? `ob:4:${state.obStep4Mode || "init"}` : `ob:${state.obStep}`)
         : state.mode === "settings"
           ? `st:${state.settingsTab}`
           : "";
@@ -3845,7 +4169,6 @@
       const savedScrolls = sameView
         ? [
             [".ob-stage", overlayEl.querySelector(".ob-stage")?.scrollTop ?? null],
-            [".ob-device-list", overlayEl.querySelector(".ob-device-list")?.scrollTop ?? null],
             [".al-settings-pane-body", overlayEl.querySelector(".al-settings-pane-body")?.scrollTop ?? null],
           ]
         : [];
