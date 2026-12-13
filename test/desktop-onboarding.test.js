@@ -614,25 +614,31 @@ test("first-run onboarding card end-to-end: centered card, progress bar geometry
   assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai", "SKILL.md")), true);
   assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true);
 
-  // Step 4: Real discovered devices + web widths + shared scope notice + bottom primary = "다음"
+  // Step 4: Real discovered devices + web widths + shared scope notice + bottom primary = "저장하고 다음" (NO top preset dropdown!)
   await waitFor('document.querySelector(".ob-card")?.textContent.includes("iPhone 17 Pro")');
   const step4Check = await evaluate(`({
     numberText: document.querySelector(".ob-progress-number")?.textContent,
     nextLabel: document.querySelector("[data-ob-nav=\\"next\\"]")?.firstElementChild?.textContent,
     skipLabel: document.querySelector("[data-ob-nav=\\"skip\\"]")?.textContent,
-    devicesText: document.querySelector(".ob-targets")?.textContent,
-    detailText: document.querySelector(".ob-detail")?.textContent,
+    hasPresetDropdown: Boolean(document.getElementById("al-ob-preset-select") || document.querySelector(".ob-card[data-step=\\"4\\"] select")),
+    hasBackToSavedLink: Boolean(document.querySelector("[data-ob-preset-back=\\"true\\"]")),
+    devicesText: document.querySelector(".ob-step4-split")?.textContent,
+    firstHintText: document.querySelector(".ob-step4-meta__hint")?.textContent,
+    detailText: document.querySelector(".ob-step4-hint")?.textContent,
   })`);
   assert.equal(step4Check.numberText, "4 / 5");
-  assert.equal(step4Check.nextLabel, "다음");
+  assert.equal(step4Check.nextLabel, "저장하고 다음");
   assert.equal(step4Check.skipLabel, "나중에 설정");
+  assert.equal(step4Check.hasPresetDropdown, false);
+  assert.equal(step4Check.hasBackToSavedLink, false);
   assert.match(step4Check.devicesText, /iPhone 17 Pro/);
   assert.match(step4Check.devicesText, /Pixel 9/);
   assert.match(step4Check.devicesText, /375px/);
   assert.match(step4Check.devicesText, /1440px/);
+  assert.match(step4Check.firstHintText, /첫 프리셋은 기본 프리셋으로 저장돼요/);
   assert.match(step4Check.detailText, /같은 Mac 사용자 계정의 모든 에이전트, 저장소, 워크트리에서/);
 
-  // Also check Pixel 9 + 768px and save preset via "다음"
+  // Also check Pixel 9 + 768px and save preset via "저장하고 다음"
   await evaluate('document.querySelector(\'[data-device-key="android:id:avd-android-1"]\').click()');
   await evaluate('document.querySelector(\'[data-web-width="768"]\').click()');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
@@ -1146,9 +1152,10 @@ test("onboarding failure & retry flows: npm keep vs confirmed switch, CLI permis
   await evaluate('document.querySelector(\'[data-ob-conflict-replace="cursor"]\').click()');
   await waitFor('!document.querySelector(\'[data-resolve-conflict="cursor"]\') && Boolean(document.querySelector(\'[data-ob-nav="next"]\'))');
 
-  // Step 4: Existing presets detected -> selects existing preset in dropdown & preserves existing config untouched!
+  // Step 4: Existing presets detected -> opens reuse radio list (NO dropdown) & preserves existing config untouched!
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
-  await waitFor('document.getElementById("al-ob-preset-select")?.value === "기존 보존 프리셋"');
+  await waitFor('document.querySelector(\'input[data-ob-reuse-preset="기존 보존 프리셋"]\')?.checked === true');
+  assert.equal(await evaluate('Boolean(document.getElementById("al-ob-preset-select") || document.querySelector(".ob-card[data-step=\\"4\\"] select"))'), false);
   const configAfter = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.deepEqual(configAfter, originalPresets);
 
@@ -1447,22 +1454,23 @@ test("regression #5: shared presets collision protection, disconnected device & 
   await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
-  await waitFor('document.getElementById("al-ob-preset-select")?.value === "AppOnly"');
+  await waitFor('document.querySelector(\'input[data-ob-reuse-preset="AppOnly"]\')?.checked === true');
+  assert.equal(await evaluate('Boolean(document.getElementById("al-ob-preset-select") || document.querySelector(".ob-card[data-step=\\"4\\"] select"))'), false);
 
-  // 1. Accurate platform default labels in Step 4 preset selector & offline target preserved in mobile fieldset!
-  const options = await evaluate('Array.from(document.getElementById("al-ob-preset-select").options).map((o) => ({ value: o.value, text: o.text }))');
-  assert.match(options.find((o) => o.value === "AppOnly").text, /앱 기본/);
-  assert.match(options.find((o) => o.value === "WebOnly").text, /웹 기본/);
-  assert.doesNotMatch(options.find((o) => o.value === "Secondary").text, /기본/);
-  assert.match(await evaluate('document.querySelector(".ob-targets").textContent'), /iPhone 15 Pro/);
-  assert.match(await evaluate('document.querySelector(".ob-targets").textContent'), /연결 안 됨/);
+  // 1. Accurate platform default badges in Step 4 reuse list & offline target preserved in summary!
+  const reuseCards = await evaluate(`Array.from(document.querySelectorAll("[data-ob-preset-card]")).map((c) => ({
+    name: c.dataset.obPresetCard,
+    badge: c.querySelector(".ob-preset-card__badge")?.textContent ?? "",
+    sum: c.querySelector(".ob-preset-card__sum")?.textContent ?? "",
+  }))`);
+  assert.match(reuseCards.find((c) => c.name === "AppOnly").badge, /앱 기본/);
+  assert.match(reuseCards.find((c) => c.name === "AppOnly").sum, /iPhone 15 Pro/);
+  assert.match(reuseCards.find((c) => c.name === "AppOnly").sum, /연결 안 됨/);
+  assert.match(reuseCards.find((c) => c.name === "WebOnly").badge, /웹 기본/);
+  assert.equal(reuseCards.find((c) => c.name === "Secondary").badge, "");
 
-  // 2. Name collision protection in Step 4 "새 프리셋 만들기": colliding name warns & does NOT overwrite!
-  await evaluate(`(() => {
-    const sel = document.getElementById("al-ob-preset-select");
-    sel.value = "__new__";
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
-  })()`);
+  // 2. Name collision protection in Step 4 "+ 새 프리셋 만들기": colliding name warns & does NOT overwrite!
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
   await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
   await evaluate(`(() => {
     const input = document.getElementById("al-ob-preset-name");
@@ -1470,20 +1478,22 @@ test("regression #5: shared presets collision protection, disconnected device & 
     input.dispatchEvent(new Event("input", { bubbles: true }));
   })()`);
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
-  await waitFor('document.querySelector(".al-banner--fail")?.textContent.includes("이미 있습니다")');
+  await waitFor('document.querySelector("[data-ob-overwrite-banner=\\"true\\"]")?.textContent.includes("이미 있습니다")');
   const afterCollision = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.deepEqual(afterCollision.presets.WebOnly.web.widths, [1440]);
 
-  // 3. Selection propagation: pick non-default "Secondary" -> Step 5 prompt reflects "Secondary"!
-  await evaluate(`(() => {
-    const sel = document.getElementById("al-ob-preset-select");
-    sel.value = "Secondary";
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
-  })()`);
+  // 3. Selection propagation (read-only reuse): return to reuse list, pick non-default "Secondary" -> Step 5 prompt reflects "Secondary"!
+  await evaluate('document.querySelector(\'[data-ob-preset-back="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-reuse-preset="Secondary"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-reuse-preset="Secondary"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-reuse-preset="Secondary"]\')?.checked === true');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".ob-prompt-text")');
   assert.match(await evaluate('document.querySelector(".ob-prompt-text").textContent'), /Secondary/);
   assert.match(await evaluate('document.querySelector(".ob-composer").textContent'), /프리셋: Secondary/);
+  const afterReuseConfig = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.equal(afterReuseConfig.defaultPresets.app, "AppOnly");
+  assert.equal(afterReuseConfig.defaultPresets.web, "WebOnly");
 
   // 4. Enter main app & open Settings -> Test Devices: edit "AppOnly" preserves offline iPhone 15 Pro AND WebOnly default!
   await evaluate('document.querySelector("[data-ob-nav=\\"start-app\\"]").click()');
@@ -1914,21 +1924,32 @@ test("Step 4 empty device list, rescan-while-editing with platform-qualified key
   await evaluate('document.querySelector("[data-step-jump=\\"3\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
-  await waitFor('document.getElementById("al-ob-preset-select")?.value === "DualOb"');
+  await waitFor('document.querySelector(\'input[data-ob-reuse-preset="DualOb"]\')?.checked === true');
 
-  // Hide Android target & rescan -> Pixel 9 stays checked as offline while iPhone 17 stays online!
+  // Switch to "+ 새 프리셋 만들기", select both iOS & Android targets sharing id="same-id", hide Android & rescan -> Pixel 9 stays checked as offline while iPhone 17 stays online!
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'[data-device-key="android:id:same-id"]\'))');
+  await evaluate('document.querySelector(\'[data-device-key="android:id:same-id"]\').click()');
+  await waitFor('document.querySelector(\'[data-device-key="ios:id:same-id"]\')?.checked && document.querySelector(\'[data-device-key="android:id:same-id"]\')?.checked');
   await evaluate('window.__deviceMode = "iosOnly"');
-  await evaluate('document.querySelector(".ob-legend-action").click()');
-  await waitFor('document.querySelector(".ob-targets")?.textContent.includes("연결 안 됨")');
-  // Toggle 1440px width and save via "다음" while /api/runs is failing -> Step 5 MUST enter instantaneously with zero arrival watcher!
+  await evaluate('document.querySelector(\'[data-ob-devices-rescan="true"]\').click()');
+  await waitFor('document.querySelector(".ob-step4-device-list")?.textContent.includes("연결 안 됨")');
+  // Toggle 1280px width (375 & 1440 already selected) and save new preset "DualRescan" while /api/runs is failing -> Step 5 MUST enter instantaneously with zero arrival watcher!
   await evaluate('window.__failRunsFetch = true');
-  await evaluate('document.querySelector(\'[data-web-width="1440"]\').click()');
+  await evaluate(`(() => {
+    const input = document.getElementById("al-ob-preset-name");
+    input.value = "DualRescan";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-web-width="1280"]\').click()');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
 
   const saved = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(saved.presets.DualRescan.targets, [iosTarget, androidTarget]);
+  assert.deepEqual(saved.presets.DualRescan.web.widths, [375, 1280, 1440]);
+  // Original DualOb preset & App default MUST stay 100% untouched!
   assert.deepEqual(saved.presets.DualOb.targets, [iosTarget, androidTarget]);
-  assert.deepEqual(saved.presets.DualOb.web.widths, [375, 1440]);
   assert.equal(saved.defaultPresets.app, "DualOb");
 
   // Only viewer.js registers alibai://runs-changed (NO onboarding-only watcher in desktop-ui.js), and no arrival/waiting UI exists!
@@ -1936,16 +1957,12 @@ test("Step 4 empty device list, rescan-while-editing with platform-qualified key
   assert.equal(await evaluate('Boolean(document.querySelector(".al-run-arrival-card, .al-live-pipeline, .al-pulse-dot"))'), false);
   await evaluate('window.__failRunsFetch = false');
 
-  // Back to Step 4 with empty mobile device discovery -> shows clear empty message & allows saving web-only preset!
+  // Back to Step 4 with empty mobile device discovery -> click "+ 새 프리셋 만들기" -> shows clear empty message & allows saving web-only preset!
   await evaluate('window.__deviceMode = "empty"');
   await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
-  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")?.textContent === "테스트 기기" && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
-  await evaluate(`(() => {
-    const sel = document.getElementById("al-ob-preset-select");
-    sel.value = "__new__";
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
-  })()`);
-  await waitFor('document.querySelector(".ob-device-empty__title")?.textContent.includes("에뮬레이터 없음")');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")?.textContent === "테스트 기기" && Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\')?.disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('document.querySelector(".ob-step4-empty")?.textContent.includes("찾지 못했어요")');
   await evaluate(`(() => {
     const input = document.getElementById("al-ob-preset-name");
     input.value = "웹 전용 프리셋";
@@ -1956,6 +1973,7 @@ test("Step 4 empty device list, rescan-while-editing with platform-qualified key
 
   const afterWebOnly = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.deepEqual(afterWebOnly.presets["웹 전용 프리셋"], { targets: [], web: { widths: [375, 1440] } });
+  assert.equal(afterWebOnly.defaultPresets.app, "DualOb");
 });
 
 test("PR #103 review fixes: Step 3 in-flight install does not clobber navigation/re-entry, 850x556 toast never overlaps Step 5 CTA, and Step 5 save failure stays on Step 5 until retry succeeds", { skip: !chromium, timeout: 45000 }, async (t) => {
@@ -4136,5 +4154,398 @@ test("re-review Fix 2: open i help popover never blocks real pointer clicks on c
     assert.equal(await evaluate('document.querySelector(\'input[data-agent-id="cline"]\').checked'), !clineBefore, `2-col right column checkbox MUST toggle (${theme})`);
     assert.equal(await evaluate('document.querySelector(".ob-stage").scrollTop'), scrollBefore, "scrollTop MUST be preserved on right-col toggle");
     await realClickSelector('input[data-agent-id="cline"]');
+  }
+});
+
+test("Step 4 redesign: read-only reuse, mode switching, App/Web default isolation, collision cancel/overwrite, custom width, save error retry, and skip", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const originalConfig = {
+    presets: {
+      AppOnly: {
+        targets: [{ id: "sim-ios-1", platform: "ios", formFactor: "large-phone", device: "iPhone 17 Pro", os: "iOS 27.2" }],
+        web: { widths: [375] },
+      },
+      WebOnly: {
+        targets: [],
+        web: { widths: [1440] },
+      },
+      Secondary: {
+        targets: [{ id: "sim-ipad-1", platform: "ios", formFactor: "tablet", device: "iPad Air 11-inch", os: "iOS 27.2" }],
+        web: { widths: [768, 1280] },
+      },
+    },
+    defaultPresets: { app: "AppOnly", web: "WebOnly" },
+  };
+  const { root, configDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedPresets: originalConfig,
+  });
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__putDeviceRequests = [];
+        window.__failNextDevicePut = false;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const reqUrl = typeof input === "string" ? input : input?.url || "";
+          const method = (init?.method || "GET").toUpperCase();
+          if (reqUrl.includes("/api/devices") && method === "GET") {
+            const res = await origFetch(input, init);
+            const data = await res.json();
+            data.targets = [
+              { id: "sim-ios-1", platform: "ios", formFactor: "large-phone", device: "iPhone 17 Pro", os: "iOS 27.2", kind: "simulator", booted: true, available: true },
+              { id: "avd-android-1", platform: "android", formFactor: "large-phone", device: "Pixel 9", os: "Android 15 (API 35)", kind: "android-emulator", booted: false, available: true },
+              { id: "sim-ipad-1", platform: "ios", formFactor: "tablet", device: "iPad Air 11-inch", os: "iOS 27.2", kind: "simulator", booted: false, available: true },
+            ];
+            return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+          }
+          if (reqUrl.includes("/api/devices") && method === "PUT") {
+            const body = init?.body ? JSON.parse(init.body) : null;
+            window.__putDeviceRequests.push(body);
+            if (window.__failNextDevicePut) {
+              window.__failNextDevicePut = false;
+              return new Response("Simulated disk full error", { status: 500, headers: { "Content-Type": "text/plain" } });
+            }
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_desktop_state") {
+                return { appVersion: "0.10.0", shouldShowOnboarding: true, onboardingCompleted: false, onboardingSkipped: false, reduceTransparency: false, desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, pendingSettings: null };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/usr/local/bin/alibai", bundledVersion: "0.10.0", canReplaceDirectly: true, pathConflict: false };
+              }
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Enter Step 4 via Step 2 -> Step 3 -> Step 4
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(\'input[data-ob-reuse-preset="AppOnly"]\')?.checked === true');
+
+  // 1. Reuse list: NO top <select>, accurate ordering/badges, mode round-trip + read-only continuation = ZERO PUT requests!
+  const reuseInfo = await evaluate(`({
+    hasSelect: Boolean(document.querySelector(".ob-card[data-step=\\"4\\"] select")),
+    nextLabel: document.querySelector("[data-ob-nav=\\"next\\"]")?.textContent?.trim(),
+    order: Array.from(document.querySelectorAll("[data-ob-preset-card]")).map((el) => el.dataset.obPresetCard),
+    hasRoleRadioGroup: Boolean(document.querySelector('.ob-preset-list[role="radiogroup"]')),
+  })`);
+  assert.equal(reuseInfo.hasSelect, false);
+  assert.equal(reuseInfo.nextLabel, "이 프리셋으로 계속");
+  assert.deepEqual(reuseInfo.order, ["AppOnly", "WebOnly", "Secondary"]);
+  assert.equal(reuseInfo.hasRoleRadioGroup, true);
+
+  // Switch reuse -> create -> back to reuse -> pick Secondary -> continue to Step 5 (ZERO PUTs!)
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-back="true"]\'))');
+  assert.equal(await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\')?.getAttribute("aria-checked")'), "false");
+  await evaluate('document.querySelector(\'[data-ob-preset-back="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-reuse-preset="Secondary"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-reuse-preset="Secondary"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-reuse-preset="Secondary"]\')?.checked === true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  assert.equal(await evaluate('window.__putDeviceRequests.length'), 0, "Reuse flow MUST perform ZERO PUT /api/devices calls");
+  assert.match(await evaluate('document.querySelector(".ob-prompt-text").textContent'), /Secondary/);
+  assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")), originalConfig);
+
+  // 2. Collision protection: decline preserves original; explicit confirm overwrites without mutating defaults!
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate(`(() => {
+    const input = document.getElementById("al-ob-preset-name");
+    input.value = "WebOnly";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-overwrite-banner="true"]\'))');
+  // Decline overwrite -> zero writes, original WebOnly preserved
+  await evaluate('document.querySelector(\'[data-ob-overwrite-cancel="true"]\').click()');
+  await waitFor('!document.querySelector(\'[data-ob-overwrite-banner="true"]\')');
+  assert.equal(await evaluate('window.__putDeviceRequests.length'), 0);
+  assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets.WebOnly, originalConfig.presets.WebOnly);
+
+  // Confirm overwrite -> overwrites WebOnly while keeping AppOnly/WebOnly defaults intact
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-overwrite-confirm="true"]\'))');
+  await evaluate('document.querySelector(\'[data-ob-overwrite-confirm="true"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const afterOverwrite = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(afterOverwrite.presets.WebOnly.web.widths, [375, 1440]);
+  assert.equal(afterOverwrite.defaultPresets.app, "AppOnly");
+  assert.equal(afterOverwrite.defaultPresets.web, "WebOnly");
+
+  // 3. Default protection: new preset with switch OFF leaves App & Web defaults untouched!
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  assert.equal(await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\')?.getAttribute("aria-checked")'), "false");
+  await evaluate(`(() => {
+    const input = document.getElementById("al-ob-preset-name");
+    input.value = "NoDefaultChange";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const afterNoDefault = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.ok(afterNoDefault.presets.NoDefaultChange);
+  assert.equal(afterNoDefault.defaultPresets.app, "AppOnly");
+  assert.equal(afterNoDefault.defaultPresets.web, "WebOnly");
+
+  // 4. Separate App-only default opt-in: turn default switch ON, uncheck Web scope -> ONLY App default updates!
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate(`(() => {
+    const input = document.getElementById("al-ob-preset-name");
+    input.value = "NewAppDef";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="web"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="web"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-default-scope="web"]\')?.checked === false && document.querySelector(\'input[data-ob-default-scope="app"]\')?.checked === true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const afterAppDef = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.equal(afterAppDef.defaultPresets.app, "NewAppDef");
+  assert.equal(afterAppDef.defaultPresets.web, "WebOnly", "Opting into App default MUST NOT overwrite Web default");
+
+  // 5. Web-only preset + custom width validation/Enter + Web-only default opt-in + Save error & clean Retry!
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'[data-device-key="ios:id:sim-ios-1"]\'))');
+  // Uncheck iPhone so preset is web-only
+  await evaluate('document.querySelector(\'[data-device-key="ios:id:sim-ios-1"]\').click()');
+  await waitFor('document.querySelector(\'[data-device-key="ios:id:sim-ios-1"]\')?.checked === false');
+  // Open "+ 직접 입력", try invalid width 100 -> error shown, then enter 900 + Enter -> 900px pill added & pressed!
+  await evaluate('document.querySelector(\'[data-ob-custom-width-open="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-custom-width"))');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-custom-width");
+    inp.value = "100";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector('[data-ob-custom-width-add="true"]').click();
+  })()`);
+  await waitFor('document.querySelector(".ob-step4-error")?.textContent.includes("240")');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-custom-width");
+    inp.value = "900";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  })()`);
+  await waitFor('document.querySelector(\'[data-web-width="900"]\')?.getAttribute("aria-pressed") === "true"');
+  await evaluate(`(() => {
+    const input = document.getElementById("al-ob-preset-name");
+    input.value = "NewWebDef";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  // Turn default switch ON -> app scope MUST be disabled/unchecked (web-only preset!), ONLY web scope checked!
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-default-scope="app"]\')?.disabled === true && document.querySelector(\'input[data-ob-default-scope="web"]\')?.checked === true');
+
+  // Inject save failure -> stay on Step 4 with error alert & preserved inputs/selections -> retry succeeds!
+  await evaluate('window.__failNextDevicePut = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".al-banner--fail[role=\\"alert\\"]")?.textContent.includes("Simulated disk full error")');
+  assert.equal(await evaluate('window.AlibaiDesktopUI.getState().obStep'), 4);
+  assert.equal(await evaluate('document.getElementById("al-ob-preset-name")?.value'), "NewWebDef");
+  assert.equal(await evaluate('document.querySelector(\'[data-web-width="900"]\')?.getAttribute("aria-pressed")'), "true");
+  assert.equal(await evaluate('document.querySelector(\'input[data-ob-default-scope="web"]\')?.checked'), true);
+
+  // Retry cleanly!
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const afterWebDef = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(afterWebDef.presets.NewWebDef, { targets: [], web: { widths: [375, 900, 1440] } });
+  assert.equal(afterWebDef.defaultPresets.app, "NewAppDef", "Web-only default opt-in MUST NOT overwrite App default");
+  assert.equal(afterWebDef.defaultPresets.web, "NewWebDef");
+
+  // 6. Skip ("나중에 설정") from Step 4 reuse list -> advances to Step 5 without preset tag & zero extra PUTs!
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-nav="skip"]\')) && !document.querySelector(\'[data-ob-nav="skip"]\').disabled');
+  const putsBeforeSkip = await evaluate('window.__putDeviceRequests.length');
+  await evaluate('document.querySelector("[data-ob-nav=\\"skip\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  assert.equal(await evaluate('window.__putDeviceRequests.length'), putsBeforeSkip);
+  assert.equal(await evaluate('Boolean(document.querySelector(".ob-composer .al-tag"))'), false);
+});
+
+test("Step 4 redesign: keyboard accessibility (radiogroup Arrow, pills, custom Escape/Enter) and zero-clipping layout across 1280x840, 850x556, and 640x480 (Light & Dark)", { skip: !chromium, timeout: 50000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedPresets: {
+      presets: {
+        "기본 검수": {
+          targets: [
+            { id: "sim-ios-1", platform: "ios", formFactor: "large-phone", device: "iPhone 17 Pro", os: "iOS 27.2" },
+            { id: "avd-android-1", platform: "android", formFactor: "large-phone", device: "Pixel 9", os: "Android 15 (API 35)" },
+          ],
+          web: { widths: [375, 1440] },
+        },
+        "태블릿 확인": {
+          targets: [
+            { id: "sim-ipad-1", platform: "ios", formFactor: "tablet", device: "iPad Air 11-inch", os: "iOS 27.2" },
+          ],
+          web: { widths: [768, 1280] },
+        },
+      },
+      defaultPreset: "기본 검수",
+    },
+  });
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const reqUrl = typeof input === "string" ? input : input?.url || "";
+          if (reqUrl.includes("/api/devices") && (!init?.method || init.method === "GET")) {
+            const res = await origFetch(input, init);
+            const data = await res.json();
+            data.targets = [
+              { id: "sim-ios-1", platform: "ios", formFactor: "large-phone", device: "iPhone 17 Pro", os: "iOS 27.2", kind: "simulator", booted: true, available: true },
+              { id: "sim-ios-se", platform: "ios", formFactor: "small-phone", device: "iPhone SE (3rd gen)", os: "iOS 27.2", kind: "simulator", booted: false, available: true },
+              { id: "sim-ipad-1", platform: "ios", formFactor: "tablet", device: "iPad Air 11-inch", os: "iOS 27.2", kind: "simulator", booted: false, available: true },
+              { id: "avd-android-1", platform: "android", formFactor: "large-phone", device: "Pixel 9", os: "Android 15 (API 35)", kind: "android-emulator", booted: false, available: true },
+            ];
+            return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_desktop_state") {
+                return { appVersion: "0.10.0", shouldShowOnboarding: true, onboardingCompleted: false, onboardingSkipped: false, reduceTransparency: false, desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, pendingSettings: null };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/usr/local/bin/alibai", bundledVersion: "0.10.0", canReplaceDirectly: true, pathConflict: false };
+              }
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Reach Step 4
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(\'input[data-ob-reuse-preset="기본 검수"]\')?.checked === true');
+
+  // 1. Keyboard ArrowDown in radiogroup moves selection & preserves focus
+  await evaluate('document.querySelector(\'input[data-ob-reuse-preset="기본 검수"]\').focus()');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
+  await waitFor('document.querySelector(\'input[data-ob-reuse-preset="태블릿 확인"]\')?.checked === true');
+  assert.equal(await evaluate('document.activeElement?.dataset?.obReusePreset'), "태블릿 확인", "ArrowDown MUST keep focus on newly selected radio");
+
+  // 2. Keyboard Escape from "+ 직접 입력" returns focus to "+ 직접 입력" pill
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-custom-width-open="true"]\'))');
+  await evaluate('document.querySelector(\'[data-ob-custom-width-open="true"]\').focus()');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor('document.activeElement?.id === "al-ob-custom-width"');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await waitFor('document.activeElement?.dataset?.obCustomWidthOpen === "true"');
+
+  // 3. Layout geometry & zero-clipping across 1280x840, 850x556, and 640x480 in Light & Dark for BOTH create and reuse modes
+  const viewports = [
+    { width: 1280, height: 840, expectTwoCol: true },
+    { width: 850, height: 556, expectTwoCol: true },
+    { width: 640, height: 480, expectTwoCol: false },
+  ];
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+    for (const vp of viewports) {
+      await send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: false });
+      for (const mode of ["create", "reuse"]) {
+        if (mode === "reuse") {
+          await evaluate('document.querySelector(\'[data-ob-preset-back="true"]\')?.click()');
+          await waitFor('document.querySelector(".ob-stage")?.dataset?.obStep4Mode === "reuse"');
+        } else {
+          await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\')?.click()');
+          await waitFor('document.querySelector(".ob-stage")?.dataset?.obStep4Mode === "create"');
+        }
+        const m = await evaluate(`(() => {
+          const card = document.querySelector(".ob-card[data-step=\\"4\\"]");
+          const stage = card.querySelector(".ob-stage");
+          const head = card.querySelector("[data-ob-fixed-header=\\"true\\"]");
+          const foot = card.querySelector(".ob-card-footer");
+          const next = card.querySelector("[data-ob-nav=\\"next\\"]");
+          const split = card.querySelector(".ob-step4-split");
+          const groups = split ? Array.from(split.children).map((g) => g.getBoundingClientRect()) : [];
+          const cr = card.getBoundingClientRect();
+          const hr = head.getBoundingClientRect();
+          const fr = foot.getBoundingClientRect();
+          const nr = next.getBoundingClientRect();
+          return {
+            vw: window.innerWidth, vh: window.innerHeight,
+            cardInView: cr.left >= 0 && cr.top >= 0 && cr.right <= window.innerWidth + 1 && cr.bottom <= window.innerHeight + 1,
+            headAboveFoot: hr.bottom <= fr.top,
+            ctaVisible: nr.right <= cr.right + 1 && nr.bottom <= cr.bottom + 1 && nr.width > 40 && nr.height >= 34,
+            horizOverflow: stage.scrollWidth > stage.clientWidth + 1,
+            twoCol: groups.length === 2 ? Math.abs(groups[0].top - groups[1].top) < 8 && groups[1].left > groups[0].right - 2 : null,
+          };
+        })()`);
+        assert.equal(m.cardInView, true, `card in view (${theme} ${vp.width}x${vp.height} ${mode})`);
+        assert.equal(m.headAboveFoot, true, `fixed header above footer (${theme} ${vp.width}x${vp.height} ${mode})`);
+        assert.equal(m.ctaVisible, true, `primary CTA visible (${theme} ${vp.width}x${vp.height} ${mode})`);
+        assert.equal(m.horizOverflow, false, `zero horizontal overflow (${theme} ${vp.width}x${vp.height} ${mode})`);
+        if (mode === "create") {
+          assert.equal(m.twoCol, vp.expectTwoCol, `split columns match breakpoint (${theme} ${vp.width}x${vp.height})`);
+        }
+      }
+    }
   }
 });
