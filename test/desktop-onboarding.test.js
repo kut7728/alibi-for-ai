@@ -1478,7 +1478,8 @@ test("regression #5: shared presets collision protection, disconnected device & 
     input.dispatchEvent(new Event("input", { bubbles: true }));
   })()`);
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
-  await waitFor('document.querySelector("[data-ob-overwrite-banner=\\"true\\"]")?.textContent.includes("이미 있습니다")');
+  await waitFor('Boolean(document.querySelector("[data-ob-overwrite-blocked]"))');
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-overwrite-confirm]"))'), false, "Out-of-scope default collision MUST block overwrite");
   const afterCollision = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.deepEqual(afterCollision.presets.WebOnly.web.widths, [1440]);
 
@@ -4273,31 +4274,31 @@ test("Step 4 redesign: read-only reuse, mode switching, App/Web default isolatio
   assert.match(await evaluate('document.querySelector(".ob-prompt-text").textContent'), /Secondary/);
   assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")), originalConfig);
 
-  // 2. Collision protection: decline preserves original; explicit confirm overwrites without mutating defaults!
+  // 2. Safe collision protection on non-default "Secondary": decline preserves original; explicit confirm overwrites without mutating defaults!
   await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
   await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
   await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
   await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
   await evaluate(`(() => {
     const input = document.getElementById("al-ob-preset-name");
-    input.value = "WebOnly";
+    input.value = "Secondary";
     input.dispatchEvent(new Event("input", { bubbles: true }));
   })()`);
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('Boolean(document.querySelector(\'[data-ob-overwrite-banner="true"]\'))');
-  // Decline overwrite -> zero writes, original WebOnly preserved
+  // Decline overwrite -> zero writes, original Secondary preserved
   await evaluate('document.querySelector(\'[data-ob-overwrite-cancel="true"]\').click()');
   await waitFor('!document.querySelector(\'[data-ob-overwrite-banner="true"]\')');
   assert.equal(await evaluate('window.__putDeviceRequests.length'), 0);
-  assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets.WebOnly, originalConfig.presets.WebOnly);
+  assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets.Secondary, originalConfig.presets.Secondary);
 
-  // Confirm overwrite -> overwrites WebOnly while keeping AppOnly/WebOnly defaults intact
+  // Confirm overwrite -> overwrites Secondary while keeping AppOnly/WebOnly defaults intact
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('Boolean(document.querySelector(\'[data-ob-overwrite-confirm="true"]\'))');
   await evaluate('document.querySelector(\'[data-ob-overwrite-confirm="true"]\').click()');
   await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
   const afterOverwrite = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
-  assert.deepEqual(afterOverwrite.presets.WebOnly.web.widths, [375, 1440]);
+  assert.deepEqual(afterOverwrite.presets.Secondary.web.widths, [375, 1440]);
   assert.equal(afterOverwrite.defaultPresets.app, "AppOnly");
   assert.equal(afterOverwrite.defaultPresets.web, "WebOnly");
 
@@ -4548,4 +4549,365 @@ test("Step 4 redesign: keyboard accessibility (radiogroup Arrow, pills, custom E
       }
     }
   }
+});
+
+test("PR #105 Fix #1 & #2: partial-success retry sends 0 preset writes (and detects external modify/delete), and out-of-scope collisions are blocked in both directions", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const initialConfig = {
+    presets: {
+      AppOnly: {
+        targets: [{ id: "sim-ios-1", platform: "ios", formFactor: "large-phone", device: "iPhone 17 Pro", os: "iOS 27.2" }],
+        web: { widths: [375] },
+      },
+      WebOnly: {
+        targets: [],
+        web: { widths: [1440] },
+      },
+    },
+    defaultPresets: { app: "AppOnly", web: "WebOnly" },
+  };
+  const { root, configDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedPresets: initialConfig,
+  });
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__putLog = [];
+        window.__failNextSetDefault = false;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const reqUrl = typeof input === "string" ? input : input?.url || "";
+          const method = (init?.method || "GET").toUpperCase();
+          if (reqUrl.includes("/api/devices") && method === "GET") {
+            const res = await origFetch(input, init);
+            const data = await res.json();
+            data.targets = [
+              { id: "sim-ios-1", platform: "ios", formFactor: "large-phone", device: "iPhone 17 Pro", os: "iOS 27.2", kind: "simulator", booted: true, available: true },
+              { id: "avd-android-1", platform: "android", formFactor: "large-phone", device: "Pixel 9", os: "Android API 35", kind: "android-emulator", booted: false, available: true },
+            ];
+            return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+          }
+          if (reqUrl.includes("/api/devices") && method === "PUT") {
+            const body = init?.body ? JSON.parse(init.body) : null;
+            window.__putLog.push(body);
+            if (body?.action === "set-default" && window.__failNextSetDefault) {
+              window.__failNextSetDefault = false;
+              return new Response("Simulated set-default failure", { status: 500, headers: { "Content-Type": "text/plain" } });
+            }
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_desktop_state") {
+                return { appVersion: "0.10.0", shouldShowOnboarding: true, onboardingCompleted: false, onboardingSkipped: false, reduceTransparency: false, desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, pendingSettings: null };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/usr/local/bin/alibai", bundledVersion: "0.10.0", canReplaceDirectly: true, pathConflict: false };
+              }
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Reach Step 4
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+
+  // ── Fix #2: Bidirectional out-of-scope collision protection ──
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+
+  // Direction A (App-only -> WebOnly): uncheck 375px & 1440px (mobile-only), enter "WebOnly" -> BLOCKED, 0 PUTs!
+  await evaluate('document.querySelector(\'[data-web-width="375"]\').click()');
+  await evaluate('document.querySelector(\'[data-web-width="1440"]\').click()');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "WebOnly";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-overwrite-blocked]")?.dataset?.obOverwriteBlocked === "web"');
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-overwrite-confirm]"))'), false);
+  assert.equal(await evaluate('window.__putLog.length'), 0);
+  assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")), initialConfig);
+
+  // Direction B (Web-only -> AppOnly): re-check 375px & uncheck iPhone (web-only), enter "AppOnly" -> BLOCKED, 0 PUTs!
+  await evaluate('document.querySelector(\'[data-web-width="375"]\').click()');
+  await evaluate('document.querySelector(\'[data-device-key="ios:id:sim-ios-1"]\').click()');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "AppOnly";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-overwrite-blocked]")?.dataset?.obOverwriteBlocked === "app"');
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-ob-overwrite-confirm]"))'), false);
+  assert.equal(await evaluate('window.__putLog.length'), 0);
+  assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")), initialConfig);
+
+  // Clicking "기존 프리셋 사용" returns to reuse list with AppOnly selected & continues with 0 writes!
+  await evaluate('document.querySelector(\'[data-ob-overwrite-use-existing="true"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-reuse-preset="AppOnly"]\')?.checked === true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  assert.equal(await evaluate('window.__putLog.length'), 0);
+
+  // ── Fix #1A: Partial-success retry sends 0 preset writes and ONLY retries failed set-default ──
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "PartialApp";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="web"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="web"]\').click()');
+  await waitFor('document.querySelector(\'input[data-ob-default-scope="web"]\')?.checked === false');
+
+  // Fail ONLY the set-default call; save succeeds!
+  await evaluate('window.__putLog = []; window.__failNextSetDefault = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("Simulated set-default failure")');
+  const firstAttemptPuts = await evaluate('window.__putLog');
+  assert.deepEqual(firstAttemptPuts.map((p) => p.action), ["save", "set-default"]);
+
+  // Retry WITHOUT editing draft -> MUST send 0 "save" PUTs and ONLY "set-default"!
+  await evaluate('window.__putLog = []');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const retryPuts = await evaluate('window.__putLog');
+  assert.deepEqual(retryPuts.map((p) => p.action), ["set-default"], "Partial-success retry MUST NOT re-save preset");
+  assert.equal(retryPuts[0].screen, "app");
+  const afterPartialRetry = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.equal(afterPartialRetry.defaultPresets.app, "PartialApp");
+  assert.equal(afterPartialRetry.defaultPresets.web, "WebOnly");
+
+  // ── Fix #1B: Partial-success retry detects external MODIFY and external DELETE without reverting/recreating! ──
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-preset-new="true"]\')) && !document.querySelector(\'[data-ob-preset-new="true"]\').disabled');
+  await evaluate('document.querySelector(\'[data-ob-preset-new="true"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-ob-preset-name"))');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "ExtModPreset";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('document.querySelector(\'[data-ob-default-switch="true"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-ob-default-scope="web"]\'))');
+  await evaluate('document.querySelector(\'input[data-ob-default-scope="web"]\').click()');
+  await evaluate('window.__putLog = []; window.__failNextSetDefault = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("Simulated set-default failure")');
+
+  // External process modifies ExtModPreset on disk!
+  const cfgBeforeMod = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  cfgBeforeMod.presets.ExtModPreset.web.widths = [1024];
+  await writeFile(join(configDir, "config.json"), JSON.stringify(cfgBeforeMod, null, 2));
+
+  await evaluate('window.__putLog = []');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("다른 곳에서 변경")');
+  assert.equal(await evaluate('window.__putLog.length'), 0, "External modification MUST abort retry with 0 PUTs");
+  assert.deepEqual(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets.ExtModPreset.web.widths, [1024], "External modification MUST NOT be reverted");
+
+  // External DELETE case
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-ob-preset-name");
+    inp.value = "ExtDelPreset";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await evaluate('window.__putLog = []; window.__failNextSetDefault = true');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("Simulated set-default failure")');
+
+  // External process deletes ExtDelPreset from disk!
+  const cfgBeforeDel = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  delete cfgBeforeDel.presets.ExtDelPreset;
+  await writeFile(join(configDir, "config.json"), JSON.stringify(cfgBeforeDel, null, 2));
+
+  await evaluate('window.__putLog = []');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("다른 곳에서 삭제")');
+  assert.equal(await evaluate('window.__putLog.length'), 0, "External deletion MUST abort retry with 0 PUTs");
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets, "ExtDelPreset"), false, "External deletion MUST NOT be recreated");
+});
+
+test("PR #105 Fix #3 & #4: preserves initial auto-selected draft across save failure, Step 3 round-trip, and rescan with accurate offline status; 640x480 scrolled save error stays directly above Save CTA (Light & Dark)", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, configDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+  });
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__devicePhase = "initial";
+        window.__failNextPut = false;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const reqUrl = typeof input === "string" ? input : input?.url || "";
+          const method = (init?.method || "GET").toUpperCase();
+          if (reqUrl.includes("/api/devices") && method === "GET") {
+            const res = await origFetch(input, init);
+            const data = await res.json();
+            if (window.__devicePhase === "initial") {
+              data.targets = [
+                { id: "sim-ios-1", platform: "ios", formFactor: "large-phone", device: "iPhone 17 Pro", os: "iOS 27.2", kind: "simulator", booted: true, available: true },
+                { id: "sim-ios-se", platform: "ios", formFactor: "small-phone", device: "iPhone SE (3rd gen)", os: "iOS 27.2", kind: "simulator", booted: false, available: true },
+                { id: "sim-ipad-1", platform: "ios", formFactor: "tablet", device: "iPad Air 11-inch", os: "iOS 27.2", kind: "simulator", booted: false, available: true },
+              ];
+            } else {
+              // Original iPhone 17 Pro disconnected; Pixel 9 (booted) appeared!
+              data.targets = [
+                { id: "avd-android-1", platform: "android", formFactor: "large-phone", device: "Pixel 9", os: "Android API 35", kind: "android-emulator", booted: true, available: true },
+                { id: "sim-ios-se", platform: "ios", formFactor: "small-phone", device: "iPhone SE (3rd gen)", os: "iOS 27.2", kind: "simulator", booted: false, available: true },
+                { id: "sim-ipad-1", platform: "ios", formFactor: "tablet", device: "iPad Air 11-inch", os: "iOS 27.2", kind: "simulator", booted: false, available: true },
+              ];
+            }
+            return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+          }
+          if (reqUrl.includes("/api/devices") && method === "PUT" && window.__failNextPut) {
+            window.__failNextPut = false;
+            return new Response("Simulated network/disk error", { status: 500, headers: { "Content-Type": "text/plain" } });
+          }
+          return origFetch(input, init);
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_desktop_state") {
+                return { appVersion: "0.10.0", shouldShowOnboarding: true, onboardingCompleted: false, onboardingSkipped: false, reduceTransparency: false, desktopSessionToken: ${JSON.stringify(desktopSessionToken)}, pendingSettings: null };
+              }
+              if (cmd === "get_cli_status") {
+                return { status: "installed_bundled", linkPath: "/usr/local/bin/alibai", bundledVersion: "0.10.0", canReplaceDirectly: true, pathConflict: false };
+              }
+              if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.10.0", autoCheckEnabled: true };
+              if (cmd === "set_onboarding_state") return { ok: true };
+              return {};
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Reach Step 4 (0 presets -> initial auto-selected draft: iPhone 17 Pro + 375/1440px + "기본 검수")
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(\'input[data-device-key="ios:id:sim-ios-1"]\')?.checked === true');
+
+  // ── Fix #4: 640x480 scrolled-to-bottom save error appears directly above bottom Save CTA in BOTH Light & Dark! ──
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+    await evaluate('(() => { const s = document.querySelector(".ob-stage"); s.scrollTop = s.scrollHeight; })()');
+    await evaluate('window.__failNextPut = true');
+    await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+    await waitFor('document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]")?.textContent.includes("Simulated network/disk error")');
+    const geom = await evaluate(`(() => {
+      const stage = document.querySelector(".ob-stage");
+      const slot = document.querySelector("[data-ob-step4-footer-alerts=\\"true\\"]");
+      const alert = document.querySelector("[data-ob-step4-footer-alert=\\"error\\"]");
+      const nextBtn = document.querySelector("[data-ob-nav=\\"next\\"]");
+      const card = document.querySelector(".ob-card[data-step=\\"4\\"]");
+      const ar = alert.getBoundingClientRect();
+      const nr = nextBtn.getBoundingClientRect();
+      const cr = card.getBoundingClientRect();
+      return {
+        outsideStage: !stage.contains(alert) && Boolean(slot && slot.contains(alert)),
+        alertTop: ar.top,
+        alertBottom: ar.bottom,
+        nextTop: nr.top,
+        nextBottom: nr.bottom,
+        cardBottom: cr.bottom,
+        vh: window.innerHeight,
+        nameVal: document.getElementById("al-ob-preset-name")?.value,
+        iosChecked: document.querySelector('input[data-device-key="ios:id:sim-ios-1"]')?.checked,
+      };
+    })()`);
+    assert.equal(geom.outsideStage, true, `Error alert MUST live outside scrolling .ob-stage (${theme})`);
+    assert.ok(geom.alertTop >= 0, `Error alert top must be visible in 640x480 viewport (${theme})`);
+    assert.ok(geom.alertBottom <= geom.nextTop + 2, `Error alert must sit directly above bottom Save CTA with zero overlap (${theme})`);
+    assert.ok(geom.nextBottom <= geom.vh + 1 && geom.nextBottom <= geom.cardBottom + 1, `Save CTA must remain unclipped in 640x480 (${theme})`);
+    assert.equal(geom.nameVal, "기본 검수");
+    assert.equal(geom.iosChecked, true);
+  }
+
+  // ── Fix #3: Preserve untouched initial auto-selected draft across Step 3 round-trip & rescan with accurate offline status! ──
+  // Go back to Step 3 while iPhone 17 Pro disconnects & Pixel 9 (booted) appears
+  await evaluate('window.__devicePhase = "disconnected"');
+  await evaluate('document.querySelector("[data-ob-nav=\\"back\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] [data-ob-nav=\\"next\\"]") && !document.querySelector("[data-ob-nav=\\"next\\"]")?.disabled');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"4\\"] h1")?.textContent === "테스트 기기" && !document.querySelector("[data-ob-nav=\\"skip\\"]")?.disabled');
+
+  // Also trigger "다시 검색" (rescan)
+  await evaluate('document.querySelector(\'[data-ob-devices-rescan="true"]\').click()');
+  await waitFor('!document.querySelector(\'[data-ob-devices-rescan="true"]\')?.disabled');
+
+  const preserved = await evaluate(`({
+    name: document.getElementById("al-ob-preset-name")?.value,
+    iosChecked: document.querySelector('input[data-device-key="ios:id:sim-ios-1"]')?.checked,
+    pixelChecked: document.querySelector('input[data-device-key="android:id:avd-android-1"]')?.checked,
+    offlineRowText: document.querySelector('[data-device-offline="true"]')?.textContent ?? "",
+    hasOfflineBadge: Boolean(document.querySelector('[data-device-offline="true"] .ob-step4-offline-badge')),
+    w375: document.querySelector('[data-web-width="375"]')?.getAttribute("aria-pressed"),
+    w1440: document.querySelector('[data-web-width="1440"]')?.getAttribute("aria-pressed"),
+  })`);
+  assert.equal(preserved.name, "기본 검수");
+  assert.equal(preserved.iosChecked, true, "Initial auto-selected iPhone 17 Pro MUST stay selected across Step 3 round-trip and rescan");
+  assert.equal(preserved.pixelChecked, false, "Newly discovered Pixel 9 MUST NOT silently replace initial selection");
+  assert.equal(preserved.hasOfflineBadge, true, "Disconnected selected device MUST show offline status badge");
+  assert.match(preserved.offlineRowText, /iPhone 17 Pro/);
+  assert.match(preserved.offlineRowText, /연결 안 됨/);
+  assert.equal(preserved.w375, "true");
+  assert.equal(preserved.w1440, "true");
+
+  // Clean keyboard retry via Enter on bottom Save CTA succeeds and persists exact iPhone 17 Pro target!
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").focus()');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor('document.querySelector(".ob-card[data-step=\\"5\\"] h1")?.textContent === "시작하기"');
+  const savedCfg = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(savedCfg.presets["기본 검수"].targets.map((d) => d.id), ["sim-ios-1"]);
+  assert.deepEqual(savedCfg.presets["기본 검수"].web.widths, [375, 1440]);
 });
