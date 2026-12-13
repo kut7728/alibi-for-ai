@@ -295,9 +295,11 @@
       obChosenPresetName: null,
       obPresetName: "",
       obOverwriteConflictName: null,
-      obPendingDefaultSaveName: null,
+      obOverwriteBlockedReason: null, // null | 'web' | 'app' | 'default'
+      obPartialSaveRetry: null, // null | { name, presetSignature, remainingScreens }
       obValidationError: null,
       obWidthError: null,
+      obStep4DraftInitialized: false,
       obStep4DraftDirty: false,
       obSetDefault: false,
       obSetAppDefault: false,
@@ -991,13 +993,41 @@
       }
     }
 
+    function presetSignature(preset) {
+      const targets = Array.isArray(preset?.targets) ? preset.targets.map(sanitizePresetTarget) : [];
+      const widths = [...new Set((preset?.web?.widths ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0))]
+        .sort((a, b) => a - b);
+      return JSON.stringify({ targets, ...(widths.length ? { web: { widths } } : {}) });
+    }
+
+    function getUnsafeObCollisionReason(data, name, draftPreset, wantApp, wantWeb) {
+      const existing = data?.presets?.[name];
+      if (!existing) return null;
+      const existingHasMobile = Array.isArray(existing.targets) && existing.targets.length > 0;
+      const existingHasWeb = (existing.web?.widths?.length ?? 0) > 0;
+      const isExistingAppDef = defaultForScreen(data, "app") === name;
+      const isExistingWebDef = defaultForScreen(data, "web") === name;
+      const draftHasMobile = Array.isArray(draftPreset?.targets) && draftPreset.targets.length > 0;
+      const draftHasWeb = (draftPreset?.web?.widths?.length ?? 0) > 0;
+      if (!draftHasWeb && (isExistingWebDef || existingHasWeb)) return "web";
+      if (!draftHasMobile && (isExistingAppDef || existingHasMobile)) return "app";
+      if ((isExistingAppDef && !wantApp) || (isExistingWebDef && !wantWeb)) return "default";
+      return null;
+    }
+
+    function clearObPartialSaveRetry() {
+      state.obPartialSaveRetry = null;
+    }
+
     function initObNewPresetDraft(data = state.deviceData, { fromList = false } = {}) {
       state.obStep4Mode = "create";
       state.obOverwriteConflictName = null;
-      state.obPendingDefaultSaveName = null;
+      state.obOverwriteBlockedReason = null;
+      state.obPartialSaveRetry = null;
       state.obValidationError = null;
       state.obWidthError = null;
       state.devicesError = null;
+      state.obStep4DraftInitialized = true;
       state.obStep4DraftDirty = false;
       const mobiles = (data?.targets ?? []).filter((d) => d.platform === "ios" || d.platform === "android");
       const booted = mobiles.filter((d) => d.booted);
@@ -1021,7 +1051,7 @@
           const defName = defaultForScreen(data, "app") || defaultForScreen(data, "web") || names[0];
           const chosen = names.includes(defName) ? defName : names[0];
           state.stSelectedPresetName = chosen;
-          if (!(state.obStep4Mode === "create" && state.obStep4DraftDirty)) {
+          if (!(state.obStep4Mode === "create" && state.obStep4DraftInitialized)) {
             state.obStep4Mode = "reuse";
             const preferred = (state.obReuseSelection && names.includes(state.obReuseSelection))
               ? state.obReuseSelection
@@ -1030,13 +1060,14 @@
                 : chosen;
             state.obReuseSelection = preferred;
             state.obOverwriteConflictName = null;
+            state.obOverwriteBlockedReason = null;
             state.obValidationError = null;
             state.obWidthError = null;
           }
         } else {
           state.stSelectedPresetName = "";
           state.obReuseSelection = null;
-          if (!(state.obStep4Mode === "create" && state.obStep4DraftDirty)) {
+          if (!(state.obStep4Mode === "create" && state.obStep4DraftInitialized)) {
             initObNewPresetDraft(data, { fromList: false });
           }
         }
@@ -1339,7 +1370,9 @@
       state.obValidationError = null;
       state.obWidthError = null;
       state.obOverwriteConflictName = null;
-      state.obPendingDefaultSaveName = null;
+      state.obOverwriteBlockedReason = null;
+      state.obPartialSaveRetry = null;
+      state.obStep4DraftInitialized = false;
       state.obStep4DraftDirty = false;
       state.obSetDefault = false;
       state.obSetAppDefault = false;
@@ -1831,6 +1864,7 @@
       }, { passive: true });
       const footer = node("footer", "ob-card-footer");
       const footerRight = node("div", "ob-card-footer__right");
+      let step4FooterAlerts = null;
 
       const makePrimaryNextBtn = (label, onClick, disabled = false) => {
         const btn = node("button", "ob-btn ob-btn--primary",
@@ -2426,6 +2460,7 @@
         const mobiles = mobileTargetsFromData();
         const discoveredByKey = new Map(mobiles.map((d) => [targetKey(d), d]));
         const offlineSaved = [...state.obTargetCatalog.values()].filter((saved) => !discoveredByKey.has(targetKey(saved)));
+        const footerAlertNodes = [];
 
         const fixedHeading = node("div", "ob-step-heading ob-step-heading--fixed",
           node("h1", "", t("obDevicesTitle")),
@@ -2466,7 +2501,8 @@
           if (state.devicesError) {
             const errBanner = buildBanner("fail", "alert", null, state.devicesError);
             errBanner.setAttribute("role", "alert");
-            content.append(node("div", "ob-step4-banner-wrap", errBanner));
+            errBanner.dataset.obStep4FooterAlert = "error";
+            footerAlertNodes.push(errBanner);
           }
 
           const radioGroup = node("div", "ob-preset-list");
@@ -2515,11 +2551,12 @@
           newPresetBtn.disabled = state.devicesBusy;
           newPresetBtn.dataset.obPresetNew = "true";
           newPresetBtn.addEventListener("click", () => {
-            if (!state.obStep4DraftDirty) {
+            if (!state.obStep4DraftInitialized || !state.obStep4DraftDirty) {
               initObNewPresetDraft(state.deviceData, { fromList: true });
             } else {
               state.obStep4Mode = "create";
               state.obOverwriteConflictName = null;
+              state.obOverwriteBlockedReason = null;
               state.obValidationError = null;
               state.obWidthError = null;
               state.devicesError = null;
@@ -2539,6 +2576,9 @@
               t("obDevicesContinueWithPreset"),
               () => {
                 if (!selectedReuse) return;
+                state.obStep4DraftDirty = false;
+                state.obStep4DraftInitialized = false;
+                clearObPartialSaveRetry();
                 state.obChosenPresetName = selectedReuse;
                 void goObStep(5);
               },
@@ -2568,14 +2608,6 @@
               overlayEl?.querySelector("#al-ob-preset-name")?.focus();
               return;
             }
-            const effectiveAllowOverwrite = allowOverwrite || state.obPendingDefaultSaveName === presetName;
-            if (!effectiveAllowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
-              state.obOverwriteConflictName = presetName;
-              state.obValidationError = null;
-              state.devicesError = null;
-              render();
-              return;
-            }
             const navToken = state.obNavToken;
             const stillOnStep4 = () => state.mode === "onboarding" && state.obStep === 4 && state.obNavToken === navToken;
             const preset = buildEditorPresetPayload(
@@ -2583,17 +2615,121 @@
               state.obTargetCatalog,
               state.obSelectedWebWidths,
             );
+            const currentSig = presetSignature(preset);
             const hasMobilePayload = preset.targets.length > 0;
             const hasWebPayload = (preset.web?.widths?.length ?? 0) > 0;
             const wantApp = isFirstPreset ? true : Boolean(state.obSetDefault && state.obSetAppDefault && hasMobilePayload);
             const wantWeb = isFirstPreset ? true : Boolean(state.obSetDefault && state.obSetWebDefault && hasWebPayload);
+
+            // Preserve initial auto-selected draft once user attempts saving.
+            state.obStep4DraftDirty = true;
+
+            // Partial-success retry path: preset was already saved, only default assignment failed.
+            // Verify latest server state first; NEVER silently rewrite or recreate the preset.
+            const pendingRetry = state.obPartialSaveRetry;
+            if (
+              pendingRetry &&
+              pendingRetry.name === presetName &&
+              pendingRetry.presetSignature === currentSig &&
+              pendingRetry.remainingScreens.length > 0
+            ) {
+              state.devicesBusy = true;
+              state.devicesError = null;
+              state.obValidationError = null;
+              state.obWidthError = null;
+              render();
+              try {
+                const res = await fetch("./api/devices", { cache: "no-store" });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const latestData = await res.json();
+                if (!stillOnStep4()) return;
+                state.deviceData = latestData;
+                const latestPreset = latestData?.presets?.[pendingRetry.name];
+                if (!latestPreset) {
+                  state.obPartialSaveRetry = null;
+                  state.devicesError = t("obDevicesExternalDeleted", { name: pendingRetry.name });
+                  state.devicesBusy = false;
+                  render();
+                  return;
+                }
+                if (presetSignature(latestPreset) !== pendingRetry.presetSignature) {
+                  state.obPartialSaveRetry = null;
+                  state.devicesError = t("obDevicesExternalModified", { name: pendingRetry.name });
+                  state.devicesBusy = false;
+                  render();
+                  return;
+                }
+                for (let i = 0; i < pendingRetry.remainingScreens.length; i++) {
+                  const screen = pendingRetry.remainingScreens[i];
+                  try {
+                    await sendDeviceChange({ action: "set-default", name: pendingRetry.name, screen });
+                  } catch (err) {
+                    state.obPartialSaveRetry = {
+                      ...pendingRetry,
+                      remainingScreens: pendingRetry.remainingScreens.slice(i),
+                    };
+                    throw err;
+                  }
+                }
+                if (!stillOnStep4()) return;
+                state.obPartialSaveRetry = null;
+                state.obOverwriteConflictName = null;
+                state.obOverwriteBlockedReason = null;
+                state.obStep4DraftDirty = false;
+                state.obStep4DraftInitialized = false;
+                state.obReuseSelection = presetName;
+                state.obChosenPresetName = presetName;
+                showToast(t("obDevicesToastSaved", { name: presetName }));
+                state.devicesBusy = false;
+                await goObStep(5);
+              } catch (err) {
+                if (!stillOnStep4()) return;
+                if (err?.status === 409) {
+                  const latestPreset = state.deviceData?.presets?.[pendingRetry.name];
+                  if (!latestPreset) {
+                    state.obPartialSaveRetry = null;
+                    state.devicesError = t("obDevicesExternalDeleted", { name: pendingRetry.name });
+                  } else if (presetSignature(latestPreset) !== pendingRetry.presetSignature) {
+                    state.obPartialSaveRetry = null;
+                    state.devicesError = t("obDevicesExternalModified", { name: pendingRetry.name });
+                  } else {
+                    state.devicesError = String(err?.message ?? err);
+                  }
+                } else {
+                  state.devicesError = String(err?.message ?? err);
+                }
+                state.devicesBusy = false;
+                render();
+              }
+              return;
+            }
+
+            // Collision & out-of-scope default/target protection (enforced in BOTH directions even when allowOverwrite=true).
+            if (Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+              const blockedReason = getUnsafeObCollisionReason(state.deviceData, presetName, preset, wantApp, wantWeb);
+              if (blockedReason) {
+                state.obOverwriteConflictName = presetName;
+                state.obOverwriteBlockedReason = blockedReason;
+                state.obValidationError = null;
+                state.devicesError = null;
+                render();
+                return;
+              }
+              if (!allowOverwrite) {
+                state.obOverwriteConflictName = presetName;
+                state.obOverwriteBlockedReason = null;
+                state.obValidationError = null;
+                state.devicesError = null;
+                render();
+                return;
+              }
+            }
 
             state.devicesBusy = true;
             state.devicesError = null;
             state.obValidationError = null;
             state.obWidthError = null;
             render();
-            let savedPresetThisAttempt = false;
             try {
               const setUnifiedDefault = isFirstPreset || (wantApp && wantWeb);
               await sendDeviceChange({
@@ -2601,19 +2737,30 @@
                 name: presetName,
                 preset,
                 setDefault: setUnifiedDefault,
-                createOnly: !effectiveAllowOverwrite,
+                createOnly: !allowOverwrite,
               });
-              savedPresetThisAttempt = true;
-              if (!setUnifiedDefault && wantApp) {
-                await sendDeviceChange({ action: "set-default", name: presetName, screen: "app" });
-              }
-              if (!setUnifiedDefault && wantWeb) {
-                await sendDeviceChange({ action: "set-default", name: presetName, screen: "web" });
+              const screensToSet = setUnifiedDefault
+                ? []
+                : [...(wantApp ? ["app"] : []), ...(wantWeb ? ["web"] : [])];
+              for (let i = 0; i < screensToSet.length; i++) {
+                const screen = screensToSet[i];
+                try {
+                  await sendDeviceChange({ action: "set-default", name: presetName, screen });
+                } catch (err) {
+                  state.obPartialSaveRetry = {
+                    name: presetName,
+                    presetSignature: currentSig,
+                    remainingScreens: screensToSet.slice(i),
+                  };
+                  throw err;
+                }
               }
               if (!stillOnStep4()) return;
+              state.obPartialSaveRetry = null;
               state.obOverwriteConflictName = null;
-              state.obPendingDefaultSaveName = null;
+              state.obOverwriteBlockedReason = null;
               state.obStep4DraftDirty = false;
+              state.obStep4DraftInitialized = false;
               state.obReuseSelection = presetName;
               state.obChosenPresetName = presetName;
               showToast(t("obDevicesToastSaved", { name: presetName }));
@@ -2621,11 +2768,20 @@
               await goObStep(5);
             } catch (err) {
               if (!stillOnStep4()) return;
-              if (savedPresetThisAttempt) {
-                state.obPendingDefaultSaveName = presetName;
-              }
-              if (err?.status === 409 && !effectiveAllowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
+              if (state.obPartialSaveRetry && err?.status === 409) {
+                const latestPreset = state.deviceData?.presets?.[presetName];
+                if (!latestPreset) {
+                  state.obPartialSaveRetry = null;
+                  state.devicesError = t("obDevicesExternalDeleted", { name: presetName });
+                } else if (presetSignature(latestPreset) !== currentSig) {
+                  state.obPartialSaveRetry = null;
+                  state.devicesError = t("obDevicesExternalModified", { name: presetName });
+                } else {
+                  state.devicesError = String(err?.message ?? err);
+                }
+              } else if (err?.status === 409 && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, presetName)) {
                 state.obOverwriteConflictName = presetName;
+                state.obOverwriteBlockedReason = getUnsafeObCollisionReason(state.deviceData, presetName, preset, wantApp, wantWeb);
                 state.devicesError = null;
               } else {
                 state.devicesError = String(err?.message ?? err);
@@ -2643,9 +2799,14 @@
             backToListBtn.addEventListener("click", () => {
               state.obStep4Mode = "reuse";
               state.obOverwriteConflictName = null;
+              state.obOverwriteBlockedReason = null;
               state.obValidationError = null;
               state.obWidthError = null;
               state.devicesError = null;
+              clearObPartialSaveRetry();
+              if (!state.obStep4DraftDirty) {
+                state.obStep4DraftInitialized = false;
+              }
               if (!state.obReuseSelection || !sortedNames.includes(state.obReuseSelection)) {
                 state.obReuseSelection = sortedNames[0] ?? null;
               }
@@ -2657,36 +2818,89 @@
           if (state.devicesError) {
             const errBanner = buildBanner("fail", "alert", null, state.devicesError);
             errBanner.setAttribute("role", "alert");
-            content.append(node("div", "ob-step4-banner-wrap", errBanner));
+            errBanner.dataset.obStep4FooterAlert = "error";
+            footerAlertNodes.push(errBanner);
           }
 
           if (state.obOverwriteConflictName) {
-            const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
-            overwriteBtn.type = "button";
-            overwriteBtn.disabled = state.devicesBusy;
-            overwriteBtn.dataset.obOverwriteConfirm = "true";
-            overwriteBtn.addEventListener("click", () => void saveNewPreset(true));
+            const blockedReason = state.obOverwriteBlockedReason;
+            if (blockedReason) {
+              const msgKey = blockedReason === "web"
+                ? "obDevicesCollisionBlockedWeb"
+                : blockedReason === "app"
+                  ? "obDevicesCollisionBlockedApp"
+                  : "obDevicesCollisionBlockedDefault";
 
-            const cancelBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stDevicesCancel"));
-            cancelBtn.type = "button";
-            cancelBtn.disabled = state.devicesBusy;
-            cancelBtn.dataset.obOverwriteCancel = "true";
-            cancelBtn.addEventListener("click", () => {
-              state.obOverwriteConflictName = null;
-              render();
-              overlayEl?.querySelector("#al-ob-preset-name")?.focus();
-            });
+              const renameBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("obDevicesRenameCta"));
+              renameBtn.type = "button";
+              renameBtn.disabled = state.devicesBusy;
+              renameBtn.dataset.obOverwriteRename = "true";
+              renameBtn.addEventListener("click", () => {
+                state.obOverwriteConflictName = null;
+                state.obOverwriteBlockedReason = null;
+                render();
+                const inp = overlayEl?.querySelector("#al-ob-preset-name");
+                if (inp) { inp.focus(); inp.select?.(); }
+              });
 
-            const conflictBanner = buildBanner(
-              "fail",
-              "alert",
-              null,
-              t("obDevicesNameConflict", { name: state.obOverwriteConflictName }),
-              [overwriteBtn, cancelBtn],
-            );
-            conflictBanner.setAttribute("role", "alert");
-            conflictBanner.dataset.obOverwriteBanner = "true";
-            content.append(node("div", "ob-step4-banner-wrap", conflictBanner));
+              const useExistingBtn = node("button", "al-btn al-btn--sm", t("obDevicesUseExistingCta"));
+              useExistingBtn.type = "button";
+              useExistingBtn.disabled = state.devicesBusy;
+              useExistingBtn.dataset.obOverwriteUseExisting = "true";
+              useExistingBtn.addEventListener("click", () => {
+                const targetName = state.obOverwriteConflictName;
+                state.obStep4Mode = "reuse";
+                if (targetName && sortedNames.includes(targetName)) {
+                  state.obReuseSelection = targetName;
+                }
+                state.obOverwriteConflictName = null;
+                state.obOverwriteBlockedReason = null;
+                state.devicesError = null;
+                clearObPartialSaveRetry();
+                render();
+              });
+
+              const blockedBanner = buildBanner(
+                "fail",
+                "alert",
+                null,
+                t(msgKey, { name: state.obOverwriteConflictName }),
+                [renameBtn, useExistingBtn],
+              );
+              blockedBanner.setAttribute("role", "alert");
+              blockedBanner.dataset.obOverwriteBlocked = blockedReason;
+              blockedBanner.dataset.obStep4FooterAlert = "collision";
+              footerAlertNodes.push(blockedBanner);
+            } else {
+              const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
+              overwriteBtn.type = "button";
+              overwriteBtn.disabled = state.devicesBusy;
+              overwriteBtn.dataset.obOverwriteConfirm = "true";
+              overwriteBtn.addEventListener("click", () => void saveNewPreset(true));
+
+              const cancelBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stDevicesCancel"));
+              cancelBtn.type = "button";
+              cancelBtn.disabled = state.devicesBusy;
+              cancelBtn.dataset.obOverwriteCancel = "true";
+              cancelBtn.addEventListener("click", () => {
+                state.obOverwriteConflictName = null;
+                state.obOverwriteBlockedReason = null;
+                render();
+                overlayEl?.querySelector("#al-ob-preset-name")?.focus();
+              });
+
+              const conflictBanner = buildBanner(
+                "fail",
+                "alert",
+                null,
+                t("obDevicesNameConflict", { name: state.obOverwriteConflictName }),
+                [overwriteBtn, cancelBtn],
+              );
+              conflictBanner.setAttribute("role", "alert");
+              conflictBanner.dataset.obOverwriteBanner = "true";
+              conflictBanner.dataset.obStep4FooterAlert = "collision";
+              footerAlertNodes.push(conflictBanner);
+            }
           }
 
           // Left column: Mobile devices (flat hairline list + rescan)
@@ -2728,21 +2942,30 @@
                 }
                 state.obStep4DraftDirty = true;
                 state.obValidationError = null;
+                state.obOverwriteConflictName = null;
+                state.obOverwriteBlockedReason = null;
+                clearObPartialSaveRetry();
                 syncObDefaultScopesForTargets();
                 render();
               });
-              deviceList.append(
-                node("label", "ob-step4-device-row",
-                  cb,
-                  node("span", "ob-step4-device-row__text",
-                    dev.device,
-                    node("small", "ob-step4-device-row__sub", formatDeviceKindSubtitle(dev, offline)),
-                  ),
+              const titleLine = offline
+                ? node("span", "ob-step4-device-row__title-line",
+                    node("span", "ob-step4-device-row__name", dev.device),
+                    node("span", "ob-step4-offline-badge", t("stDevicesOfflineBadge")),
+                  )
+                : dev.device;
+              const rowEl = node("label", "ob-step4-device-row",
+                cb,
+                node("span", "ob-step4-device-row__text",
+                  titleLine,
+                  node("small", "ob-step4-device-row__sub", formatDeviceKindSubtitle(dev, offline)),
                 ),
               );
+              if (offline) rowEl.dataset.deviceOffline = "true";
+              deviceList.append(rowEl);
             };
-            for (const dev of mobiles) appendDeviceRow(dev, false);
             for (const saved of offlineSaved) appendDeviceRow(saved, true);
+            for (const dev of mobiles) appendDeviceRow(dev, false);
             mobileGroup.append(deviceList);
           }
 
@@ -2764,6 +2987,9 @@
               }
               state.obStep4DraftDirty = true;
               state.obValidationError = null;
+              state.obOverwriteConflictName = null;
+              state.obOverwriteBlockedReason = null;
+              clearObPartialSaveRetry();
               syncObDefaultScopesForTargets();
               render();
             });
@@ -2787,6 +3013,9 @@
             }
             state.obStep4DraftDirty = true;
             state.obValidationError = null;
+            state.obOverwriteConflictName = null;
+            state.obOverwriteBlockedReason = null;
+            clearObPartialSaveRetry();
             state.obWidthError = null;
             state.obCustomWidth = "";
             state.obCustomWidthOpen = false;
@@ -2871,11 +3100,10 @@
             const pos = nameInput.selectionStart;
             state.obPresetName = nameInput.value;
             state.obStep4DraftDirty = true;
-            if (state.obPendingDefaultSaveName && state.obPendingDefaultSaveName !== state.obPresetName.trim()) {
-              state.obPendingDefaultSaveName = null;
-            }
+            clearObPartialSaveRetry();
             if (state.obOverwriteConflictName || state.obValidationError) {
               state.obOverwriteConflictName = null;
+              state.obOverwriteBlockedReason = null;
               state.obValidationError = null;
               render();
               const nextInput = overlayEl?.querySelector("#al-ob-preset-name");
@@ -2915,6 +3143,9 @@
                 state.obSetWebDefault = hasWebSelected;
               }
               state.obStep4DraftDirty = true;
+              state.obOverwriteConflictName = null;
+              state.obOverwriteBlockedReason = null;
+              clearObPartialSaveRetry();
               render();
             });
 
@@ -2940,6 +3171,9 @@
               state.obSetAppDefault = appCb.checked;
               if (!state.obSetAppDefault && !state.obSetWebDefault) state.obSetDefault = false;
               state.obStep4DraftDirty = true;
+              state.obOverwriteConflictName = null;
+              state.obOverwriteBlockedReason = null;
+              clearObPartialSaveRetry();
               render();
             });
             const appScopeLabel = node("label", `ob-step4-scope${hasMobileSelected ? "" : " is-disabled"}`,
@@ -2959,6 +3193,9 @@
               state.obSetWebDefault = webCb.checked;
               if (!state.obSetAppDefault && !state.obSetWebDefault) state.obSetDefault = false;
               state.obStep4DraftDirty = true;
+              state.obOverwriteConflictName = null;
+              state.obOverwriteBlockedReason = null;
+              clearObPartialSaveRetry();
               render();
             });
             const webScopeLabel = node("label", `ob-step4-scope${hasWebSelected ? "" : " is-disabled"}`,
@@ -2974,9 +3211,10 @@
           }
 
           if (state.obValidationError) {
-            const errEl = node("p", "ob-step4-error", state.obValidationError);
-            errEl.setAttribute("role", "alert");
-            content.append(errEl);
+            const valBanner = buildBanner("fail", "alert", null, state.obValidationError);
+            valBanner.setAttribute("role", "alert");
+            valBanner.dataset.obStep4FooterAlert = "validation";
+            footerAlertNodes.push(valBanner);
           }
 
           content.append(node("p", "ob-step4-hint", t("obDevicesSharedNotice")));
@@ -2988,6 +3226,11 @@
               state.devicesBusy || totalSelected === 0,
             ),
           );
+        }
+
+        if (footerAlertNodes.length > 0) {
+          step4FooterAlerts = node("div", "ob-step4-footer-alerts", ...footerAlertNodes);
+          step4FooterAlerts.dataset.obStep4FooterAlerts = "true";
         }
       }
 
@@ -3098,7 +3341,7 @@
       }
 
       footer.append(footerRight);
-      card.append(stage, footer);
+      card.append(stage, ...(step4FooterAlerts ? [step4FooterAlerts] : []), footer);
 
       const shell = node("div", "ob-shell", card);
       return node("div", "al-desktop-overlay al-desktop-overlay--onboarding", shell);
@@ -4140,6 +4383,8 @@
       if (d.obDefaultScope) return `input[data-ob-default-scope="${esc(d.obDefaultScope)}"]`;
       if (d.obOverwriteConfirm) return `button[data-ob-overwrite-confirm="true"]`;
       if (d.obOverwriteCancel) return `button[data-ob-overwrite-cancel="true"]`;
+      if (d.obOverwriteRename) return `button[data-ob-overwrite-rename="true"]`;
+      if (d.obOverwriteUseExisting) return `button[data-ob-overwrite-use-existing="true"]`;
       if (d.promptMode) return `button[data-prompt-mode="${esc(d.promptMode)}"]`;
       if (d.obNav) return `button[data-ob-nav="${esc(d.obNav)}"]`;
       if (d.stepJump) return `button[data-step-jump="${esc(d.stepJump)}"]`;
