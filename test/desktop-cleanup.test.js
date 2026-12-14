@@ -794,6 +794,9 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
                 status: await window.__TAURI__.core.invoke("get_cli_status"),
               };
             }
+            if (cmd === "set_desktop_language") {
+              return { language: args?.language ?? "ko" };
+            }
             if (cmd === "run_desktop_cleanup_command") {
               s.sidecarCleanupCalls++;
               if (s.failSidecarOnce) {
@@ -877,6 +880,7 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
     await evaluate(`document.querySelector('[data-settings-tab="general"]').click()`);
     await waitFor(`Boolean(document.querySelector('button[data-st-lang="${langCode}"]'))`);
     await evaluate(`document.querySelector('button[data-st-lang="${langCode}"]').click()`);
+    await waitFor(`document.querySelector('button[data-st-lang="${langCode}"]')?.getAttribute("aria-pressed") === "true"`);
     await evaluate(`document.querySelector('[data-settings-tab="cli"]').click()`);
     await waitFor(`Boolean(document.querySelector('button[data-cleanup-trigger="cli_and_skills"]'))`);
   };

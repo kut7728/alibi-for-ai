@@ -1640,3 +1640,75 @@ test("single atomic snapshot prevents torn reads under concurrency and preserves
   write(configPath, '{"presets":{},"legacyState":"invalid"}');
   await assert.rejects(readConfig(), /Invalid presets/);
 });
+
+test("atomic rename with preset content and defaultScopes preserves original preset on collision or invalid payload", async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "alibai-atomic-rename-"));
+  const configDir = mkdtempSync(join(tmpdir(), "alibai-atomic-rename-cfg-"));
+  const prevConfigDir = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (prevConfigDir === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfigDir;
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(configDir, { recursive: true, force: true });
+  });
+
+  const configPath = join(configDir, "config.json");
+  write(configPath, JSON.stringify({
+    presets: {
+      alpha: { targets: [], web: { widths: [390, 1280] } },
+      existing: { targets: [], web: { widths: [768] } },
+    },
+    defaultPresets: { web: "alpha" },
+  }, null, 2));
+
+  const viewer = await startViewer(repo);
+  t.after(() => new Promise((resolve) => viewer.server.close(resolve)));
+  const put = async (payload, revision) => fetch(viewer.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+    body: JSON.stringify(payload),
+  });
+
+  const initial = await (await fetch(viewer.url + "api/devices")).json();
+
+  // 1. Collision with existing name rejects (409) and preserves original alpha + existing untouched on disk.
+  const collision = await put({
+    action: "rename",
+    name: "alpha",
+    newName: "existing",
+    preset: { targets: [], web: { widths: [375, 1440] } },
+    defaultScopes: { web: false },
+  }, initial.revision);
+  assert.equal(collision.status, 409);
+  const afterCollision = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.deepEqual(afterCollision.presets.alpha, { targets: [], web: { widths: [390, 1280] } });
+  assert.deepEqual(afterCollision.presets.existing, { targets: [], web: { widths: [768] } });
+  assert.deepEqual(afterCollision.defaultPresets, { web: "alpha" });
+
+  // 2. Invalid preset payload rejects (400) and preserves original alpha untouched on disk.
+  const invalid = await put({
+    action: "rename",
+    name: "alpha",
+    newName: "beta-invalid",
+    preset: { targets: [], web: { widths: [-1] } },
+  }, initial.revision);
+  assert.equal(invalid.status, 400);
+  const afterInvalid = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.deepEqual(Object.keys(afterInvalid.presets).sort(), ["alpha", "existing"]);
+  assert.deepEqual(afterInvalid.presets.alpha, { targets: [], web: { widths: [390, 1280] } });
+
+  // 3. Valid atomic rename + content edit + defaultScopes succeeds in a single PUT.
+  const okRes = await put({
+    action: "rename",
+    name: "alpha",
+    newName: "beta",
+    preset: { targets: [], web: { widths: [375, 768, 1440] } },
+    defaultScopes: { app: true, web: false },
+  }, initial.revision);
+  assert.equal(okRes.status, 200);
+  const afterOk = JSON.parse(readFileSync(configPath, "utf8"));
+  assert.equal(Object.hasOwn(afterOk.presets, "alpha"), false);
+  assert.deepEqual(afterOk.presets.beta, { targets: [], web: { widths: [375, 768, 1440] } });
+  assert.deepEqual(afterOk.defaultPresets, { app: "beta" });
+});

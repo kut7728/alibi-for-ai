@@ -6199,3 +6199,399 @@ test("Desktop Settings renewal: row-centric layout, General tab prefs, mouse & k
 
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
+
+test("PR #114 cross-review 5 must-fixes: tray re-entry & cleanupBusy guard, focus preservation (incl. Auto-check Updates), atomic preset rename+edit failure, language save failure consistency, preset delete confirm (0 writes pre-confirm), and macOS 12.0 @container fallback at 640x480 Japanese", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, configDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude", "codex"],
+    seedRun: true,
+    seedPresets: {
+      presets: {
+        alpha: { targets: [], web: { widths: [390, 1280] } },
+        existing: { targets: [], web: { widths: [768] } },
+      },
+      defaultPresets: { web: "alpha" },
+    },
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") consoleErrors.push(params.exceptionDetails?.text || "exception");
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1060, height: 780, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      const listeners = new Map();
+      window.__fx = {
+        diskLang: "ko",
+        failNextLangSave: false,
+        autoCheck: true,
+        putLog: [],
+        failNextPresetPut: null,
+        holdCleanup: false,
+        releaseCleanup: null,
+        cleanupStarted: 0,
+        emit: (name, payload) => {
+          for (const cb of (listeners.get(name) || [])) cb({ payload });
+        },
+      };
+
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const reqUrl = typeof input === "string" ? input : input?.url || "";
+        if (reqUrl.includes("/api/devices") && (init?.method || "GET").toUpperCase() === "PUT") {
+          const parsedBody = init?.body ? JSON.parse(init.body) : null;
+          window.__fx.putLog.push(parsedBody);
+          if (window.__fx.failNextPresetPut) {
+            const mode = window.__fx.failNextPresetPut;
+            window.__fx.failNextPresetPut = null;
+            if (mode === 500) {
+              return new Response("Injected preset save failure", { status: 500, headers: { "Content-Type": "text/plain" } });
+            }
+          }
+        }
+        return origFetch(input, init);
+      };
+
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            if (!listeners.has(name)) listeners.set(name, []);
+            listeners.get(name).push(cb);
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: window.__fx.autoCheck,
+                language: window.__fx.diskLang,
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "set_autostart_enabled") return Boolean(args?.enabled);
+            if (cmd === "set_desktop_language") {
+              if (window.__fx.failNextLangSave) {
+                window.__fx.failNextLangSave = false;
+                throw new Error("EACCES: desktop.json read-only");
+              }
+              window.__fx.diskLang = args?.language ?? window.__fx.diskLang;
+              return { language: window.__fx.diskLang };
+            }
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: window.__fx.autoCheck,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            if (cmd === "set_auto_check_updates") {
+              window.__fx.autoCheck = Boolean(args?.enabled);
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: window.__fx.autoCheck,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            if (cmd === "uninstall_cli_command") {
+              window.__fx.cleanupStarted++;
+              if (window.__fx.holdCleanup) {
+                await new Promise((resolve) => { window.__fx.releaseCleanup = resolve; });
+                window.__fx.holdCleanup = false;
+              }
+              return { removed: [], skipped: [], failed: [], alreadyAbsent: true, status: null };
+            }
+            if (cmd === "run_desktop_cleanup_command") {
+              return { skills: { removed: [], skipped: [], failed: [] }, runs: null, presets: null, pendingLeftovers: [] };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor("window.AlibaiDesktopUI && window.AlibaiDesktopUI.isActive()");
+
+  // ── Must-Fix #3B: Desktop language save failure keeps disk, localStorage, and UI in sync ──
+  await evaluate('document.getElementById("settings-toggle").click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+  assert.equal(await evaluate('localStorage.getItem("alibai-lang")'), "ko");
+
+  await evaluate('window.__fx.failNextLangSave = true; document.querySelector(\'button[data-st-lang="ja"]\').focus(); document.querySelector(\'button[data-st-lang="ja"]\').click();');
+  await waitFor('Boolean(document.querySelector(\'[data-st-lang-error="true"]\'))');
+  const langFailState = await evaluate(`({
+    diskLang: window.__fx.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    paneTitle: document.querySelector(".al-settings-pane-title")?.textContent,
+    koPressed: document.querySelector('button[data-st-lang="ko"]')?.getAttribute("aria-pressed"),
+    jaPressed: document.querySelector('button[data-st-lang="ja"]')?.getAttribute("aria-pressed"),
+    errorText: document.querySelector('[data-st-lang-error="true"]')?.textContent?.trim(),
+    activeTag: document.activeElement?.dataset?.stLang || document.activeElement?.tagName,
+  })`);
+  assert.equal(langFailState.diskLang, "ko");
+  assert.equal(langFailState.storageLang, "ko", "localStorage must not diverge from disk on language save failure");
+  assert.equal(langFailState.paneTitle, "일반", "UI must stay in previous disk language on save failure");
+  assert.equal(langFailState.koPressed, "true");
+  assert.equal(langFailState.jaPressed, "false");
+  assert.ok(langFailState.errorText.includes("EACCES"), `expected surfaced error, got: ${langFailState.errorText}`);
+  assert.equal(langFailState.activeTag, "ja", "focus must stay on interacted language button after re-render");
+
+  // ── Must-Fix #2: Focus preservation across tab switches AND Auto-check Updates switch re-render ──
+  for (const tab of ["cli", "agents", "devices", "updates", "general"]) {
+    await evaluate(`document.querySelector('.al-settings-nav button[data-settings-tab="${tab}"]').click()`);
+    await waitFor(`document.querySelector('.al-settings-nav button[data-settings-tab="${tab}"]')?.getAttribute("aria-current") === "page"`);
+    const focused = await evaluate('({ tab: document.activeElement?.dataset?.settingsTab, isBody: document.activeElement === document.body })');
+    assert.equal(focused.isBody, false, `tab switch to ${tab} must not drop focus to document.body`);
+    assert.equal(focused.tab, tab, `tab switch to ${tab} must preserve focus on active tab button`);
+  }
+
+  // Explicitly test Auto-check Updates switch focus preservation across async IPC + re-render
+  await evaluate('document.querySelector(\'.al-settings-nav button[data-settings-tab="updates"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-st-auto-check-updates="true"]\'))');
+  await evaluate('const sw = document.querySelector(\'button[data-st-auto-check-updates="true"]\'); sw.focus(); sw.click();');
+  await waitFor('document.querySelector(\'button[data-st-auto-check-updates="true"]\')?.getAttribute("aria-checked") === "false"');
+  const autoSwitchFocus = await evaluate('({ attr: document.activeElement?.dataset?.stAutoCheckUpdates, isBody: document.activeElement === document.body })');
+  assert.equal(autoSwitchFocus.isBody, false, "Auto-check Updates toggle must not drop focus to document.body");
+  assert.equal(autoSwitchFocus.attr, "true", "Focus must remain on Auto-check Updates switch after re-render");
+
+  // ── Must-Fix #1A: Repeated tray re-entry preserves Devices preset edit draft ──
+  await evaluate('document.querySelector(\'.al-settings-nav button[data-settings-tab="devices"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-focus-key="st-preset-edit:alpha"]\'))');
+  await evaluate('document.querySelector(\'button[data-focus-key="st-preset-edit:alpha"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-st-preset-name"))');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-st-preset-name");
+    inp.value = "alpha-draft";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector('button[data-focus-key="st-edit-web-width:768"]').click();
+  })()`);
+  await waitFor('document.querySelector(\'button[data-focus-key="st-edit-web-width:768"]\')?.getAttribute("aria-pressed") === "true"');
+
+  // Repeated tray re-entry to devices tab must NOT wipe the unsaved edit draft!
+  await evaluate('window.__fx.emit("alibai://open-settings", { tab: "devices", checkUpdates: false })');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(await evaluate('document.getElementById("al-st-preset-name")?.value'), "alpha-draft", "tray re-entry to devices must preserve preset editor draft");
+  assert.equal(await evaluate('document.querySelector(\'button[data-focus-key="st-edit-web-width:768"]\')?.getAttribute("aria-pressed")'), "true");
+
+  // Tray re-entry to another tab then returning to devices also preserves the edit draft!
+  await evaluate('window.__fx.emit("alibai://open-settings", { tab: "general", checkUpdates: false })');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+  await evaluate('document.querySelector(\'.al-settings-nav button[data-settings-tab="devices"]\').click()');
+  await waitFor('Boolean(document.getElementById("al-st-preset-name"))');
+  assert.equal(await evaluate('document.getElementById("al-st-preset-name")?.value'), "alpha-draft", "switching tabs after tray re-entry must preserve preset editor draft");
+
+  // ── Must-Fix #3A: Preset rename + content edit failure preserves original preset on disk & UI ──
+  await evaluate('window.__fx.putLog = []; window.__fx.failNextPresetPut = 500; document.querySelector(\'button[data-focus-key="st-edit-save"]\').click();');
+  await waitFor('Boolean(document.querySelector(".al-st-row__err"))');
+  assert.equal(await evaluate('window.__fx.putLog.length'), 1, "rename+edit must send a single atomic PUT");
+  assert.equal(await evaluate('window.__fx.putLog[0]?.action'), "rename");
+  assert.equal(await evaluate('window.__fx.putLog[0]?.newName'), "alpha-draft");
+  assert.deepEqual(await evaluate('window.__fx.putLog[0]?.preset?.web?.widths'), [390, 768, 1280]);
+
+  const diskAfterSaveFail = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
+  assert.deepEqual(diskAfterSaveFail.presets.alpha, { targets: [], web: { widths: [390, 1280] } }, "original preset alpha must remain intact on disk after failed rename+edit");
+  assert.equal(Object.hasOwn(diskAfterSaveFail.presets, "alpha-draft"), false, "failed rename+edit must not create partial new preset on disk");
+  assert.deepEqual(diskAfterSaveFail.defaultPresets, { web: "alpha" });
+  assert.equal(await evaluate('document.getElementById("al-st-preset-name")?.value'), "alpha-draft", "editor draft must stay open after save failure");
+
+  // Cancel editor -> returns to list with original alpha intact in UI too
+  await evaluate('document.querySelector(\'button[data-focus-key="st-edit-cancel"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'[data-preset-row="alpha"]\'))');
+
+  // ── Must-Fix #4: Device preset deletion requires explicit confirmation (0 writes before confirm) ──
+  await evaluate('window.__fx.putLog = []; document.querySelector(\'button[data-preset-delete-trigger="existing"]\').click();');
+  await waitFor('Boolean(document.querySelector(\'[data-preset-delete-dialog="true"]\'))');
+  assert.equal(await evaluate('window.__fx.putLog.length'), 0, "clicking Delete must perform 0 writes before confirm");
+  assert.equal(await evaluate('document.activeElement?.dataset?.presetDeleteCancel'), "true", "Delete confirm dialog must focus Cancel");
+
+  // Tray re-entry while preset delete confirm is open must preserve confirmation dialog!
+  await evaluate('window.__fx.emit("alibai://open-settings", { tab: "general", checkUpdates: false })');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(await evaluate('Boolean(document.querySelector(\'[data-preset-delete-dialog="true"]\'))'), true, "tray re-entry must not dismiss open preset delete confirmation");
+
+  // Cancel via Escape -> 0 writes, preset still on disk, focus returns to Delete trigger
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+  await waitFor('!document.querySelector(\'[data-preset-delete-dialog="true"]\')');
+  assert.equal(await evaluate('window.__fx.putLog.length'), 0, "cancelling preset delete must perform 0 writes");
+  assert.equal(await evaluate('document.activeElement?.dataset?.presetDeleteTrigger'), "existing", "cancelling preset delete must restore focus to Delete button");
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets, "existing"), true);
+
+  // Confirm deletion -> deletes preset on disk & UI
+  await evaluate('document.querySelector(\'button[data-preset-delete-trigger="existing"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-preset-delete-confirm="existing"]\'))');
+  await evaluate('document.querySelector(\'button[data-preset-delete-confirm="existing"]\').click()');
+  await waitFor('!document.querySelector(\'[data-preset-row="existing"]\')');
+  assert.equal(await evaluate('window.__fx.putLog.length'), 1);
+  assert.equal(await evaluate('window.__fx.putLog[0]?.action'), "delete");
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets, "existing"), false);
+
+  // ── Must-Fix #1B: Preserve cleanup confirm dialog on tray re-entry & protect in-flight cleanupBusy IPC ──
+  await evaluate('document.querySelector(\'.al-settings-nav button[data-settings-tab="cli"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-cleanup-trigger="cli_and_skills"]\'))');
+  await evaluate('document.querySelector(\'button[data-cleanup-trigger="cli_and_skills"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'[data-cleanup-dialog="true"]\'))');
+
+  // Tray re-entry while cleanup confirm is open must preserve it
+  await evaluate('window.__fx.emit("alibai://open-settings", { tab: "updates", checkUpdates: false })');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(await evaluate('Boolean(document.querySelector(\'[data-cleanup-dialog="true"]\'))'), true, "tray re-entry must preserve open cleanup confirmation dialog");
+
+  // Hold cleanup IPC in flight -> tray re-entry, Escape, Cmd+,, backdrop click, Close must ALL be blocked!
+  await evaluate('window.__fx.holdCleanup = true; document.querySelector(\'button[data-cleanup-confirm="cli_and_skills"]\').click();');
+  await waitFor('typeof window.__fx.releaseCleanup === "function"');
+  await evaluate(`(() => {
+    window.__fx.emit("alibai://open-settings", { tab: "general", checkUpdates: false });
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }));
+    document.querySelector(".al-desktop-overlay--modal")?.click();
+    document.querySelector('button[data-settings-close="true"]')?.click();
+  })()`);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-mac-window--settings"))'), true, "Settings must not close while cleanupBusy is true");
+  assert.equal(await evaluate('Boolean(document.querySelector(\'[data-cleanup-dialog="true"]\'))'), true, "Cleanup confirmation must not disappear while cleanupBusy is true");
+  assert.equal(await evaluate('document.querySelector(\'button[data-settings-close="true"]\')?.disabled'), true);
+
+  // Release held cleanup IPC -> settles cleanly
+  await evaluate('window.__fx.releaseCleanup();');
+  await waitFor('!document.querySelector(\'[data-cleanup-dialog="true"]\') && !document.querySelector(\'button[data-settings-close="true"]\')?.disabled');
+
+  // ── Must-Fix #5: macOS 12.0 CSS Container Queries fallback at 640x480 Japanese ──
+  // Switch cleanly to Japanese (disk + localStorage + UI all sync)
+  await evaluate('document.querySelector(\'.al-settings-nav button[data-settings-tab="general"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-st-lang="ja"]\'))');
+  await evaluate('document.querySelector(\'button[data-st-lang="ja"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "一般"');
+  assert.equal(await evaluate('window.__fx.diskLang'), "ja");
+  assert.equal(await evaluate('localStorage.getItem("alibai-lang")'), "ja");
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+
+  const checkJapanese640 = async (label) => {
+    for (const tab of ["general", "cli", "agents", "devices", "updates"]) {
+      await evaluate(`document.querySelector('.al-settings-tabs button[data-settings-tab-narrow="${tab}"]').click()`);
+      await waitFor(`document.querySelector('.al-settings-tabs button[data-settings-tab-narrow="${tab}"]')?.getAttribute("aria-current") === "page"`);
+      const m = await evaluate(`(() => {
+        const win = document.querySelector(".al-mac-window--settings");
+        const side = document.querySelector(".al-settings-sidebar");
+        const tabs = document.querySelector(".al-settings-tabs");
+        const hdr = document.querySelector(".al-settings-pane-header");
+        const title = document.querySelector(".al-settings-pane-title");
+        const closeBtn = document.querySelector('button[data-settings-close="true"]');
+        const body = document.querySelector(".al-settings-pane-body");
+        const winR = win.getBoundingClientRect();
+        const hdrR = hdr.getBoundingClientRect();
+        const titleR = title.getBoundingClientRect();
+        const closeR = closeBtn.getBoundingClientRect();
+        const overlap = titleR.left < closeR.right - 1 && titleR.right > closeR.left + 1 && titleR.top < closeR.bottom - 1 && titleR.bottom > closeR.top + 1;
+        return {
+          sideHidden: getComputedStyle(side).display === "none",
+          tabsVisible: getComputedStyle(tabs).display === "flex",
+          titleVisible: titleR.width > 10 && titleR.height > 10 && titleR.left >= hdrR.left - 1 && titleR.right <= hdrR.right + 1,
+          closeVisible: closeR.width > 20 && closeR.height > 16 && closeR.left >= hdrR.left - 1 && closeR.right <= winR.right + 1,
+          closeText: closeBtn.textContent.trim(),
+          overlap,
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          winOverflow: win.scrollWidth - win.clientWidth,
+          bodyOverflow: body.scrollWidth - body.clientWidth,
+          focusedNarrowTab: document.activeElement?.dataset?.settingsTabNarrow,
+        };
+      })()`);
+      assert.equal(m.sideHidden, true, `[${label} ${tab}] sidebar must hide: ${JSON.stringify(m)}`);
+      assert.equal(m.tabsVisible, true, `[${label} ${tab}] top tab bar must show: ${JSON.stringify(m)}`);
+      assert.equal(m.titleVisible, true, `[${label} ${tab}] Settings title must be visible & unclipped: ${JSON.stringify(m)}`);
+      assert.equal(m.closeVisible, true, `[${label} ${tab}] Close button must be visible & unclipped: ${JSON.stringify(m)}`);
+      assert.equal(m.closeText, "閉じる");
+      assert.equal(m.overlap, false, `[${label} ${tab}] title and Close button must not overlap: ${JSON.stringify(m)}`);
+      assert.equal(m.docOverflow, 0, `[${label} ${tab}] doc overflow: ${JSON.stringify(m)}`);
+      assert.equal(m.winOverflow, 0, `[${label} ${tab}] window overflow: ${JSON.stringify(m)}`);
+      assert.equal(m.bodyOverflow, 0, `[${label} ${tab}] body overflow: ${JSON.stringify(m)}`);
+      assert.equal(m.focusedNarrowTab, tab, `[${label} ${tab}] narrow tab click must preserve focus`);
+    }
+  };
+
+  // Standard mode (with @container)
+  await checkJapanese640("standard-container");
+
+  // Simulate macOS 12.0 WKWebView (no @container support): extract inner rules of @supports not (container-type: inline-size) and disable @container rules
+  const fallbackCheck = await evaluate(`(() => {
+    const sheets = [...document.styleSheets];
+    const desktopSheet = sheets.find((s) => s.href && s.href.includes("desktop-ui.css"));
+    if (!desktopSheet) return { ok: false, reason: "no desktop-ui.css" };
+    const fallbackCss = [];
+    for (let i = desktopSheet.cssRules.length - 1; i >= 0; i--) {
+      const rule = desktopSheet.cssRules[i];
+      if (typeof CSSContainerRule !== "undefined" && rule instanceof CSSContainerRule) {
+        desktopSheet.deleteRule(i);
+      } else if (typeof CSSSupportsRule !== "undefined" && rule instanceof CSSSupportsRule && /not\\s*\\(\\s*container-type:\\s*inline-size\\s*\\)/.test(rule.conditionText)) {
+        for (const inner of rule.cssRules) fallbackCss.push(inner.cssText);
+      }
+    }
+    if (fallbackCss.length === 0) return { ok: false, reason: "no @supports not (container-type: inline-size) rules found" };
+    const styleEl = document.createElement("style");
+    styleEl.dataset.qaFallbackTest = "true";
+    styleEl.textContent = fallbackCss.join("\\n");
+    document.head.append(styleEl);
+    return { ok: true, ruleCount: fallbackCss.length };
+  })()`);
+  assert.equal(fallbackCheck.ok, true, `macOS 12.0 CSS fallback extraction failed: ${JSON.stringify(fallbackCheck)}`);
+
+  // Re-verify all 5 tabs at 640x480 Japanese under simulated macOS 12.0 fallback mode (0 @container rules active!)
+  await checkJapanese640("macos12-fallback");
+
+  // Also verify 740x640 in fallback mode stacks controls cleanly under sidebar
+  await send("Emulation.setDeviceMetricsOverride", { width: 740, height: 640, deviceScaleFactor: 2, mobile: false });
+  await evaluate('document.querySelector(\'.al-settings-nav button[data-settings-tab="cli"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-cleanup-trigger="cli_and_skills"]\'))');
+  const mid740 = await evaluate(`(() => {
+    const side = document.querySelector(".al-settings-sidebar");
+    const row = document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').closest(".al-st-row");
+    const cols = getComputedStyle(row).gridTemplateColumns.trim().split(/\\s+/);
+    return {
+      sideVisible: getComputedStyle(side).display !== "none",
+      stackedSingleColumn: cols.length === 1,
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  })()`);
+  assert.equal(mid740.sideVisible, true);
+  assert.equal(mid740.stackedSingleColumn, true, `740px fallback must stack row controls into 1 column: ${JSON.stringify(mid740)}`);
+  assert.equal(mid740.docOverflow, 0);
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
