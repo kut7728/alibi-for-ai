@@ -71,12 +71,13 @@ const sameData = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const RUNS_TABLE_NARROW_MAX_WIDTH = 820;
 const RUNS_COL_STORAGE_KEY = "alibai-runs-columns";
 const RUNS_COL_MIN_TITLE = 170;
-const RUNS_COL_MIN_BRANCH = 136;
+const RUNS_COL_MIN_BRANCH = 188;
 const RUNS_COL_SELECT_W = 48;
-const RUNS_COL_EXHIBITS_W = 176;
-const RUNS_COL_STARTED_W = 192;
-const RUNS_COL_VERDICT_W = 116;
-const RUNS_COL_DEFAULT_TITLE_RATIO = 0.58;
+const RUNS_COL_EXHIBITS_W = 112;
+const RUNS_COL_STARTED_W = 134;
+const RUNS_COL_VERDICT_W = 112;
+const RUNS_COL_DEFAULT_TITLE_RATIO = 0.54;
+const GIT_BRANCH_ICON_PATH = "M230,64a30,30,0,1,0-36,29.4V112a10,10,0,0,1-10,10H96a21.84,21.84,0,0,0-10,2.42v-31a30,30,0,1,0-12,0v69.2a30,30,0,1,0,12,0V144a10,10,0,0,1,10-10h88a22,22,0,0,0,22-22V93.4A30.05,30.05,0,0,0,230,64ZM62,64A18,18,0,1,1,80,82,18,18,0,0,1,62,64ZM98,192a18,18,0,1,1-18-18A18,18,0,0,1,98,192ZM200,82a18,18,0,1,1,18-18A18,18,0,0,1,200,82Z";
 
 let savedRunsColumns = parseRunsColumns(readPreference(RUNS_COL_STORAGE_KEY));
 let applyRunsColumnsNow = null;
@@ -227,11 +228,115 @@ function targetIcon(web, hint) {
   return svg;
 }
 
-function platformBadge(platform) {
+function platformLabel(platform) {
   const web = platform === "web";
   const label = web ? t("webPlatform") : t("appPlatform");
   const os = { ios: "iOS", android: "Android", flutter: "Flutter" }[platform];
-  return el("span", `platform-badge ${web ? "web" : "app"}`, platformIcon(web), os ? `${label} · ${os}` : label);
+  return os ? `${label} · ${os}` : label;
+}
+
+function platformOutlineGlyph(web) {
+  const glyph = el("i", `platform-glyph ${web ? "browser" : "phone"}`);
+  glyph.setAttribute("aria-hidden", "true");
+  return glyph;
+}
+
+function runsPlatformIcon(platform) {
+  const web = platform === "web";
+  const label = platformLabel(platform);
+  const node = el("span", `run-platform ${web ? "web" : "app"}`, platformOutlineGlyph(web));
+  node.setAttribute("role", "img");
+  node.setAttribute("aria-label", label);
+  node.title = label;
+  node.dataset.platform = platform ?? "app";
+  node.dataset.platformKind = web ? "web" : "app";
+  return node;
+}
+
+function emptyStateMascot() {
+  const ns = "http://www.w3.org/2000/svg";
+  const node = (tag, attrs) => {
+    const elNode = document.createElementNS(ns, tag);
+    for (const [key, val] of Object.entries(attrs)) elNode.setAttribute(key, String(val));
+    return elNode;
+  };
+  const svg = node("svg", {
+    viewBox: "0 0 160 160",
+    width: "160",
+    height: "160",
+    "aria-hidden": "true",
+    focusable: "false",
+  });
+  const eyes = node("g", { class: "al-mascot-eyes" });
+  eyes.append(
+    node("ellipse", { cx: 68, cy: 80, rx: 4.2, ry: 5.6, class: "al-mascot-ink" }),
+    node("ellipse", { cx: 92, cy: 80, rx: 4.2, ry: 5.6, class: "al-mascot-ink" }),
+    node("circle", { cx: 69.6, cy: 78, r: 1.5, fill: "#fff" }),
+    node("circle", { cx: 93.6, cy: 78, r: 1.5, fill: "#fff" }),
+  );
+  svg.append(
+    node("ellipse", { cx: 80, cy: 148, rx: 40, ry: 5, class: "al-mascot-shadow" }),
+    node("ellipse", { cx: 66, cy: 141, rx: 10, ry: 6.5, class: "al-mascot-body" }),
+    node("ellipse", { cx: 94, cy: 141, rx: 10, ry: 6.5, class: "al-mascot-body" }),
+    node("ellipse", { cx: 80, cy: 88, rx: 46, ry: 49, class: "al-mascot-body" }),
+    node("ellipse", { cx: 60, cy: 62, rx: 13, ry: 7, transform: "rotate(-28 60 62)", fill: "#fff", opacity: ".24" }),
+    node("polyline", { points: "69,30 77,38 92,22", fill: "none", class: "al-mascot-body-stroke", "stroke-width": 6, "stroke-linecap": "round", "stroke-linejoin": "round" }),
+    eyes,
+    node("ellipse", { cx: 57, cy: 92, rx: 6.5, ry: 3.8, class: "al-mascot-cheek", opacity: ".55" }),
+    node("ellipse", { cx: 103, cy: 92, rx: 6.5, ry: 3.8, class: "al-mascot-cheek", opacity: ".55" }),
+    node("path", { d: "M75.5 90.5q4.5 4.5 9 0", fill: "none", class: "al-mascot-ink-stroke", "stroke-width": 2.4, "stroke-linecap": "round" }),
+    node("path", { d: "M50 104a5 5 0 0 1 5-5h14l4 4h32a5 5 0 0 1 5 5v30H50z", class: "al-mascot-paper-back" }),
+    node("rect", { x: 46, y: 108, width: 68, height: 34, rx: 5, class: "al-mascot-paper" }),
+    node("rect", { x: 56, y: 118, width: 22, height: 3.4, rx: 1.7, class: "al-mascot-paper-line" }),
+    node("circle", { cx: 47, cy: 123, r: 6.5, class: "al-mascot-body" }),
+    node("circle", { cx: 113, cy: 123, r: 6.5, class: "al-mascot-body" }),
+  );
+  return el("div", "empty-mascot", svg);
+}
+
+function gitBranchIcon() {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("class", "branch-glyph");
+  svg.setAttribute("viewBox", "0 0 256 256");
+  svg.setAttribute("fill", "currentColor");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const path = document.createElementNS(namespace, "path");
+  path.setAttribute("d", GIT_BRANCH_ICON_PATH);
+  svg.append(path);
+  return svg;
+}
+
+function splitMiddleEllipsis(text) {
+  if (!text || text.length < 16) return [text ?? "", ""];
+  const maxTail = Math.min(10, Math.floor(text.length * 0.4));
+  const minTail = 4;
+  let splitAt = -1;
+  for (let index = text.length - minTail; index >= text.length - maxTail; index--) {
+    const ch = text[index];
+    if (ch === "-" || ch === "_" || ch === "/" || ch === ".") {
+      splitAt = index;
+      break;
+    }
+  }
+  if (splitAt === -1 || splitAt < 6) {
+    splitAt = text.length - Math.min(7, maxTail);
+  }
+  return [text.slice(0, splitAt), text.slice(splitAt)];
+}
+
+function setMiddleEllipsis(element, text) {
+  const [start, end] = splitMiddleEllipsis(text);
+  const head = el("span", "name-start", start);
+  element.replaceChildren(head);
+  if (end) element.append(el("span", "name-end", end));
+  return element;
+}
+
+function platformBadge(platform) {
+  const web = platform === "web";
+  return el("span", `platform-badge ${web ? "web" : "app"}`, platformIcon(web), platformLabel(platform));
 }
 
 function evidenceTargetLabel(platform, item) {
@@ -261,6 +366,37 @@ function timestamp(value, compact = false) {
   const node = el("time", "mono", (compact ? formats.compact : formats.timestamp).format(new Date(value)));
   node.title = value;
   node.dateTime = value;
+  return node;
+}
+
+function pad2(number) {
+  return String(number).padStart(2, "0");
+}
+
+function formatRunsStarted(value, now = new Date()) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const year = date.getFullYear();
+  const mm = pad2(date.getMonth() + 1);
+  const dd = pad2(date.getDate());
+  const hh = pad2(date.getHours());
+  const min = pad2(date.getMinutes());
+  const sec = pad2(date.getSeconds());
+  const text = year === now.getFullYear()
+    ? `${mm}/${dd} ${hh}:${min}`
+    : `${pad2(year % 100)}/${mm}/${dd} ${hh}:${min}`;
+  const precise = `${year}-${mm}-${dd} ${hh}:${min}:${sec}`;
+  return { text, precise };
+}
+
+function runsStartedTimestamp(value) {
+  const formatted = formatRunsStarted(value);
+  if (!formatted) return el("span", "muted", t("notRecorded"));
+  const node = el("time", "mono run-started-time", formatted.text);
+  node.dateTime = value;
+  node.title = formatted.precise;
+  node.setAttribute("aria-label", formatted.precise);
   return node;
 }
 
@@ -860,12 +996,139 @@ function showList() {
     });
     observer.observe(tableBox);
   }
+  const branchMetaPopover = el("div", "branch-metadata");
+  branchMetaPopover.id = "branch-metadata-popover";
+  branchMetaPopover.setAttribute("popover", "auto");
+  branchMetaPopover.setAttribute("role", "dialog");
+  branchMetaPopover.setAttribute("aria-label", t("branchMetadataLabel"));
+  const branchMetaTitle = el("strong", "", t("branchWorktree"));
+  const branchMetaClose = el("button", "branch-meta-close", "×");
+  branchMetaClose.type = "button";
+  branchMetaClose.setAttribute("aria-label", t("closeBranchMetadata"));
+  const branchMetaHeader = el("div", "branch-meta-header", branchMetaTitle, branchMetaClose);
+  const branchMetaStatus = el("span", "sr-only");
+  branchMetaStatus.setAttribute("role", "status");
+
+  function createBranchMetaField(name, labelKey, copyAriaKey) {
+    const label = el("span", "branch-meta-label", t(labelKey));
+    const code = el("code", "branch-meta-code");
+    const copyBtn = el("button", "branch-meta-copy", t("copyText"));
+    copyBtn.type = "button";
+    copyBtn.setAttribute("aria-label", t(copyAriaKey));
+    const field = el("div", "branch-meta-field", label, el("div", "branch-meta-value", code, copyBtn));
+    field.dataset.field = name;
+    let resetTimer = 0;
+    copyBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      clearTimeout(resetTimer);
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+        await navigator.clipboard.writeText(code.textContent);
+        copyBtn.textContent = t("copiedText");
+        branchMetaStatus.textContent = t("copiedStatus");
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        copyBtn.textContent = t("selectedText");
+        branchMetaStatus.textContent = t("selectedStatus");
+      }
+      resetTimer = setTimeout(() => { copyBtn.textContent = t("copyText"); }, 1300);
+    });
+    return {
+      field,
+      code,
+      copyBtn,
+      reset: () => {
+        clearTimeout(resetTimer);
+        copyBtn.textContent = t("copyText");
+      },
+    };
+  }
+
+  const branchField = createBranchMetaField("branch", "branch", "copyBranch");
+  const worktreeField = createBranchMetaField("worktree", "worktreePath", "copyWorktreePath");
+  branchMetaPopover.append(branchMetaHeader, branchField.field, worktreeField.field, branchMetaStatus);
+
+  let activeBranchDisclosure = null;
+  let returnFocusOnClose = false;
+  let suppressNextBranchClick = null;
+
+  function positionBranchMetadata(button) {
+    if (!button?.isConnected) return;
+    const anchor = button.getBoundingClientRect();
+    const { width, height } = branchMetaPopover.getBoundingClientRect();
+    const left = Math.max(8, Math.min(anchor.right - width, window.innerWidth - width - 8));
+    const below = anchor.bottom + 6;
+    const top = below + height + 8 <= window.innerHeight ? below : Math.max(8, anchor.top - height - 6);
+    branchMetaPopover.style.left = `${Math.round(left)}px`;
+    branchMetaPopover.style.top = `${Math.round(top)}px`;
+  }
+
+  function openBranchMetadata(run, button) {
+    if (branchMetaPopover.matches(":popover-open")) {
+      const sameButton = activeBranchDisclosure === button;
+      returnFocusOnClose = sameButton;
+      branchMetaPopover.hidePopover();
+      if (sameButton) return;
+    }
+    activeBranchDisclosure = button;
+    const branchText = run.git?.branch ?? "";
+    const worktreeText = run.project?.worktree ?? "";
+    branchMetaTitle.textContent = worktreeText ? t("branchWorktree") : t("branch");
+    branchField.field.hidden = !branchText;
+    branchField.code.textContent = branchText;
+    branchField.reset();
+    worktreeField.field.hidden = !worktreeText;
+    worktreeField.code.textContent = worktreeText;
+    worktreeField.reset();
+    branchMetaStatus.textContent = "";
+    try { branchMetaPopover.showPopover({ source: button }); } catch { branchMetaPopover.showPopover(); }
+    button.setAttribute("aria-expanded", "true");
+    positionBranchMetadata(button);
+    const firstAction = [branchField, worktreeField].find((item) => !item.field.hidden)?.copyBtn ?? branchMetaClose;
+    firstAction.focus({ preventScroll: true });
+  }
+
+  branchMetaPopover.addEventListener("click", (ev) => ev.stopPropagation());
+  branchMetaPopover.addEventListener("beforetoggle", (ev) => {
+    if (ev.newState === "closed") {
+      const prev = activeBranchDisclosure;
+      if (prev) prev.setAttribute("aria-expanded", "false");
+      const shouldReturn = returnFocusOnClose || branchMetaPopover.contains(document.activeElement);
+      returnFocusOnClose = false;
+      activeBranchDisclosure = null;
+      if (shouldReturn && prev?.isConnected) {
+        queueMicrotask(() => prev.focus({ preventScroll: true }));
+      }
+    }
+  });
+  branchMetaClose.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    returnFocusOnClose = true;
+    branchMetaPopover.hidePopover();
+  });
+  branchMetaPopover.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && branchMetaPopover.matches(":popover-open")) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      returnFocusOnClose = true;
+      branchMetaPopover.hidePopover();
+    }
+  });
+
   const onWindowResize = () => {
     if (!table.isConnected) {
       window.removeEventListener("resize", onWindowResize);
       return;
     }
     if (!dragState) applyColumnWidths();
+    if (branchMetaPopover.matches(":popover-open")) {
+      if (activeBranchDisclosure?.isConnected) positionBranchMetadata(activeBranchDisclosure);
+      else branchMetaPopover.hidePopover();
+    }
   };
   window.addEventListener("resize", onWindowResize);
   const selection = new Map();
@@ -923,6 +1186,12 @@ function showList() {
   projectTrigger.hidden = true;
   const manage = targetButton("", "run-cleanup-toggle", () => setCleanup(true));
   manage.append(emptyCheckboxIcon(), el("span", "", t("selectRecords")));
+  const platformLegend = el("div", "platform-legend",
+    el("span", "platform-legend-item", platformOutlineGlyph(false), t("appPlatform")),
+    el("span", "platform-legend-item", platformOutlineGlyph(true), t("webPlatform")),
+  );
+  platformLegend.setAttribute("aria-label", t("platformLegend"));
+  const runsListRegion = el("div", "runs-list-region", tableBox, platformLegend);
   const listHeading = el("header", "case-list-heading", title, projectTrigger, projectOutlet);
   const selectedCount = el("strong", "run-cleanup-count");
   const selectedSep = el("span", "run-cleanup-sep");
@@ -972,6 +1241,7 @@ function showList() {
   }
 
   function setCleanup(active, focus = true) {
+    if (branchMetaPopover.matches(":popover-open")) branchMetaPopover.hidePopover();
     cleaning = active;
     cleanup.hidden = !active;
     manage.hidden = active;
@@ -1046,44 +1316,82 @@ function showList() {
 
   function updateRows() {
     for (const { key, button } of buttons) button.setAttribute("aria-pressed", String(key === filter));
+    const activeProjectCount = (files?.projects ?? []).filter((project) => (project.count ?? 0) > 0).length;
+    const showMultiProjectPrefix = selectedProject === null && activeProjectCount > 1;
     const matching = visibleRuns();
     const nextRows = matching.map((run) => {
       const cached = cachedRows.get(run.id);
-      if (cached && sameData(cached.run, run)) return cached.row;
+      if (cached && cached.showMultiProjectPrefix === showMultiProjectPrefix && sameData(cached.run, run)) return cached.row;
       const result = run.verdict;
       const exhibits = [...run.steps, ...run.checks];
-      const marks = el("span", "ex-bar", ...exhibits.slice(0, 8).map(({ result }) => el("i", result)));
-      marks.setAttribute("aria-hidden", "true");
       const caseLink = link(run.title, `#case/${run.id}`);
       const titleId = `run-title-${run.id}`;
       const caseName = cleaning ? el(result ? "label" : "strong", "", run.title) : caseLink;
       caseName.title = run.title;
       if (result && cleaning) caseName.htmlFor = titleId;
       const web = run.platform === "web";
-      const targetCount = web ? caseTargetLabels(run.platform, exhibits).length : new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
-      const targetMetric = targetCount ? t(web ? "widthCount" : "deviceCount", { count: formats.count.format(targetCount) }) : "";
-      const branchStack = el("div", "branch-stack", branchChip(run.git.branch));
+      const targetLabels = caseTargetLabels(run.platform, exhibits);
+      const targetCount = web ? targetLabels.length : new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
+      const targetMetric = targetCount
+        ? t(web ? (targetCount === 1 ? "widthCountOne" : "widthCount") : (targetCount === 1 ? "deviceCountOne" : "deviceCount"), {
+          count: formats.count.format(targetCount),
+        })
+        : "";
+      const exhibitTotal = el("strong", "exhibit-total mono",
+        t(exhibits.length === 1 ? "evidenceCountOne" : "evidenceCountMany", { count: formats.count.format(exhibits.length) }));
+      const exhibitCell = el("td", "exhibit-cell", exhibitTotal,
+        ...(targetMetric ? [el("span", "case-target-count", targetMetric)] : []));
+      if (targetLabels.length) exhibitCell.title = targetLabels.join(" · ");
+
+      const branchText = run.git.branch ?? "";
+      const branchLabel = el("span", "branch branch-label");
+      setMiddleEllipsis(branchLabel, branchText || "—");
+      if (branchText) branchLabel.title = branchText;
+      const branchLine = el("div", "branch-line", gitBranchIcon(), branchLabel);
+      const branchValues = el("div", "branch-values", branchLine);
       const worktreeName = runWorktreeName(run);
       if (worktreeName) {
-        const meta = el("span", "worktree-meta");
+        const meta = el("span", "worktree-meta worktree-label");
         const projectName = run.project?.name;
-        if (selectedProject === null && projectName) {
-          meta.append(el("span", "worktree-project", projectName));
-          if (projectName !== worktreeName) meta.append(` · ${worktreeName}`);
-          meta.title = projectName !== worktreeName ? `${projectName} · ${run.project.worktree}` : run.project.worktree;
-        } else {
-          meta.textContent = worktreeName;
-          meta.title = run.project.worktree;
-        }
-        branchStack.append(meta);
+        const showProjectPrefix = showMultiProjectPrefix && projectName && projectName !== worktreeName;
+        const displayWorktree = showProjectPrefix ? `${projectName} · ${worktreeName}` : worktreeName;
+        setMiddleEllipsis(meta, displayWorktree);
+        meta.title = showProjectPrefix ? `${projectName} · ${run.project.worktree}` : run.project.worktree;
+        branchValues.append(meta);
       }
-      const titleLine = el("div", "case-title-line", platformBadge(run.platform), caseName);
+      const branchWrap = el("div", "branch-wrap", branchValues);
+      if (branchText || run.project?.worktree) {
+        const openMetaBtn = el("button", "branch-open", el("span", "branch-open-dots", "···"));
+        openMetaBtn.type = "button";
+        openMetaBtn.firstChild.setAttribute("aria-hidden", "true");
+        openMetaBtn.setAttribute("aria-label", t("branchMetadataOpen"));
+        openMetaBtn.title = t("branchMetadataOpen");
+        openMetaBtn.setAttribute("aria-haspopup", "dialog");
+        openMetaBtn.setAttribute("aria-expanded", "false");
+        openMetaBtn.setAttribute("aria-controls", branchMetaPopover.id);
+        openMetaBtn.addEventListener("pointerdown", () => {
+          if (branchMetaPopover.matches(":popover-open") && activeBranchDisclosure === openMetaBtn) {
+            suppressNextBranchClick = openMetaBtn;
+          }
+        });
+        openMetaBtn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (suppressNextBranchClick === openMetaBtn) {
+            suppressNextBranchClick = null;
+            return;
+          }
+          suppressNextBranchClick = null;
+          openBranchMetadata(run, openMetaBtn);
+        });
+        branchWrap.append(openMetaBtn);
+      }
+      const titleLine = el("div", "case-title-line", runsPlatformIcon(run.platform), caseName);
       const row = el("tr", "",
         el("td", "case-title", titleLine),
-        el("td", "branch-cell", branchStack),
-        el("td", "exhibit-cell", marks, el("span", "mono", formats.count.format(exhibits.length)),
-          ...(targetMetric ? [el("span", "case-target-count muted", targetMetric)] : [])),
-        el("td", "time-cell", timestamp(run.createdAt, true)),
+        el("td", "branch-cell", branchWrap),
+        exhibitCell,
+        el("td", "time-cell", runsStartedTimestamp(run.createdAt)),
         el("td", "result-cell", result ? badge(result, verdicts[result]) : el("span", "run-progress", t("inProgress"))));
       row.dataset.runId = run.id;
       if (cleaning) {
@@ -1109,15 +1417,20 @@ function showList() {
       });
       row.setAttribute("role", "row");
       for (const cell of row.cells) cell.setAttribute("role", "cell");
-      cachedRows.set(run.id, { run, row });
+      cachedRows.set(run.id, { run, row, showMultiProjectPrefix });
       return row;
     });
     if (nextRows.length !== rows.children.length || nextRows.some((row, index) => row !== rows.children[index])) {
       const focused = document.activeElement;
       rows.replaceChildren(...nextRows);
       if (rows.contains(focused)) focused.focus({ preventScroll: true });
+      if (branchMetaPopover.matches(":popover-open") && !activeBranchDisclosure?.isConnected) {
+        branchMetaPopover.hidePopover();
+      }
     }
     table.hidden = matching.length === 0;
+    runsListRegion.hidden = table.hidden;
+    platformLegend.hidden = table.hidden;
     status.hidden = matching.length > 0;
     status.textContent = t("noMatchingCases");
     if (cleaning) updateSelection();
@@ -1132,13 +1445,11 @@ function showList() {
   const warningList = el("ul", "");
   const warning = el("details", "warning", warningTitle, warningList);
   const empty = el("section", "empty-state",
-    el("h2", "", t("noCases")),
-    el("p", "", t("startCase")),
-    el("pre", "", el("code", "", 'alibai run start --title "..."')),
-    link(t("readme"), "https://github.com/kut7728/alibi-for-ai#readme"));
+    el("div", "empty-speech", el("h2", "", t("noCases"))),
+    emptyStateMascot());
   app.append(warning, controls);
   if (!demoRunsUrl) app.append(receipt, cleanup);
-  app.append(tableBox, status, empty);
+  app.append(runsListRegion, branchMetaPopover, status, empty);
   refreshView = () => {
     const previousProject = selectedProject;
     syncProjectSelection();
@@ -1182,10 +1493,12 @@ function showList() {
       const count = scopedRuns.filter((run) => key === "all" || run.verdict === key).length;
       button.textContent = t("filterCount", { label: t(label), count: formats.count.format(count) });
     }
-    controls.hidden = !(scopedRuns.length);
-    empty.hidden = !controls.hidden;
+    const hasNoRuns = files.runs.length === 0;
+    controls.hidden = scopedRuns.length === 0;
+    empty.hidden = !hasNoRuns;
+    app.classList.toggle("is-empty-list", hasNoRuns);
     updateRows();
-    if (controls.hidden) status.hidden = true;
+    if (hasNoRuns) status.hidden = true;
     applyColumnWidths();
   };
   refreshView();
@@ -2196,6 +2509,7 @@ function render(moveFocus = false) {
   activeComments = undefined;
   refreshView = undefined;
   copyStatus.textContent = "";
+  app.classList.remove("is-empty-list");
   clearGroupedLayout();
   const targets = onTargets();
   caseFilesTab.toggleAttribute("aria-current", !targets);
