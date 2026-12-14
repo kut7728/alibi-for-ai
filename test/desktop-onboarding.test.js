@@ -6595,3 +6595,386 @@ test("PR #114 cross-review 5 must-fixes: tray re-entry & cleanupBusy guard, focu
 
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
+
+test("PR #114 single-flight language save: blocks concurrent IPC across all paths and mid-save re-renders, keeps disk/localStorage/UI consistent on follow-up failure, and preserves plain browser mode", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  // ── Part 1: Desktop mode single-flight race & follow-up failure coverage ──
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") consoleErrors.push(params.exceptionDetails?.text || "exception");
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1060, height: 780, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      const listeners = new Map();
+      window.__langRace = {
+        diskLang: "ko",
+        calls: [],
+        holdNextSave: false,
+        failNextSave: false,
+        pendingSave: null,
+        emit: (name, payload) => {
+          for (const cb of (listeners.get(name) || [])) cb({ payload });
+        },
+        resolvePendingSave: () => {
+          const p = window.__langRace.pendingSave;
+          window.__langRace.pendingSave = null;
+          p?.resolve?.();
+        },
+        rejectPendingSave: (msg) => {
+          const p = window.__langRace.pendingSave;
+          window.__langRace.pendingSave = null;
+          p?.reject?.(new Error(msg || "EIO: simulated failure"));
+        },
+      };
+
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            if (!listeners.has(name)) listeners.set(name, []);
+            listeners.get(name).push(cb);
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: window.__langRace.diskLang,
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "set_autostart_enabled") return Boolean(args?.enabled);
+            if (cmd === "set_desktop_language") {
+              const lang = args?.language;
+              window.__langRace.calls.push(lang);
+              if (window.__langRace.holdNextSave) {
+                window.__langRace.holdNextSave = false;
+                await new Promise((resolve, reject) => {
+                  window.__langRace.pendingSave = { lang, resolve, reject };
+                });
+              }
+              if (window.__langRace.failNextSave) {
+                window.__langRace.failNextSave = false;
+                throw new Error("EACCES: desktop.json read-only");
+              }
+              window.__langRace.diskLang = lang ?? window.__langRace.diskLang;
+              return { language: window.__langRace.diskLang };
+            }
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor("window.AlibaiDesktopUI && window.AlibaiDesktopUI.isActive()");
+
+  // Open Settings -> General (starts at ko)
+  await evaluate('document.getElementById("settings-toggle").click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+  assert.equal(await evaluate('localStorage.getItem("alibai-lang")'), "ko");
+
+  // 1. Rapid consecutive click race: ko -> click ja (held in flight) -> click en + mid-save re-renders + direct second save attempts
+  await evaluate(`(() => {
+    window.__langRace.holdNextSave = true;
+    const jaBtn = document.querySelector('button[data-st-lang="ja"]');
+    jaBtn.focus();
+    jaBtn.click();
+  })()`);
+  await waitFor('Boolean(window.__langRace.pendingSave)');
+
+  const midSaveBeforeRerender = await evaluate(`(() => {
+    const stBtns = [...document.querySelectorAll('button[data-st-lang]')];
+    const viewerBtns = [...document.querySelectorAll('#settings button[data-lang]')];
+    return {
+      calls: [...window.__langRace.calls],
+      stAllDisabled: stBtns.length === 3 && stBtns.every((b) => b.disabled && b.getAttribute("aria-busy") === "true"),
+      viewerAllDisabled: viewerBtns.length === 3 && viewerBtns.every((b) => b.disabled && b.getAttribute("aria-busy") === "true"),
+      activeIsBody: document.activeElement === document.body,
+      overlayHasFocus: Boolean(document.querySelector('.al-desktop-overlay')?.contains(document.activeElement)),
+    };
+  })()`);
+  assert.deepEqual(midSaveBeforeRerender.calls, ["ja"]);
+  assert.equal(midSaveBeforeRerender.stAllDisabled, true, "Settings language buttons must be disabled & aria-busy while saving");
+  assert.equal(midSaveBeforeRerender.viewerAllDisabled, true, "Viewer popover language buttons must also be disabled & aria-busy while saving");
+  assert.equal(midSaveBeforeRerender.activeIsBody, false, "focus must not drop to document.body while language buttons are disabled");
+  assert.equal(midSaveBeforeRerender.overlayHasFocus, true, "focus must remain inside Settings overlay while saving");
+
+  // Trigger mid-save Settings re-renders AND attempt concurrent clicks & direct second save calls across all paths
+  await evaluate(`(() => {
+    // Attempt normal click on disabled en button
+    document.querySelector('button[data-st-lang="en"]').click();
+    // Trigger mid-save Settings re-renders via updater event and syncExternal
+    window.__langRace.emit("alibai://updater-status", {
+      phase: "checking",
+      currentVersion: "0.2.1",
+      autoCheckEnabled: true,
+      configured: true,
+      lastCheckedAt: null,
+      downloadedBytes: 0,
+      totalBytes: null,
+    });
+    window.AlibaiDesktopUI.syncExternal();
+  })()`);
+
+  const midSaveAfterRerender = await evaluate(`(() => {
+    const stBtns = [...document.querySelectorAll('button[data-st-lang]')];
+    const stillDisabled = stBtns.length === 3 && stBtns.every((b) => b.disabled && b.getAttribute("aria-busy") === "true");
+    // Now force-enable and programmatically invoke BOTH Settings and viewer popover click handlers while save is still in flight
+    const enStBtn = document.querySelector('button[data-st-lang="en"]');
+    enStBtn.disabled = false;
+    enStBtn.click();
+    const enViewerBtn = document.querySelector('#settings button[data-lang="en"]');
+    enViewerBtn.disabled = false;
+    enViewerBtn.click();
+    return {
+      stillDisabled,
+      callsAfterForcedClicks: [...window.__langRace.calls],
+      activeIsBody: document.activeElement === document.body,
+    };
+  })()`);
+  assert.equal(midSaveAfterRerender.stillDisabled, true, "mid-save re-render must NOT re-enable language buttons");
+  assert.deepEqual(midSaveAfterRerender.callsAfterForcedClicks, ["ja"], "single-flight lock must block concurrent set_desktop_language calls across all entry points");
+  assert.equal(midSaveAfterRerender.activeIsBody, false, "focus must stay off document.body across mid-save re-renders");
+
+  // Resolve in-flight ja save -> disk, localStorage, and UI must ALL equal ja, controls unlock, focus restores to ja button
+  await evaluate('window.__langRace.resolvePendingSave()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "一般" && !document.querySelector(\'button[data-st-lang="ja"]\')?.disabled');
+
+  const afterJaResolve = await evaluate(`(() => {
+    const stBtns = [...document.querySelectorAll('button[data-st-lang]')];
+    const viewerBtns = [...document.querySelectorAll('#settings button[data-lang]')];
+    return {
+      calls: [...window.__langRace.calls],
+      diskLang: window.__langRace.diskLang,
+      storageLang: localStorage.getItem("alibai-lang"),
+      docLang: document.documentElement.lang,
+      paneTitle: document.querySelector(".al-settings-pane-title")?.textContent,
+      jaPressed: document.querySelector('button[data-st-lang="ja"]')?.getAttribute("aria-pressed"),
+      stAllUnlocked: stBtns.length === 3 && stBtns.every((b) => !b.disabled && !b.hasAttribute("aria-busy")),
+      viewerAllUnlocked: viewerBtns.length === 3 && viewerBtns.every((b) => !b.disabled && !b.hasAttribute("aria-busy")),
+      errorVisible: Boolean(document.querySelector('[data-st-lang-error="true"]')),
+      activeStLang: document.activeElement?.dataset?.stLang ?? null,
+      activeIsBody: document.activeElement === document.body,
+    };
+  })()`);
+  assert.deepEqual(afterJaResolve.calls, ["ja"]);
+  assert.equal(afterJaResolve.diskLang, "ja");
+  assert.equal(afterJaResolve.storageLang, "ja");
+  assert.equal(afterJaResolve.docLang, "ja");
+  assert.equal(afterJaResolve.paneTitle, "一般");
+  assert.equal(afterJaResolve.jaPressed, "true");
+  assert.equal(afterJaResolve.stAllUnlocked, true);
+  assert.equal(afterJaResolve.viewerAllUnlocked, true);
+  assert.equal(afterJaResolve.errorVisible, false);
+  assert.equal(afterJaResolve.activeStLang, "ja", "focus must restore cleanly to the interacted language button");
+  assert.equal(afterJaResolve.activeIsBody, false);
+
+  // 2. Follow-up failure after initial success: ja (disk/UI/localStorage) -> click en (fails) -> stays ja everywhere, error shown, controls unlock, retry works
+  await evaluate(`(() => {
+    window.__langRace.failNextSave = true;
+    const enBtn = document.querySelector('button[data-st-lang="en"]');
+    enBtn.focus();
+    enBtn.click();
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'[data-st-lang-error="true"]\'))');
+
+  const afterEnFail = await evaluate(`(() => {
+    const stBtns = [...document.querySelectorAll('button[data-st-lang]')];
+    return {
+      calls: [...window.__langRace.calls],
+      diskLang: window.__langRace.diskLang,
+      storageLang: localStorage.getItem("alibai-lang"),
+      docLang: document.documentElement.lang,
+      paneTitle: document.querySelector(".al-settings-pane-title")?.textContent,
+      jaPressed: document.querySelector('button[data-st-lang="ja"]')?.getAttribute("aria-pressed"),
+      enPressed: document.querySelector('button[data-st-lang="en"]')?.getAttribute("aria-pressed"),
+      stAllUnlocked: stBtns.length === 3 && stBtns.every((b) => !b.disabled && !b.hasAttribute("aria-busy")),
+      errorText: document.querySelector('[data-st-lang-error="true"]')?.textContent?.trim() ?? "",
+      activeStLang: document.activeElement?.dataset?.stLang ?? null,
+      activeIsBody: document.activeElement === document.body,
+    };
+  })()`);
+  assert.deepEqual(afterEnFail.calls, ["ja", "en"]);
+  assert.equal(afterEnFail.diskLang, "ja", "disk must stay ja after en fails");
+  assert.equal(afterEnFail.storageLang, "ja", "localStorage must stay ja after en fails");
+  assert.equal(afterEnFail.docLang, "ja", "document lang must stay ja after en fails");
+  assert.equal(afterEnFail.paneTitle, "一般", "Settings UI must stay in Japanese after en fails");
+  assert.equal(afterEnFail.jaPressed, "true");
+  assert.equal(afterEnFail.enPressed, "false");
+  assert.equal(afterEnFail.stAllUnlocked, true, "controls must unlock after failure so user can retry");
+  assert.ok(afterEnFail.errorText.includes("EACCES"), `expected error message, got: ${afterEnFail.errorText}`);
+  assert.equal(afterEnFail.activeStLang, "en", "focus must restore to en button after failure");
+  assert.equal(afterEnFail.activeIsBody, false);
+
+  // Retry en (now succeeding) -> clears error and switches disk/localStorage/UI to en
+  await evaluate('document.querySelector(\'button[data-st-lang="en"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "General"');
+  const afterRetryEn = await evaluate(`({
+    diskLang: window.__langRace.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    docLang: document.documentElement.lang,
+    errorVisible: Boolean(document.querySelector('[data-st-lang-error="true"]')),
+  })`);
+  assert.deepEqual(afterRetryEn, {
+    diskLang: "en",
+    storageLang: "en",
+    docLang: "en",
+    errorVisible: false,
+  });
+
+  // 2b. Cross-path lock: initiating save from viewer popover (#settings button[data-lang]) also locks Settings General controls
+  await evaluate(`(() => {
+    window.__langRace.holdNextSave = true;
+    document.querySelector('#settings button[data-lang="ja"]').click();
+  })()`);
+  await waitFor('Boolean(window.__langRace.pendingSave)');
+  const crossPathBusy = await evaluate(`(() => {
+    const stBtns = [...document.querySelectorAll('button[data-st-lang]')];
+    const allStDisabled = stBtns.length === 3 && stBtns.every((b) => b.disabled && b.getAttribute("aria-busy") === "true");
+    const koStBtn = document.querySelector('button[data-st-lang="ko"]');
+    koStBtn.disabled = false;
+    koStBtn.click();
+    return {
+      allStDisabled,
+      calls: [...window.__langRace.calls],
+    };
+  })()`);
+  assert.equal(crossPathBusy.allStDisabled, true, "save initiated from #settings popover must lock Settings General language buttons");
+  assert.deepEqual(crossPathBusy.calls, ["ja", "en", "en", "ja"], "Settings General click during popover save must not fire concurrent IPC");
+  await evaluate('window.__langRace.resolvePendingSave()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "一般" && !document.querySelector(\'button[data-st-lang="ja"]\')?.disabled');
+  assert.equal(await evaluate('window.__langRace.diskLang'), "ja");
+  assert.equal(await evaluate('localStorage.getItem("alibai-lang")'), "ja");
+
+  // 3. Onboarding Welcome switcher shares the exact same single-flight lock + busy/disabled state across re-renders
+  await evaluate('window.AlibaiDesktopUI.openOnboarding()');
+  await waitFor('Boolean(document.querySelector(\'button[data-ob-lang="ko"]\'))');
+  await evaluate(`(() => {
+    window.__langRace.holdNextSave = true;
+    const koBtn = document.querySelector('button[data-ob-lang="ko"]');
+    koBtn.focus();
+    koBtn.click();
+  })()`);
+  await waitFor('Boolean(window.__langRace.pendingSave)');
+
+  const obMidSave = await evaluate(`(() => {
+    window.__langRace.emit("alibai://updater-status", { phase: "up_to_date", currentVersion: "0.2.1", autoCheckEnabled: true, configured: true, lastCheckedAt: null, downloadedBytes: 0, totalBytes: null });
+    const obBtns = [...document.querySelectorAll('button[data-ob-lang]')];
+    const allDisabled = obBtns.length === 3 && obBtns.every((b) => b.disabled && b.getAttribute("aria-busy") === "true");
+    const jaObBtn = document.querySelector('button[data-ob-lang="ja"]');
+    jaObBtn.disabled = false;
+    jaObBtn.click();
+    return {
+      allDisabled,
+      calls: [...window.__langRace.calls],
+      activeIsBody: document.activeElement === document.body,
+    };
+  })()`);
+  assert.equal(obMidSave.allDisabled, true, "Onboarding Welcome language buttons must stay disabled & busy across mid-save re-renders");
+  assert.deepEqual(obMidSave.calls, ["ja", "en", "en", "ja", "ko"], "Onboarding concurrent click must not trigger a second IPC call");
+  assert.equal(obMidSave.activeIsBody, false, "Onboarding focus must not drop to document.body while saving");
+
+  await evaluate('window.__langRace.resolvePendingSave()');
+  await waitFor('document.documentElement.lang === "ko" && !document.querySelector(\'button[data-ob-lang="ko"]\')?.disabled');
+  const obResolved = await evaluate(`({
+    diskLang: window.__langRace.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    docLang: document.documentElement.lang,
+    activeObLang: document.activeElement?.dataset?.obLang ?? null,
+    activeIsBody: document.activeElement === document.body,
+  })`);
+  assert.deepEqual(obResolved, {
+    diskLang: "ko",
+    storageLang: "ko",
+    docLang: "ko",
+    activeObLang: "ko",
+    activeIsBody: false,
+  });
+  assert.deepEqual(consoleErrors, [], `unexpected desktop runtime errors: ${consoleErrors.join("; ")}`);
+
+  // ── Part 2: Plain non-desktop browser mode (no Tauri IPC) updates localStorage and UI immediately ──
+  const browserLoadWaiters = [];
+  const browserErrors = [];
+  const browser = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (browserLoadWaiters.length) browserLoadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") browserErrors.push(params.exceptionDetails?.text || "exception");
+  });
+  await browser.send("Page.enable");
+  await browser.send("Runtime.enable");
+  const browserLoaded = new Promise((resolve) => browserLoadWaiters.push(resolve));
+  await browser.send("Page.navigate", { url: `${url}?lang=en` });
+  await browserLoaded;
+  await browser.waitFor('document.documentElement.lang === "en"');
+
+  await browser.evaluate(`(() => {
+    document.querySelector('#settings button[data-lang="ko"]').click();
+    document.querySelector('#settings button[data-lang="ja"]').click();
+  })()`);
+  await browser.waitFor('document.documentElement.lang === "ja"');
+  const browserState = await browser.evaluate(`(() => {
+    const btns = [...document.querySelectorAll('#settings button[data-lang]')];
+    return {
+      hasDesktopUI: Boolean(window.AlibaiDesktopUI?.isActive?.()),
+      docLang: document.documentElement.lang,
+      storageLang: localStorage.getItem("alibai-lang"),
+      urlLang: new URL(location.href).searchParams.get("lang"),
+      jaPressed: document.querySelector('#settings button[data-lang="ja"]')?.getAttribute("aria-pressed"),
+      anyDisabled: btns.some((b) => b.disabled || b.hasAttribute("aria-busy")),
+    };
+  })()`);
+  assert.deepEqual(browserState, {
+    hasDesktopUI: false,
+    docLang: "ja",
+    storageLang: "ja",
+    urlLang: "ja",
+    jaPressed: "true",
+    anyDisabled: false,
+  });
+  assert.deepEqual(browserErrors, [], `unexpected browser runtime errors: ${browserErrors.join("; ")}`);
+});
