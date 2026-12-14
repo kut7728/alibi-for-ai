@@ -1421,7 +1421,7 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
   await evaluate('window.searchField = app.querySelector("input[type=search]"); searchField.focus();');
   open.steps = steps.slice(0, 1);
   await saveJson(directory, "run.json", open);
-  await waitFor('app.querySelector(".exhibit-cell .mono")?.textContent === "1"');
+  await waitFor('app.querySelector(".exhibit-cell .mono")?.textContent === "1건"');
   assert.equal(await evaluate("document.activeElement === searchField"), true);
   await evaluate(`window.originalDocument = document.documentElement; location.hash = ${caseHash}`);
   await waitFor('document.querySelector(".case-progress")?.textContent.includes("아직 테스트 중이에요. 끝나면 자동으로 바뀌어요.")');
@@ -5700,4 +5700,368 @@ test("Item #564 Req 2: runs table prevents branch/worktree overflow across ko/en
   const s2 = await openClient(`${secondServer.url}?lang=ko`);
   const hydratedTitle = await s2.evaluate('Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width)');
   assert.equal(hydratedTitle, savedBeforeNarrow.title, "desktop restart on new sidecar port must restore saved column widths");
+});
+
+test("Item #583: runs table final design renders App/Web outline icons, bottom legend, exact git branch SVG, middle ellipsis, branch popover copy without row navigation/selection, 2-line evidence, compact local timestamps, and WCAG AA contrast", {
+  skip: !chromium,
+  timeout: 45000,
+}, async (t) => {
+  const { root, runs, url } = await fixture(t);
+  const nowYear = new Date().getFullYear();
+  const priorYear = nowYear - 1;
+  const appRunId = "40000000-0000-4000-8000-000000000581";
+  const webFailRunId = "40000000-0000-4000-8000-000000000582";
+  const priorWebRunId = "40000000-0000-4000-8000-000000000583";
+  const exactBranchSvgPath = "M230,64a30,30,0,1,0-36,29.4V112a10,10,0,0,1-10,10H96a21.84,21.84,0,0,0-10,2.42v-31a30,30,0,1,0-12,0v69.2a30,30,0,1,0,12,0V144a10,10,0,0,1,10-10h88a22,22,0,0,0,22-22V93.4A30.05,30.05,0,0,0,230,64ZM62,64A18,18,0,1,1,80,82,18,18,0,0,1,62,64ZM98,192a18,18,0,1,1-18-18A18,18,0,0,1,98,192ZM200,82a18,18,0,1,1,18-18A18,18,0,0,1,200,82Z";
+  const appBranch = "fix/ticket-use-hold-confirmation-add-warning-tab";
+  const appWorktree = "/tmp/synthetic-workspace/worktrees/qa-worktree-for-multiple-mobile-targets-a";
+  const webFailBranch = "feat/login-form-error-message-spacing";
+  const priorBranch = "fix/payment-completion-layout";
+  const priorWorktree = "/tmp/synthetic-workspace/worktrees/qa-responsive-checkout-review";
+  const currentIso = `${nowYear}-06-14T06:27:59.000Z`;
+  const failIso = `${nowYear}-06-14T02:04:18.000Z`;
+  const priorIso = `${priorYear}-12-13T00:10:02.000Z`;
+
+  const makeSteps = (overrides) => overrides.map((extra, idx) => ({
+    ...structuredClone(sample.steps[0]),
+    id: `50000000-0000-4000-8000-0000000005${idx}${extra.result === "fail" ? "9" : "1"}`,
+    order: idx + 1,
+    ...extra,
+  }));
+
+  await mkdir(join(runs, appRunId), { recursive: true });
+  await saveJson(join(runs, appRunId), "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 2,
+    id: appRunId,
+    title: "Ticket hold warning modal display and close flow",
+    platform: "flutter",
+    createdAt: currentIso,
+    endedAt: currentIso,
+    verdict: "pass",
+    git: { ...sample.git, branch: appBranch },
+    project: { name: "synthetic-mobile-app", commonDir: "/tmp/synthetic-workspace/.git", worktree: appWorktree },
+    steps: makeSteps([
+      { device: "iPhone 16 Pro", os: "iOS 18.2", viewport: undefined, result: "pass" },
+      { device: "Pixel 9", os: "Android 15", viewport: undefined, result: "pass" },
+    ]),
+    checks: sample.checks.slice(0, 2).map((c) => ({ ...c, result: "pass" })),
+  });
+
+  await mkdir(join(runs, webFailRunId), { recursive: true });
+  await saveJson(join(runs, webFailRunId), "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 1,
+    id: webFailRunId,
+    title: "Login form validation error spacing check",
+    platform: "web",
+    createdAt: failIso,
+    endedAt: failIso,
+    verdict: "fail",
+    git: { ...sample.git, branch: webFailBranch },
+    project: undefined,
+    steps: makeSteps([
+      { viewport: "375x667", result: "fail" },
+      { viewport: "768x1024", result: "pass" },
+      { viewport: "1440x900", result: "pass" },
+    ]),
+    checks: sample.checks.slice(0, 1).map((c) => ({ ...c, result: "fail" })),
+  });
+
+  await mkdir(join(runs, priorWebRunId), { recursive: true });
+  await saveJson(join(runs, priorWebRunId), "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 2,
+    id: priorWebRunId,
+    title: "Checkout confirmation receipt layout comparison",
+    platform: "web",
+    createdAt: priorIso,
+    endedAt: priorIso,
+    verdict: "pass",
+    git: { ...sample.git, branch: priorBranch },
+    project: { name: "synthetic-mobile-app", commonDir: "/tmp/synthetic-workspace/.git", worktree: priorWorktree },
+    steps: [],
+    checks: sample.checks.slice(0, 1).map((c) => ({ ...c, result: "pass" })),
+  });
+
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Page.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__copied = [];
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: async (text) => { window.__copied.push(text); } },
+      });
+    })();`,
+  });
+
+  const expectedLocal = (iso, includeYear) => {
+    const d = new Date(iso);
+    const p = (n) => String(n).padStart(2, "0");
+    const y = d.getFullYear();
+    const mm = p(d.getMonth() + 1);
+    const dd = p(d.getDate());
+    const hh = p(d.getHours());
+    const mi = p(d.getMinutes());
+    const ss = p(d.getSeconds());
+    return {
+      text: includeYear ? `${p(y % 100)}/${mm}/${dd} ${hh}:${mi}` : `${mm}/${dd} ${hh}:${mi}`,
+      precise: `${y}-${mm}-${dd} ${hh}:${mi}:${ss}`,
+    };
+  };
+
+  // 1. Wide desktop (1280x840) audit across ko / en / ja
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  const localeExpectations = {
+    ko: { appLabel: "앱 · Flutter", webLabel: "웹", appEv: ["4건", "기기 2대"], failEv: ["4건", "너비 3개"], oneEv: ["1건", null], copiedBtn: "완료", copiedStatus: "복사됨" },
+    en: { appLabel: "App · Flutter", webLabel: "Web", appEv: ["4 items", "2 devices"], failEv: ["4 items", "3 widths"], oneEv: ["1 item", null], copiedBtn: "Copied", copiedStatus: "Copied" },
+    ja: { appLabel: "アプリ · Flutter", webLabel: "Web", appEv: ["4件", "デバイス 2台"], failEv: ["4件", "表示幅 3種"], oneEv: ["1件", null], copiedBtn: "完了", copiedStatus: "コピーしました" },
+  };
+
+  for (const [loc, exp] of Object.entries(localeExpectations)) {
+    await send("Page.navigate", { url: `${url}?lang=${loc}` });
+    await waitFor(`document.documentElement.lang === "${loc}" && Boolean(document.querySelector('tbody tr[data-run-id="${appRunId}"]'))`);
+    const audit = await evaluate(`(() => {
+      const appRow = document.querySelector('tbody tr[data-run-id="${appRunId}"]');
+      const failRow = document.querySelector('tbody tr[data-run-id="${webFailRunId}"]');
+      const priorRow = document.querySelector('tbody tr[data-run-id="${priorWebRunId}"]');
+      const tableBox = document.querySelector(".table-box").getBoundingClientRect();
+      const legend = document.querySelector(".platform-legend");
+      const legendRect = legend.getBoundingClientRect();
+      const filtersRect = document.querySelector(".filters").getBoundingClientRect();
+      const searchRect = document.querySelector(".search").getBoundingClientRect();
+      const toggleRect = document.querySelector(".run-cleanup-toggle").getBoundingClientRect();
+      const phoneRect = appRow.querySelector(".platform-glyph.phone").getBoundingClientRect();
+      const browserRect = failRow.querySelector(".platform-glyph.browser").getBoundingClientRect();
+      const branchSvg = appRow.querySelector(".branch-glyph");
+      const branchLabel = appRow.querySelector(".branch-label");
+      const wtLabel = appRow.querySelector(".worktree-label");
+      const appTime = appRow.querySelector(".time-cell time");
+      const priorTime = priorRow.querySelector(".time-cell time");
+      const readEv = (row) => [
+        row.querySelector(".exhibit-total")?.textContent ?? null,
+        row.querySelector(".case-target-count")?.textContent ?? null,
+      ];
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        tableHasTextPlatformBadge: Boolean(document.querySelector("table.runs-table .platform-badge")),
+        tableHasExBar: Boolean(document.querySelector("table.runs-table .ex-bar")),
+        legendInHeading: Boolean(document.querySelector(".case-list-heading .platform-legend")),
+        legendBelowTable: legendRect.top >= tableBox.bottom - 0.5,
+        legendRightAligned: legendRect.right <= tableBox.right + 0.5 && legendRect.left >= tableBox.left - 0.5,
+        legendDisjointFilters: legendRect.top >= filtersRect.bottom && legendRect.top >= searchRect.bottom && legendRect.top >= toggleRect.bottom,
+        phonePortrait: phoneRect.height > phoneRect.width,
+        browserLandscape: browserRect.width > browserRect.height,
+        appAria: appRow.querySelector(".run-platform").getAttribute("aria-label"),
+        appTitle: appRow.querySelector(".run-platform").title,
+        webAria: failRow.querySelector(".run-platform").getAttribute("aria-label"),
+        webTitle: failRow.querySelector(".run-platform").title,
+        svgViewBox: branchSvg.getAttribute("viewBox"),
+        svgFill: branchSvg.getAttribute("fill"),
+        svgPathD: branchSvg.querySelector("path")?.getAttribute("d"),
+        wtHasSvg: Boolean(wtLabel.querySelector("svg")),
+        wtAlignedWithBranch: Math.abs(wtLabel.getBoundingClientRect().left - branchLabel.getBoundingClientRect().left) <= 1.5,
+        wtShortNameWithoutProjectPrefix: wtLabel.textContent === "qa-worktree-for-multiple-mobile-targets-a",
+        branchHasMiddleEllipsisSpans: Boolean(branchLabel.querySelector(".name-start") && branchLabel.querySelector(".name-end")),
+        branchStartEllipsisCss: getComputedStyle(branchLabel.querySelector(".name-start")).textOverflow,
+        wtHasMiddleEllipsisSpans: Boolean(wtLabel.querySelector(".name-start") && wtLabel.querySelector(".name-end")),
+        failRowHasWorktree: Boolean(failRow.querySelector(".worktree-label")),
+        appEv: readEv(appRow),
+        failEv: readEv(failRow),
+        oneEv: readEv(priorRow),
+        sameEvidenceColorPassFail: getComputedStyle(appRow.querySelector(".exhibit-total")).color === getComputedStyle(failRow.querySelector(".exhibit-total")).color,
+        appTimeText: appTime.textContent,
+        appDateTime: appTime.dateTime,
+        appTimeTitle: appTime.title,
+        priorTimeText: priorTime.textContent,
+        priorDateTime: priorTime.dateTime,
+        priorTimeTitle: priorTime.title,
+        exhibitsColW: Math.round(document.querySelector(".col-header-exhibits").getBoundingClientRect().width),
+        startedColW: Math.round(document.querySelector(".col-header-started").getBoundingClientRect().width),
+        verdictColW: Math.round(document.querySelector(".col-header-verdict").getBoundingClientRect().width),
+      };
+    })()`);
+
+    assert.equal(audit.overflowX, false, `${loc}: wide horizontal overflow`);
+    assert.equal(audit.tableHasTextPlatformBadge, false, `${loc}: old platform-badge should not render in runs table`);
+    assert.equal(audit.tableHasExBar, false, `${loc}: progress bar must be removed from runs table`);
+    assert.equal(audit.legendInHeading, false, `${loc}: legend must be below list, not in heading`);
+    assert.equal(audit.legendBelowTable, true, `${loc}: legend must sit below table-box`);
+    assert.equal(audit.legendRightAligned, true, `${loc}: legend must align inside table right edge`);
+    assert.equal(audit.legendDisjointFilters, true, `${loc}: legend must never overlap filters/search/select`);
+    assert.equal(audit.phonePortrait, true, `${loc}: App icon must be portrait phone outline`);
+    assert.equal(audit.browserLandscape, true, `${loc}: Web icon must be landscape browser outline`);
+    assert.equal(audit.appAria, exp.appLabel);
+    assert.equal(audit.appTitle, exp.appLabel);
+    assert.equal(audit.webAria, exp.webLabel);
+    assert.equal(audit.webTitle, exp.webLabel);
+    assert.equal(audit.svgViewBox, "0 0 256 256");
+    assert.equal(audit.svgFill, "currentColor");
+    assert.equal(audit.svgPathD, exactBranchSvgPath);
+    assert.equal(audit.wtHasSvg, false);
+    assert.equal(audit.wtAlignedWithBranch, true, `${loc}: worktree left edge must align with branch text start`);
+    assert.equal(audit.wtShortNameWithoutProjectPrefix, true, `${loc}: single-project + unassigned must show worktree basename without project prefix`);
+    assert.equal(audit.branchHasMiddleEllipsisSpans, true);
+    assert.equal(audit.branchStartEllipsisCss, "ellipsis");
+    assert.equal(audit.wtHasMiddleEllipsisSpans, true);
+    assert.equal(audit.failRowHasWorktree, false, `${loc}: worktree-less row must not render blank worktree line`);
+    assert.deepEqual(audit.appEv, exp.appEv);
+    assert.deepEqual(audit.failEv, exp.failEv);
+    assert.deepEqual(audit.oneEv, exp.oneEv);
+    assert.equal(audit.sameEvidenceColorPassFail, true, `${loc}: Evidence cell color must not vary by verdict`);
+    const expCurr = expectedLocal(currentIso, false);
+    const expPrior = expectedLocal(priorIso, true);
+    assert.equal(audit.appTimeText, expCurr.text);
+    assert.equal(audit.appDateTime, currentIso);
+    assert.equal(audit.appTimeTitle, expCurr.precise);
+    assert.equal(audit.priorTimeText, expPrior.text);
+    assert.equal(audit.priorDateTime, priorIso);
+    assert.equal(audit.priorTimeTitle, expPrior.precise);
+    assert.doesNotMatch(audit.appTimeText, /JST|UTC|GMT|:\d{2}:\d{2}/);
+    assert.ok(audit.exhibitsColW <= 116 && audit.startedColW <= 138 && audit.verdictColW <= 116,
+      `${loc}: compact columns should reclaim width for Title & Branch (${JSON.stringify(audit)})`);
+  }
+
+  // 2. Branch/worktree `⋯` popover: inspect, copy full branch & worktree, unclipped, Escape restores focus, NEVER triggers row click or selection toggle!
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await waitFor(`Boolean(document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open'))`);
+  await evaluate(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open').click()`);
+  await waitFor('document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  const popOpen = await evaluate(`(() => {
+    const pop = document.querySelector("#branch-metadata-popover");
+    const rect = pop.getBoundingClientRect();
+    const btn = document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open');
+    return {
+      hash: location.hash,
+      expanded: btn.getAttribute("aria-expanded"),
+      branchCode: pop.querySelector('[data-field="branch"] code').textContent,
+      wtHidden: pop.querySelector('[data-field="worktree"]').hidden,
+      wtCode: pop.querySelector('[data-field="worktree"] code').textContent,
+      withinViewport: rect.left >= 0 && rect.top >= 0 && rect.right <= window.innerWidth && rect.bottom <= window.innerHeight && rect.width >= 200,
+    };
+  })()`);
+  assert.equal(popOpen.hash, "", "clicking ⋯ must never navigate to case detail");
+  assert.equal(popOpen.expanded, "true");
+  assert.equal(popOpen.branchCode, appBranch);
+  assert.equal(popOpen.wtHidden, false);
+  assert.equal(popOpen.wtCode, appWorktree);
+  assert.equal(popOpen.withinViewport, true);
+
+  await evaluate('document.querySelector(\'#branch-metadata-popover [data-field="branch"] .branch-meta-copy\').click()');
+  await waitFor('document.querySelector(\'#branch-metadata-popover [data-field="branch"] .branch-meta-copy\').textContent === "완료"');
+  await evaluate('document.querySelector(\'#branch-metadata-popover [data-field="worktree"] .branch-meta-copy\').click()');
+  await waitFor('document.querySelector(\'#branch-metadata-popover [data-field="worktree"] .branch-meta-copy\').textContent === "완료"');
+  assert.deepEqual(await evaluate("window.__copied"), [appBranch, appWorktree]);
+  assert.equal(await evaluate("location.hash"), "");
+
+  // WCAG AA contrast check in both Light & Dark themes (including open popover + table text + bottom legend)
+  const contrastAudit = `(() => {
+    const parseRgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number);
+    const lum = ([r, g, b]) => [r, g, b].map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const ratio = (fg, bg) => {
+      const l1 = lum(parseRgb(fg));
+      const l2 = lum(parseRgb(bg));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const row = document.querySelector('tbody tr[data-run-id="${appRunId}"]');
+    const surfaceBg = getComputedStyle(document.querySelector(".table-box")).backgroundColor;
+    const bodyBg = getComputedStyle(document.body).backgroundColor;
+    const pop = document.querySelector("#branch-metadata-popover");
+    const popBg = getComputedStyle(pop).backgroundColor;
+    return {
+      legend: ratio(getComputedStyle(document.querySelector(".platform-legend")).color, bodyBg),
+      branch: ratio(getComputedStyle(row.querySelector(".branch-label")).color, surfaceBg),
+      worktree: ratio(getComputedStyle(row.querySelector(".worktree-label")).color, surfaceBg),
+      evTotal: ratio(getComputedStyle(row.querySelector(".exhibit-total")).color, surfaceBg),
+      evSub: ratio(getComputedStyle(row.querySelector(".case-target-count")).color, surfaceBg),
+      time: ratio(getComputedStyle(row.querySelector(".time-cell")).color, surfaceBg),
+      popCode: ratio(getComputedStyle(pop.querySelector("code")).color, popBg),
+      popLabel: ratio(getComputedStyle(pop.querySelector(".branch-meta-label")).color, popBg),
+      popCopy: ratio(getComputedStyle(pop.querySelector(".branch-meta-copy")).color, popBg),
+    };
+  })()`;
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}"; document.getAnimations().forEach((a) => a.finish());`);
+    const ratios = await evaluate(contrastAudit);
+    for (const [key, val] of Object.entries(ratios)) {
+      assert.ok(val >= 4.5, `${theme} ${key} contrast ${val.toFixed(2)} < 4.5`);
+    }
+  }
+
+  // Escape closes popover and restores focus to triggering ⋯ button
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await waitFor('!document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  assert.deepEqual(await evaluate(`({
+    expanded: document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open').getAttribute("aria-expanded"),
+    focusRestored: document.activeElement === document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open'),
+  })`), { expanded: "false", focusRestored: true });
+
+  // Worktree-less row popover hides worktree field cleanly
+  await evaluate(`document.querySelector('tbody tr[data-run-id="${webFailRunId}"] .branch-open').click()`);
+  await waitFor('document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  assert.deepEqual(await evaluate(`({
+    branch: document.querySelector('#branch-metadata-popover [data-field="branch"] code').textContent,
+    wtHidden: document.querySelector('#branch-metadata-popover [data-field="worktree"]').hidden,
+  })`), { branch: webFailBranch, wtHidden: true });
+  await evaluate('document.querySelector("#branch-metadata-popover .branch-meta-close").click()');
+  await waitFor('!document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+
+  // Selection mode ("기록 선택"): clicking ⋯ opens popover without toggling checkbox!
+  await evaluate('document.querySelector(".run-cleanup-toggle").click()');
+  await waitFor('!document.querySelector(".run-cleanup").hidden');
+  await evaluate(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open').click()`);
+  await waitFor('document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  assert.equal(await evaluate(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .run-select').checked`), false);
+  await evaluate('document.querySelector("#branch-metadata-popover .branch-meta-close").click()');
+  await waitFor('!document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  await evaluate('document.querySelector(".run-cleanup-cancel").click()');
+  await waitFor('document.querySelector(".run-cleanup").hidden');
+
+  // Empty search hides the legend together with the table!
+  await evaluate('(() => { const s = document.querySelector(".search"); s.value = "zz-no-such-run-583"; s.dispatchEvent(new Event("input")); })()');
+  await waitFor('document.querySelector("table.runs-table").hidden');
+  assert.equal(await evaluate('document.querySelector(".platform-legend").hidden'), true);
+  await evaluate('(() => { const s = document.querySelector(".search"); s.value = ""; s.dispatchEvent(new Event("input")); })()');
+  await waitFor('!document.querySelector("table.runs-table").hidden');
+  assert.equal(await evaluate('document.querySelector(".platform-legend").hidden'), false);
+
+  // 3. Narrow windows (640x480 and 390x530): compact timestamp visible, legend below list, zero overflow!
+  for (const [w, h] of [[640, 480], [390, 530]]) {
+    await send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 2, mobile: w < 500 });
+    await waitFor('getComputedStyle(document.querySelector(".runs-table tbody")).display === "block"');
+    const narrow = await evaluate(`(() => {
+      const appRow = document.querySelector('tbody tr[data-run-id="${appRunId}"]');
+      const timeRect = appRow.querySelector(".time-cell time").getBoundingClientRect();
+      const tableBox = document.querySelector(".table-box").getBoundingClientRect();
+      const legendRect = document.querySelector(".platform-legend").getBoundingClientRect();
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        timeVisible: timeRect.width > 40 && timeRect.height > 10,
+        legendBelowTable: legendRect.top >= tableBox.bottom - 0.5,
+        legendFitsWidth: legendRect.right <= document.documentElement.clientWidth + 0.5 && legendRect.left >= 0,
+      };
+    })()`);
+    assert.deepEqual(narrow, { overflowX: false, timeVisible: true, legendBelowTable: true, legendFitsWidth: true },
+      `narrow check failed at ${w}x${h}: ${JSON.stringify(narrow)}`);
+  }
+
+  // 4. Case detail view preserves platform-badge and original full timestamp format unchanged!
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`location.hash = "#case/${appRunId}"`);
+  await waitFor('Boolean(document.querySelector(".case-header .platform-badge"))');
+  const detailCheck = await evaluate(`({
+    hasBadge: Boolean(document.querySelector(".case-header .platform-badge.app")),
+    badgeText: document.querySelector(".case-header .platform-badge").textContent,
+    startedText: document.querySelector(".meta time").textContent,
+    startedTitle: document.querySelector(".meta time").title,
+  })`);
+  assert.equal(detailCheck.hasBadge, true);
+  assert.equal(detailCheck.badgeText, "앱 · Flutter");
+  assert.match(detailCheck.startedText, /UTC/);
+  assert.equal(detailCheck.startedTitle, currentIso);
 });
