@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { randomBytes, randomUUID } = require("node:crypto");
 const { existsSync } = require("node:fs");
-const { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require("node:fs/promises");
+const { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -564,12 +564,15 @@ test("Must-Fix 1 & 2: pending_runs + directory (dev/ino) + per-file manifest ver
     await writeFile(extraFilePath, "user dropped file here", "utf8");
 
     // 3. Replace `swapRunId` directory with a brand-new directory of the SAME NAME (different inode!)
+    //    Create the replacement before removing `swapDir` so Linux ext4 cannot reuse the freed inode.
     const swapDir = join(pendingRoot, swapRunId);
+    const swapReplacementDir = join(pendingRoot, `${swapRunId}.replacement`);
     const swapRunJsonCopy = await readFile(join(swapDir, "run.json"));
+    await mkdir(join(swapReplacementDir, "screenshots"), { recursive: true });
+    await writeFile(join(swapReplacementDir, "run.json"), swapRunJsonCopy);
+    await writeFile(join(swapReplacementDir, "screenshots", "checkout.png"), PNG_1X1);
     await rm(swapDir, { recursive: true, force: true });
-    await mkdir(join(swapDir, "screenshots"), { recursive: true });
-    await writeFile(join(swapDir, "run.json"), swapRunJsonCopy);
-    await writeFile(join(swapDir, "screenshots", "checkout.png"), PNG_1X1);
+    await rename(swapReplacementDir, swapDir);
 
     // 4. Seed a manifest-verified EMPTY `.cleanup-pending/<emptyId>` folder with matching (dirDev, dirIno)
     //    AND two foreign unrecorded folders inside `.cleanup-pending/`.
