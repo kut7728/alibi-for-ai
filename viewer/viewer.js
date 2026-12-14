@@ -1445,8 +1445,9 @@ function showList() {
   const warningList = el("ul", "");
   const warning = el("details", "warning", warningTitle, warningList);
   const empty = el("section", "empty-state",
-    el("div", "empty-speech", el("h2", "", t("noCases"))),
-    emptyStateMascot());
+    emptyStateMascot(),
+    el("h2", "", t("noCases")),
+    el("p", "", t("startCase")));
   app.append(warning, controls);
   if (!demoRunsUrl) app.append(receipt, cleanup);
   app.append(runsListRegion, branchMetaPopover, status, empty);
