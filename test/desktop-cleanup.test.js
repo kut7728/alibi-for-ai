@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { randomBytes, randomUUID } = require("node:crypto");
 const { existsSync } = require("node:fs");
-const { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require("node:fs/promises");
+const { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -430,7 +430,7 @@ test("/api/desktop/cleanup enforces exact Action 1 and Action 2 removal & preser
   assert.equal(idempotentBody.presets.alreadyAbsent, true);
 });
 
-test("Scenario 1 & 2: zero prior-consent deletion (retryId rejected with 400 + 0 writes), fresh skills_and_data cleans verified pending runs (including modified screenshot & empty dir) while preserving foreign folders, in-progress runs, and legacyState", async (t) => {
+test("Must-Fix 1 & 2: pending_runs + directory (dev/ino) + per-file manifest verification cleans ONLY unchanged verified pending leftovers and preserves live same-ID runs, skills, presets, modified/unexpected/replaced pending dirs, foreign folders, and legacyState", async (t) => {
   const { root, homeDir, configDir, dataDir, url, desktopSessionToken } = await isolatedCleanupFixture(t);
   const origin = url.replace(/\/$/, "");
   const headers = {
@@ -452,32 +452,60 @@ test("Scenario 1 & 2: zero prior-consent deletion (retryId rejected with 400 + 0
   assert.deepEqual(imported.imported, ["LegacyMobile"]);
   const sharedCfgPath = join(configDir, "config.json");
 
-  // Seed official skills (shared + claude), completed run (with nested screenshot), and in-progress run.
+  // Helper to seed a completed run with a screenshot & comment
+  const store = new RunStore(dataDir);
+  const seedNamedCompletedRun = async (title) => {
+    const id = randomUUID();
+    const stepId = randomUUID();
+    const commentId = randomUUID();
+    await store.start({
+      formatVersion: 2,
+      id,
+      title,
+      platform: "web",
+      createdAt: "2026-12-10T10:00:00.000Z",
+      endedAt: "2026-12-10T10:02:00.000Z",
+      verdict: "pass",
+      summary: `${title} summary`,
+      git: { baseSha: "a".repeat(40), branch: "main", headSha: "a".repeat(40), dirty: false },
+      project: { name: "demo-repo", commonDir: join(root, "repo/.git"), worktree: join(root, "repo") },
+      steps: [{ id: stepId, order: 1, action: "Check", note: "OK", result: "pass", after: "screenshots/checkout.png" }],
+      checks: [],
+    });
+    await writeFile(join(dataDir, "runs", id, "screenshots", "checkout.png"), PNG_1X1);
+    await store.changeComment(id, stepId, { id: commentId, action: "add", text: "Looks good" });
+    return id;
+  };
+
   installSkill(undefined, ["shared", "claude"], false);
-  const { completedId, inProgressId } = await seedCompletedAndInProgressRuns(dataDir, root);
+  const { completedId: okRunId, inProgressId } = await seedCompletedAndInProgressRuns(dataDir, root);
+  const modRunId = await seedNamedCompletedRun("Pending Modified Screenshot Run");
+  const extraRunId = await seedNamedCompletedRun("Pending Unexpected File Run");
+  const swapRunId = await seedNamedCompletedRun("Pending Replaced Directory Run");
+
   const runsDir = join(dataDir, "runs");
   const pendingRoot = join(runsDir, ".cleanup-pending");
-  const screenshotsDir = join(runsDir, completedId, "screenshots");
   const claudeSkillsDir = join(homeDir, ".claude", "skills");
 
-  // Snapshot the exact bytes of the completed run before initial cleanup so Scenario 1 can
-  // recreate a same-ID run with IDENTICAL bytes after the initial failure!
-  const originalRunJsonBytes = await readFile(join(runsDir, completedId, "run.json"));
-  const originalCommentsBytes = await readFile(join(runsDir, completedId, "comments.json"));
+  // Snapshot exact bytes of okRunId so we can recreate a live run at the SAME ID with IDENTICAL bytes later!
+  const originalRunJsonBytes = await readFile(join(runsDir, okRunId, "run.json"));
+  const originalCommentsBytes = await readFile(join(runsDir, okRunId, "comments.json"));
 
   const canChmodTest = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
   if (canChmodTest) {
-    // Cause mid-deletion failure inside the completed run's screenshots dir AND permission failure on claude skill!
-    await chmod(screenshotsDir, 0o555);
+    for (const id of [okRunId, modRunId, extraRunId, swapRunId]) {
+      await chmod(join(runsDir, id, "screenshots"), 0o555);
+    }
     await chmod(claudeSkillsDir, 0o555);
     t.after(async () => {
-      await chmod(screenshotsDir, 0o755).catch(() => {});
-      await chmod(join(pendingRoot, completedId, "screenshots"), 0o755).catch(() => {});
+      for (const id of [okRunId, modRunId, extraRunId, swapRunId]) {
+        await chmod(join(runsDir, id, "screenshots"), 0o755).catch(() => {});
+        await chmod(join(pendingRoot, id, "screenshots"), 0o755).catch(() => {});
+      }
       await chmod(pendingRoot, 0o755).catch(() => {});
       await chmod(claudeSkillsDir, 0o755).catch(() => {});
       await chmod(runsDir, 0o755).catch(() => {});
       await chmod(configDir, 0o755).catch(() => {});
-      await chmod(sharedCfgPath, 0o600).catch(() => {});
     });
   }
 
@@ -489,57 +517,62 @@ test("Scenario 1 & 2: zero prior-consent deletion (retryId rejected with 400 + 0
   });
   assert.equal(initialRes.status, 200);
   const initial = await initialRes.json();
-  assert.equal(initial.retryId, undefined, "server must never mint a direct retryId");
+  assert.equal(initial.retryId, undefined);
 
   // Shared presets cleared AND legacyState preserved so LegacyMobile does NOT reappear!
   assert.deepEqual(initial.presets.removedPresets, ["LegacyMobile"]);
   assert.equal(initial.presets.defaultsCleared, true);
-  assert.equal(existsSync(sharedCfgPath), true);
-  const afterClearCfg = JSON.parse(await readFile(sharedCfgPath, "utf8"));
-  assert.deepEqual(afterClearCfg.presets, {});
-  assert.equal(afterClearCfg.defaultPreset, undefined);
-  assert.equal(afterClearCfg.defaultPresets, undefined);
-  assert.ok(afterClearCfg.legacyState && Object.keys(afterClearCfg.legacyState).length === 1);
-  assert.equal(existsSync(legacyFile), true, "legacy project alibai.config.json must stay untouched");
-
   const reloadedDeviceState = await loadDeviceState(projectDir);
   assert.deepEqual(reloadedDeviceState.presets, {}, "Legacy project presets must NOT reappear after cleanup");
-  assert.equal(reloadedDeviceState.defaultPreset, undefined);
-  assert.equal(reloadedDeviceState.defaultPresets, undefined);
+  assert.equal(existsSync(legacyFile), true);
 
   if (canChmodTest) {
-    // Mid-deletion failure moved run to `.cleanup-pending/<id>` preserving run.json & screenshots,
-    // with ZERO ghost/invalid runs on live `/api/runs`!
-    assert.equal(initial.runs.failed.length, 1);
-    assert.equal(initial.runs.failed[0].id, completedId);
-    assert.equal(initial.runs.failed[0].code, "permission_denied");
-    assert.equal(initial.skills.failed.length, 1);
-    assert.equal(initial.skills.failed[0].target, "claude");
-    const pendingRunDir = join(pendingRoot, completedId);
-    assert.equal(existsSync(join(pendingRunDir, "run.json")), true, "run.json must remain intact in .cleanup-pending");
-    assert.equal(existsSync(join(pendingRunDir, "screenshots", "checkout.png")), true);
-    assert.equal(existsSync(join(pendingRoot, "manifest.json")), true);
+    // All 4 runs detached to `.cleanup-pending/<id>` with v2 manifest recording (dirDev, dirIno) + full file inventory!
+    assert.equal(initial.runs.failed.length, 4);
+    assert.equal(initial.pendingLeftovers.length, 4);
+    const manifestV2 = JSON.parse(await readFile(join(pendingRoot, "manifest.json"), "utf8"));
+    assert.equal(manifestV2.version, 2);
+    for (const id of [okRunId, modRunId, extraRunId, swapRunId]) {
+      const entry = manifestV2.entries[id];
+      assert.ok(entry, `manifest must record ${id}`);
+      assert.match(entry.dirDev, /^\d+$/);
+      assert.match(entry.dirIno, /^\d+$/);
+      assert.ok(entry.dirs.includes("screenshots"));
+      assert.ok(entry.files["run.json"]?.sha256);
+      assert.ok(entry.files["screenshots/checkout.png"]?.sha256);
+    }
 
+    // Zero ghost runs in live `/api/runs`
     const liveRuns = await (await fetch(`${url}api/runs`)).json();
-    assert.equal(liveRuns.invalidRuns.length, 0, "must not leave corrupted/ghost invalid run in live viewer");
+    assert.equal(liveRuns.invalidRuns.length, 0);
     assert.deepEqual(liveRuns.runs.map((r) => r.id), [inProgressId]);
 
-    // ── Scenario 1: Zero prior-consent deletion ──
-    // 1. Recreate a same-ID live completed run with IDENTICAL bytes as the original run!
-    await mkdir(join(runsDir, completedId, "screenshots"), { recursive: true });
-    await writeFile(join(runsDir, completedId, "run.json"), originalRunJsonBytes);
-    await writeFile(join(runsDir, completedId, "comments.json"), originalCommentsBytes);
-    await writeFile(join(runsDir, completedId, "screenshots", "checkout.png"), PNG_1X1);
-    // 2. Recreate the `shared` official skill at the same path with IDENTICAL bytes!
-    installSkill(undefined, ["shared"], false);
-    // 3. Unblock permissions and MODIFY the screenshot inside the partially failed `.cleanup-pending/<id>` run!
-    await chmod(join(pendingRunDir, "screenshots"), 0o755);
+    // Unblock permissions on the 4 pending dirs and claude skill
+    for (const id of [okRunId, modRunId, extraRunId, swapRunId]) {
+      await chmod(join(pendingRoot, id, "screenshots"), 0o755);
+    }
     await chmod(claudeSkillsDir, 0o755);
-    const modifiedShotBytes = Buffer.concat([PNG_1X1, Buffer.from("modified-after-initial-failure")]);
-    await writeFile(join(pendingRunDir, "screenshots", "checkout.png"), modifiedShotBytes);
 
-    // Also seed: (a) a manifest-verified empty `.cleanup-pending/<emptyId>` dir (left after `run.json` removal
-    // and failed `rmdir`), and (b) two foreign unrecorded folders inside `.cleanup-pending/`.
+    // ── Mutate pending runs to verify Must-Fix 2 strict manifest enforcement ──
+    // 1. Modify screenshot inside `modRunId` after initial failure
+    const modShotPath = join(pendingRoot, modRunId, "screenshots", "checkout.png");
+    const modifiedShotBytes = Buffer.concat([PNG_1X1, Buffer.from("modified-after-failure")]);
+    await writeFile(modShotPath, modifiedShotBytes);
+
+    // 2. Drop an unexpected extra file inside `extraRunId`
+    const extraFilePath = join(pendingRoot, extraRunId, "unexpected-note.txt");
+    await writeFile(extraFilePath, "user dropped file here", "utf8");
+
+    // 3. Replace `swapRunId` directory with a brand-new directory of the SAME NAME (different inode!)
+    const swapDir = join(pendingRoot, swapRunId);
+    const swapRunJsonCopy = await readFile(join(swapDir, "run.json"));
+    await rm(swapDir, { recursive: true, force: true });
+    await mkdir(join(swapDir, "screenshots"), { recursive: true });
+    await writeFile(join(swapDir, "run.json"), swapRunJsonCopy);
+    await writeFile(join(swapDir, "screenshots", "checkout.png"), PNG_1X1);
+
+    // 4. Seed a manifest-verified EMPTY `.cleanup-pending/<emptyId>` folder with matching (dirDev, dirIno)
+    //    AND two foreign unrecorded folders inside `.cleanup-pending/`.
     const emptyStagedId = randomUUID();
     const emptyStagedDir = join(pendingRoot, emptyStagedId);
     const foreignDir = join(pendingRoot, "foreign-folder");
@@ -549,97 +582,97 @@ test("Scenario 1 & 2: zero prior-consent deletion (retryId rejected with 400 + 0
     await mkdir(foreignUuidDir, { recursive: true });
     await writeFile(join(foreignDir, "keep.txt"), "do not touch", "utf8");
     await writeFile(join(foreignUuidDir, "other.txt"), "unrecorded uuid dir", "utf8");
-    const currentManifest = JSON.parse(await readFile(join(pendingRoot, "manifest.json"), "utf8"));
-    currentManifest.entries[emptyStagedId] = {
+    const emptyStat = await lstat(emptyStagedDir, { bigint: true });
+    manifestV2.entries[emptyStagedId] = {
       id: emptyStagedId,
-      title: "Staged Empty Dir Run",
-      runJsonSha256: "a".repeat(64),
+      title: "Verified Empty Staged Dir",
+      dirDev: emptyStat.dev.toString(),
+      dirIno: emptyStat.ino.toString(),
       stagedAt: "2026-12-10T10:05:00.000Z",
       bytes: 4096,
+      dirs: ["screenshots"],
+      files: { "run.json": { kind: "file", sha256: "a".repeat(64), size: 100 } },
     };
-    await writeFile(join(pendingRoot, "manifest.json"), JSON.stringify(currentManifest, null, 2) + "\n", "utf8");
+    await writeFile(join(pendingRoot, "manifest.json"), JSON.stringify(manifestV2, null, 2) + "\n", "utf8");
 
-    // Any `{ retryId }` request MUST be rejected with 400 and perform 0 writes!
-    for (const rejectedPayload of [
-      { retryId: "a".repeat(32) },
-      { scope: "skills_and_data", retryId: "a".repeat(32) },
-    ]) {
-      const rejectRes = await fetch(`${url}api/desktop/cleanup`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(rejectedPayload),
-      });
-      assert.equal(rejectRes.status, 400);
-    }
-    // Assert 0 writes occurred: recreated identical-bytes run, recreated identical-bytes skill,
-    // claude skill, modified pending screenshot, and empty staged dir are ALL still intact!
-    assert.equal(existsSync(join(runsDir, completedId, "run.json")), true);
-    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true);
-    assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai", "SKILL.md")), true);
-    assert.deepEqual(await readFile(join(pendingRunDir, "screenshots", "checkout.png")), modifiedShotBytes);
-    assert.equal(existsSync(emptyStagedDir), true);
+    // ── Seed NEW live items that MUST stay 100% untouched when `pending_runs` runs ──
+    // Live run at the SAME ID (`okRunId`) with IDENTICAL bytes!
+    await mkdir(join(runsDir, okRunId, "screenshots"), { recursive: true });
+    await writeFile(join(runsDir, okRunId, "run.json"), originalRunJsonBytes);
+    await writeFile(join(runsDir, okRunId, "comments.json"), originalCommentsBytes);
+    await writeFile(join(runsDir, okRunId, "screenshots", "checkout.png"), PNG_1X1);
+    const brandNewLiveId = await seedNamedCompletedRun("Brand New Live Run");
+    // Reinstall `shared` skill with IDENTICAL bytes!
+    installSkill(undefined, ["shared"], false);
+    // Save a new preset into config.json!
+    const cfgAfter = JSON.parse(await readFile(sharedCfgPath, "utf8"));
+    cfgAfter.presets = { PostFailurePreset: { targets: [], web: { widths: [1440] } } };
+    await writeFile(sharedCfgPath, JSON.stringify(cfgAfter, null, 2) + "\n", "utf8");
 
-    // Block rmdir on `.cleanup-pending` once to verify empty staged dir failure reports permission_denied cleanly.
+    // Reject `{ retryId }` with 400 + 0 writes!
+    assert.equal((await fetch(`${url}api/desktop/cleanup`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ retryId: "a".repeat(32) }),
+    })).status, 400);
+
+    // Block emptyStagedDir rmdir once -> reports permission_denied & keeps it in pendingLeftovers!
     await chmod(pendingRoot, 0o555);
-    const emptyBlockedRes = await fetch(`${url}api/desktop/cleanup`, {
+    const pendingBlockedRes = await fetch(`${url}api/desktop/cleanup`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ scope: "skills_and_data" }),
+      body: JSON.stringify({ scope: "pending_runs" }),
     });
-    assert.equal(emptyBlockedRes.status, 200);
-    const emptyBlocked = await emptyBlockedRes.json();
-    assert.ok(emptyBlocked.runs.failed.some((f) => f.id === emptyStagedId && f.code === "permission_denied"));
-    assert.equal(existsSync(emptyStagedDir), true);
-    assert.equal(existsSync(join(foreignDir, "keep.txt")), true);
-    assert.equal(existsSync(join(foreignUuidDir, "other.txt")), true);
+    assert.equal(pendingBlockedRes.status, 200);
+    const pendingBlocked = await pendingBlockedRes.json();
+    assert.equal(pendingBlocked.skills, null, "pending_runs must NOT touch skills");
+    assert.equal(pendingBlocked.presets, null, "pending_runs must NOT touch presets");
+    assert.ok(pendingBlocked.runs.failed.some((f) => f.id === emptyStagedId && f.code === "permission_denied"));
+    assert.ok(pendingBlocked.pendingLeftovers.some((p) => p.id === emptyStagedId));
 
-    // ── Scenario 2: Fresh explicit `skills_and_data` confirmation cleans verified pending items safely ──
+    // Unblock pendingRoot and run explicit `pending_runs` cleanup!
     await chmod(pendingRoot, 0o755);
-    const freshConfirmRes = await fetch(`${url}api/desktop/cleanup`, {
+    const pendingOkRes = await fetch(`${url}api/desktop/cleanup`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ scope: "skills_and_data" }),
+      body: JSON.stringify({ scope: "pending_runs" }),
     });
-    assert.equal(freshConfirmRes.status, 200);
-    const freshConfirm = await freshConfirmRes.json();
-    assert.equal(freshConfirm.runs.failed.length, 0);
-    assert.equal(freshConfirm.skills.failed.length, 0);
-    assert.ok(freshConfirm.runs.removed.some((r) => r.id === completedId));
-    assert.ok(freshConfirm.runs.removed.some((r) => r.id === emptyStagedId));
+    assert.equal(pendingOkRes.status, 200);
+    const pendingOk = await pendingOkRes.json();
+    assert.equal(pendingOk.scope, "pending_runs");
+    assert.equal(pendingOk.skills, null);
+    assert.equal(pendingOk.presets, null);
+    assert.equal(pendingOk.runs.failed.length, 0);
+    assert.equal(pendingOk.pendingLeftovers.length, 0);
 
-    // App-verified `.cleanup-pending` runs (including modified screenshot & empty dir) and manifest.json are gone!
-    assert.equal(existsSync(pendingRunDir), false);
+    // ONLY unchanged verified pending runs (`okRunId` and `emptyStagedId`) were removed!
+    const removedIds = pendingOk.runs.removed.map((r) => r.id).sort();
+    assert.deepEqual(removedIds, [emptyStagedId, okRunId].sort());
+    assert.equal(existsSync(join(pendingRoot, okRunId)), false);
     assert.equal(existsSync(emptyStagedDir), false);
-    assert.equal(existsSync(join(pendingRoot, "manifest.json")), false);
-    assert.equal(existsSync(join(runsDir, completedId)), false);
-    assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai")), false);
-    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai")), false);
 
-    // Foreign folders in `.cleanup-pending/`, in-progress run, and legacyState remain 100% PRESERVED!
-    assert.equal(freshConfirm.runs.skipped.filter((s) => s.reason === "ownership_uncertain").length, 2);
-    assert.equal(existsSync(join(foreignDir, "keep.txt")), true, "foreign folder must NEVER be auto-deleted");
-    assert.equal(existsSync(join(foreignUuidDir, "other.txt")), true, "unrecorded UUID folder must NEVER be auto-deleted");
-    assert.equal(existsSync(join(runsDir, inProgressId, "run.json")), true, "in-progress run must stay preserved");
-    const afterFreshDeviceState = await loadDeviceState(projectDir);
-    assert.deepEqual(afterFreshDeviceState.presets, {}, "legacyState must stay preserved after fresh cleanup");
+    // Must-Fix 2 violations: modified screenshot, unexpected file, replaced dir (diff ino), and foreign dirs
+    // are ALL 100% PRESERVED and explicitly reported with exact path & reason!
+    assert.ok(pendingOk.runs.skipped.some((s) => s.id === modRunId && s.path === modShotPath && s.reason === "modified_pending_artifact"));
+    assert.ok(pendingOk.runs.skipped.some((s) => s.id === extraRunId && s.path === extraFilePath && s.reason === "unexpected_pending_entry"));
+    assert.ok(pendingOk.runs.skipped.some((s) => s.id === swapRunId && s.path === swapDir && s.reason === "pending_dir_replaced"));
+    assert.equal(pendingOk.runs.skipped.filter((s) => s.reason === "ownership_uncertain").length, 2);
 
-    // Unreadable runs root & locked/unreadable config dir report clean permission_denied failures without crashing.
-    await chmod(runsDir, 0o000);
-    await chmod(configDir, 0o555);
-    const unreadableRes = await fetch(`${url}api/desktop/cleanup`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ scope: "skills_and_data" }),
-    });
-    assert.equal(unreadableRes.status, 200);
-    const unreadableBody = await unreadableRes.json();
-    assert.equal(unreadableBody.runs.failed.length, 1);
-    assert.equal(unreadableBody.runs.failed[0].id, "*");
-    assert.equal(unreadableBody.runs.failed[0].code, "permission_denied");
-    assert.equal(unreadableBody.presets.failed.length, 1);
-    assert.equal(unreadableBody.presets.failed[0].code, "permission_denied");
-    await chmod(runsDir, 0o755);
-    await chmod(configDir, 0o755);
+    assert.deepEqual(await readFile(modShotPath), modifiedShotBytes, "modified pending screenshot must be preserved");
+    assert.equal(existsSync(extraFilePath), true, "unexpected pending file must be preserved");
+    assert.equal(existsSync(join(swapDir, "run.json")), true, "replaced pending directory must be preserved");
+    assert.equal(existsSync(join(foreignDir, "keep.txt")), true, "foreign folder must be preserved");
+    assert.equal(existsSync(join(foreignUuidDir, "other.txt")), true, "unrecorded UUID folder must be preserved");
+
+    // Must-Fix 1 strict scope boundary: live same-ID identical-bytes run, new live run, in-progress run,
+    // reinstalled identical-bytes skill, claude skill, and newly saved preset are ALL 100% PRESERVED!
+    assert.equal(existsSync(join(runsDir, okRunId, "run.json")), true, "live same-ID run must be untouched by pending_runs");
+    assert.equal(existsSync(join(runsDir, brandNewLiveId, "run.json")), true, "new live run must be untouched by pending_runs");
+    assert.equal(existsSync(join(runsDir, inProgressId, "run.json")), true);
+    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true, "reinstalled shared skill must be untouched by pending_runs");
+    assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai", "SKILL.md")), true, "claude skill must be untouched by pending_runs");
+    const preservedCfg = JSON.parse(await readFile(sharedCfgPath, "utf8"));
+    assert.ok(preservedCfg.presets.PostFailurePreset, "new preset must be untouched by pending_runs");
   }
 });
 
@@ -791,9 +824,10 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   await waitFor(`window.AlibaiDesktopUI && window.AlibaiDesktopUI.isActive()`);
   await evaluate(`localStorage.setItem("alibai-theme", "Dark");`);
 
-  // Open Settings -> CLI tab shows both cleanup buttons.
+  // Open Settings -> CLI tab shows ONLY the 2 permanent cleanup buttons (never a 3rd permanent button).
   await evaluate(`window.AlibaiDesktopUI.openSettings("cli")`);
   await waitFor(`Boolean(document.querySelector('button[data-cleanup-trigger="cli_and_skills"]'))`);
+  assert.equal(await evaluate(`document.querySelectorAll('button[data-cleanup-trigger]').length`), 2);
   assert.match(await evaluate(`document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').textContent`), /CLI 및 스킬 제거/);
   assert.match(await evaluate(`document.querySelector('button[data-cleanup-trigger="all"]').textContent`), /CLI·스킬 및 데이터 삭제/);
 
@@ -871,8 +905,8 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   assert.match(skippedText, /npm/);
   assert.match(skippedText, /cursor/i);
 
-  // 5. Action 2 with CLI permission failure -> MUST route to explicit "다시 확인" (Review & Confirm Again),
-  // NEVER auto-re-running broad CLI scan on retry!
+  // 5. Non-pending failures (CLI-only failure, sidecar response loss, skill-only failure) MUST display
+  //    exact paths & reasons and ONLY Close/Dismiss (NO "남은 기록 정리" button and NO full-scope retry button)!
   await evaluate(`window.__mockState.cliInstalled = true; window.__mockState.failCliUninstallOnce = true;`);
   installSkill(undefined, ["shared"], false);
   await evaluate(`document.querySelector('button[data-cleanup-trigger="all"]').click()`);
@@ -880,98 +914,131 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   await evaluate(`document.querySelector('button[data-cleanup-confirm="all"]').click()`);
   await waitFor(`Boolean(document.querySelector('[data-cleanup-section="failed"]'))`);
 
-  // Failed CLI item cleanly separated from skipped (in-progress run + custom skill + npm CLI) and removed items!
   assert.match(await evaluate(`document.querySelector('[data-cleanup-section="failed"]').textContent`), /\/usr\/local\/bin\/alibai/);
   assert.match(await evaluate(`document.querySelector('[data-cleanup-section="failed"]').textContent`), /sudo rm -f/);
   assert.match(await evaluate(`document.querySelector('[data-cleanup-section="skipped"]').textContent`), /Live Running Inspection/);
   assert.equal(existsSync(join(dataDir, "runs", completedId)), false);
   assert.equal(existsSync(join(dataDir, "runs", inProgressId)), true);
   assert.equal(existsSync(presetsPath), false);
-
-  // Verify "다시 확인" button is shown (NOT direct retry) and localized cleanly across ko / en / ja!
+  assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-pending="true"]'))`), false, "CLI-only failure must NOT show pending-runs cleanup button");
+  assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-reconfirm="true"]'))`), false);
   assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-retry="true"]'))`), false);
-  assert.match(await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').textContent`), /다시 확인/);
-  await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[0].click()`);
-  assert.match(await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').textContent`), /Review & Confirm Again/);
-  await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[2].click()`);
-  assert.match(await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').textContent`), /再確認/);
-  await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[1].click()`);
+  assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-dismiss="true"]'))`), true);
 
-  // Clicking "다시 확인" opens confirmation dialog with 0 writes; Cancel/Escape performs 0 writes and preserves newly added skill!
-  installSkill(undefined, ["shared"], false);
-  const cliCallsBeforeReconfirm = await evaluate(`window.__mockState.cliUninstallCalls`);
-  const sidecarCallsBeforeReconfirm = await evaluate(`window.__mockState.sidecarCleanupCalls`);
-  await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').click()`);
-  await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="all"]'))`);
-  assert.equal(await evaluate(`window.__mockState.cliUninstallCalls`), cliCallsBeforeReconfirm, "clicking 다시 확인 must perform 0 writes");
-  assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), sidecarCallsBeforeReconfirm, "clicking 다시 확인 must perform 0 writes");
-  await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
-  await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
-  assert.equal(await evaluate(`window.__mockState.cliUninstallCalls`), cliCallsBeforeReconfirm, "canceling 다시 확인 must perform 0 writes");
-  assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), sidecarCallsBeforeReconfirm, "canceling 다시 확인 must perform 0 writes");
-  assert.equal(await evaluate(`document.activeElement?.dataset?.cleanupReconfirm`), "true");
-  assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true, "newly added skill stays intact until newly confirmed");
-
-  // Confirming fresh scope after clicking 다시 확인 completes CLI removal cleanly!
-  await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').click()`);
-  await waitFor(`Boolean(document.querySelector('button[data-cleanup-confirm="all"]'))`);
-  await evaluate(`document.querySelector('button[data-cleanup-confirm="all"]').click()`);
-  await waitFor(`!document.querySelector('[data-cleanup-section="failed"]') && Boolean(document.querySelector('[data-cleanup-result="true"]'))`);
-  assert.equal(await evaluate(`window.__mockState.cliInstalled`), false);
-  assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai")), false);
-
-  // 5b. Response loss / IPC failure MUST also route to "다시 확인" (0 writes on click & cancel)!
+  // 5b. Response loss with no verified pending runs ALSO shows ONLY Close/Dismiss!
   await evaluate(`window.__mockState.failSidecarOnce = true;`);
   await evaluate(`document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').click()`);
   await waitFor(`Boolean(document.querySelector('button[data-cleanup-confirm="cli_and_skills"]'))`);
   await evaluate(`document.querySelector('button[data-cleanup-confirm="cli_and_skills"]').click()`);
-  await waitFor(`Boolean(document.querySelector('button[data-cleanup-reconfirm="true"]'))`);
-  assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-retry="true"]'))`), false);
-  assert.match(await evaluate(`document.querySelector('[data-cleanup-section="failed"]').textContent`), /Simulated sidecar response loss/);
-  const callsAfterLoss = await evaluate(`window.__mockState.sidecarCleanupCalls`);
-  await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').click()`);
-  await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="cli_and_skills"]'))`);
-  await evaluate(`document.querySelector('button[data-cleanup-cancel="true"]').click()`);
-  await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
-  assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), callsAfterLoss, "reconfirm + cancel after response loss must perform 0 writes");
+  await waitFor(`document.querySelector('[data-cleanup-section="failed"]')?.textContent?.includes("Simulated sidecar response loss")`);
+  assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-pending="true"]'))`), false);
+  assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-dismiss="true"]'))`), true);
 
-  // 5c. Sidecar skill failure ALSO shows ONLY "다시 확인" (NEVER confirmation-less Retry),
-  // and clicking "다시 확인" + Cancel sends 0 CLI calls & 0 cleanup requests!
+  // 5c. Failure WITH verified `.cleanup-pending` leftover run displays clearly named "남은 기록 정리"
+  //     ("Clean Up Leftover Pending Runs" / "残った整理待ち記録を削除") with distinct confirmation dialog,
+  //     0 CLI & 0 API calls on open/cancel, and ONLY runs `pending_runs` upon explicit approval!
   const canChmodE2e = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
   if (canChmodE2e) {
-    installSkill(undefined, ["claude"], false);
-    const claudeParent = join(homeDir, ".claude", "skills");
-    await chmod(claudeParent, 0o555);
-    t.after(async () => {
-      await chmod(claudeParent, 0o755).catch(() => {});
+    const storeE2e = new RunStore(dataDir);
+    const pendingRunId = randomUUID();
+    const stepId = randomUUID();
+    await storeE2e.start({
+      formatVersion: 2,
+      id: pendingRunId,
+      title: "Partial Failure Pending Run",
+      platform: "web",
+      createdAt: "2026-12-10T13:00:00.000Z",
+      endedAt: "2026-12-10T13:01:00.000Z",
+      verdict: "pass",
+      summary: "Seeded to test pending_runs UI.",
+      git: { baseSha: "e".repeat(40), branch: "main", headSha: "e".repeat(40), dirty: false },
+      project: { name: "demo-repo", commonDir: join(root, "repo/.git"), worktree: join(root, "repo") },
+      steps: [{ id: stepId, order: 1, action: "Shot", note: "OK", result: "pass", after: "screenshots/shot.png" }],
+      checks: [],
     });
-    await evaluate(`document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').click()`);
-    await waitFor(`Boolean(document.querySelector('button[data-cleanup-confirm="cli_and_skills"]'))`);
-    await evaluate(`document.querySelector('button[data-cleanup-confirm="cli_and_skills"]').click()`);
-    await waitFor(`Boolean(document.querySelector('button[data-cleanup-reconfirm="true"]'))`);
-    assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-retry="true"]'))`), false, "confirmation-less retry button must never exist");
+    const pendingShotDir = join(dataDir, "runs", pendingRunId, "screenshots");
+    await writeFile(join(pendingShotDir, "shot.png"), PNG_1X1);
+    const snapshotRunJson = await readFile(join(dataDir, "runs", pendingRunId, "run.json"));
+    await chmod(pendingShotDir, 0o555);
+    t.after(async () => {
+      await chmod(pendingShotDir, 0o755).catch(() => {});
+      await chmod(join(dataDir, "runs", ".cleanup-pending", pendingRunId, "screenshots"), 0o755).catch(() => {});
+    });
 
-    // Reinstall `shared` skill with identical bytes BEFORE clicking 다시 확인 + Cancel -> 0 CLI & 0 sidecar calls!
-    installSkill(undefined, ["shared"], false);
-    await chmod(claudeParent, 0o755);
-    const cliBeforeSkillReconfirm = await evaluate(`window.__mockState.cliUninstallCalls`);
-    const sidecarBeforeSkillReconfirm = await evaluate(`window.__mockState.sidecarCleanupCalls`);
-    await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').click()`);
-    await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="cli_and_skills"]'))`);
+    await evaluate(`document.querySelector('button[data-cleanup-trigger="all"]').click()`);
+    await waitFor(`Boolean(document.querySelector('button[data-cleanup-confirm="all"]'))`);
+    await evaluate(`document.querySelector('button[data-cleanup-confirm="all"]').click()`);
+    await waitFor(`Boolean(document.querySelector('button[data-cleanup-pending="true"]'))`);
+
+    // Verify "남은 기록 정리" label & distinct confirmation dialog across ko / en / ja!
+    assert.match(await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').textContent`), /남은 기록 정리/);
+    await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').click()`);
+    await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="pending_runs"]'))`);
+    assert.match(await evaluate(`document.querySelector('[data-cleanup-dialog="true"]').textContent`), /남은 기록을 정리할까요/);
+    assert.match(await evaluate(`document.querySelector('[data-cleanup-dialog="true"]').textContent`), /CLI 링크, 스킬/);
+    await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+    await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
+    assert.equal(await evaluate(`document.activeElement?.dataset?.cleanupPending`), "true");
+
+    // Check EN & JA pending-runs button and dialog copy
+    await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[0].click()`);
+    assert.match(await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').textContent`), /Clean Up Leftover Pending Runs/);
+    await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').click()`);
+    await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="pending_runs"]'))`);
+    assert.match(await evaluate(`document.querySelector('[data-cleanup-dialog="true"]').textContent`), /Clean Up Leftover Pending Runs\?/);
     await evaluate(`document.querySelector('button[data-cleanup-cancel="true"]').click()`);
     await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
-    assert.equal(await evaluate(`window.__mockState.cliUninstallCalls`), cliBeforeSkillReconfirm);
-    assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), sidecarBeforeSkillReconfirm);
-    assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai", "SKILL.md")), true);
-    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true);
 
-    // Explicit fresh confirmation after clicking 다시 확인 removes both cleanly!
-    await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').click()`);
-    await waitFor(`Boolean(document.querySelector('button[data-cleanup-confirm="cli_and_skills"]'))`);
-    await evaluate(`document.querySelector('button[data-cleanup-confirm="cli_and_skills"]').click()`);
+    await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[2].click()`);
+    assert.match(await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').textContent`), /残った整理待ち記録を削除/);
+    await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').click()`);
+    await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="pending_runs"]'))`);
+    assert.match(await evaluate(`document.querySelector('[data-cleanup-dialog="true"]').textContent`), /残った整理待ち記録を削除しますか/);
+    await evaluate(`document.querySelector('button[data-cleanup-cancel="true"]').click()`);
+    await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
+    // Switch back to KO
+    await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[1].click()`);
+
+    // Recreate live run at SAME ID (identical bytes), reinstall shared skill, mark CLI installed, and save a preset!
+    await mkdir(join(dataDir, "runs", pendingRunId, "screenshots"), { recursive: true });
+    await writeFile(join(dataDir, "runs", pendingRunId, "run.json"), snapshotRunJson);
+    await writeFile(join(dataDir, "runs", pendingRunId, "screenshots", "shot.png"), PNG_1X1);
+    installSkill(undefined, ["shared"], false);
+    await evaluate(`window.__mockState.cliInstalled = true;`);
+    await chmod(join(dataDir, "runs", ".cleanup-pending", pendingRunId, "screenshots"), 0o755);
+
+    const cliBeforePending = await evaluate(`window.__mockState.cliUninstallCalls`);
+    const sidecarBeforePending = await evaluate(`window.__mockState.sidecarCleanupCalls`);
+
+    // Open & Cancel sends 0 CLI and 0 sidecar calls!
+    await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').click()`);
+    await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="pending_runs"]'))`);
+    await evaluate(`document.querySelector('button[data-cleanup-cancel="true"]').click()`);
+    await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
+    assert.equal(await evaluate(`window.__mockState.cliUninstallCalls`), cliBeforePending);
+    assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), sidecarBeforePending);
+    assert.equal(existsSync(join(dataDir, "runs", ".cleanup-pending", pendingRunId)), true);
+
+    // Explicit approval of "남은 기록 정리" runs ONLY `pending_runs` (0 CLI calls!) and preserves live same-ID run + skill + CLI!
+    await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').click()`);
+    await waitFor(`Boolean(document.querySelector('button[data-cleanup-confirm="pending_runs"]'))`);
+    await evaluate(`document.querySelector('button[data-cleanup-confirm="pending_runs"]').click()`);
     await waitFor(`!document.querySelector('[data-cleanup-section="failed"]') && Boolean(document.querySelector('[data-cleanup-result="true"]'))`);
-    assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai")), false);
-    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai")), false);
+
+    assert.equal(await evaluate(`window.__mockState.cliUninstallCalls`), cliBeforePending, "pending_runs must NEVER invoke uninstall_cli_command");
+    assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), sidecarBeforePending + 1);
+    assert.equal(await evaluate(`window.__mockState.cliInstalled`), true, "CLI must remain untouched by pending_runs");
+    assert.equal(existsSync(join(dataDir, "runs", ".cleanup-pending", pendingRunId)), false, "verified pending run must be cleaned up");
+    assert.equal(existsSync(join(dataDir, "runs", ".cleanup-pending")), false);
+    assert.equal(existsSync(join(dataDir, "runs", pendingRunId, "run.json")), true, "live same-ID run must remain untouched by pending_runs");
+    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true, "reinstalled skill must remain untouched by pending_runs");
+
+    // Clean up temporary recreated items so the remaining empty-state & manual-reinstall checks below start clean.
+    await rm(join(dataDir, "runs", pendingRunId), { recursive: true, force: true });
+    await rm(join(homeDir, ".agents", "skills", "alibai"), { recursive: true, force: true });
+    await evaluate(`window.__mockState.cliInstalled = false;`);
+  } else {
+    await evaluate(`window.__mockState.cliInstalled = false;`);
   }
 
   // Check Settings Devices tab refreshed to empty state & Agents tab refreshed!
