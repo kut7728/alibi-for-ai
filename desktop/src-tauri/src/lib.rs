@@ -62,6 +62,22 @@ pub struct OpenSettingsPayload {
 #[derive(Default)]
 pub(crate) struct PendingSettingsIntent(pub Mutex<Option<OpenSettingsPayload>>);
 
+fn initial_settings_intent_from(raw: Option<&str>) -> Option<OpenSettingsPayload> {
+    let tab = raw?.trim();
+    match tab {
+        "cli" | "agents" | "devices" | "updates" => Some(OpenSettingsPayload {
+            tab: tab.to_owned(),
+            check_updates: false,
+        }),
+        _ => None,
+    }
+}
+
+fn initial_settings_intent_from_env() -> PendingSettingsIntent {
+    let raw = std::env::var("ALIBAI_DESKTOP_INITIAL_SETTINGS_TAB").ok();
+    PendingSettingsIntent(Mutex::new(initial_settings_intent_from(raw.as_deref())))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessibilityPayload {
@@ -639,7 +655,7 @@ pub fn run() {
         .manage(SidecarState::default())
         .manage(SidecarUrlState(Mutex::new(None)))
         .manage(DesktopSessionToken(generate_desktop_session_token()))
-        .manage(PendingSettingsIntent::default())
+        .manage(initial_settings_intent_from_env())
         .manage(StartupCoordinator::new())
         .manage(AppLifecycle::new())
         .manage(TrayMenuState::default())
@@ -807,6 +823,27 @@ pub fn run() {
 #[cfg(test)]
 mod origin_tests {
     use super::*;
+
+    #[test]
+    fn parses_valid_initial_settings_tab_env_and_ignores_invalid_values() {
+        assert_eq!(
+            initial_settings_intent_from(Some("cli")),
+            Some(OpenSettingsPayload {
+                tab: "cli".to_owned(),
+                check_updates: false,
+            })
+        );
+        assert_eq!(
+            initial_settings_intent_from(Some(" updates ")),
+            Some(OpenSettingsPayload {
+                tab: "updates".to_owned(),
+                check_updates: false,
+            })
+        );
+        assert_eq!(initial_settings_intent_from(Some("invalid")), None);
+        assert_eq!(initial_settings_intent_from(Some("")), None);
+        assert_eq!(initial_settings_intent_from(None), None);
+    }
 
     #[test]
     fn restricts_desktop_commands_to_exact_sidecar_loopback_origin() {
