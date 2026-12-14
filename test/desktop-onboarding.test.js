@@ -9486,3 +9486,374 @@ test("Updates tab repeated identical manual check failure re-announces fresh rol
   await evaluate('window.__obs?.disconnect?.()');
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
+
+test("Updates tab ignores late checking IPC resolution when terminal updater-status event settles first", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 280, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__eventHandlers = {};
+      window.__checkCalls = 0;
+      window.__holdCheckIpc = false;
+      window.__pendingCheckResolvers = [];
+      const checkingStatus = {
+        phase: "checking",
+        currentVersion: "0.2.1",
+        autoCheckEnabled: true,
+        configured: true,
+        lastCheckedAt: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        error: null,
+      };
+      const errorStatus = {
+        phase: "error",
+        currentVersion: "0.2.1",
+        autoCheckEnabled: true,
+        configured: true,
+        lastCheckedAt: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        error: "Network unreachable: updates.alibai.dev",
+      };
+      const upToDateStatus = {
+        phase: "up_to_date",
+        currentVersion: "0.2.1",
+        autoCheckEnabled: true,
+        configured: true,
+        lastCheckedAt: "2026-12-15T00:00:00Z",
+        downloadedBytes: 0,
+        totalBytes: null,
+        error: null,
+      };
+      const availableStatus = {
+        phase: "available",
+        currentVersion: "0.2.1",
+        availableVersion: "0.2.2",
+        autoCheckEnabled: true,
+        configured: true,
+        lastCheckedAt: "2026-12-15T00:01:00Z",
+        downloadedBytes: 0,
+        totalBytes: null,
+        error: null,
+      };
+      window.__statuses = { checkingStatus, errorStatus, upToDateStatus, availableStatus };
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            window.__eventHandlers[name] = cb;
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return { ...upToDateStatus, lastCheckedAt: null };
+            }
+            if (cmd === "check_for_updates") {
+              window.__checkCalls++;
+              if (window.__holdCheckIpc) {
+                return await new Promise((resolve) => {
+                  window.__pendingCheckResolvers.push(resolve);
+                });
+              }
+              return { ...errorStatus };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('window.AlibaiDesktopUI?.isActive?.()');
+
+  await evaluate('void window.AlibaiDesktopUI.openSettings("updates")');
+  await waitFor('Boolean(document.querySelector(\'button[data-focus-key="st-updates-check"]\'))');
+
+  // Scroll the Updates pane and establish Failure #1 via Check button.
+  const initialScroll = await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    pane.scrollTop = 72;
+    const btn = document.querySelector('button[data-focus-key="st-updates-check"]');
+    btn.focus({ preventScroll: true });
+    btn.click();
+    return Math.round(pane.scrollTop);
+  })()`);
+  assert.ok(initialScroll > 0, `expected scrolled Updates pane at 1080x280 (got ${initialScroll})`);
+  await waitFor('document.querySelector(\'[data-updater-alert="true"][role="alert"]\')?.dataset?.updaterErrorSeq === "1"');
+
+  // Case 1: 2nd consecutive identical failure via Retry button where terminal error event arrives
+  // BEFORE the held check_for_updates IPC Promise resolves with { phase: "checking" }.
+  await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    window.__paneRef = pane;
+    window.__alertRef1 = document.querySelector('[data-updater-alert="true"][role="alert"]');
+    window.__alertMutations = [];
+    const obs = new MutationObserver((records) => {
+      for (const rec of records) {
+        for (const added of rec.addedNodes) {
+          if (added instanceof Element && (added.matches('[role="alert"]') || added.querySelector('[role="alert"]'))) {
+            window.__alertMutations.push({
+              seq: added.dataset?.updaterErrorSeq ?? added.querySelector('[role="alert"]')?.dataset?.updaterErrorSeq ?? null,
+            });
+          }
+        }
+      }
+    });
+    obs.observe(pane, { childList: true, subtree: true });
+    window.__obs = obs;
+    window.__holdCheckIpc = true;
+    const retry = document.querySelector('button[data-focus-key="st-updates-retry"]');
+    retry.focus({ preventScroll: true });
+    retry.click();
+  })()`);
+  await waitFor('window.__pendingCheckResolvers.length === 1');
+
+  // Dispatch terminal error event FIRST while check_for_updates IPC is still pending.
+  await evaluate(`(() => {
+    window.__eventHandlers["alibai://updater-status"]({
+      payload: { ...window.__statuses.errorStatus },
+    });
+  })()`);
+  await waitFor('document.querySelector(\'[data-updater-alert="true"][role="alert"]\')?.dataset?.updaterErrorSeq === "2"');
+
+  const afterEarlyErrorEvent = await evaluate(`(() => {
+    window.__alertRef2 = document.querySelector('[data-updater-alert="true"][role="alert"]');
+    return {
+      freshAlertNode: window.__alertRef2 !== window.__alertRef1,
+      mutations: window.__alertMutations.slice(),
+      focusKey: document.activeElement?.dataset?.focusKey ?? null,
+      retryDisabled: document.querySelector('button[data-focus-key="st-updates-retry"]')?.disabled ?? null,
+      checkDisabled: document.querySelector('button[data-focus-key="st-updates-check"]')?.disabled ?? null,
+      scrollTop: Math.round(document.querySelector(".al-settings-pane-body").scrollTop),
+    };
+  })()`);
+  assert.equal(afterEarlyErrorEvent.freshAlertNode, true);
+  assert.equal(afterEarlyErrorEvent.mutations.length, 1);
+  assert.equal(afterEarlyErrorEvent.mutations[0].seq, "2");
+  assert.equal(afterEarlyErrorEvent.focusKey, "st-updates-retry");
+  assert.equal(afterEarlyErrorEvent.retryDisabled, false);
+  assert.equal(afterEarlyErrorEvent.checkDisabled, false);
+  assert.equal(afterEarlyErrorEvent.scrollTop, initialScroll);
+
+  // NOW resolve the held check_for_updates IPC Promise with stale { phase: "checking" }.
+  const afterLateCheckingOnError = await evaluate(`(async () => {
+    const resolveCheck = window.__pendingCheckResolvers.shift();
+    resolveCheck({ ...window.__statuses.checkingStatus });
+    await new Promise((r) => setTimeout(r, 0));
+    const pane = document.querySelector(".al-settings-pane-body");
+    const alert = document.querySelector('[data-updater-alert="true"][role="alert"]');
+    const retry = document.querySelector('button[data-focus-key="st-updates-retry"]');
+    const check = document.querySelector('button[data-focus-key="st-updates-check"]');
+    return {
+      alertPresent: Boolean(alert),
+      sameAlertNode: alert === window.__alertRef2,
+      alertSeq: alert?.dataset?.updaterErrorSeq ?? null,
+      samePaneNode: pane === window.__paneRef,
+      retryPresent: Boolean(retry),
+      retryDisabled: retry?.disabled ?? null,
+      checkDisabled: check?.disabled ?? null,
+      focusKey: document.activeElement?.dataset?.focusKey ?? null,
+      focusTab: document.activeElement?.dataset?.settingsTab ?? null,
+      scrollTop: Math.round(pane.scrollTop),
+    };
+  })()`);
+  assert.equal(afterLateCheckingOnError.alertPresent, true, "late checking IPC must NOT wipe out role=alert");
+  assert.equal(afterLateCheckingOnError.sameAlertNode, true, "late checking IPC must keep the freshly inserted alert node");
+  assert.equal(afterLateCheckingOnError.alertSeq, "2");
+  assert.equal(afterLateCheckingOnError.samePaneNode, true, "live .al-settings-pane-body DOM node must stay preserved");
+  assert.equal(afterLateCheckingOnError.retryPresent, true, "Retry button must remain visible");
+  assert.equal(afterLateCheckingOnError.retryDisabled, false, "Retry button must stay enabled");
+  assert.equal(afterLateCheckingOnError.checkDisabled, false, "Check button must stay enabled (not reverted to checking)");
+  assert.equal(afterLateCheckingOnError.focusKey, "st-updates-retry", "Retry button focus must NOT be lost or moved to tab");
+  assert.equal(afterLateCheckingOnError.focusTab, null, "focus must NOT move to the Updates tab");
+  assert.equal(afterLateCheckingOnError.scrollTop, initialScroll, "Updates pane scrollTop must stay preserved");
+
+  // Case 1b: Full Rust-style event order (checking event -> terminal error event) arriving
+  // BEFORE the held check_for_updates IPC Promise resolves with { phase: "checking" }.
+  await evaluate(`(() => {
+    const check = document.querySelector('button[data-focus-key="st-updates-check"]');
+    check.focus({ preventScroll: true });
+    check.click();
+  })()`);
+  await waitFor('window.__pendingCheckResolvers.length === 1');
+
+  const afterCheckingThenErrorBeforeIpc = await evaluate(`(async () => {
+    window.__eventHandlers["alibai://updater-status"]({
+      payload: { ...window.__statuses.checkingStatus },
+    });
+    window.__eventHandlers["alibai://updater-status"]({
+      payload: { ...window.__statuses.errorStatus },
+    });
+    const resolveCheck = window.__pendingCheckResolvers.shift();
+    resolveCheck({ ...window.__statuses.checkingStatus });
+    await new Promise((r) => setTimeout(r, 0));
+    const pane = document.querySelector(".al-settings-pane-body");
+    const alert = document.querySelector('[data-updater-alert="true"][role="alert"]');
+    const retry = document.querySelector('button[data-focus-key="st-updates-retry"]');
+    const check = document.querySelector('button[data-focus-key="st-updates-check"]');
+    return {
+      alertPresent: Boolean(alert),
+      alertSeq: alert?.dataset?.updaterErrorSeq ?? null,
+      retryDisabled: retry?.disabled ?? null,
+      checkDisabled: check?.disabled ?? null,
+      focusKey: document.activeElement?.dataset?.focusKey ?? null,
+      focusTab: document.activeElement?.dataset?.settingsTab ?? null,
+      scrollTop: Math.round(pane.scrollTop),
+    };
+  })()`);
+  assert.equal(afterCheckingThenErrorBeforeIpc.alertPresent, true, "role=alert must stay visible after checking+error events before late checking IPC");
+  assert.equal(afterCheckingThenErrorBeforeIpc.alertSeq, "3");
+  assert.equal(afterCheckingThenErrorBeforeIpc.retryDisabled, false);
+  assert.equal(afterCheckingThenErrorBeforeIpc.checkDisabled, false);
+  assert.equal(afterCheckingThenErrorBeforeIpc.focusKey, "st-updates-check", "Check button focus must be preserved");
+  assert.equal(afterCheckingThenErrorBeforeIpc.focusTab, null);
+  assert.equal(afterCheckingThenErrorBeforeIpc.scrollTop, initialScroll);
+
+  // Case 2: Subsequent manual check works normally, AND normal completion (up_to_date) arriving
+  // BEFORE late checking IPC resolution stays settled (not reverted to checking).
+  await evaluate(`(() => {
+    const check = document.querySelector('button[data-focus-key="st-updates-check"]');
+    check.focus({ preventScroll: true });
+    check.click();
+  })()`);
+  await waitFor('window.__pendingCheckResolvers.length === 1');
+  assert.equal(await evaluate('window.__checkCalls'), 4, "subsequent manual check must invoke check_for_updates normally");
+
+  const afterLateCheckingOnUpToDate = await evaluate(`(async () => {
+    window.__eventHandlers["alibai://updater-status"]({
+      payload: { ...window.__statuses.upToDateStatus },
+    });
+    const resolveCheck = window.__pendingCheckResolvers.shift();
+    resolveCheck({ ...window.__statuses.checkingStatus });
+    await new Promise((r) => setTimeout(r, 0));
+    const check = document.querySelector('button[data-focus-key="st-updates-check"]');
+    return {
+      alertPresent: Boolean(document.querySelector('[data-updater-alert="true"][role="alert"]')),
+      hasOkBadge: Boolean(document.querySelector('.al-st-status--ok')),
+      checkDisabled: check?.disabled ?? null,
+      focusKey: document.activeElement?.dataset?.focusKey ?? null,
+      scrollTop: Math.round(document.querySelector(".al-settings-pane-body").scrollTop),
+    };
+  })()`);
+  assert.equal(afterLateCheckingOnUpToDate.alertPresent, false, "up_to_date event must clear prior error alert");
+  assert.equal(afterLateCheckingOnUpToDate.hasOkBadge, true, "settled up_to_date badge must remain rendered after late checking IPC");
+  assert.equal(afterLateCheckingOnUpToDate.checkDisabled, false, "Check button must remain enabled after late checking IPC");
+  assert.equal(afterLateCheckingOnUpToDate.focusKey, "st-updates-check", "Check button focus must remain preserved");
+  assert.equal(afterLateCheckingOnUpToDate.scrollTop, initialScroll);
+
+  // Case 3: Normal completion (available) arriving BEFORE late checking IPC resolution also stays settled,
+  // and a following normal-order check (checking IPC -> terminal event) still completes cleanly.
+  await evaluate(`(() => {
+    const check = document.querySelector('button[data-focus-key="st-updates-check"]');
+    check.focus({ preventScroll: true });
+    check.click();
+  })()`);
+  await waitFor('window.__pendingCheckResolvers.length === 1');
+
+  const afterLateCheckingOnAvailable = await evaluate(`(async () => {
+    window.__eventHandlers["alibai://updater-status"]({
+      payload: { ...window.__statuses.availableStatus },
+    });
+    const resolveCheck = window.__pendingCheckResolvers.shift();
+    resolveCheck({ ...window.__statuses.checkingStatus });
+    await new Promise((r) => setTimeout(r, 0));
+    const check = document.querySelector('button[data-focus-key="st-updates-check"]');
+    const install = document.querySelector('button[data-focus-key="st-updates-install"]');
+    return {
+      hasNewBadge: Boolean(document.querySelector('.al-st-status--new')),
+      hasVersionText: document.body.textContent.includes("0.2.2"),
+      installPresent: Boolean(install),
+      installDisabled: install?.disabled ?? null,
+      checkDisabled: check?.disabled ?? null,
+      focusKey: document.activeElement?.dataset?.focusKey ?? null,
+    };
+  })()`);
+  assert.equal(afterLateCheckingOnAvailable.hasNewBadge, true, "settled available badge must stay rendered after late checking IPC");
+  assert.equal(afterLateCheckingOnAvailable.hasVersionText, true, "available version must stay rendered after late checking IPC");
+  assert.equal(afterLateCheckingOnAvailable.installPresent, true);
+  assert.equal(afterLateCheckingOnAvailable.installDisabled, false);
+  assert.equal(afterLateCheckingOnAvailable.checkDisabled, false, "Check button must remain enabled after available + late checking IPC");
+  assert.equal(afterLateCheckingOnAvailable.focusKey, "st-updates-check");
+
+  // Case 4: Following normal ordering (IPC resolves with checking first -> terminal up_to_date event second) works normally.
+  await evaluate(`(() => {
+    const check = document.querySelector('button[data-focus-key="st-updates-check"]');
+    check.focus({ preventScroll: true });
+    check.click();
+  })()`);
+  await waitFor('window.__pendingCheckResolvers.length === 1');
+  const duringNormalChecking = await evaluate(`(async () => {
+    const resolveCheck = window.__pendingCheckResolvers.shift();
+    resolveCheck({ ...window.__statuses.checkingStatus });
+    await new Promise((r) => setTimeout(r, 0));
+    return {
+      checkDisabled: document.querySelector('button[data-focus-key="st-updates-check"]')?.disabled ?? null,
+    };
+  })()`);
+  assert.equal(duringNormalChecking.checkDisabled, true, "normal checking IPC before terminal event must enter checking state");
+
+  const afterNormalTerminal = await evaluate(`(() => {
+    window.__eventHandlers["alibai://updater-status"]({
+      payload: { ...window.__statuses.upToDateStatus },
+    });
+    const check = document.querySelector('button[data-focus-key="st-updates-check"]');
+    return {
+      hasOkBadge: Boolean(document.querySelector('.al-st-status--ok')),
+      checkDisabled: check?.disabled ?? null,
+      focusKey: document.activeElement?.dataset?.focusKey ?? null,
+    };
+  })()`);
+  assert.equal(afterNormalTerminal.hasOkBadge, true);
+  assert.equal(afterNormalTerminal.checkDisabled, false);
+  assert.equal(afterNormalTerminal.focusKey, "st-updates-check");
+
+  await evaluate('window.__obs?.disconnect?.()');
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
