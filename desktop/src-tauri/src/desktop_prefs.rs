@@ -6,10 +6,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const DESKTOP_PREFS_FILE: &str = "desktop.json";
 
+pub const RUNS_COL_MIN_WIDTH: u32 = 100;
+pub const RUNS_COL_MAX_WIDTH: u32 = 2400;
+
 static PREFS_LOCK: Mutex<()> = Mutex::new(());
 
 fn default_auto_check_updates() -> bool {
     true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunsTableColumns {
+    pub title: u32,
+    pub branch: u32,
+}
+
+pub fn normalize_language(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "en" => Some("en"),
+        "ko" => Some("ko"),
+        "ja" => Some("ja"),
+        _ => None,
+    }
+}
+
+pub fn validate_runs_table_columns(cols: &RunsTableColumns) -> Result<RunsTableColumns, String> {
+    if !(RUNS_COL_MIN_WIDTH..=RUNS_COL_MAX_WIDTH).contains(&cols.title)
+        || !(RUNS_COL_MIN_WIDTH..=RUNS_COL_MAX_WIDTH).contains(&cols.branch)
+    {
+        return Err(format!(
+            "Runs table column widths must be between {RUNS_COL_MIN_WIDTH} and {RUNS_COL_MAX_WIDTH} px."
+        ));
+    }
+    Ok(cols.clone())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +53,10 @@ pub struct DesktopPrefs {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub last_update_check_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_table_columns: Option<RunsTableColumns>,
 }
 
 impl Default for DesktopPrefs {
@@ -32,6 +66,8 @@ impl Default for DesktopPrefs {
             onboarding_skipped: false,
             auto_check_updates: default_auto_check_updates(),
             last_update_check_at: None,
+            language: None,
+            runs_table_columns: None,
         }
     }
 }
@@ -39,6 +75,18 @@ impl Default for DesktopPrefs {
 impl DesktopPrefs {
     pub fn should_show_onboarding(&self) -> bool {
         !self.onboarding_completed && !self.onboarding_skipped
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.language = self
+            .language
+            .as_deref()
+            .and_then(normalize_language)
+            .map(str::to_owned);
+        self.runs_table_columns = self
+            .runs_table_columns
+            .and_then(|cols| validate_runs_table_columns(&cols).ok());
+        self
     }
 }
 
@@ -106,7 +154,9 @@ pub fn load_desktop_prefs_from(path: &Path) -> DesktopPrefs {
     let Ok(raw) = fs::read_to_string(path) else {
         return DesktopPrefs::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_str::<DesktopPrefs>(&raw)
+        .map(DesktopPrefs::sanitized)
+        .unwrap_or_default()
 }
 
 pub fn load_desktop_prefs() -> DesktopPrefs {
@@ -256,6 +306,11 @@ mod tests {
             onboarding_skipped: false,
             auto_check_updates: false,
             last_update_check_at: Some("2026-12-11T00:00:00Z".to_owned()),
+            language: Some("ko".to_owned()),
+            runs_table_columns: Some(RunsTableColumns {
+                title: 340,
+                branch: 280,
+            }),
         };
         save_desktop_prefs_to(&prefs_path, &updated).unwrap();
 
@@ -272,6 +327,63 @@ mod tests {
             let file_mode = fs::metadata(&prefs_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(file_mode, 0o600, "desktop.json should be 0600");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_legacy_desktop_json_without_new_fields_and_sanitizes_invalid_values() {
+        let root = make_temp_dir("legacy-compat");
+        let prefs_path = root.join(DESKTOP_PREFS_FILE);
+
+        // Legacy v0.2.0 desktop.json without `language` or `runsTableColumns`
+        let legacy = r#"{
+  "onboardingCompleted": true,
+  "onboardingSkipped": false,
+  "autoCheckUpdates": false,
+  "lastUpdateCheckAt": "2026-12-10T12:00:00Z"
+}"#;
+        fs::write(&prefs_path, legacy).unwrap();
+        let loaded = load_desktop_prefs_from(&prefs_path);
+        assert!(loaded.onboarding_completed);
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.language, None);
+        assert_eq!(loaded.runs_table_columns, None);
+
+        // Invalid language / out-of-range column widths are sanitized without discarding other valid prefs
+        let invalid_new = r#"{
+  "onboardingCompleted": true,
+  "onboardingSkipped": false,
+  "autoCheckUpdates": true,
+  "language": "fr",
+  "runsTableColumns": { "title": 10, "branch": 99999 }
+}"#;
+        fs::write(&prefs_path, invalid_new).unwrap();
+        let sanitized = load_desktop_prefs_from(&prefs_path);
+        assert!(sanitized.onboarding_completed);
+        assert_eq!(sanitized.language, None);
+        assert_eq!(sanitized.runs_table_columns, None);
+
+        // Valid normalization + validation helpers
+        assert_eq!(normalize_language(" EN "), Some("en"));
+        assert_eq!(normalize_language("ko"), Some("ko"));
+        assert_eq!(normalize_language("JA"), Some("ja"));
+        assert_eq!(normalize_language("de"), None);
+        assert!(validate_runs_table_columns(&RunsTableColumns {
+            title: 320,
+            branch: 240,
+        })
+        .is_ok());
+        assert!(validate_runs_table_columns(&RunsTableColumns {
+            title: 50,
+            branch: 240,
+        })
+        .is_err());
+        assert!(validate_runs_table_columns(&RunsTableColumns {
+            title: 320,
+            branch: 5000,
+        })
+        .is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

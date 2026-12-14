@@ -10,9 +10,12 @@ mod tray;
 mod updater;
 mod watcher;
 
-use cli_install::{CliActionResult, CliStatus, CliUninstallResult};
+use cli_install::{CliActionResult, CliInstallOptions, CliStatus, CliUninstallResult};
 use deeplink::DeepLinkState;
-use desktop_prefs::{load_desktop_prefs, update_desktop_prefs};
+use desktop_prefs::{
+    load_desktop_prefs, normalize_language, update_desktop_prefs, validate_runs_table_columns,
+    DesktopPrefs, RunsTableColumns,
+};
 use export::ExportState;
 use lifecycle::{
     AppLifecycle, CloseAction, ReopenAction, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
@@ -92,9 +95,30 @@ pub struct DesktopStateSnapshot {
     pub onboarding_skipped: bool,
     pub should_show_onboarding: bool,
     pub auto_check_updates: bool,
+    pub language: Option<String>,
+    pub runs_table_columns: Option<RunsTableColumns>,
     pub reduce_transparency: bool,
     pub desktop_session_token: String,
     pub pending_settings: Option<OpenSettingsPayload>,
+}
+
+fn build_desktop_state_snapshot(
+    app: &AppHandle,
+    prefs: &DesktopPrefs,
+    pending_settings: Option<OpenSettingsPayload>,
+) -> DesktopStateSnapshot {
+    DesktopStateSnapshot {
+        app_version: app.package_info().version.to_string(),
+        onboarding_completed: prefs.onboarding_completed,
+        onboarding_skipped: prefs.onboarding_skipped,
+        should_show_onboarding: prefs.should_show_onboarding(),
+        auto_check_updates: prefs.auto_check_updates,
+        language: prefs.language.clone(),
+        runs_table_columns: prefs.runs_table_columns.clone(),
+        reduce_transparency: macos_reduce_transparency(),
+        desktop_session_token: app.state::<DesktopSessionToken>().0.clone(),
+        pending_settings,
+    }
 }
 
 pub(crate) fn request_app_quit<R: Runtime>(app: &AppHandle<R>) {
@@ -246,16 +270,7 @@ fn get_desktop_state(
         .lock()
         .ok()
         .and_then(|mut guard| guard.take());
-    Ok(DesktopStateSnapshot {
-        app_version: app.package_info().version.to_string(),
-        onboarding_completed: prefs.onboarding_completed,
-        onboarding_skipped: prefs.onboarding_skipped,
-        should_show_onboarding: prefs.should_show_onboarding(),
-        auto_check_updates: prefs.auto_check_updates,
-        reduce_transparency: macos_reduce_transparency(),
-        desktop_session_token: app.state::<DesktopSessionToken>().0.clone(),
-        pending_settings,
-    })
+    Ok(build_desktop_state_snapshot(&app, &prefs, pending_settings))
 }
 
 #[tauri::command]
@@ -270,16 +285,39 @@ fn set_onboarding_state(
         p.onboarding_completed = completed;
         p.onboarding_skipped = skipped;
     })?;
-    Ok(DesktopStateSnapshot {
-        app_version: app.package_info().version.to_string(),
-        onboarding_completed: prefs.onboarding_completed,
-        onboarding_skipped: prefs.onboarding_skipped,
-        should_show_onboarding: prefs.should_show_onboarding(),
-        auto_check_updates: prefs.auto_check_updates,
-        reduce_transparency: macos_reduce_transparency(),
-        desktop_session_token: app.state::<DesktopSessionToken>().0.clone(),
-        pending_settings: None,
-    })
+    Ok(build_desktop_state_snapshot(&app, &prefs, None))
+}
+
+#[tauri::command]
+fn set_desktop_language(
+    window: WebviewWindow,
+    app: AppHandle,
+    language: String,
+) -> Result<DesktopStateSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let normalized = normalize_language(&language)
+        .ok_or_else(|| format!("Unsupported language '{language}'. Expected 'en', 'ko', or 'ja'."))?;
+    let prefs = update_desktop_prefs(|p| {
+        p.language = Some(normalized.to_owned());
+    })?;
+    Ok(build_desktop_state_snapshot(&app, &prefs, None))
+}
+
+#[tauri::command]
+fn set_runs_table_columns(
+    window: WebviewWindow,
+    app: AppHandle,
+    columns: Option<RunsTableColumns>,
+) -> Result<DesktopStateSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let validated = match columns {
+        Some(cols) => Some(validate_runs_table_columns(&cols)?),
+        None => None,
+    };
+    let prefs = update_desktop_prefs(|p| {
+        p.runs_table_columns = validated;
+    })?;
+    Ok(build_desktop_state_snapshot(&app, &prefs, None))
 }
 
 #[tauri::command]
@@ -291,21 +329,52 @@ fn get_cli_status(window: WebviewWindow, app: AppHandle) -> Result<CliStatus, St
 }
 
 #[tauri::command]
-fn install_cli_command(
+async fn install_cli_command(
     window: WebviewWindow,
     app: AppHandle,
     replace_existing: bool,
+    elevate: Option<bool>,
+    scope: Option<String>,
 ) -> Result<CliActionResult, String> {
     require_local_viewer_origin(&window, &app)?;
-    let result = cli_install::install_current_cli(replace_existing, false);
+    let user_scope = match scope.as_deref().map(str::trim) {
+        None | Some("") | Some("default") => false,
+        Some("user") => true,
+        Some(other) => return Err(format!("Unsupported CLI install scope '{other}'.")),
+    };
+    let options = CliInstallOptions {
+        replace_existing,
+        repair_only: false,
+        elevate: elevate.unwrap_or(false) && !user_scope,
+        user_scope,
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        cli_install::install_current_cli_with_options(options)
+    })
+    .await
+    .map_err(|err| format!("CLI install task failed: {err}"))?;
     let _ = tray::refresh_recent_cases(&app);
     Ok(result)
 }
 
 #[tauri::command]
-fn repair_cli_command(window: WebviewWindow, app: AppHandle) -> Result<CliActionResult, String> {
+async fn repair_cli_command(
+    window: WebviewWindow,
+    app: AppHandle,
+    elevate: Option<bool>,
+) -> Result<CliActionResult, String> {
     require_local_viewer_origin(&window, &app)?;
-    let result = cli_install::install_current_cli(false, true);
+    let options = CliInstallOptions {
+        replace_existing: false,
+        repair_only: true,
+        elevate: elevate.unwrap_or(false),
+        user_scope: false,
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        cli_install::install_current_cli_with_options(options)
+    })
+    .await
+    .map_err(|err| format!("CLI repair task failed: {err}"))?;
     let _ = tray::refresh_recent_cases(&app);
     Ok(result)
 }
@@ -826,6 +895,8 @@ pub fn run() {
             set_autostart_enabled,
             get_desktop_state,
             set_onboarding_state,
+            set_desktop_language,
+            set_runs_table_columns,
             get_cli_status,
             install_cli_command,
             repair_cli_command,
@@ -1078,6 +1149,8 @@ mod origin_tests {
             "print_report_html",
             "reveal_in_finder",
             "get_desktop_state",
+            "set_desktop_language",
+            "set_runs_table_columns",
         ] {
             assert!(
                 app_commands.iter().any(|c| c == required),

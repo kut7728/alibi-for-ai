@@ -9,6 +9,11 @@ license = "MIT"
 name = "alibai_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Local QA preview builds only: allows elevated CLI install against an isolated
+# /private/tmp/.../alibai path via ALIBAI_CLI_LINK_PATH without touching /usr/local/bin.
+qa-elevated-link-override = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
