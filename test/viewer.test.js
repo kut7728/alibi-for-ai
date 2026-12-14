@@ -625,9 +625,15 @@ async function connectChromium(t, root, onEvent) {
     `--user-data-dir=${profile}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   const closed = new Promise((resolve) => browser.once("close", resolve));
   t.after(async () => {
+    try { await Promise.race([send("Browser.close"), new Promise((r) => setTimeout(r, 400))]); } catch {}
     browser.kill();
+    const forceKill = setTimeout(() => browser.kill("SIGKILL"), 1500);
+    forceKill.unref();
     await closed;
-    await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+    clearTimeout(forceKill);
+    browser.stdio[3].destroy();
+    browser.stdio[4].destroy();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   let seq = 0;
   let buffer = "";
@@ -5469,4 +5475,225 @@ test("compare dialog handles 320x480 stacked trio, 667x230/320x640 wrapped flush
 
   await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g4.remove(); screenshotUrl = window.__revOrigUrl;');
   await waitFor('!document.querySelector(".compare-dialog")');
+});
+
+test("Item #564 Req 2: runs table prevents branch/worktree overflow across ko/en/ja, fits real date widths, supports drag/keyboard resize + reset, narrow->wide restore, desktop persistence, and preserves selection mode", {
+  skip: !process.env.ALIBAI_TEST_CHROMIUM,
+  timeout: 45000,
+}, async (t) => {
+  const { root, runs, url } = await fixture(t);
+  const longBranch = "feat/very-long-desktop-onboarding-cli-privilege-and-resizable-runs-table-columns";
+  const longWorktree = "/tmp/synthetic-workspace/alibai-very-long-worktree-name-verification-564";
+  const longTitle = "Synthetic verification run with an intentionally very long case title to validate clipping and hover tooltip";
+  const longRunId = "30000000-0000-4000-8000-000000000564";
+  const longRunDir = join(runs, longRunId);
+  await mkdir(longRunDir, { recursive: true });
+  await saveJson(longRunDir, "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 2,
+    id: longRunId,
+    title: longTitle,
+    platform: "web",
+    createdAt: "2026-12-28T23:59:59.000Z",
+    endedAt: "2026-12-28T23:59:59.000Z",
+    verdict: "pass",
+    git: { ...sample.git, branch: longBranch },
+    project: {
+      name: "demo-workspace-project",
+      commonDir: "/tmp/synthetic-workspace/.git",
+      worktree: longWorktree,
+    },
+    steps: sample.steps.slice(0, 2).map((s, idx) => ({ ...s, viewport: idx === 0 ? "375x667" : "1440x900" })),
+    checks: sample.checks.slice(0, 2),
+  });
+
+  const savedDesktopState = { runsTableColumns: null };
+  const openClient = async (targetUrl) => {
+    const client = await connectChromium(t, root);
+    await client.send("Page.enable");
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+    await client.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `
+        (() => {
+          window.__colsState = ${JSON.stringify(savedDesktopState)};
+          window.__colsCalls = [];
+          window.__TAURI__ = {
+            core: {
+              invoke: async (cmd, args) => {
+                window.__colsCalls.push({ cmd, args: args ?? null });
+                if (cmd === "get_autostart_enabled") return false;
+                if (cmd === "get_desktop_state") {
+                  return {
+                    appVersion: "0.2.0",
+                    desktopSessionToken: "synthetic-token",
+                    onboardingCompleted: true,
+                    onboardingSkipped: false,
+                    shouldShowOnboarding: false,
+                    autoCheckUpdates: true,
+                    language: null,
+                    runsTableColumns: window.__colsState.runsTableColumns,
+                    reduceTransparency: false,
+                    pendingSettings: null,
+                  };
+                }
+                if (cmd === "set_runs_table_columns") {
+                  window.__colsState.runsTableColumns = args?.columns ?? null;
+                  return { runsTableColumns: window.__colsState.runsTableColumns };
+                }
+                if (cmd === "set_desktop_language") return { language: args?.language ?? "en" };
+                return { ok: true };
+              },
+            },
+            event: { listen: async () => () => {} },
+          };
+        })();
+      `,
+    });
+    await client.send("Page.navigate", { url: targetUrl });
+    await client.waitFor(`Boolean(document.querySelector('tbody tr[data-run-id="${longRunId}"]'))`);
+    return client;
+  };
+
+  const { send, evaluate, waitFor } = await openClient(`${url}?lang=ko`);
+
+  // 1. Verify ZERO branch/worktree overlap into Evidence, full untruncated tooltips, real date width fits, and concise search placeholder across ko/en/ja!
+  for (const loc of ["ko", "en", "ja"]) {
+    await send("Page.navigate", { url: `${url}?lang=${loc}` });
+    await waitFor(`document.documentElement.lang === "${loc}" && Boolean(document.querySelector('tbody tr[data-run-id="${longRunId}"]'))`);
+    const audit = await evaluate(`(() => {
+      const row = document.querySelector('tbody tr[data-run-id="${longRunId}"]');
+      const titleCell = row.querySelector(".case-title").getBoundingClientRect();
+      const titleLink = row.querySelector(".case-title a");
+      const branchCell = row.querySelector(".branch-cell").getBoundingClientRect();
+      const branchChip = row.querySelector(".branch-cell .branch");
+      const branchRect = branchChip.getBoundingClientRect();
+      const wtEl = row.querySelector(".branch-cell .worktree-meta");
+      const wtRect = wtEl.getBoundingClientRect();
+      const exhibitCell = row.querySelector(".exhibit-cell").getBoundingClientRect();
+      const timeCell = row.querySelector(".time-cell");
+      const timeRect = timeCell.getBoundingClientRect();
+      const timeEl = timeCell.querySelector("time");
+      const timeElRect = timeEl.getBoundingClientRect();
+      const resultCell = row.querySelector(".result-cell").getBoundingClientRect();
+      const search = document.querySelector(".search");
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        branchContained: branchRect.right <= branchCell.right + 0.5 && wtRect.right <= branchCell.right + 0.5,
+        noOverlapEvidence: branchCell.right <= exhibitCell.left + 0.5,
+        noOverlapTitleBranch: titleCell.right <= branchCell.left + 0.5,
+        noOverlapDateVerdict: timeRect.right <= resultCell.left + 0.5,
+        dateFitsSingleLine: timeElRect.right <= timeRect.right + 0.5 && timeElRect.height <= 24,
+        dateText: timeEl.textContent,
+        fullTitleTooltip: titleLink.title === ${JSON.stringify(longTitle)},
+        fullBranchTooltip: branchChip.title === ${JSON.stringify(longBranch)},
+        fullWorktreeTooltip: wtEl.title.includes(${JSON.stringify(longWorktree)}),
+        searchPlaceholderLen: search.placeholder.length,
+      };
+    })()`);
+    assert.equal(audit.overflowX, false, `${loc}: horizontal overflow`);
+    assert.equal(audit.branchContained, true, `${loc}: branch/worktree escaped branch-cell: ${JSON.stringify(audit)}`);
+    assert.equal(audit.noOverlapEvidence, true, `${loc}: branch overlapped evidence`);
+    assert.equal(audit.noOverlapTitleBranch, true, `${loc}: title overlapped branch`);
+    assert.equal(audit.noOverlapDateVerdict, true, `${loc}: date overlapped verdict`);
+    assert.equal(audit.dateFitsSingleLine, true, `${loc}: date clipped/wrapped: ${JSON.stringify(audit)}`);
+    assert.equal(audit.fullTitleTooltip, true, `${loc}: missing full title tooltip`);
+    assert.equal(audit.fullBranchTooltip, true, `${loc}: missing full branch tooltip`);
+    assert.equal(audit.fullWorktreeTooltip, true, `${loc}: missing full worktree tooltip`);
+    assert.ok(audit.searchPlaceholderLen <= 24, `${loc}: search placeholder too long (${audit.searchPlaceholderLen})`);
+  }
+
+  // 2. Interactive pointer drag resize between Title & Branch preserves Evidence/Started/Verdict widths & persists via Tauri IPC!
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await waitFor(`Boolean(document.querySelector('[data-col-resize="title-branch"]'))`);
+  const beforeResize = await evaluate(`(() => ({
+    title: Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width),
+    branch: Math.round(document.querySelector(".col-header-branch").getBoundingClientRect().width),
+    exhibits: Math.round(document.querySelector(".col-header-exhibits").getBoundingClientRect().width),
+    started: Math.round(document.querySelector(".col-header-started").getBoundingClientRect().width),
+    verdict: Math.round(document.querySelector(".col-header-verdict").getBoundingClientRect().width),
+    role: document.querySelector('[data-col-resize="title-branch"]').getAttribute("role"),
+    orientation: document.querySelector('[data-col-resize="title-branch"]').getAttribute("aria-orientation"),
+    tabIndex: document.querySelector('[data-col-resize="title-branch"]').tabIndex,
+  }))()`);
+  assert.equal(beforeResize.role, "separator");
+  assert.equal(beforeResize.orientation, "vertical");
+  assert.equal(beforeResize.tabIndex, 0);
+
+  await evaluate(`(() => {
+    const h = document.querySelector('[data-col-resize="title-branch"]');
+    const r = h.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    h.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1, clientX: x, clientY: y }));
+    h.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 1, clientX: x - 80, clientY: y }));
+    h.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1, clientX: x - 80, clientY: y }));
+  })()`);
+  const afterDrag = await evaluate(`(() => ({
+    title: Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width),
+    branch: Math.round(document.querySelector(".col-header-branch").getBoundingClientRect().width),
+    exhibits: Math.round(document.querySelector(".col-header-exhibits").getBoundingClientRect().width),
+    started: Math.round(document.querySelector(".col-header-started").getBoundingClientRect().width),
+    verdict: Math.round(document.querySelector(".col-header-verdict").getBoundingClientRect().width),
+    resetVisible: !document.querySelector('[data-col-reset="true"]').hidden,
+    saved: window.__colsState.runsTableColumns,
+  }))()`);
+  assert.ok(afterDrag.title <= beforeResize.title - 70, `title should shrink on left drag: ${JSON.stringify({ beforeResize, afterDrag })}`);
+  assert.ok(afterDrag.branch >= beforeResize.branch + 70, `branch should grow on left drag: ${JSON.stringify({ beforeResize, afterDrag })}`);
+  assert.equal(afterDrag.exhibits, beforeResize.exhibits, "exhibits width must stay preserved");
+  assert.equal(afterDrag.started, beforeResize.started, "started width must stay preserved");
+  assert.equal(afterDrag.verdict, beforeResize.verdict, "verdict width must stay preserved");
+  assert.equal(afterDrag.resetVisible, true);
+  assert.equal(afterDrag.saved.title, afterDrag.title);
+
+  // 3. Keyboard resizing (ArrowRight -> widens title, Home -> resets defaults, ArrowLeft -> customizes again)
+  await evaluate('document.querySelector(\'[data-col-resize="title-branch"]\').focus()');
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 });
+  const afterArrow = await evaluate('Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width)');
+  assert.ok(afterArrow >= afterDrag.title + 12, `ArrowRight did not widen title: ${afterDrag.title} -> ${afterArrow}`);
+
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Home", code: "Home", windowsVirtualKeyCode: 36 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Home", code: "Home", windowsVirtualKeyCode: 36 });
+  const afterHome = await evaluate(`(() => ({
+    title: Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width),
+    resetHidden: document.querySelector('[data-col-reset="true"]').hidden,
+    saved: window.__colsState.runsTableColumns,
+  }))()`);
+  assert.equal(afterHome.title, beforeResize.title);
+  assert.equal(afterHome.resetHidden, true);
+  assert.equal(afterHome.saved, null);
+
+  // Re-apply custom width with Shift+ArrowLeft, then test narrow (640x480) -> wide (1280x840) restore!
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37, modifiers: 8 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37, modifiers: 8 });
+  const savedBeforeNarrow = await evaluate('window.__colsState.runsTableColumns');
+  assert.ok(savedBeforeNarrow && savedBeforeNarrow.title < beforeResize.title);
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+  await waitFor('getComputedStyle(document.querySelector(".runs-table tbody")).display === "block"');
+  assert.equal(await evaluate('document.documentElement.scrollWidth > document.documentElement.clientWidth'), false, "640x480 narrow layout overflowed");
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  await waitFor('getComputedStyle(document.querySelector(".runs-table tbody")).display === "table-row-group"');
+  const restoredAfterWiden = await evaluate('Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width)');
+  assert.equal(restoredAfterWiden, savedBeforeNarrow.title, "widening back from narrow must restore user's saved column widths");
+
+  // 4. Selection mode ("기록 선택") stays completely intact with resized columns!
+  await evaluate('document.querySelector(".run-cleanup-toggle").click()');
+  await waitFor('!document.querySelector(".run-cleanup").hidden && document.querySelectorAll("tbody .run-select").length >= 2');
+  assert.equal(await evaluate('document.documentElement.scrollWidth > document.documentElement.clientWidth'), false);
+  await evaluate('document.querySelector(".run-cleanup-cancel").click()');
+  await waitFor('document.querySelector(".run-cleanup").hidden');
+
+  // 5. Simulate desktop restart on a BRAND-NEW loopback sidecar port (empty localStorage) -> restores exact saved column widths from desktop.json!
+  savedDesktopState.runsTableColumns = savedBeforeNarrow;
+  const secondServer = await startViewer(root);
+  t.after(() => new Promise((resolve) => {
+    secondServer.server.close(resolve);
+    secondServer.server.closeAllConnections();
+  }));
+  assert.notEqual(new URL(secondServer.url).port, new URL(url).port);
+  const s2 = await openClient(`${secondServer.url}?lang=ko`);
+  const hydratedTitle = await s2.evaluate('Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width)');
+  assert.equal(hydratedTitle, savedBeforeNarrow.title, "desktop restart on new sidecar port must restore saved column widths");
 });

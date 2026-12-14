@@ -1125,13 +1125,16 @@ test("onboarding failure & retry flows: npm keep vs confirmed switch, CLI permis
   await waitFor('document.querySelector("[data-ob-cli-action=\\"installed\\"]")?.disabled === true');
   assert.equal(await evaluate('window.__flow.replaceCalls'), 1);
 
-  // Also test CLI permission_denied -> sudo command + retry succeeds
+  // Also test CLI permission_denied -> neutral admin notice + collapsed manual disclosure + elevated install succeeds
   await evaluate('window.__flow.cliMode = "not_installed"; window.__flow.permFailOnce = true;');
   await evaluate('document.querySelector("[data-step-jump=\\"2\\"]").click()');
   await waitFor('document.querySelector("[data-ob-cli-action=\\"install\\"]")?.textContent === "CLI 설치"');
   await evaluate('document.querySelector("[data-ob-cli-action=\\"install\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"elevate-install\\"]")?.textContent === "관리자 권한으로 설치"');
+  assert.equal(await evaluate('document.querySelector(\'[data-cli-manual-toggle="true"]\')?.getAttribute("aria-expanded")'), "false");
+  await evaluate('document.querySelector(\'[data-cli-manual-toggle="true"]\').click()');
   await waitFor('document.querySelector(".al-code-card code")?.textContent.includes("sudo ln -s")');
-  await evaluate('document.querySelector("[data-ob-cli-action=\\"retry\\"]").click()');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"elevate-install\\"]").click()');
   await waitFor('document.querySelector("[data-ob-cli-action=\\"installed\\"]")?.disabled === true');
 
   // Seed 1 clean agent (.claude) and 1 custom-conflict agent (.cursor) -> Step 3 -> partial failure -> per-agent retry!
@@ -1319,35 +1322,38 @@ test("regressions #4 & #6: CLI permission retry preserves repair/switch action, 
   await send("Page.navigate", { url: `${url}?lang=ko` });
   await loaded;
 
-  // Step 1 -> Step 2 (broken_symlink) -> click inline "명령 연결 복구" -> permission_denied -> click "다시 시도"
+  // Step 1 -> Step 2 (broken_symlink) -> click inline "명령 연결 복구" -> permission_denied -> click "관리자 권한으로 설치"
   await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
   await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
   await waitFor('document.querySelector("[data-ob-cli-action=\\"repair\\"]")?.textContent.includes("명령 연결 복구")');
   await evaluate('document.querySelector("[data-ob-cli-action=\\"repair\\"]").click()');
-  await waitFor('document.querySelector("[data-ob-cli-action=\\"retry\\"]")?.textContent.includes("다시 시도")');
-  await evaluate('document.querySelector("[data-ob-cli-action=\\"retry\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"elevate-install\\"]")?.textContent === "관리자 권한으로 설치"');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"elevate-install\\"]").click()');
   await waitFor('document.querySelector("[data-ob-cli-action=\\"installed\\"]")?.disabled === true');
 
-  // Verify Retry replayed repair_cli_command (NOT install_cli_command)!
+  // Verify elevated action replayed repair_cli_command({ elevate: true }) (NOT install_cli_command)!
   const repairCalls = await evaluate('window.__reg.calls.filter((c) => c.cmd === "repair_cli_command" || c.cmd === "install_cli_command")');
-  assert.deepEqual(repairCalls.map((c) => c.cmd), ["repair_cli_command", "repair_cli_command"]);
+  assert.deepEqual(repairCalls, [
+    { cmd: "repair_cli_command", args: null },
+    { cmd: "repair_cli_command", args: { elevate: true } },
+  ]);
   // Verify shadowedPath informational banner appears when bundled CLI wins PATH.
   assert.match(await evaluate('document.querySelector(".ob-card").textContent'), /\/opt\/homebrew\/bin\/alibai/);
 
-  // Now test confirmed npm switch permission_denied -> Retry MUST replay install_cli_command({ replaceExisting: true })!
+  // Now test confirmed npm switch permission_denied -> elevated action MUST replay install_cli_command({ replaceExisting: true, elevate: true })!
   await evaluate('window.__reg.mode = "npm_direct"; window.__reg.failNext = true; window.__reg.calls = [];');
   await evaluate('document.querySelector("[data-step-jump=\\"2\\"]").click()');
   await waitFor('document.querySelector("[data-ob-cli-action=\\"switch\\"]")?.textContent === "앱 CLI로 전환"');
   await evaluate('document.querySelector("[data-ob-cli-action=\\"switch\\"]").click()');
   await waitFor('document.querySelector(".al-banner .al-btn--prominent")?.textContent === "전환 확인"');
   await evaluate('document.querySelector(".al-banner .al-btn--prominent").click()');
-  await waitFor('document.querySelector("[data-ob-cli-action=\\"retry\\"]")?.textContent.includes("다시 시도")');
-  await evaluate('document.querySelector("[data-ob-cli-action=\\"retry\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"elevate-install\\"]")?.textContent === "관리자 권한으로 설치"');
+  await evaluate('document.querySelector("[data-ob-cli-action=\\"elevate-install\\"]").click()');
   await waitFor('document.querySelector("[data-ob-cli-action=\\"installed\\"]")?.disabled === true');
   const switchCalls = await evaluate('window.__reg.calls.filter((c) => c.cmd === "install_cli_command")');
   assert.deepEqual(switchCalls, [
     { cmd: "install_cli_command", args: { replaceExisting: true } },
-    { cmd: "install_cli_command", args: { replaceExisting: true } },
+    { cmd: "install_cli_command", args: { replaceExisting: true, elevate: true } },
   ]);
 
   // Universal shared-skill gate: Step 2 MUST block jumping straight to Step 5 before shared skill is installed;
@@ -5443,4 +5449,454 @@ test("PR #105 Boundary Fixes #1 & #2: durable external-delete block survives edi
   assert.deepEqual(finalCfg.presets.WebDefaultSameId.web.widths, [375, 1280, 1440]);
   assert.equal(finalCfg.defaultPresets.app, "AppDefault");
   assert.equal(finalCfg.defaultPresets.web, "WebDefaultSameId");
+});
+
+test("Item #564 Req 1: CLI privilege UX (neutral notice, single admin button, auth cancel, real failure retry, collapsed terminal disclosure, non-admin, PATH-gated user scope, WCAG AA)", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["claude"] });
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__cli564 = {
+          status: "not_installed",
+          requiresAdmin: true,
+          isAdminUser: true,
+          userScopeAvailable: false,
+          userScopeLinkPath: null,
+          nextOutcome: "auth_canceled",
+          calls: [],
+        };
+        const buildStatus = () => ({
+          status: window.__cli564.status,
+          linkPath: window.__cli564.status === "installed_bundled" && window.__cli564.installedPath
+            ? window.__cli564.installedPath
+            : "/usr/local/bin/alibai",
+          targetPath: window.__cli564.status === "installed_bundled" ? "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar" : null,
+          bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+          bundledVersion: "0.10.0",
+          existingPath: null,
+          existingVersion: null,
+          existingKind: null,
+          shadowedPath: null,
+          pathConflict: false,
+          canReplaceDirectly: true,
+          isLegacyOutdated: false,
+          requiresAdmin: window.__cli564.requiresAdmin,
+          isAdminUser: window.__cli564.isAdminUser,
+          userScopeAvailable: window.__cli564.userScopeAvailable,
+          userScopeLinkPath: window.__cli564.userScopeLinkPath,
+          manualInstallCommand: "sudo mkdir -p '/usr/local/bin' && sudo ln -s '/Applications/Alibai.app/Contents/MacOS/alibai-sidecar' '/usr/local/bin/alibai'",
+          npmUninstallCommand: "npm uninstall -g alibai",
+          error: null,
+        });
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd, args) => {
+              window.__cli564.calls.push({ cmd, args: args ?? null });
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.2.0",
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  onboardingCompleted: false,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: true,
+                  autoCheckUpdates: true,
+                  language: null,
+                  runsTableColumns: null,
+                  reduceTransparency: false,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "get_cli_status") return buildStatus();
+              if (cmd === "install_cli_command") {
+                if (args?.scope === "user") {
+                  window.__cli564.status = "installed_bundled";
+                  window.__cli564.installedPath = window.__cli564.userScopeLinkPath;
+                  return { outcome: "installed", status: buildStatus(), manualCommand: null, message: null };
+                }
+                const next = window.__cli564.nextOutcome;
+                if (next === "auth_canceled") {
+                  return { outcome: "auth_canceled", status: buildStatus(), manualCommand: null, message: null };
+                }
+                if (next === "failed") {
+                  return {
+                    outcome: "failed",
+                    status: buildStatus(),
+                    manualCommand: buildStatus().manualInstallCommand,
+                    message: "Read-only file system at /usr/local/bin",
+                  };
+                }
+                window.__cli564.status = "installed_bundled";
+                window.__cli564.installedPath = "/usr/local/bin/alibai";
+                return { outcome: "installed", status: buildStatus(), manualCommand: null, message: null };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "idle", currentVersion: "0.2.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              }
+              return { ok: true };
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  // Step 1 -> Step 2
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector("[data-ob-nav=\\"next\\"]").click()');
+  await waitFor('document.querySelector("[data-ob-cli-action=\\"elevate-install\\"]")?.textContent === "관리자 권한으로 설치"');
+
+  // 1. Neutral notice (NOT red fail banner!), single primary button, collapsed terminal disclosure, "나중에 설정" present.
+  const initialUi = await evaluate(`(() => ({
+    hasNeutralNotice: Boolean(document.querySelector(".al-banner--neutral[data-cli-privilege-notice=\\"true\\"]")),
+    hasFailBanner: Boolean(document.querySelector(".al-banner--fail")),
+    adminButtons: document.querySelectorAll('[data-ob-cli-action="elevate-install"]').length,
+    userButtons: document.querySelectorAll('[data-ob-cli-action="user-install"]').length,
+    retryButtons: document.querySelectorAll('[data-ob-cli-action="retry"]').length,
+    manualExpanded: document.querySelector('[data-cli-manual-toggle="true"]')?.getAttribute("aria-expanded"),
+    manualHidden: document.querySelector('[data-cli-manual-panel="true"]')?.hidden,
+    manualLabel: document.querySelector('[data-cli-manual-toggle="true"]')?.textContent?.trim(),
+    laterLabel: document.querySelector('[data-ob-cli-later="true"]')?.textContent?.trim(),
+  }))()`);
+  assert.deepEqual(initialUi, {
+    hasNeutralNotice: true,
+    hasFailBanner: false,
+    adminButtons: 1,
+    userButtons: 0,
+    retryButtons: 0,
+    manualExpanded: "false",
+    manualHidden: true,
+    manualLabel: "터미널에서 직접 설치",
+    laterLabel: "나중에 설정",
+  });
+
+  // 2. WCAG AA contrast check in Light & Dark for primary CTA & neutral notice text.
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}";`);
+    const contrasts = await evaluate(`(() => {
+      const parseRgb = (c) => (c.match(/[\\d.]+/g) || [0,0,0]).slice(0, 3).map(Number);
+      const lum = ([r, g, b]) => {
+        const toLin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+        return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+      };
+      const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+      const btn = getComputedStyle(document.querySelector('[data-ob-cli-action="elevate-install"]'));
+      const notice = getComputedStyle(document.querySelector('[data-cli-privilege-notice="true"]'));
+      const title = getComputedStyle(document.querySelector('[data-cli-privilege-notice="true"] .al-banner__title'));
+      return {
+        ctaRatio: ratio(parseRgb(btn.color), parseRgb(btn.backgroundColor)),
+        noticeTitleRatio: ratio(parseRgb(title.color), parseRgb(notice.backgroundColor)),
+      };
+    })()`);
+    assert.ok(contrasts.ctaRatio >= 4.5, `${theme} admin CTA contrast ${contrasts.ctaRatio}`);
+    assert.ok(contrasts.noticeTitleRatio >= 4.5, `${theme} notice title contrast ${contrasts.noticeTitleRatio}`);
+  }
+  await evaluate('document.documentElement.dataset.theme = "light";');
+
+  // 3. Keyboard Enter toggles collapsed "터미널에서 직접 설치" disclosure revealing command + Copy + "연결 확인".
+  await evaluate('document.querySelector(\'[data-cli-manual-toggle="true"]\').focus()');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor('document.querySelector(\'[data-cli-manual-toggle="true"]\')?.getAttribute("aria-expanded") === "true"');
+  const manualPanel = await evaluate(`(() => ({
+    visible: !document.querySelector('[data-cli-manual-panel="true"]').hidden,
+    hasSudoCmd: document.querySelector('[data-cli-manual-panel="true"] code')?.textContent?.includes("sudo ln -s"),
+    checkLabel: document.querySelector('[data-cli-check-connection="true"]')?.textContent?.trim(),
+  }))()`);
+  assert.deepEqual(manualPanel, { visible: true, hasSudoCmd: true, checkLabel: "연결 확인" });
+
+  // 4. Auth canceled -> returns cleanly to normal neutral state (ZERO error banner!).
+  await evaluate('window.__cli564.nextOutcome = "auth_canceled"; document.querySelector(\'[data-ob-cli-action="elevate-install"]\').click();');
+  await waitFor('window.__cli564.calls.some((c) => c.cmd === "install_cli_command" && c.args?.elevate === true) && !document.querySelector(\'[data-ob-cli-action="elevate-install"]\')?.disabled');
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-banner--fail"))'), false, "auth cancel must not show error banner");
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-banner--neutral[data-cli-privilege-notice=\\"true\\"]"))'), true);
+
+  // 5. Real failure -> displays exact reason + strictly ONE Retry button -> clicking Retry succeeds!
+  await evaluate('window.__cli564.nextOutcome = "failed"; document.querySelector(\'[data-ob-cli-action="elevate-install"]\').click();');
+  await waitFor('document.querySelectorAll(\'[data-ob-cli-action="retry"]\').length === 1');
+  const failUi = await evaluate(`(() => ({
+    retryCount: document.querySelectorAll('[data-ob-cli-action="retry"]').length,
+    desc: document.querySelector(".al-banner--fail .al-banner__desc")?.textContent,
+  }))()`);
+  assert.deepEqual(failUi, { retryCount: 1, desc: "Read-only file system at /usr/local/bin" });
+
+  await evaluate('window.__cli564.nextOutcome = "installed"; document.querySelector(\'[data-ob-cli-action="retry"]\').click();');
+  await waitFor('document.querySelector(\'[data-ob-cli-action="installed"]\')?.disabled === true');
+
+  // 6. Non-admin standard account (without ~/.local/bin on PATH) -> clean guidance, NO admin button, NO user button, "나중에 설정" advances to Step 3!
+  await evaluate('window.__cli564.status = "not_installed"; window.__cli564.isAdminUser = false; window.__cli564.userScopeAvailable = false;');
+  await evaluate('document.querySelector(\'[data-step-jump="2"]\').click()');
+  await waitFor('document.querySelector(\'[data-cli-privilege-notice="true"] .al-banner__title\')?.textContent === "표준 계정에서는 관리자 권한 설치를 사용할 수 없습니다"');
+  assert.equal(await evaluate('document.querySelectorAll(\'[data-ob-cli-action="elevate-install"]\').length'), 0);
+  assert.equal(await evaluate('document.querySelectorAll(\'[data-ob-cli-action="user-install"]\').length'), 0);
+  await evaluate('document.querySelector(\'[data-ob-cli-later="true"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] h1")?.textContent === "에이전트 연결"');
+
+  // 7. Non-admin account WITH ~/.local/bin confirmed on PATH -> offers user-scope install & invokes scope: "user"!
+  await evaluate('window.__cli564.userScopeAvailable = true; window.__cli564.userScopeLinkPath = "/Users/tester/.local/bin/alibai";');
+  await evaluate('document.querySelector(\'[data-step-jump="2"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'[data-ob-cli-action="user-install"]\'))');
+  await evaluate('document.querySelector(\'[data-ob-cli-action="user-install"]\').click()');
+  await waitFor('document.querySelector(\'[data-ob-cli-action="installed"]\')?.disabled === true');
+  assert.equal(
+    await evaluate('window.__cli564.calls.some((c) => c.cmd === "install_cli_command" && c.args?.scope === "user")'),
+    true,
+  );
+});
+
+test("Item #564 Req 3: Welcome card language switcher (en/ko/ja), system fallback to en, immediate multi-step & Settings sync, and port-independent desktop persistence", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const first = await isolatedFixture(t, { agents: ["claude"] });
+  const persisted = { language: null, onboardingCompleted: false };
+
+  const runSession = async (url, token, browserLangs) => {
+    const loadWaiters = [];
+    const client = await connectChromium(t, first.root, (method) => {
+      if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    });
+    await client.send("Page.enable");
+    await client.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `
+        (() => {
+          Object.defineProperty(navigator, "languages", { configurable: true, get: () => ${JSON.stringify(browserLangs)} });
+          window.__langPersisted = ${JSON.stringify(persisted)};
+          window.__langCalls = [];
+          window.__TAURI__ = {
+            core: {
+              invoke: async (cmd, args) => {
+                window.__langCalls.push({ cmd, args: args ?? null });
+                if (cmd === "get_autostart_enabled") return false;
+                if (cmd === "get_desktop_state") {
+                  return {
+                    appVersion: "0.2.0",
+                    desktopSessionToken: ${JSON.stringify(token)},
+                    onboardingCompleted: window.__langPersisted.onboardingCompleted,
+                    onboardingSkipped: false,
+                    shouldShowOnboarding: !window.__langPersisted.onboardingCompleted,
+                    autoCheckUpdates: true,
+                    language: window.__langPersisted.language,
+                    runsTableColumns: null,
+                    reduceTransparency: false,
+                    pendingSettings: null,
+                  };
+                }
+                if (cmd === "set_desktop_language") {
+                  window.__langPersisted.language = args.language;
+                  return { language: args.language };
+                }
+                if (cmd === "get_cli_status") {
+                  return {
+                    status: "not_installed",
+                    linkPath: "/usr/local/bin/alibai",
+                    targetPath: null,
+                    bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                    bundledVersion: "0.10.0",
+                    existingPath: null,
+                    existingVersion: null,
+                    existingKind: null,
+                    shadowedPath: null,
+                    pathConflict: false,
+                    canReplaceDirectly: true,
+                    isLegacyOutdated: false,
+                    requiresAdmin: false,
+                    isAdminUser: true,
+                    userScopeAvailable: false,
+                    userScopeLinkPath: null,
+                    manualInstallCommand: "sudo ln -s /app/sidecar /usr/local/bin/alibai",
+                    npmUninstallCommand: "npm uninstall -g alibai",
+                    error: null,
+                  };
+                }
+                if (cmd === "get_updater_status") {
+                  return { phase: "idle", currentVersion: "0.2.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+                }
+                return { ok: true };
+              },
+            },
+            event: { listen: async () => () => {} },
+          };
+        })();
+      `,
+    });
+    const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+    await client.send("Page.navigate", { url });
+    await loaded;
+    return client;
+  };
+
+  // 1. First launch with unsupported browser locale ("fr-FR") -> defaults to English ("en").
+  const s1 = await runSession(first.url, first.desktopSessionToken, ["fr-FR", "de-DE"]);
+  await s1.waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] .ob-welcome-lang")');
+  const initialLang = await s1.evaluate(`(() => ({
+    h1: document.querySelector(".ob-card[data-step=\\"1\\"] h1")?.textContent,
+    labels: [...document.querySelectorAll("[data-ob-lang]")].map((b) => b.textContent),
+    enPressed: document.querySelector('[data-ob-lang="en"]')?.getAttribute("aria-pressed"),
+    docLang: document.documentElement.lang,
+  }))()`);
+  assert.deepEqual(initialLang, {
+    h1: "Welcome to Alibai",
+    labels: ["English", "한국어", "日本語"],
+    enPressed: "true",
+    docLang: "en",
+  });
+
+  // 2. Switch to 한국어 on Welcome card -> updates Welcome, Step 2, main viewer, and persists via set_desktop_language!
+  await s1.evaluate('document.querySelector(\'[data-ob-lang="ko"]\').click()');
+  await s1.waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")?.textContent === "Alibai에 오신 것을 환영합니다"');
+  assert.equal(await s1.evaluate('document.getElementById("case-files")?.textContent'), "사건 기록");
+  await s1.evaluate('document.querySelector(\'[data-ob-nav="next"]\').click()');
+  await s1.waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")?.textContent === "CLI 설치"');
+  await s1.evaluate('document.querySelector(\'[data-ob-nav="back"]\').click()');
+  await s1.waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] [data-ob-lang=\\"ja\\"]")');
+
+  // 3. Switch to 日本語 -> updates Welcome & records desktop preference "ja".
+  await s1.evaluate('document.querySelector(\'[data-ob-lang="ja"]\').click()');
+  await s1.waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")?.textContent === "Alibai へようこそ"');
+  persisted.language = await s1.evaluate('window.__langPersisted.language');
+  assert.equal(persisted.language, "ja");
+
+  // 4. Simulate desktop app restart on a BRAND-NEW loopback sidecar port (empty localStorage, system locale en-US) -> hydrates to saved "ja"!
+  const second = await isolatedFixture(t, { agents: ["claude"] });
+  assert.notEqual(new URL(second.url).port, new URL(first.url).port);
+  const s2 = await runSession(second.url, second.desktopSessionToken, ["en-US"]);
+  await s2.waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")?.textContent === "Alibai へようこそ"');
+  assert.equal(await s2.evaluate('document.querySelector(\'[data-ob-lang="ja"]\')?.getAttribute("aria-pressed")'), "true");
+  assert.equal(await s2.evaluate('document.getElementById("case-files")?.textContent'), "事件記録");
+
+  // 5. Completed user restarts on a new port -> enters main screen directly in saved "ja" without onboarding!
+  persisted.onboardingCompleted = true;
+  const third = await isolatedFixture(t, { agents: ["claude"], seedRun: true });
+  const s3 = await runSession(third.url, third.desktopSessionToken, ["en-US"]);
+  await s3.waitFor('document.getElementById("case-files")?.textContent === "事件記録" && document.querySelectorAll("tbody tr").length === 1');
+  assert.equal(await s3.evaluate('Boolean(document.querySelector(".ob-card"))'), false);
+});
+
+test("Item #564 Req 4: Step 3 agent i icon visual circle is ~half diameter with unchanged hit area, and 640x480 bottom scroll reveals full last row + bottom margin", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, { agents: ["claude", "codex", "cursor", "antigravity"] });
+  const loadWaiters = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+  });
+  await send("Page.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      (() => {
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.2.0",
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  onboardingCompleted: false,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: true,
+                  autoCheckUpdates: true,
+                  language: "ko",
+                  runsTableColumns: null,
+                  reduceTransparency: false,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "get_cli_status") {
+                return {
+                  status: "installed_bundled",
+                  linkPath: "/usr/local/bin/alibai",
+                  targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                  bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                  bundledVersion: "0.10.0",
+                  existingPath: null,
+                  existingVersion: null,
+                  existingKind: null,
+                  shadowedPath: null,
+                  pathConflict: false,
+                  canReplaceDirectly: true,
+                  isLegacyOutdated: false,
+                  requiresAdmin: false,
+                  isAdminUser: true,
+                  userScopeAvailable: false,
+                  userScopeLinkPath: null,
+                  manualInstallCommand: "sudo ln -s /app/sidecar /usr/local/bin/alibai",
+                  npmUninstallCommand: "npm uninstall -g alibai",
+                  error: null,
+                };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "idle", currentVersion: "0.2.0", autoCheckEnabled: true, configured: true, downloadedBytes: 0, totalBytes: null };
+              }
+              return { ok: true };
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();
+    `,
+  });
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+
+  await waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")');
+  await evaluate('document.querySelector(\'[data-ob-nav="next"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"2\\"] h1")');
+  await evaluate('document.querySelector(\'[data-ob-nav="next"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\\"3\\"] .ob-agent-info-btn")');
+
+  // 1. Visual glyph diameter is ~half of previous 18px (9-10px), while outer button hit area stays >= 18px x 18px!
+  const iconMetrics = await evaluate(`(() => {
+    const btn = document.querySelector(".ob-agent-info-btn");
+    const glyph = btn.querySelector(".ob-agent-info-btn__glyph");
+    const br = btn.getBoundingClientRect();
+    const gr = glyph.getBoundingClientRect();
+    return {
+      btnW: Math.round(br.width),
+      btnH: Math.round(br.height),
+      glyphW: Math.round(gr.width),
+      glyphH: Math.round(gr.height),
+    };
+  })()`);
+  assert.ok(iconMetrics.btnW >= 18 && iconMetrics.btnH >= 18, `outer hit area shrunk: ${JSON.stringify(iconMetrics)}`);
+  assert.ok(iconMetrics.glyphW >= 8 && iconMetrics.glyphW <= 11 && iconMetrics.glyphH >= 8 && iconMetrics.glyphH <= 11,
+    `visual circle not ~half of 18px: ${JSON.stringify(iconMetrics)}`);
+
+  // 2. At 640x480, scrolling to bottom reveals entire last row + comfortable bottom margin (collapsed AND expanded)!
+  const collapsedScroll = await evaluate(`(() => {
+    const stage = document.querySelector(".ob-stage");
+    stage.scrollTop = stage.scrollHeight;
+    const stageRect = stage.getBoundingClientRect();
+    const disc = document.querySelector('[data-ob-undetected-toggle="true"]');
+    const lastRect = disc.getBoundingClientRect();
+    return {
+      bottomGap: Math.round(stageRect.bottom - lastRect.bottom),
+      fullyVisible: lastRect.bottom <= stageRect.bottom - 16,
+    };
+  })()`);
+  assert.equal(collapsedScroll.fullyVisible, true, `640x480 collapsed bottom gap too small: ${JSON.stringify(collapsedScroll)}`);
+
+  await evaluate('document.querySelector(\'[data-ob-undetected-toggle="true"]\').click()');
+  await waitFor('document.querySelector(\'[data-ob-undetected-panel="true"]\') && !document.querySelector(\'[data-ob-undetected-panel="true"]\').hidden');
+  const expandedScroll = await evaluate(`(() => {
+    const stage = document.querySelector(".ob-stage");
+    stage.scrollTop = stage.scrollHeight;
+    const stageRect = stage.getBoundingClientRect();
+    const rows = [...document.querySelectorAll('[data-ob-undetected-panel="true"] .ob-agent-row')];
+    const lastRect = rows.at(-1).getBoundingClientRect();
+    return {
+      bottomGap: Math.round(stageRect.bottom - lastRect.bottom),
+      fullyVisible: lastRect.bottom <= stageRect.bottom - 16,
+    };
+  })()`);
+  assert.equal(expandedScroll.fullyVisible, true, `640x480 expanded last row clipped: ${JSON.stringify(expandedScroll)}`);
 });
