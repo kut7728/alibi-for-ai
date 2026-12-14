@@ -1267,6 +1267,12 @@ label.ob-agent-row__name {
   max-width: 420px;
 }
 
+.ob-card[data-step="1"] .ob-step-heading p:lang(ja) {
+  word-break: normal;
+  line-break: strict;
+  overflow-wrap: break-word;
+}
+
 .ob-welcome-mark {
   display: block;
   width: 72px;

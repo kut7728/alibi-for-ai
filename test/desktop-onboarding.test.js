@@ -5758,9 +5758,61 @@ test("Item #564 Req 3: Welcome card language switcher (en/ko/ja), system fallbac
   await s1.evaluate('document.querySelector(\'[data-ob-nav="back"]\').click()');
   await s1.waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] [data-ob-lang=\\"ja\\"]")');
 
-  // 3. Switch to 日本語 -> updates Welcome & records desktop preference "ja".
+  // 3. Switch to 日本語 -> updates Welcome, wraps naturally at 640x480 and default window (no orphan "AI" line), and records desktop preference "ja".
   await s1.evaluate('document.querySelector(\'[data-ob-lang="ja"]\').click()');
   await s1.waitFor('document.querySelector(".ob-card[data-step=\\"1\\"] h1")?.textContent === "Alibai へようこそ"');
+  const measureWelcomeSub = () => s1.evaluate(`(() => {
+    const p = document.querySelector(".ob-card[data-step=\\"1\\"] .ob-step-heading p");
+    const card = document.querySelector(".ob-card[data-step=\\"1\\"]");
+    const textNode = p.firstChild;
+    const text = p.textContent || "";
+    const range = document.createRange();
+    let firstLineTop = null;
+    let firstLineEnd = 0;
+    for (let i = 0; i < text.length; i++) {
+      range.setStart(textNode, i);
+      range.setEnd(textNode, i + 1);
+      const rect = range.getBoundingClientRect();
+      if (!rect.width && !rect.height) continue;
+      if (firstLineTop === null) firstLineTop = rect.top;
+      if (Math.abs(rect.top - firstLineTop) <= 4) {
+        firstLineEnd = i + 1;
+      } else {
+        break;
+      }
+    }
+    const pRect = p.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    return {
+      lang: document.documentElement.lang,
+      wordBreak: getComputedStyle(p).wordBreak,
+      firstLine: text.slice(0, firstLineEnd),
+      fullText: text,
+      fullyVisible: pRect.left >= cardRect.left - 1 && pRect.right <= cardRect.right + 1 && p.scrollHeight <= p.clientHeight + 2,
+    };
+  })()`);
+  for (const vp of [{ width: 640, height: 480 }, { width: 1024, height: 700 }]) {
+    await s1.send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: false });
+    await s1.evaluate('document.querySelector(\'[data-ob-lang="ja"]\').click()');
+    await s1.waitFor('document.documentElement.lang === "ja"');
+    const jaLayout = await measureWelcomeSub();
+    assert.equal(jaLayout.wordBreak, "normal", `ja wordBreak at ${vp.width}x${vp.height}`);
+    assert.ok(jaLayout.firstLine.startsWith("AIコーディング"), `ja line 1 should not orphan AI at ${vp.width}x${vp.height}, got: ${jaLayout.firstLine}`);
+    assert.equal(jaLayout.fullyVisible, true, `ja welcome subtext visible at ${vp.width}x${vp.height}`);
+
+    await s1.evaluate('document.querySelector(\'[data-ob-lang="ko"]\').click()');
+    await s1.waitFor('document.documentElement.lang === "ko"');
+    const koLayout = await measureWelcomeSub();
+    assert.equal(koLayout.wordBreak, "keep-all", `ko wordBreak remains keep-all at ${vp.width}x${vp.height}`);
+    assert.equal(koLayout.fullyVisible, true, `ko welcome subtext visible at ${vp.width}x${vp.height}`);
+
+    await s1.evaluate('document.querySelector(\'[data-ob-lang="en"]\').click()');
+    await s1.waitFor('document.documentElement.lang === "en"');
+    const enLayout = await measureWelcomeSub();
+    assert.equal(enLayout.fullyVisible, true, `en welcome subtext visible at ${vp.width}x${vp.height}`);
+  }
+  await s1.evaluate('document.querySelector(\'[data-ob-lang="ja"]\').click()');
+  await s1.waitFor('document.documentElement.lang === "ja"');
   persisted.language = await s1.evaluate('window.__langPersisted.language');
   assert.equal(persisted.language, "ja");
 

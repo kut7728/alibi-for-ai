@@ -623,16 +623,20 @@ async function connectChromium(t, root, onEvent) {
   const profile = await mkdtemp(`${root}-chromium-`);
   const browser = spawn(chromium, ["--headless", "--no-first-run", "--remote-debugging-pipe",
     `--user-data-dir=${profile}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-  const closed = new Promise((resolve) => browser.once("close", resolve));
+  const exited = new Promise((resolve) => browser.once("exit", resolve));
   t.after(async () => {
-    try { await Promise.race([send("Browser.close"), new Promise((r) => setTimeout(r, 400))]); } catch {}
-    browser.kill();
-    const forceKill = setTimeout(() => browser.kill("SIGKILL"), 1500);
-    forceKill.unref();
-    await closed;
-    clearTimeout(forceKill);
+    try { await Promise.race([send("Browser.close"), new Promise((r) => setTimeout(r, 300))]); } catch {}
     browser.stdio[3].destroy();
     browser.stdio[4].destroy();
+    if (browser.exitCode === null && browser.signalCode === null) {
+      browser.kill();
+      const forceKill = setTimeout(() => {
+        if (browser.exitCode === null && browser.signalCode === null) browser.kill("SIGKILL");
+      }, 500);
+      forceKill.unref();
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+      clearTimeout(forceKill);
+    }
     await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   let seq = 0;

@@ -1544,7 +1544,7 @@ const messages = {
     obStepDevices: "テスト機器",
     obStepFirstRun: "はじめる",
     obWelcomeTitle: "Alibai へようこそ",
-    obWelcomeSub: "AI コーディングエージェントによる変更前後の画面やロジック結果をローカルでまとめて確認できるよう、約 2 分で準備します。",
+    obWelcomeSub: "AIコーディングエージェントによる変更前後の画面やロジック結果をローカルでまとめて確認できるよう、約 2 分で準備します。",
     obStart: "はじめる",
     obLaterInSettings: "あとで設定",
     obBack: "戻る",
