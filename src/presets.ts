@@ -237,8 +237,9 @@ export async function changeConfig(
       const legacy = legacyInfo?.active;
       const effective = (shared: Config, activeLegacy: Config | undefined) =>
         activeLegacy ? mergeConfigs(shared, activeLegacy).config : stripPublicConfig(shared);
+      const effectiveBefore = effective(current.config, legacy);
       if (typeof check === "string" && current.revision !== check) {
-        return { snapshot: { config: effective(current.config, legacy), revision: current.revision, stale: true } } as const;
+        return { snapshot: { config: effectiveBefore, revision: current.revision, stale: true } } as const;
       }
       const inShared = (name: string) => Object.hasOwn(current.config.presets, name);
       const inLegacy = (name: string) => Boolean(legacy && Object.hasOwn(legacy.presets, name));
@@ -269,21 +270,21 @@ export async function changeConfig(
           (change.action === "delete");
         if (canSeedFromLegacy) {
           nextBase.presets[change.name] = legacy!.presets[change.name];
-          if (change.action === "rename" && !change.screen) {
-            const appFromLegacy = defaultForScreen(current.config, "app") === undefined &&
-              defaultForScreen(legacy!, "app") === change.name;
-            const webFromLegacy = defaultForScreen(current.config, "web") === undefined &&
-              defaultForScreen(legacy!, "web") === change.name;
-            if (appFromLegacy && webFromLegacy) {
-              nextBase.defaultPreset = change.name;
-            } else if (appFromLegacy || webFromLegacy) {
-              nextBase.defaultPresets = {
-                ...(nextBase.defaultPresets ?? {}),
-                ...(appFromLegacy ? { app: change.name } : {}),
-                ...(webFromLegacy ? { web: change.name } : {}),
-              };
-            }
-          }
+        }
+      }
+      if (legacy && change.name !== null && change.action === "rename" && !change.screen && inLegacy(change.name)) {
+        const appFromLegacy = defaultForScreen(current.config, "app") === undefined &&
+          defaultForScreen(legacy, "app") === change.name;
+        const webFromLegacy = defaultForScreen(current.config, "web") === undefined &&
+          defaultForScreen(legacy, "web") === change.name;
+        if (appFromLegacy && webFromLegacy) {
+          nextBase.defaultPreset = change.name;
+        } else if (appFromLegacy || webFromLegacy) {
+          nextBase.defaultPresets = {
+            ...(nextBase.defaultPresets ?? {}),
+            ...(appFromLegacy ? { app: change.name } : {}),
+            ...(webFromLegacy ? { web: change.name } : {}),
+          };
         }
       }
       const config = applyPresetChange(nextBase, change);
@@ -316,6 +317,15 @@ export async function changeConfig(
         } else if (change.action === "delete" && !change.screen) {
           for (const screen of ["app", "web"] as const) {
             if (defaultForScreen(current.config, screen) === change.name &&
+                defaultForScreen(legacyInfo.raw, screen) !== undefined && !cleared.has(screen)) {
+              cleared.add(screen);
+              stateChanged = true;
+            }
+          }
+        } else if ((change.action === "save" || change.action === "rename") && !change.screen && change.defaultScopes) {
+          for (const screen of ["app", "web"] as const) {
+            if (change.defaultScopes[screen] === false &&
+                defaultForScreen(effectiveBefore, screen) === change.name &&
                 defaultForScreen(legacyInfo.raw, screen) !== undefined && !cleared.has(screen)) {
               cleared.add(screen);
               stateChanged = true;

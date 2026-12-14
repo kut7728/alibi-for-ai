@@ -68,7 +68,7 @@ pub(crate) struct PendingSettingsIntent(pub Mutex<Option<OpenSettingsPayload>>);
 fn initial_settings_intent_from(raw: Option<&str>) -> Option<OpenSettingsPayload> {
     let tab = raw?.trim();
     match tab {
-        "cli" | "agents" | "devices" | "updates" => Some(OpenSettingsPayload {
+        "general" | "cli" | "agents" | "devices" | "updates" => Some(OpenSettingsPayload {
             tab: tab.to_owned(),
             check_updates: false,
         }),
@@ -153,8 +153,8 @@ pub(crate) fn set_autostart_state<R: Runtime>(
 
 pub(crate) fn open_settings_tab<R: Runtime>(app: &AppHandle<R>, tab: &str, check_updates: bool) {
     let valid_tab = match tab {
-        "cli" | "agents" | "devices" | "updates" => tab,
-        _ => "cli",
+        "general" | "cli" | "agents" | "devices" | "updates" => tab,
+        _ => "general",
     };
     let should_check = check_updates && !app.state::<updater::UpdaterState>().is_installing();
     let payload = OpenSettingsPayload {
@@ -675,7 +675,7 @@ fn setup_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
     app.set_menu(menu)?;
     app.on_menu_event(|app_handle, event| match event.id().as_ref() {
-        APP_MENU_SETTINGS => open_settings_tab(app_handle, "cli", false),
+        APP_MENU_SETTINGS => open_settings_tab(app_handle, "general", false),
         APP_MENU_QUIT => {
             request_app_quit(app_handle);
             app_handle.exit(0);
@@ -1055,6 +1055,13 @@ mod origin_tests {
 
     #[test]
     fn parses_valid_initial_settings_tab_env_and_ignores_invalid_values() {
+        assert_eq!(
+            initial_settings_intent_from(Some("general")),
+            Some(OpenSettingsPayload {
+                tab: "general".to_owned(),
+                check_updates: false,
+            })
+        );
         assert_eq!(
             initial_settings_intent_from(Some("cli")),
             Some(OpenSettingsPayload {

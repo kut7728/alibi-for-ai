@@ -436,7 +436,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
     }
 
     if menu_id == MENU_SETTINGS {
-        open_settings_tab(app, "cli", false);
+        open_settings_tab(app, "general", false);
         return;
     }
 

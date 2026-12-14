@@ -61,6 +61,8 @@ let selectedProject = null;
 let projectInitialized = false;
 let refreshView;
 let activeComments;
+let currentCaseId = null;
+let captureListState = null;
 const selections = new Map();
 const exhibitGroups = { width: "screenWidth", device: "deviceLabel", os: "osLabel" };
 
@@ -544,9 +546,13 @@ function applyLocale() {
   renderDesktopSettings();
   refreshDownloadToastLocale();
   showStorageUsage();
+  const locked = isLanguageControlsLocked();
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
     button.setAttribute("aria-pressed", String(button.dataset.lang === locale));
+    button.disabled = locked;
+    if (locked) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
   }
   for (const button of themeButtons) button.textContent = t(button.dataset.theme.toLowerCase());
   if (demoFiles) files = localizeDemoFiles(demoFiles);
@@ -568,24 +574,123 @@ function localizeDemoFiles(data) {
   return { ...data, runs };
 }
 
-function setViewerLocale(next, { updateUrl = false, persistDesktop = true } = {}) {
-  if (!Object.hasOwn(messages, next)) return;
+let languageSaveInFlight = false;
+let desktopInitState = desktopInvoke && window.AlibaiDesktopUI ? "pending" : "none";
+let desktopPersistedLocale = null;
+
+function isLanguageControlsLocked() {
+  return languageSaveInFlight || desktopInitState === "pending";
+}
+
+function parseSupportedUrlLang(searchParams) {
+  const raw = searchParams.get("lang");
+  if (!raw) return null;
+  try {
+    const parsed = new Intl.Locale(raw).language;
+    return Object.hasOwn(messages, parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function syncUrlLang(nextLocale, { forceSet = false } = {}) {
+  const current = new URL(location.href);
+  if (!forceSet && !current.searchParams.has("lang")) return;
+  if (current.searchParams.get("lang") === nextLocale) return;
+  current.searchParams.set("lang", nextLocale);
+  history.replaceState(history.state, "", current);
+}
+
+function isDesktopLocaleSynced(next) {
+  if (next !== locale || next !== desktopPersistedLocale) return false;
+  const currentUrlLang = parseSupportedUrlLang(new URL(location.href).searchParams);
+  return !currentUrlLang || currentUrlLang === next;
+}
+
+function syncLanguageControlsBusy() {
+  const locked = isLanguageControlsLocked();
+  for (const button of languageButtons) {
+    button.disabled = locked;
+    if (locked) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+  }
+  window.AlibaiDesktopUI?.setLanguageBusy?.(locked);
+}
+
+function settleDesktopInit(ready) {
+  if (desktopInitState !== "pending") return;
+  desktopInitState = ready ? "ready" : "failed";
+  syncLanguageControlsBusy();
+}
+
+async function setViewerLocale(next, { updateUrl = false, persistDesktop = true } = {}) {
+  if (!Object.hasOwn(messages, next)) return { ok: false, error: "Unsupported language." };
+  if (languageSaveInFlight) return { ok: false, busy: true };
+  if (persistDesktop && desktopInitState === "pending") {
+    return { ok: false, busy: true };
+  }
+  const desktopPrefsActive = Boolean(
+    persistDesktop && desktopInvoke && desktopInitState === "ready" && window.AlibaiDesktopUI?.isActive?.(),
+  );
+  if (desktopPrefsActive) {
+    if (isDesktopLocaleSynced(next)) {
+      syncUrlLang(locale, { forceSet: updateUrl });
+      window.AlibaiDesktopUI?.clearLanguageError?.();
+      return { ok: true };
+    }
+    const prevActive = document.activeElement;
+    const prevLangButton = prevActive && [...languageButtons].includes(prevActive) ? prevActive : null;
+    languageSaveInFlight = true;
+    syncLanguageControlsBusy();
+    let saved = false;
+    let saveError = null;
+    try {
+      await desktopInvoke("set_desktop_language", { language: next });
+      saved = true;
+    } catch (err) {
+      saveError = String(err?.message ?? err ?? "Failed to save language.");
+    } finally {
+      languageSaveInFlight = false;
+      const locked = isLanguageControlsLocked();
+      for (const button of languageButtons) {
+        button.disabled = locked;
+        if (locked) button.setAttribute("aria-busy", "true");
+        else button.removeAttribute("aria-busy");
+      }
+    }
+    if (!saved) {
+      window.AlibaiDesktopUI?.setLanguageBusy?.(isLanguageControlsLocked());
+      if (prevLangButton && prevLangButton.isConnected && document.activeElement === document.body) {
+        prevLangButton.focus({ preventScroll: true });
+      }
+      return { ok: false, error: saveError };
+    }
+    desktopPersistedLocale = next;
+    locale = next;
+    savePreference("alibai-lang", locale);
+    syncUrlLang(locale, { forceSet: updateUrl });
+    window.AlibaiDesktopUI?.setLanguageBusy?.(isLanguageControlsLocked(), { skipRender: true, clearError: true });
+    applyLocale();
+    if (prevLangButton && prevLangButton.isConnected && document.activeElement === document.body) {
+      prevLangButton.focus({ preventScroll: true });
+    }
+    return { ok: true };
+  }
   locale = next;
   savePreference("alibai-lang", locale);
   if (updateUrl) {
-    const current = new URL(location.href);
-    current.searchParams.set("lang", locale);
-    history.replaceState(history.state, "", current);
-  }
-  if (persistDesktop && desktopInvoke) {
-    desktopInvoke("set_desktop_language", { language: locale }).catch(() => {});
+    syncUrlLang(locale, { forceSet: true });
   }
   applyLocale();
+  return { ok: true };
 }
 
 for (const button of languageButtons) {
-  button.addEventListener("click", () => {
-    setViewerLocale(button.dataset.lang, { updateUrl: true, persistDesktop: true });
+  button.addEventListener("click", async () => {
+    const result = await setViewerLocale(button.dataset.lang, { updateUrl: true, persistDesktop: true });
+    if (result && !result.ok && !result.busy) {
+      window.AlibaiDesktopUI?.reportLanguageError?.(result.error);
+    }
   });
 }
 applyTheme();
@@ -726,7 +831,7 @@ function commitDeletedRuns(ids) {
     runs: remaining,
     ...(projects !== undefined ? { projects, unassignedCount, totalCount: remaining.length } : {}),
   };
-  if (settings.matches(":popover-open")) refreshStorageUsage();
+  if (isPopoverOpen(settings)) refreshStorageUsage();
 }
 
 function runDeletionDialog(trigger, runs, finish) {
@@ -800,7 +905,7 @@ function runDeletionDialog(trigger, runs, finish) {
   }
 }
 
-function showList() {
+function showList(preservedState = null) {
   const controls = el("div", "filters");
   const search = el("input", "search");
   search.type = "search";
@@ -1068,10 +1173,10 @@ function showList() {
   }
 
   function openBranchMetadata(run, button) {
-    if (branchMetaPopover.matches(":popover-open")) {
+    if (isPopoverOpen(branchMetaPopover)) {
       const sameButton = activeBranchDisclosure === button;
       returnFocusOnClose = sameButton;
-      branchMetaPopover.hidePopover();
+      hidePopoverSafely(branchMetaPopover);
       if (sameButton) return;
     }
     activeBranchDisclosure = button;
@@ -1085,7 +1190,9 @@ function showList() {
     worktreeField.code.textContent = worktreeText;
     worktreeField.reset();
     branchMetaStatus.textContent = "";
-    try { branchMetaPopover.showPopover({ source: button }); } catch { branchMetaPopover.showPopover(); }
+    if (typeof branchMetaPopover.showPopover === "function") {
+      try { branchMetaPopover.showPopover({ source: button }); } catch { branchMetaPopover.showPopover(); }
+    }
     button.setAttribute("aria-expanded", "true");
     positionBranchMetadata(button);
     const firstAction = [branchField, worktreeField].find((item) => !item.field.hidden)?.copyBtn ?? branchMetaClose;
@@ -1108,14 +1215,14 @@ function showList() {
   branchMetaClose.addEventListener("click", (ev) => {
     ev.stopPropagation();
     returnFocusOnClose = true;
-    branchMetaPopover.hidePopover();
+    hidePopoverSafely(branchMetaPopover);
   });
   branchMetaPopover.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && branchMetaPopover.matches(":popover-open")) {
+    if (ev.key === "Escape" && isPopoverOpen(branchMetaPopover)) {
       ev.preventDefault();
       ev.stopPropagation();
       returnFocusOnClose = true;
-      branchMetaPopover.hidePopover();
+      hidePopoverSafely(branchMetaPopover);
     }
   });
 
@@ -1125,9 +1232,9 @@ function showList() {
       return;
     }
     if (!dragState) applyColumnWidths();
-    if (branchMetaPopover.matches(":popover-open")) {
+    if (isPopoverOpen(branchMetaPopover)) {
       if (activeBranchDisclosure?.isConnected) positionBranchMetadata(activeBranchDisclosure);
-      else branchMetaPopover.hidePopover();
+      else hidePopoverSafely(branchMetaPopover);
     }
   };
   window.addEventListener("resize", onWindowResize);
@@ -1142,7 +1249,7 @@ function showList() {
       selectedProject = nextProject;
       cachedRows.clear();
     }
-    projectPopover?.hidePopover();
+    hidePopoverSafely(projectPopover);
     refreshView();
     projectTrigger.focus({ preventScroll: true });
   }
@@ -1241,7 +1348,7 @@ function showList() {
   }
 
   function setCleanup(active, focus = true) {
-    if (branchMetaPopover.matches(":popover-open")) branchMetaPopover.hidePopover();
+    hidePopoverSafely(branchMetaPopover);
     cleaning = active;
     cleanup.hidden = !active;
     manage.hidden = active;
@@ -1268,6 +1375,7 @@ function showList() {
   const buttons = Object.entries({ all: "all", fail: "broken", pass: "holds" }).map(([key, label]) => {
     const button = el("button", "chip");
     button.type = "button";
+    button.dataset.filterKey = key;
     button.addEventListener("click", () => {
       filter = key;
       updateRows();
@@ -1370,7 +1478,7 @@ function showList() {
         openMetaBtn.setAttribute("aria-expanded", "false");
         openMetaBtn.setAttribute("aria-controls", branchMetaPopover.id);
         openMetaBtn.addEventListener("pointerdown", () => {
-          if (branchMetaPopover.matches(":popover-open") && activeBranchDisclosure === openMetaBtn) {
+          if (isPopoverOpen(branchMetaPopover) && activeBranchDisclosure === openMetaBtn) {
             suppressNextBranchClick = openMetaBtn;
           }
         });
@@ -1424,8 +1532,8 @@ function showList() {
       const focused = document.activeElement;
       rows.replaceChildren(...nextRows);
       if (rows.contains(focused)) focused.focus({ preventScroll: true });
-      if (branchMetaPopover.matches(":popover-open") && !activeBranchDisclosure?.isConnected) {
-        branchMetaPopover.hidePopover();
+      if (isPopoverOpen(branchMetaPopover) && !activeBranchDisclosure?.isConnected) {
+        hidePopoverSafely(branchMetaPopover);
       }
     }
     table.hidden = matching.length === 0;
@@ -1502,7 +1610,27 @@ function showList() {
     if (hasNoRuns) status.hidden = true;
     applyColumnWidths();
   };
-  refreshView();
+  captureListState = () => ({
+    cleaning,
+    selectedIds: [...selection.keys()],
+    warningOpen: warning.open,
+  });
+  if (preservedState) {
+    if (preservedState.warningOpen) warning.open = true;
+    if (preservedState.cleaning) {
+      setCleanup(true, false);
+      const byId = new Map(files.runs.map((run) => [run.id, run]));
+      for (const id of preservedState.selectedIds ?? []) {
+        const run = byId.get(id);
+        if (run?.verdict) selection.set(id, run);
+      }
+      updateSelection();
+    } else {
+      refreshView();
+    }
+  } else {
+    refreshView();
+  }
   requestAnimationFrame(() => applyRunsColumnsNow?.());
   return title;
 }
@@ -1584,7 +1712,7 @@ function renderCaseSummary(run, exhibits, back) {
   return { summary, title };
 }
 
-function showCase(run, params = new URLSearchParams()) {
+function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = null) {
   let exhibits = timeline(run);
   const navigation = el("nav", "case-navigation");
   navigation.setAttribute("aria-label", t("caseNavigation"));
@@ -1614,6 +1742,11 @@ function showCase(run, params = new URLSearchParams()) {
     iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7"));
   const { summary: initialSummary, title } = makeSummary();
   let summary = initialSummary;
+  if (Array.isArray(preservedDetailsOpen)) {
+    summary.querySelectorAll("details").forEach((details, index) => {
+      details.open = Boolean(preservedDetailsOpen[index]);
+    });
+  }
   const evidence = el("section", "evidence");
   let updateEvidence;
   function mountEvidence() {
@@ -2506,6 +2639,14 @@ function onTargets() {
 }
 
 function render(moveFocus = false) {
+  const previousCaseId = currentCaseId;
+  const previousListState = !moveFocus && captureListState ? captureListState() : null;
+  const previousCaseDetailsOpen = !moveFocus && previousCaseId
+    ? [...app.querySelectorAll(".case-detail .summary details")].map((details) => details.open)
+    : null;
+  const previousScroll = !moveFocus ? { x: window.scrollX || 0, y: window.scrollY || 0 } : null;
+  currentCaseId = null;
+  captureListState = null;
   activeComments?.stop();
   activeComments = undefined;
   refreshView = undefined;
@@ -2548,7 +2689,8 @@ function render(moveFocus = false) {
       caseParams.delete("hiddenColumns");
       history.replaceState(history.state, "", `#case/${id}${caseParams.size ? `?${caseParams}` : ""}`);
     }
-    title = showCase(run, caseParams);
+    currentCaseId = run.id;
+    title = showCase(run, caseParams, previousCaseId === run.id ? previousCaseDetailsOpen : null);
   }
   else if (id) {
     title = heading(t("unavailable"));
@@ -2556,10 +2698,12 @@ function render(moveFocus = false) {
     refreshView = () => {
       if (files.runs.some((run) => run.id === id)) render();
     };
-  } else title = showList();
+  } else title = showList(previousListState);
   if (moveFocus) {
     title.focus({ preventScroll: true });
     window.scrollTo(0, 0);
+  } else if (previousScroll && ((run && previousCaseId === run.id) || (!run && !id && previousListState))) {
+    window.scrollTo(previousScroll.x, previousScroll.y);
   }
 }
 
@@ -2610,7 +2754,7 @@ async function refreshRunsNow() {
           runsEtag = snapshot.etag;
           loadFailed = false;
           if (!targets) preservePageScroll(view ?? render);
-          if (settings.matches(":popover-open") && storageUsage) refreshStorageUsage();
+          if (isPopoverOpen(settings) && storageUsage) refreshStorageUsage();
         }
       } catch { /* Retain the last successful view and retry on the next refresh. */ }
       if (!targets && location.hash === route) await activeComments?.refresh();
@@ -2768,13 +2912,120 @@ if (desktopListen) {
   }).catch(() => {});
 }
 
+function escapeAttrSelector(value) {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(String(value))
+    : String(value).replace(/["\\]/g, "\\$&");
+}
+
+function captureAppFocus(target) {
+  if (!target || target === document.body || typeof target.matches !== "function") return null;
+  const row = target.closest?.("tr[data-run-id]");
+  if (row && app.contains(row)) {
+    const runId = row.dataset.runId;
+    if (target.matches("input.run-select")) return { kind: "run-select", runId };
+    if (target.matches("button.branch-open")) return { kind: "run-branch-open", runId };
+    if (target.closest(".case-title")) return { kind: "run-link", runId };
+  }
+  if (app.contains(target)) {
+    if (target.matches("summary")) {
+      const parentDetails = target.closest("details");
+      const caseSummary = target.closest(".case-detail .summary");
+      if (parentDetails && caseSummary) {
+        const allDetails = [...caseSummary.querySelectorAll("details")];
+        return {
+          kind: "case-summary-details",
+          index: allDetails.indexOf(parentDetails),
+          isMetadata: parentDetails.classList.contains("case-metadata"),
+        };
+      }
+      if (parentDetails?.classList.contains("warning")) {
+        return { kind: "selector", selector: "#app details.warning > summary" };
+      }
+    }
+    if (target.dataset?.targetFocus) {
+      return { kind: "selector", selector: `#app [data-target-focus="${escapeAttrSelector(target.dataset.targetFocus)}"]` };
+    }
+    if (target.dataset?.filterKey) {
+      return { kind: "selector", selector: `#app button.chip[data-filter-key="${escapeAttrSelector(target.dataset.filterKey)}"]` };
+    }
+    if (target.dataset?.colResize) {
+      return { kind: "selector", selector: `#app [data-col-resize="${escapeAttrSelector(target.dataset.colResize)}"]` };
+    }
+    if (target.dataset?.colReset) {
+      return { kind: "selector", selector: '#app [data-col-reset="true"]' };
+    }
+    if (target.matches("input.search")) return { kind: "selector", selector: "#app input.search" };
+    if (target.matches("button.project-selector")) return { kind: "selector", selector: "#app button.project-selector" };
+    if (target.matches("button.run-cleanup-toggle")) return { kind: "selector", selector: "#app button.run-cleanup-toggle" };
+    if (target.matches("button.run-cleanup-cancel")) return { kind: "selector", selector: "#app button.run-cleanup-cancel" };
+    if (target.matches("button.run-delete-bulk")) return { kind: "selector", selector: "#app button.run-delete-bulk" };
+    if (target.matches("thead input.run-select")) return { kind: "selector", selector: "#app thead input.run-select" };
+    if (target.matches("a.case-back")) return { kind: "selector", selector: "#app a.case-back" };
+    if (target.closest(".case-navigation")) {
+      const navControls = [...app.querySelectorAll(".case-navigation > a, .case-navigation > button")];
+      const index = navControls.indexOf(target);
+      if (index >= 0) return { kind: "indexed", selector: "#app .case-navigation > a, #app .case-navigation > button", index };
+    }
+    if (target.matches(".select-all input")) return { kind: "selector", selector: "#app .select-all input" };
+    if (target.matches("button.clear-selection")) return { kind: "selector", selector: "#app button.clear-selection" };
+    if (target.matches("button.report-html")) return { kind: "selector", selector: "#app button.report-html" };
+    if (target.matches("button.report-pdf")) return { kind: "selector", selector: "#app button.report-pdf" };
+    if (target.matches("h1")) return { kind: "selector", selector: "#app h1" };
+  }
+  if (target.id) return { kind: "selector", selector: `#${escapeAttrSelector(target.id)}` };
+  if (target.matches("header.appbar a.logo")) return { kind: "selector", selector: "header.appbar a.logo" };
+  return null;
+}
+
+function resolveAppFocus(descriptor) {
+  if (!descriptor || typeof descriptor !== "object") return null;
+  if (descriptor.kind === "run-select" && descriptor.runId) {
+    const id = escapeAttrSelector(descriptor.runId);
+    return app.querySelector(`tr[data-run-id="${id}"] input.run-select:not(:disabled)`)
+      || app.querySelector(`tr[data-run-id="${id}"] .case-title a`);
+  }
+  if (descriptor.kind === "run-branch-open" && descriptor.runId) {
+    const id = escapeAttrSelector(descriptor.runId);
+    return app.querySelector(`tr[data-run-id="${id}"] button.branch-open`)
+      || app.querySelector(`tr[data-run-id="${id}"] .case-title a`);
+  }
+  if (descriptor.kind === "run-link" && descriptor.runId) {
+    const id = escapeAttrSelector(descriptor.runId);
+    return app.querySelector(`tr[data-run-id="${id}"] .case-title a`)
+      || app.querySelector(`tr[data-run-id="${id}"] input.run-select:not(:disabled)`);
+  }
+  if (descriptor.kind === "case-summary-details") {
+    if (descriptor.isMetadata) {
+      const metaSummary = app.querySelector(".case-detail details.case-metadata > summary");
+      if (metaSummary) return metaSummary;
+    }
+    const allDetails = [...app.querySelectorAll(".case-detail .summary details")];
+    const matched = allDetails[descriptor.index];
+    return matched?.querySelector(":scope > summary") ?? null;
+  }
+  if (descriptor.kind === "indexed" && descriptor.selector) {
+    const nodes = [...document.querySelectorAll(descriptor.selector)];
+    const candidate = nodes[descriptor.index];
+    return candidate && !candidate.disabled ? candidate : null;
+  }
+  if (descriptor.kind === "selector" && descriptor.selector) {
+    const candidate = document.querySelector(descriptor.selector);
+    return candidate && !candidate.disabled ? candidate : null;
+  }
+  return null;
+}
+
 if (desktopInvoke && window.AlibaiDesktopUI) {
-  void window.AlibaiDesktopUI.init({
+  window.AlibaiDesktopUI.init({
     t,
     getLocale: () => locale,
-    setLocale: (next) => {
-      setViewerLocale(next, { updateUrl: false, persistDesktop: true });
-    },
+    isLocaleSynced: (next) => isDesktopLocaleSynced(next),
+    setLocale: (next) => setViewerLocale(next, { updateUrl: false, persistDesktop: true }),
+    isLanguageBusy: () => isLanguageControlsLocked(),
+    onDesktopInitSettled: (ready) => settleDesktopInit(ready),
+    captureAppFocus,
+    resolveAppFocus,
     hydrateDesktopPrefs: ({ language, runsTableColumns } = {}) => {
       const parsedCols = parseRunsColumns(runsTableColumns);
       if (parsedCols) {
@@ -2782,9 +3033,14 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
         savePreference(RUNS_COL_STORAGE_KEY, JSON.stringify(parsedCols));
         applyRunsColumnsNow?.();
       }
-      const explicitUrlLang = url.searchParams.get("lang");
-      if (!explicitUrlLang && language && Object.hasOwn(messages, language) && language !== locale) {
-        setViewerLocale(language, { updateUrl: false, persistDesktop: false });
+      desktopPersistedLocale = language && Object.hasOwn(messages, language) ? language : null;
+      const explicitUrlLang = parseSupportedUrlLang(new URL(location.href).searchParams);
+      if (!explicitUrlLang && desktopPersistedLocale) {
+        if (desktopPersistedLocale !== locale) {
+          void setViewerLocale(desktopPersistedLocale, { updateUrl: false, persistDesktop: false });
+        } else {
+          savePreference("alibai-lang", desktopPersistedLocale);
+        }
       }
     },
     getTheme: () => theme,
@@ -2824,6 +3080,8 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
     desktopInvoke,
     desktopListen,
     isDemo: Boolean(demoRunsUrl),
+  }).catch(() => {
+    settleDesktopInit(false);
   });
 }
 
