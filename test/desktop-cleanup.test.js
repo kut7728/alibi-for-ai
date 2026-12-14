@@ -9,7 +9,7 @@ const { test } = require("node:test");
 const { startViewer } = require("../dist/viewer");
 const { RunStore } = require("../dist/store");
 const { hashSkillDirectory, installSkill } = require("../dist/skill");
-const { importPresets, legacyConfigPath, loadDeviceState } = require("../dist/presets");
+const { importPresets, clearSharedPresets, legacyConfigPath, loadDeviceState } = require("../dist/presets");
 
 const REAL_HOME = process.env.HOME;
 const chromium = process.env.ALIBAI_TEST_CHROMIUM;
@@ -588,11 +588,11 @@ test("mid-deletion run failure preserves identity without ghost runs, retry is s
   }
 });
 
-test("preset cleanup retry detects concurrent preset modification and preserves user's newly saved presets", async (t) => {
+test("locked or unreadable preset config NEVER creates a retry baseline and requires fresh re-confirmation; direct retry requires exact readable revision", async (t) => {
   const canChmodTest = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
   if (!canChmodTest) return;
 
-  const { configDir, url, desktopSessionToken } = await isolatedCleanupFixture(t);
+  const { root, configDir, url, desktopSessionToken } = await isolatedCleanupFixture(t);
   const origin = url.replace(/\/$/, "");
   const headers = {
     "Content-Type": "application/json",
@@ -601,48 +601,275 @@ test("preset cleanup retry detects concurrent preset modification and preserves 
     "X-Alibai-Desktop-Token": desktopSessionToken,
   };
 
-  const sharedCfgPath = join(configDir, "config.json");
-  await writeFile(sharedCfgPath, JSON.stringify({
-    presets: { OldPreset: { targets: [], web: { widths: [375] } } },
-    defaultPreset: "OldPreset",
+  // Seed legacy project config + migrated shared config.json with legacyState.
+  const projectDir = join(root, "legacy-reconfirm-project");
+  await mkdir(projectDir, { recursive: true });
+  const legacyFile = legacyConfigPath(projectDir);
+  await writeFile(legacyFile, JSON.stringify({
+    presets: { LegacyLocked: { targets: [], web: { widths: [375] } } },
+    defaultPreset: "LegacyLocked",
   }, null, 2) + "\n", "utf8");
+  await importPresets(legacyFile);
 
-  // Lock configDir so acquiring `.config.json.lock` fails with permission_denied while config.json stays readable.
+  const sharedCfgPath = join(configDir, "config.json");
+  const initialRaw = await readFile(sharedCfgPath, "utf8");
+
+  // Case A: configDir read-only (0o555) -> lock acquisition fails -> MUST NOT create retry baseline!
   await chmod(configDir, 0o555);
   t.after(async () => {
     await chmod(configDir, 0o755).catch(() => {});
+    await chmod(sharedCfgPath, 0o600).catch(() => {});
   });
 
-  const failedRes = await fetch(`${url}api/desktop/cleanup`, {
+  const lockFailedRes = await fetch(`${url}api/desktop/cleanup`, {
     method: "POST",
     headers,
     body: JSON.stringify({ scope: "skills_and_data" }),
   });
-  assert.equal(failedRes.status, 200);
-  const failedBody = await failedRes.json();
-  assert.equal(failedBody.presets.failed.length, 1);
-  assert.equal(failedBody.presets.failed[0].code, "permission_denied");
-  assert.ok(failedBody.retryId);
+  assert.equal(lockFailedRes.status, 200);
+  const lockFailedBody = await lockFailedRes.json();
+  assert.equal(lockFailedBody.presets.failed.length, 1);
+  assert.equal(lockFailedBody.presets.failed[0].code, "permission_denied");
+  assert.equal(lockFailedBody.presets.retryableRevision, null, "locked configDir must NOT create retryableRevision");
+  assert.equal(lockFailedBody.retryId, null, "unproven preset failure must NOT mint a direct retryId");
+  assert.equal(lockFailedBody.requiresReconfirm, true);
 
-  // Unlock configDir and modify presets BEFORE retrying!
+  // Case B: config.json itself unreadable (0o000) in writable dir -> MUST NOT create retry baseline!
   await chmod(configDir, 0o755);
-  await writeFile(sharedCfgPath, JSON.stringify({
-    presets: { NewlySavedPreset: { targets: [], web: { widths: [1440] } } },
-    defaultPreset: "NewlySavedPreset",
+  await chmod(sharedCfgPath, 0o000);
+  const unreadableRes = await fetch(`${url}api/desktop/cleanup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "skills_and_data" }),
+  });
+  assert.equal(unreadableRes.status, 200);
+  const unreadableBody = await unreadableRes.json();
+  assert.equal(unreadableBody.presets.failed.length, 1);
+  assert.equal(unreadableBody.presets.retryableRevision, null, "unreadable config.json must NOT create retryableRevision");
+  assert.equal(unreadableBody.retryId, null);
+  assert.equal(unreadableBody.requiresReconfirm, true);
+
+  // Restore permissions: verify direct clearSharedPresets enforces exact expectedRevision!
+  await chmod(sharedCfgPath, 0o600);
+  const mismatched = await clearSharedPresets({ expectedRevision: "0".repeat(64) });
+  assert.equal(mismatched.removedPresets.length, 0);
+  assert.equal(mismatched.skipped.length, 1);
+  assert.equal(mismatched.skipped[0].reason, "modified_since_initial");
+  assert.equal(await readFile(sharedCfgPath, "utf8"), initialRaw);
+
+  const nullRev = await clearSharedPresets({ expectedRevision: null });
+  assert.equal(nullRev.removedPresets.length, 0);
+  assert.equal(nullRev.skipped.length, 1);
+  assert.equal(nullRev.skipped[0].reason, "modified_since_initial");
+
+  // Explicit fresh confirmation after recovery clears presets cleanly while preserving legacyState!
+  const freshRes = await fetch(`${url}api/desktop/cleanup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "skills_and_data" }),
+  });
+  assert.equal(freshRes.status, 200);
+  const freshBody = await freshRes.json();
+  assert.equal(freshBody.requiresReconfirm, false);
+  assert.equal(freshBody.retryId, null);
+  assert.deepEqual(freshBody.presets.removedPresets, ["LegacyLocked"]);
+  assert.equal(freshBody.presets.defaultsCleared, true);
+
+  const reloaded = await loadDeviceState(projectDir);
+  assert.deepEqual(reloaded.presets, {}, "legacyState must stay preserved after recovery + re-confirm");
+  assert.equal(reloaded.defaultPreset, undefined);
+});
+
+test(".cleanup-pending manifest recovers empty-dir rmdir failure after run.json removal and preserves foreign folders", async (t) => {
+  const canChmodTest = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+  if (!canChmodTest) return;
+
+  const { dataDir, url, desktopSessionToken } = await isolatedCleanupFixture(t);
+  const origin = url.replace(/\/$/, "");
+  const headers = {
+    "Content-Type": "application/json",
+    Origin: origin,
+    "Sec-Fetch-Site": "same-origin",
+    "X-Alibai-Desktop-Token": desktopSessionToken,
+  };
+
+  const runsDir = join(dataDir, "runs");
+  const pendingRoot = join(runsDir, ".cleanup-pending");
+  const stagedId = randomUUID();
+  const stagedEmptyDir = join(pendingRoot, stagedId);
+  const foreignDir = join(pendingRoot, "foreign-folder");
+  const foreignUuidDir = join(pendingRoot, randomUUID());
+  await mkdir(stagedEmptyDir, { recursive: true });
+  await mkdir(foreignDir, { recursive: true });
+  await mkdir(foreignUuidDir, { recursive: true });
+  await writeFile(join(foreignDir, "keep.txt"), "do not touch", "utf8");
+  await writeFile(join(foreignUuidDir, "other.txt"), "unrecorded uuid dir", "utf8");
+
+  // Seed lock-protected staging manifest proving `stagedId` is Alibai's staged completed run
+  // whose `run.json` was already removed right before final `rmdir` failed.
+  await writeFile(join(pendingRoot, "manifest.json"), JSON.stringify({
+    version: 1,
+    entries: {
+      [stagedId]: {
+        id: stagedId,
+        title: "Staged Empty Dir Run",
+        runJsonSha256: "a".repeat(64),
+        stagedAt: "2026-12-10T10:05:00.000Z",
+        bytes: 4096,
+      },
+    },
   }, null, 2) + "\n", "utf8");
 
+  // Block rmdir(stagedEmptyDir) by making `.cleanup-pending` read-only (0o555).
+  await chmod(pendingRoot, 0o555);
+  t.after(async () => {
+    await chmod(pendingRoot, 0o755).catch(() => {});
+  });
+
+  const blockedRes = await fetch(`${url}api/desktop/cleanup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "skills_and_data" }),
+  });
+  assert.equal(blockedRes.status, 200);
+  const blocked = await blockedRes.json();
+  assert.equal(blocked.runs.failed.length, 1);
+  assert.equal(blocked.runs.failed[0].id, stagedId);
+  assert.equal(blocked.runs.failed[0].code, "permission_denied");
+  assert.equal(blocked.runs.failed[0].digest, `staged:${"a".repeat(64)}`);
+  assert.ok(blocked.retryId, "manifest-proven staged empty dir failure should be directly retryable");
+  assert.equal(blocked.requiresReconfirm, false);
+
+  // Both foreign directories inside `.cleanup-pending/` MUST be skipped as ownership_uncertain and preserved!
+  assert.equal(blocked.runs.skipped.filter((s) => s.reason === "ownership_uncertain").length, 2);
+  assert.equal(existsSync(join(foreignDir, "keep.txt")), true);
+  assert.equal(existsSync(join(foreignUuidDir, "other.txt")), true);
+  assert.equal(existsSync(stagedEmptyDir), true);
+  assert.equal(existsSync(join(pendingRoot, "manifest.json")), true);
+
+  // Restore write permissions and run scoped retry -> removes empty staged dir + manifest.json, keeps foreign dirs!
+  await chmod(pendingRoot, 0o755);
   const retryRes = await fetch(`${url}api/desktop/cleanup`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ retryId: failedBody.retryId }),
+    body: JSON.stringify({ retryId: blocked.retryId }),
   });
   assert.equal(retryRes.status, 200);
-  const retryBody = await retryRes.json();
-  assert.equal(retryBody.presets.removedPresets.length, 0);
-  assert.equal(retryBody.presets.skipped.length, 1);
-  assert.equal(retryBody.presets.skipped[0].reason, "modified_since_initial");
-  const preserved = JSON.parse(await readFile(sharedCfgPath, "utf8"));
-  assert.ok(preserved.presets.NewlySavedPreset, "newly saved preset must be preserved on retry");
+  const retried = await retryRes.json();
+  assert.equal(retried.runs.failed.length, 0);
+  assert.deepEqual(retried.runs.removed.map((r) => r.id), [stagedId]);
+  assert.equal(existsSync(stagedEmptyDir), false, "empty staged dir must be removed after permission recovery");
+  assert.equal(existsSync(join(pendingRoot, "manifest.json")), false, "manifest.json must be removed once empty");
+  assert.equal(existsSync(join(foreignDir, "keep.txt")), true, "foreign folder must NEVER be auto-deleted");
+  assert.equal(existsSync(join(foreignUuidDir, "other.txt")), true, "unrecorded UUID folder must NEVER be auto-deleted");
+});
+
+test("unreadable runs root requires fresh re-confirmation, and same-ID replaced run or same-path replaced skill are NEVER deleted under old consent", async (t) => {
+  const canChmodTest = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+  if (!canChmodTest) return;
+
+  const { root, homeDir, configDir, dataDir, url, desktopSessionToken } = await isolatedCleanupFixture(t);
+  const origin = url.replace(/\/$/, "");
+  const headers = {
+    "Content-Type": "application/json",
+    Origin: origin,
+    "Sec-Fetch-Site": "same-origin",
+    "X-Alibai-Desktop-Token": desktopSessionToken,
+  };
+
+  // Part 1: Unreadable runs root -> retryId: null, requiresReconfirm: true.
+  const { store, completedId } = await seedCompletedAndInProgressRuns(dataDir, root);
+  const runsDir = join(dataDir, "runs");
+  await chmod(runsDir, 0o000);
+  t.after(async () => {
+    await chmod(runsDir, 0o755).catch(() => {});
+    await chmod(join(homeDir, ".claude", "skills"), 0o755).catch(() => {});
+  });
+
+  const unreadableRunsRes = await fetch(`${url}api/desktop/cleanup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "skills_and_data" }),
+  });
+  assert.equal(unreadableRunsRes.status, 200);
+  const unreadableRuns = await unreadableRunsRes.json();
+  assert.equal(unreadableRuns.runs.failed.length, 1);
+  assert.equal(unreadableRuns.runs.failed[0].id, "*");
+  assert.equal(unreadableRuns.runs.failed[0].digest, null);
+  assert.equal(unreadableRuns.retryId, null);
+  assert.equal(unreadableRuns.requiresReconfirm, true);
+  await chmod(runsDir, 0o755);
+
+  // Part 2: Hold run `.lock` on `completedId` AND lock `.claude/skills` (0o555) so both fail with proven digests!
+  installSkill(undefined, ["claude"], false);
+  const claudeSkillsParent = join(homeDir, ".claude", "skills");
+  const claudeSkillDir = join(claudeSkillsParent, "alibai");
+  const runLockDir = join(runsDir, completedId, ".lock");
+  await mkdir(runLockDir);
+  await chmod(claudeSkillsParent, 0o555);
+
+  const lockedRes = await fetch(`${url}api/desktop/cleanup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "skills_and_data" }),
+  });
+  assert.equal(lockedRes.status, 200);
+  const locked = await lockedRes.json();
+  assert.equal(locked.runs.failed.length, 1);
+  assert.equal(locked.runs.failed[0].id, completedId);
+  assert.equal(locked.runs.failed[0].code, "locked");
+  assert.match(locked.runs.failed[0].digest, /^live:[0-9a-f]{64}$/);
+  assert.equal(locked.skills.failed.length, 1);
+  assert.equal(locked.skills.failed[0].target, "claude");
+  assert.match(locked.skills.failed[0].digest, /^(dir|link):[0-9a-f]{64}$/);
+  assert.ok(locked.retryId);
+  assert.equal(locked.requiresReconfirm, false);
+
+  // Before retrying: release locks AND replace BOTH the run (same UUID!) AND the skill (same path, even recorded as official in manifest!).
+  await rm(runLockDir, { recursive: true, force: true });
+  await rm(join(runsDir, completedId), { recursive: true, force: true });
+  await store.start({
+    formatVersion: 2,
+    id: completedId,
+    title: "Replaced Same-ID Run After Confirm",
+    platform: "web",
+    createdAt: "2026-12-10T15:00:00.000Z",
+    endedAt: "2026-12-10T15:01:00.000Z",
+    verdict: "pass",
+    summary: "Brand new run reusing the same UUID.",
+    git: { baseSha: "d".repeat(40), branch: "main", headSha: "d".repeat(40), dirty: false },
+    project: { name: "demo-repo", commonDir: join(root, "repo/.git"), worktree: join(root, "repo") },
+    steps: [],
+    checks: [],
+  });
+
+  await chmod(claudeSkillsParent, 0o755);
+  await writeFile(join(claudeSkillDir, "SKILL.md"), "---\nname: alibai\nversion: 0.11.0\n---\nUpgraded official skill replaced after confirm\n", "utf8");
+  const replacedSkillHash = hashSkillDirectory(claudeSkillDir);
+  const manifestPath = join(configDir, "skill-manifest.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  manifest.entries[claudeSkillDir] = { hash: replacedSkillHash, version: "0.11.0", updatedAt: new Date().toISOString() };
+  await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+
+  // Direct scoped retry MUST preserve both replaced targets and require fresh confirmation (`requiresReconfirm: true`)!
+  const retryReplacedRes = await fetch(`${url}api/desktop/cleanup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ retryId: locked.retryId }),
+  });
+  assert.equal(retryReplacedRes.status, 200);
+  const retryReplaced = await retryReplacedRes.json();
+  assert.equal(retryReplaced.runs.removed.length, 0);
+  assert.equal(retryReplaced.skills.removed.length, 0);
+  assert.ok(retryReplaced.runs.skipped.some((s) => s.id === completedId && s.reason === "modified_since_initial"));
+  assert.ok(retryReplaced.skills.skipped.some((s) => s.target === "claude" && s.reason === "modified_since_initial"));
+  assert.equal(retryReplaced.retryId, null);
+  assert.equal(retryReplaced.requiresReconfirm, true);
+
+  // Verify both replaced items are completely intact on disk!
+  const preservedRun = JSON.parse(await readFile(join(runsDir, completedId, "run.json"), "utf8"));
+  assert.equal(preservedRun.title, "Replaced Same-ID Run After Confirm");
+  assert.match(await readFile(join(claudeSkillDir, "SKILL.md"), "utf8"), /Upgraded official skill replaced after confirm/);
 });
 
 test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Action 1 & 2, partial failure retry, refresh, no onboarding reopen, i18n, and plain browser guard", { skip: !chromium }, async (t) => {
@@ -674,6 +901,7 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
         cliUninstallCalls: 0,
         sidecarCleanupCalls: 0,
         failCliUninstallOnce: false,
+        failSidecarOnce: false,
         npmPath: "/opt/homebrew/bin/alibai",
         bundledLinkPath: "/usr/local/bin/alibai",
       };
@@ -764,6 +992,10 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
             }
             if (cmd === "run_desktop_cleanup_command") {
               s.sidecarCleanupCalls++;
+              if (s.failSidecarOnce) {
+                s.failSidecarOnce = false;
+                throw new Error("Simulated sidecar response loss");
+              }
               const body = args?.retryId ? { retryId: args.retryId } : { scope: args?.scope };
               const res = await fetch("./api/desktop/cleanup", {
                 method: "POST",
@@ -854,7 +1086,8 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   assert.match(skippedText, /npm/);
   assert.match(skippedText, /cursor/i);
 
-  // 5. Action 2 with partial CLI permission failure -> Retry succeeds, refreshes Settings & main viewer, NO onboarding reopen!
+  // 5. Action 2 with CLI permission failure -> MUST route to explicit "다시 확인" (Review & Confirm Again),
+  // NEVER auto-re-running broad CLI scan on retry!
   await evaluate(`window.__mockState.cliInstalled = true; window.__mockState.failCliUninstallOnce = true;`);
   installSkill(undefined, ["shared"], false);
   await evaluate(`document.querySelector('button[data-cleanup-trigger="all"]').click()`);
@@ -870,16 +1103,79 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   assert.equal(existsSync(join(dataDir, "runs", inProgressId)), true);
   assert.equal(existsSync(presetsPath), false);
 
-  // Click Retry -> ONLY retries failed CLI (does NOT re-call sidecar cleanup or touch newly reinstalled skill)!
+  // Verify "다시 확인" button is shown (NOT direct retry) and localized cleanly across ko / en / ja!
+  assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-retry="true"]'))`), false);
+  assert.match(await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').textContent`), /다시 확인/);
+  await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[0].click()`);
+  assert.match(await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').textContent`), /Review & Confirm Again/);
+  await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[2].click()`);
+  assert.match(await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').textContent`), /再確認/);
+  await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[1].click()`);
+
+  // Clicking "다시 확인" opens confirmation dialog with 0 writes; Cancel/Escape performs 0 writes and preserves newly added skill!
   installSkill(undefined, ["shared"], false);
-  const sidecarCallsBeforeCliRetry = await evaluate(`window.__mockState.sidecarCleanupCalls`);
-  await evaluate(`document.querySelector('button[data-cleanup-retry="true"]').click()`);
+  const cliCallsBeforeReconfirm = await evaluate(`window.__mockState.cliUninstallCalls`);
+  const sidecarCallsBeforeReconfirm = await evaluate(`window.__mockState.sidecarCleanupCalls`);
+  await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').click()`);
+  await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="all"]'))`);
+  assert.equal(await evaluate(`window.__mockState.cliUninstallCalls`), cliCallsBeforeReconfirm, "clicking 다시 확인 must perform 0 writes");
+  assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), sidecarCallsBeforeReconfirm, "clicking 다시 확인 must perform 0 writes");
+  await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+  await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
+  assert.equal(await evaluate(`window.__mockState.cliUninstallCalls`), cliCallsBeforeReconfirm, "canceling 다시 확인 must perform 0 writes");
+  assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), sidecarCallsBeforeReconfirm, "canceling 다시 확인 must perform 0 writes");
+  assert.equal(await evaluate(`document.activeElement?.dataset?.cleanupReconfirm`), "true");
+  assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true, "newly added skill stays intact until newly confirmed");
+
+  // Confirming fresh scope after clicking 다시 확인 completes CLI removal cleanly!
+  await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').click()`);
+  await waitFor(`Boolean(document.querySelector('button[data-cleanup-confirm="all"]'))`);
+  await evaluate(`document.querySelector('button[data-cleanup-confirm="all"]').click()`);
   await waitFor(`!document.querySelector('[data-cleanup-section="failed"]') && Boolean(document.querySelector('[data-cleanup-result="true"]'))`);
   assert.equal(await evaluate(`window.__mockState.cliInstalled`), false);
-  assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), sidecarCallsBeforeCliRetry, "CLI-only retry must NOT re-run sidecar cleanup");
-  assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true, "reinstalled skill must stay intact during CLI-only retry");
-  // Clean up the reinstalled shared skill before continuing the Devices/reinstall verification below.
-  await rm(join(homeDir, ".agents", "skills", "alibai"), { recursive: true, force: true });
+  assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai")), false);
+
+  // 5b. Response loss / IPC failure MUST also route to "다시 확인" (0 writes on click & cancel)!
+  await evaluate(`window.__mockState.failSidecarOnce = true;`);
+  await evaluate(`document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').click()`);
+  await waitFor(`Boolean(document.querySelector('button[data-cleanup-confirm="cli_and_skills"]'))`);
+  await evaluate(`document.querySelector('button[data-cleanup-confirm="cli_and_skills"]').click()`);
+  await waitFor(`Boolean(document.querySelector('button[data-cleanup-reconfirm="true"]'))`);
+  assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-retry="true"]'))`), false);
+  assert.match(await evaluate(`document.querySelector('[data-cleanup-section="failed"]').textContent`), /Simulated sidecar response loss/);
+  const callsAfterLoss = await evaluate(`window.__mockState.sidecarCleanupCalls`);
+  await evaluate(`document.querySelector('button[data-cleanup-reconfirm="true"]').click()`);
+  await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="cli_and_skills"]'))`);
+  await evaluate(`document.querySelector('button[data-cleanup-cancel="true"]').click()`);
+  await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
+  assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), callsAfterLoss, "reconfirm + cancel after response loss must perform 0 writes");
+
+  // 5c. Direct scoped "다시 시도" works when CLI succeeded and ONLY a proven digest-matched skill failed!
+  const canChmodE2e = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+  if (canChmodE2e) {
+    installSkill(undefined, ["claude"], false);
+    const claudeParent = join(homeDir, ".claude", "skills");
+    await chmod(claudeParent, 0o555);
+    t.after(async () => {
+      await chmod(claudeParent, 0o755).catch(() => {});
+    });
+    await evaluate(`document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').click()`);
+    await waitFor(`Boolean(document.querySelector('button[data-cleanup-confirm="cli_and_skills"]'))`);
+    await evaluate(`document.querySelector('button[data-cleanup-confirm="cli_and_skills"]').click()`);
+    await waitFor(`Boolean(document.querySelector('button[data-cleanup-retry="true"]'))`);
+    assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-reconfirm="true"]'))`), false);
+
+    // Reinstall `shared` skill BEFORE clicking direct retry -> direct retry must NOT touch CLI or newly reinstalled `shared` skill!
+    installSkill(undefined, ["shared"], false);
+    await chmod(claudeParent, 0o755);
+    const cliCallsBeforeScopedRetry = await evaluate(`window.__mockState.cliUninstallCalls`);
+    await evaluate(`document.querySelector('button[data-cleanup-retry="true"]').click()`);
+    await waitFor(`!document.querySelector('[data-cleanup-section="failed"]') && Boolean(document.querySelector('[data-cleanup-result="true"]'))`);
+    assert.equal(await evaluate(`window.__mockState.cliUninstallCalls`), cliCallsBeforeScopedRetry, "direct scoped retry must NOT re-run CLI uninstall");
+    assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai")), false);
+    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true, "reinstalled shared skill must stay intact during scoped retry");
+    await rm(join(homeDir, ".agents", "skills", "alibai"), { recursive: true, force: true });
+  }
 
   // Check Settings Devices tab refreshed to empty state & Agents tab refreshed!
   await evaluate(`document.querySelector('[data-settings-tab="devices"]').click()`);
