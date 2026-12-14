@@ -503,7 +503,7 @@ export function selectPreset(state: ReturnType<typeof deviceState>, name?: strin
   return { source: "booted", preset: null, targets };
 }
 
-export type PresetsCleanupSkipReason = "ownership_uncertain" | "symlink_boundary";
+export type PresetsCleanupSkipReason = "ownership_uncertain" | "symlink_boundary" | "modified_since_initial";
 
 export type PresetsCleanupResult = {
   path: string;
@@ -512,16 +512,21 @@ export type PresetsCleanupResult = {
   alreadyAbsent: boolean;
   skipped: Array<{ path: string; reason: PresetsCleanupSkipReason }>;
   failed: Array<{ path: string; code: "permission_denied" | "failed"; error: string }>;
+  revision?: string | null;
 };
 
 /**
- * Removes Alibai-managed test device presets and App/Web default assignments stored in
- * `<sharedConfigDir>/config.json`. Never touches `desktop.json`, unrelated files in the
- * config directory, or pre-import legacy project `alibai.config.json` files.
+ * Clears Alibai-managed test device presets and App/Web default assignments stored in
+ * `<sharedConfigDir>/config.json`, while preserving `legacyState` (so migrated legacy
+ * project presets in `alibai.config.json` never reappear) and any other non-preset fields.
+ * Never touches `desktop.json`, unrelated sibling files, or project `alibai.config.json`.
  */
-export async function clearSharedPresets(): Promise<PresetsCleanupResult> {
+export async function clearSharedPresets(
+  options: { expectedRevision?: string | null } = {},
+): Promise<PresetsCleanupResult> {
   const directory = sharedConfigDir();
   const path = sharedConfigPath();
+  let observedRevision: string | null = null;
   const empty = (alreadyAbsent: boolean): PresetsCleanupResult => ({
     path,
     removedPresets: [],
@@ -529,6 +534,7 @@ export async function clearSharedPresets(): Promise<PresetsCleanupResult> {
     alreadyAbsent,
     skipped: [],
     failed: [],
+    revision: observedRevision,
   });
 
   try {
@@ -565,6 +571,16 @@ export async function clearSharedPresets(): Promise<PresetsCleanupResult> {
     };
   }
 
+  // Capture current revision before locking so retry sessions can detect concurrent preset edits
+  // even when lock acquisition fails due to EACCES/EPERM.
+  try {
+    const preContents = await readOptionalFile(path);
+    if (preContents === undefined) return empty(true);
+    observedRevision = revisionHash(preContents);
+  } catch {
+    observedRevision = null;
+  }
+
   try {
     return await withDirectoryLock(join(directory, `.${sharedFileName}.lock`), sharedFileName, "these presets", async () => {
       let currentStat;
@@ -581,26 +597,77 @@ export async function clearSharedPresets(): Promise<PresetsCleanupResult> {
         return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
       }
 
-      let current: SharedSnapshot;
+      const rawContents = await readOptionalFile(path);
+      if (rawContents === undefined) return empty(true);
+      const currentRevision = revisionHash(rawContents);
+      observedRevision = currentRevision;
+
+      if (options.expectedRevision !== undefined && options.expectedRevision !== null &&
+          currentRevision !== options.expectedRevision) {
+        return {
+          ...empty(false),
+          skipped: [{ path, reason: "modified_since_initial" }],
+          revision: currentRevision,
+        };
+      }
+
+      let rawValue: unknown;
       try {
-        current = await readSharedSnapshot(path);
+        rawValue = parseJson(rawContents.toString("utf8"), path);
       } catch (error) {
         if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) throw error;
-        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
       }
 
-      const removedPresets = Object.keys(current.config.presets);
+      if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
+      }
+
+      const record = rawValue as Record<string, unknown>;
+      if (!Object.hasOwn(record, "presets") || !record.presets || typeof record.presets !== "object" || Array.isArray(record.presets)) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
+      }
+
+      const presetSubset: Record<string, unknown> = { presets: record.presets };
+      if (Object.hasOwn(record, "defaultPreset")) presetSubset.defaultPreset = record.defaultPreset;
+      if (Object.hasOwn(record, "defaultPresets")) presetSubset.defaultPresets = record.defaultPresets;
+      if (!isConfig(presetSubset)) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
+      }
+      if (Object.hasOwn(record, "legacyState") && !isLegacyState(record.legacyState)) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
+      }
+
+      const removedPresets = Object.keys(presetSubset.presets);
       const defaultsCleared = Boolean(
-        current.config.defaultPreset ||
-        current.config.defaultPresets?.app ||
-        current.config.defaultPresets?.web,
+        presetSubset.defaultPreset !== undefined ||
+        presetSubset.defaultPresets?.app !== undefined ||
+        presetSubset.defaultPresets?.web !== undefined ||
+        Object.hasOwn(record, "defaultAppPreset") ||
+        Object.hasOwn(record, "defaultWebPreset"),
       );
-      const hasLegacyState = Object.keys(current.legacyState).length > 0;
-      if (removedPresets.length === 0 && !defaultsCleared && !hasLegacyState) {
-        return empty(true);
+      if (removedPresets.length === 0 && !defaultsCleared) {
+        return { ...empty(true), revision: currentRevision };
       }
 
-      await rm(path);
+      // Preserve legacyState and any other non-preset fields atomically.
+      const preserved: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(record)) {
+        if (key === "presets" || key === "defaultPreset" || key === "defaultPresets" ||
+            key === "defaultAppPreset" || key === "defaultWebPreset") {
+          continue;
+        }
+        preserved[key] = value;
+      }
+
+      let nextRevision: string | null = null;
+      if (Object.keys(preserved).length > 0) {
+        nextRevision = revisionHash(await saveJson(directory, sharedFileName, { presets: {}, ...preserved }));
+      } else {
+        await rm(path);
+        nextRevision = revisionHash("");
+      }
+
       return {
         path,
         removedPresets,
@@ -608,6 +675,7 @@ export async function clearSharedPresets(): Promise<PresetsCleanupResult> {
         alreadyAbsent: false,
         skipped: [],
         failed: [],
+        revision: nextRevision,
       };
     });
   } catch (error) {

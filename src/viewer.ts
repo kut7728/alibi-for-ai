@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
 import { resolveAssetsDir } from "./assets";
-import { parseCleanupRequest, runDesktopCleanup } from "./cleanup";
+import { CleanupRequestError, DesktopCleanupManager, parseCleanupRequest } from "./cleanup";
 import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } from "./desktop-app";
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
@@ -205,6 +205,7 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
     }
   }
   const snapshots = new WeakMap<object, Map<string, { body: string; etag: string }>>();
+  const cleanupManager = new DesktopCleanupManager();
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
@@ -302,7 +303,13 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
           response.setHeader("Allow", "POST");
           return text(405, "Method not allowed.");
         }
-        if (!hasValidDesktopToken() || !hasStrictOrigin || (site !== undefined && site !== "same-origin")) {
+        const rawOrigin = request.headers.origin;
+        const explicitSameOrigin = typeof rawOrigin === "string" &&
+          rawOrigin.length > 0 &&
+          rawOrigin !== "null" &&
+          rawOrigin === `http://${request.headers.host}`;
+        const explicitSameOriginSite = site === "same-origin";
+        if (!hasValidDesktopToken() || !explicitSameOrigin || !explicitSameOriginSite) {
           return text(403, "Forbidden.");
         }
         if (contentType() !== "application/json") {
@@ -316,8 +323,14 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
         const parsed = parseCleanupRequest(body.value);
         if (!parsed) return text(400, "Invalid cleanup request.");
         sharedConfigDir();
-        if (parsed.scope === "skills_and_data") sharedDataDir();
-        return json(await runDesktopCleanup(store, parsed.scope, root));
+        if (parsed.kind === "initial" && parsed.scope === "skills_and_data") sharedDataDir();
+        if (parsed.kind === "retry") sharedDataDir();
+        try {
+          return json(await cleanupManager.execute(store, parsed, root));
+        } catch (error) {
+          if (error instanceof CleanupRequestError) return text(400, error.message);
+          throw error;
+        }
       }
       if (path === "/api/devices") {
         if (request.method === "GET") return json(await loadDeviceState(root));

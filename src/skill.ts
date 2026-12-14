@@ -994,10 +994,13 @@ function inspectAncestorSegments(
  * Never scans arbitrary folders, never deletes sibling skills, and preserves user-modified
  * (`custom`), symlinked, or ownership-uncertain targets with explicit skipped reporting.
  */
-export function uninstallVerifiedOfficialSkills(): SkillCleanupResult {
+export function uninstallVerifiedOfficialSkills(
+  onlyTargets?: readonly SkillInstallTarget[],
+): SkillCleanupResult {
   const bundled = resolveBundledSkillDir();
   const home = resolve(homedir());
   const manifest = readSkillManifest();
+  const allowedTargets = onlyTargets ? new Set<SkillInstallTarget>(onlyTargets) : null;
 
   const targets: Array<{
     target: SkillInstallTarget;
@@ -1013,6 +1016,7 @@ export function uninstallVerifiedOfficialSkills(): SkillCleanupResult {
     name: string,
     configSegments: readonly string[],
   ) => {
+    if (allowedTargets && !allowedTargets.has(target)) return;
     const segments = [...configSegments, "skills", "alibai"];
     const fullPath = join(home, ...segments);
     if (seen.has(fullPath)) return;

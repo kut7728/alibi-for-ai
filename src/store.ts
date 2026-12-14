@@ -294,15 +294,50 @@ export class RunStore {
     }, false);
   }
 
+  private async removeTreeEntries(directory: string, skipTopLevelRunJson: boolean): Promise<void> {
+    const entries = await readdir(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      if (skipTopLevelRunJson && entry.name === "run.json") continue;
+      const full = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        await this.removeTreeEntries(full, false);
+        await rmdir(full);
+      } else {
+        await rm(full, { force: false });
+      }
+    }
+  }
+
   /**
-   * Deletes all completed inspection runs (with screenshots & comments) while strictly
+   * Removes all files inside a detached pending run directory while keeping `run.json`
+   * until every other file and subdirectory has been deleted, so any mid-deletion error
+   * preserves the run's identity for accurate retry reporting and complete removal later.
+   */
+  private async removePendingRunDirectory(pendingRecord: string): Promise<void> {
+    await this.removeTreeEntries(pendingRecord, true);
+    try {
+      await rm(join(pendingRecord, "run.json"), { force: false });
+    } catch (error) {
+      if (!hasCode(error, "ENOENT")) throw error;
+    }
+    await rmdir(pendingRecord);
+  }
+
+  /**
+   * Deletes completed inspection runs (with screenshots & comments) while strictly
    * preserving in-progress runs, invalid/unverified records, symlink boundaries, and any
    * unrelated files under the data or runs directories.
+   *
+   * When `options.onlyRunIds` is supplied (scoped retry), touches ONLY those exact run IDs
+   * and finishes any previously detached `.cleanup-pending/<id>` entries without sweeping
+   * newly created runs.
    */
-  async cleanupCompletedRuns(): Promise<RunCleanupResult> {
+  async cleanupCompletedRuns(options: { onlyRunIds?: readonly string[] } = {}): Promise<RunCleanupResult> {
     const removed: RunCleanupRemoved[] = [];
     const skipped: RunCleanupSkipped[] = [];
     const failed: RunCleanupFailed[] = [];
+    const allowedIds = options.onlyRunIds ? new Set(options.onlyRunIds) : null;
+    const pendingRoot = join(this.runs, ".cleanup-pending");
 
     for (const dir of [this.home, this.runs]) {
       try {
@@ -330,12 +365,94 @@ export class RunStore {
       }
     }
 
+    const handledIds = new Set<string>();
+
+    // Phase 1: Finish any previously detached completed runs in `.cleanup-pending/<id>`.
+    let pendingRootExists = false;
+    try {
+      const pendingStat = await lstat(pendingRoot);
+      if (pendingStat.isSymbolicLink()) {
+        skipped.push({ id: "*", path: pendingRoot, reason: "symlink_boundary" });
+      } else if (pendingStat.isDirectory()) {
+        pendingRootExists = true;
+        const pendingEntries = (await readdir(pendingRoot, { withFileTypes: true }))
+          .filter((item) => item.name.length === 36 && runId.test(item.name))
+          .filter((item) => !allowedIds || allowedIds.has(item.name))
+          .sort((a, b) => a.name.localeCompare(b.name));
+
+        for (const item of pendingEntries) {
+          const id = item.name;
+          const pendingRecord = join(pendingRoot, id);
+          handledIds.add(id);
+          if (item.isSymbolicLink()) {
+            skipped.push({ id, path: pendingRecord, reason: "symlink_boundary" });
+            continue;
+          }
+          if (!item.isDirectory()) continue;
+
+          let title: string | undefined;
+          let bytes = 0;
+          try {
+            const staged = await this.read(pendingRecord, id);
+            if (staged.run.verdict === undefined) {
+              skipped.push({ id, title: staged.run.title, path: pendingRecord, reason: "in_progress" });
+              continue;
+            }
+            title = staged.run.title;
+            bytes = await directoryBytes(pendingRecord);
+          } catch (error) {
+            if (hasCode(error, "ENOENT")) continue;
+            if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) {
+              failed.push({ id, path: pendingRecord, code: "permission_denied", error: (error as Error).message });
+            } else {
+              skipped.push({ id, path: pendingRecord, reason: "invalid_run" });
+            }
+            continue;
+          }
+
+          try {
+            await this.removePendingRunDirectory(pendingRecord);
+            this.runCache.delete(id);
+            this.commentCache.delete(id);
+            removed.push({ id, title: title ?? id, path: pendingRecord, bytes });
+          } catch (error) {
+            if (hasCode(error, "ENOENT")) continue;
+            const message = (error as Error).message;
+            const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+            failed.push({
+              id,
+              title,
+              path: pendingRecord,
+              code: isPerm ? "permission_denied" : "failed",
+              error: message,
+            });
+          }
+        }
+      }
+    } catch (error) {
+      if (!hasCode(error, "ENOENT")) {
+        const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+        failed.push({
+          id: "*",
+          path: pendingRoot,
+          code: isPerm ? "permission_denied" : "failed",
+          error: (error as Error).message,
+        });
+      }
+    }
+
+    // Phase 2: Inspect live runs in `this.runs` (scoped to `onlyRunIds` when retrying).
     let entries: Dirent[];
     try {
       entries = await readdir(this.runs, { withFileTypes: true });
     } catch (error) {
       if (hasCode(error, "ENOENT")) {
-        return { removed, skipped, failed, alreadyAbsent: true };
+        return {
+          removed,
+          skipped,
+          failed,
+          alreadyAbsent: removed.length === 0 && skipped.length === 0 && failed.length === 0,
+        };
       }
       const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
       failed.push({
@@ -349,6 +466,8 @@ export class RunStore {
 
     const candidates = entries
       .filter((item) => item.name.length === 36 && runId.test(item.name))
+      .filter((item) => !allowedIds || allowedIds.has(item.name))
+      .filter((item) => !handledIds.has(item.name))
       .sort((a, b) => a.name.localeCompare(b.name));
 
     for (const item of candidates) {
@@ -378,6 +497,8 @@ export class RunStore {
         continue;
       }
 
+      let detachedPendingPath: string | null = null;
+      let detachedTitle = stored.run.title;
       try {
         const deleted = await this.withRunLock(directory, id, async (markLockMoved) => {
           const verifiedDir = await this.existingDirectory(id);
@@ -386,31 +507,19 @@ export class RunStore {
           if (latest.run.verdict === undefined) {
             return { skippedInProgress: true as const, title: latest.run.title };
           }
+          detachedTitle = latest.run.title;
           const bytes = await directoryBytes(verifiedDir);
-          const staging = await mkdtemp(join(this.runs, ".delete-"));
-          const stagedRecord = join(staging, id);
-          try {
-            await rename(verifiedDir, stagedRecord);
-            markLockMoved();
-          } catch (error) {
-            await rmdir(staging).catch(() => {});
-            throw error;
-          }
+          await ensureDirectory(pendingRoot);
+          pendingRootExists = true;
+          const pendingRecord = join(pendingRoot, id);
+          await rename(verifiedDir, pendingRecord);
+          markLockMoved();
+          detachedPendingPath = pendingRecord;
           this.runCache.delete(id);
           this.commentCache.delete(id);
-          try {
-            await rm(stagedRecord, { recursive: true });
-          } catch (error) {
-            // If deletion inside staged failed (e.g., EACCES), try restoring so retry is clean.
-            try {
-              await rename(stagedRecord, verifiedDir);
-              await rmdir(staging).catch(() => {});
-            } catch {
-              // Keep original error if restore fails.
-            }
-            throw error;
-          }
-          await rmdir(staging).catch(() => {});
+          // Delete non-run.json files first; if anything fails midway, keep `.cleanup-pending/<id>`
+          // with its intact `run.json` so live runs have no ghost entry and retry finishes cleanly.
+          await this.removePendingRunDirectory(pendingRecord);
           return { skippedInProgress: false as const, id, title: latest.run.title, bytes };
         }, false);
 
@@ -427,12 +536,16 @@ export class RunStore {
         const isLocked = /locked|another process|busy/i.test(message);
         failed.push({
           id,
-          title: stored.run.title,
-          path: directory,
+          title: detachedTitle,
+          path: detachedPendingPath ?? directory,
           code: isPerm ? "permission_denied" : isLocked ? "locked" : "failed",
           error: message,
         });
       }
+    }
+
+    if (pendingRootExists) {
+      await rmdir(pendingRoot).catch(() => {});
     }
 
     this.listed = { runs: [], invalidRuns: [] };

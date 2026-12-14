@@ -1502,54 +1502,63 @@
       }
     }
 
-    async function executeCleanup(scope) {
+    async function executeCleanup(scope, retryPlan = null) {
       if (state.cleanupBusy) return;
       const normalizedScope = scope === "all" ? "all" : "cli_and_skills";
+      const isRetry = Boolean(retryPlan);
+      const shouldRunCli = !isRetry || Boolean(retryPlan.retryCli);
+      const shouldRunSidecar = !isRetry || Boolean(retryPlan.retryId) || Boolean(retryPlan.retrySidecarFreshScope);
       const seq = ++cleanupActionSeq;
       state.cleanupBusy = true;
       render();
 
-      let cliResult;
-      try {
-        cliResult = await host.desktopInvoke("uninstall_cli_command");
-      } catch (err) {
-        cliResult = {
-          removed: [],
-          skipped: [],
-          failed: [{
-            path: state.cliStatus?.linkPath || "/usr/local/bin/alibai",
-            code: "failed",
-            error: String(err?.message ?? err),
-            manualCommand: null,
-          }],
-          alreadyAbsent: false,
-          status: null,
-        };
+      let cliResult = { removed: [], skipped: [], failed: [], alreadyAbsent: true, status: null };
+      if (shouldRunCli) {
+        try {
+          cliResult = await host.desktopInvoke("uninstall_cli_command");
+        } catch (err) {
+          cliResult = {
+            removed: [],
+            skipped: [],
+            failed: [{
+              path: state.cliStatus?.linkPath || "/usr/local/bin/alibai",
+              code: "failed",
+              error: String(err?.message ?? err),
+              manualCommand: null,
+            }],
+            alreadyAbsent: false,
+            status: null,
+          };
+        }
       }
 
       let sidecarResult = null;
       let sidecarError = null;
-      try {
-        const res = await fetch("./api/desktop/cleanup", {
-          method: "POST",
-          headers: skillHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ scope: normalizedScope === "all" ? "skills_and_data" : "skills" }),
-        });
-        if (!res.ok) {
-          const msg = await res.text().catch(() => "");
-          throw new Error(msg.trim() || `HTTP ${res.status}`);
+      if (shouldRunSidecar) {
+        const ipcPayload = isRetry && retryPlan.retryId
+          ? { scope: null, retryId: retryPlan.retryId }
+          : { scope: normalizedScope === "all" ? "skills_and_data" : "skills", retryId: null };
+        try {
+          sidecarResult = await host.desktopInvoke("run_desktop_cleanup_command", ipcPayload);
+        } catch (err) {
+          sidecarError = String(err?.message ?? err);
         }
-        sidecarResult = await res.json();
-      } catch (err) {
-        sidecarError = String(err?.message ?? err);
       }
 
       if (seq !== cleanupActionSeq) return;
+
+      const nextRetryCli = (cliResult?.failed?.length ?? 0) > 0;
+      const nextRetryId = sidecarResult?.retryId ?? (sidecarError && isRetry ? retryPlan.retryId ?? null : null);
+      const nextRetrySidecarFreshScope = Boolean(sidecarError && !nextRetryId);
 
       state.cleanupConfirmScope = null;
       state.cleanupBusy = false;
       state.cleanupResult = {
         scope: normalizedScope,
+        isRetry,
+        retryCli: nextRetryCli,
+        retryId: nextRetryId,
+        retrySidecarFreshScope: nextRetrySidecarFreshScope,
         cli: cliResult,
         skills: sidecarResult?.skills ?? null,
         runs: sidecarResult?.runs ?? null,
@@ -1559,45 +1568,49 @@
 
       // Immediately refresh CLI, Agents/Skills, Devices/Presets, and main viewer runs/empty state.
       // NEVER resets onboardingCompleted and NEVER auto-reinstalls CLI or skills.
-      if (cliResult?.status) {
-        state.cliStatus = cliResult.status;
-        state.cliActionError = null;
-        state.cliPermissionManualCmd = null;
-        state.cliConfirmSwitch = false;
-        state.cliPendingAction = null;
-      } else {
-        void loadCliStatus();
-      }
-
-      state.skillsLastResult = null;
-      state.skillsLastBackups = [];
-      state.skillsConflictTarget = null;
-      state.skillsForceOverwriteTargets.clear();
-      state.skillsSelected = new Set();
-      if (sidecarResult?.snapshots?.skills) {
-        state.skillsSnapshot = sidecarResult.snapshots.skills;
-        state.skillsVerified = true;
-      } else {
-        void loadSkills(false);
-      }
-
-      if (normalizedScope === "all") {
-        state.devicesError = null;
-        state.stDevicesMode = "list";
-        state.stSelectedPresetName = "";
-        state.stOverwriteConflictName = null;
-        if (sidecarResult?.snapshots?.devices) {
-          state.deviceData = sidecarResult.snapshots.devices;
-          await host.refreshTargets?.(sidecarResult.snapshots.devices);
+      if (shouldRunCli) {
+        if (cliResult?.status) {
+          state.cliStatus = cliResult.status;
+          state.cliActionError = null;
+          state.cliPermissionManualCmd = null;
+          state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
         } else {
-          void loadDevices(false);
-          await host.refreshTargets?.();
+          void loadCliStatus();
         }
-        await host.refreshRuns?.();
+      }
+
+      if (shouldRunSidecar) {
+        state.skillsLastResult = null;
+        state.skillsLastBackups = [];
+        state.skillsConflictTarget = null;
+        state.skillsForceOverwriteTargets.clear();
+        state.skillsSelected = new Set();
+        if (sidecarResult?.snapshots?.skills) {
+          state.skillsSnapshot = sidecarResult.snapshots.skills;
+          state.skillsVerified = true;
+        } else {
+          void loadSkills(false);
+        }
+
+        if (normalizedScope === "all") {
+          state.devicesError = null;
+          state.stDevicesMode = "list";
+          state.stSelectedPresetName = "";
+          state.stOverwriteConflictName = null;
+          if (sidecarResult?.snapshots?.devices) {
+            state.deviceData = sidecarResult.snapshots.devices;
+            await host.refreshTargets?.(sidecarResult.snapshots.devices);
+          } else {
+            void loadDevices(false);
+            await host.refreshTargets?.();
+          }
+          await host.refreshRuns?.();
+        }
       }
 
       const hasFailure =
-        (cliResult?.failed?.length ?? 0) > 0 ||
+        nextRetryCli ||
         (sidecarResult?.skills?.failed?.length ?? 0) > 0 ||
         (sidecarResult?.runs?.failed?.length ?? 0) > 0 ||
         (sidecarResult?.presets?.failed?.length ?? 0) > 0 ||
@@ -1617,6 +1630,7 @@
       if (reason === "custom_modified") return t("stCleanupReasonCustomModified");
       if (reason === "in_progress") return t("stCleanupReasonInProgress");
       if (reason === "invalid_run") return t("stCleanupReasonInvalidRun");
+      if (reason === "modified_since_initial") return t("stCleanupReasonModifiedSinceInitial");
       return t("stCleanupReasonOwnershipUncertain");
     }
 
@@ -1760,7 +1774,11 @@
         retryBtn.type = "button";
         retryBtn.disabled = state.cleanupBusy;
         retryBtn.dataset.cleanupRetry = "true";
-        retryBtn.addEventListener("click", () => void executeCleanup(result.scope));
+        retryBtn.addEventListener("click", () => void executeCleanup(result.scope, {
+          retryCli: Boolean(result.retryCli),
+          retryId: result.retryId || null,
+          retrySidecarFreshScope: Boolean(result.retrySidecarFreshScope),
+        }));
         headerActions.push(retryBtn);
       }
       const dismissBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("stCleanupDismissCta"));
