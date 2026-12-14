@@ -149,12 +149,9 @@ test("viewer serves v1 evidence and invalid runs over loopback", async (t) => {
   for (const rejected of ["other.svg", "other.png", "other.ico", "%2e%2e%2fassets%2fbrand%2fsymbol.svg", "favicon.ico/%2e%2e/package.json", "favicon.ico/extra"]) {
     assert.equal((await fetch(url + rejected)).status, 404, rejected);
   }
-  const fonts = ["Sans-Regular", "Sans-SemiBold", "SansCondensed-Bold", "Mono-Regular", "Mono-SemiBold", "Mono-Bold"];
-  for (const font of fonts) {
-    const asset = await fetch(url + `fonts/IBMPlex${font}-Latin1.woff2`);
-    assert.equal(asset.status, 200);
-    assert.equal(asset.headers.get("content-type"), "font/woff2");
-    assert.equal(Buffer.from(await asset.arrayBuffer()).subarray(0, 4).toString(), "wOF2");
+  const removedFonts = ["Sans-Regular", "Sans-SemiBold", "SansCondensed-Bold", "Mono-Regular", "Mono-SemiBold", "Mono-Bold"];
+  for (const font of removedFonts) {
+    assert.equal((await fetch(url + `fonts/IBMPlex${font}-Latin1.woff2`)).status, 404);
   }
   assert.equal((await fetch(url + "fonts/OFL.txt")).status, 404);
   const list = await (await fetch(url + "api/runs")).json();
@@ -252,14 +249,35 @@ test("viewer sends a fresh snapshot only when run or comment data changes", asyn
 
 test("run deletion API validates requests before touching a record", async (t) => {
   const { url, run, directory } = await fixture(t);
+  const origin = new URL(url).origin;
   const body = { action: "delete", runs: [{ id: run.id, comments: 0 }] };
   const path = url + "api/runs/delete";
   const post = (value, headers = {}, target = path) => fetch(target, {
-    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(value),
+    method: "POST", headers: { "Content-Type": "application/json", Origin: origin, ...headers }, body: JSON.stringify(value),
   });
-  assert.equal((await post(body, { Origin: "http://localhost:9999" })).status, 403);
-  assert.equal((await post(body, { "Sec-Fetch-Site": "same-site" })).status, 403);
-  assert.equal((await post(body, { "Content-Type": "text/plain" })).status, 415);
+  const postRaw = (rawBody, headers = {}, target = path) => fetch(target, {
+    method: "POST", headers, body: rawBody,
+  });
+  // Allow paths: plain local browser same-origin JSON (with or without Sec-Fetch-Site: same-origin, no desktop token required).
+  const previewOk = await post({ action: "preview", runs: [run.id] }, { "Sec-Fetch-Site": "same-origin" });
+  assert.equal(previewOk.status, 200);
+  assert.deepEqual(await previewOk.json(), { results: [{ id: run.id, comments: 0 }] });
+  const charsetOk = await post({ action: "preview", runs: [run.id] }, { "Content-Type": "APPLICATION/JSON; charset=utf-8" });
+  assert.equal(charsetOk.status, 200);
+  // Reject paths MUST fail before body parsing (malformed/oversized bodies still yield 403/415, not 400/413).
+  for (const raw of [JSON.stringify(body), "{not-json", "x".repeat(33000)]) {
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json" })).status, 403, "missing Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: "" })).status, 403, "empty Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: "null" })).status, 403, "null Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: "http://localhost:9999" })).status, 403, "wrong port Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: "https://evil.example" })).status, 403, "cross-origin Origin");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "cross-site" })).status, 403, "cross-site");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-site" })).status, 403, "same-site");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "none" })).status, 403, "fetch-site none");
+    assert.equal((await postRaw(raw, { Origin: origin })).status, 415, "missing Content-Type");
+    assert.equal((await postRaw(raw, { "Content-Type": "text/plain", Origin: origin })).status, 415, "text/plain");
+    assert.equal((await postRaw(raw, { "Content-Type": "application/x-www-form-urlencoded", Origin: origin })).status, 415, "form simple request");
+  }
   for (const suffix of ["/", "/extra", "%2F", "/%2e%2e/other", "d"]) {
     assert.equal((await post(body, {}, path + suffix)).status, 405);
   }
@@ -472,13 +490,14 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(list, /1 invalid run skipped/);
   assert.match(list, /&lt;img src=x onerror=alert\(1\)&gt; Basket/);
   assert.doesNotMatch(list, /<img\b/);
-  assert.match(list, /Alibi broken/);
+  assert.match(list, /class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span>/);
+  assert.doesNotMatch(list, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
   const detail = await dump(`?lang=en#case/${sample.id}`, "detail-profile");
   const [, caseHeader] = detail.match(/<section class="summary"><header class="case-header">(.*?)<\/header><h1/s) ?? [];
   assert.ok(caseHeader, "Expected the header band above the case title");
   assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
   assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg/);
-  assert.match(caseHeader, /<div class="counts"><span class="badge fail" lang="en">Alibi broken<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Exhibits<\/span><\/div><\/div>$/);
+  assert.match(caseHeader, /<div class="counts"><span class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Evidence<\/span><\/div><\/div>$/);
   assert.match(detail, /<\/h1><p class="case-targets">.*?375px · 1440px.*?<\/p><p class="note">[^<]+<\/p><details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<p class="note">The basket count increases and the confirmation appears\.<\/p>/);
@@ -519,8 +538,10 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(ja, /aria-label="事件記録に戻る"/);
   assert.match(ja, /証拠のタイムライン/);
   assert.match(ja, /期待値が設定されていません/);
+  assert.match(ko, /class="badge fail"><svg[^>]*>.*?<\/svg>실패<\/span>/);
+  assert.match(ja, /class="badge fail"><svg[^>]*>.*?<\/svg>失敗<\/span>/);
   for (const localized of [ko, ja]) {
-    assert.match(localized, /lang="en">Alibi broken/);
+    assert.doesNotMatch(localized, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
     assert.match(localized, /ASSERT_EQ_FAILED/);
     assert.match(localized, new RegExp('title="' + sample.createdAt + '"'));
   }
@@ -536,7 +557,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   await writeFile(join(runs, dirty.id, "run.json"), JSON.stringify(dirty));
   const changedCase = (locale) => dump(`?lang=${locale}#case/${dirty.id}`, `${locale}-dirty-profile`);
   const [changed, changedKo, changedJa] = await Promise.all(["en", "ko", "ja"].map(changedCase));
-  assert.match(changed, /<div class="count"><b>0<\/b><span>Exhibits<\/span><\/div><\/div><\/header>/);
+  assert.match(changed, /<div class="count"><b>0<\/b><span>Evidence<\/span><\/div><\/div><\/header>/);
   assert.match(changed, /<dt>Started<\/dt><dd><details><summary title="a{64}">Uncommitted changes \(2 files, hash a{12}\)<\/summary>/);
   assert.match(changed, /<dt>Ended<\/dt><dd><details><summary>Uncommitted changes \(1 file, hash unavailable\)<\/summary>/);
   assert.match(changed, /<ul><li><code>src\/cart\.js<\/code><\/li><li><code>&lt;img src=x onerror=alert\(1\)&gt;<\/code><\/li><\/ul>/);
@@ -724,7 +745,7 @@ test("typed checkpoint images render in timeline, grouped view, HTML and PDF", {
         const { width, height } = image.getBoundingClientRect();
         return [width, height, getComputedStyle(image).objectFit];
       });
-      const controls = [...large.querySelectorAll("button, a, .compare-help, .compare-captions")].filter(node => node.getClientRects().length);
+      const controls = [...large.querySelectorAll("button, a, .compare-captions, figure figcaption")].filter(node => node.getClientRects().length);
       const layout = large.querySelector(".capture-layout");
       return {
         measures,
@@ -966,9 +987,51 @@ test("record cleanup keeps filtered and failed selections and announces actual d
   assert.equal(await evaluate('app.querySelector(".run-delete-toggle, .run-cleanup-toggle")'), null);
   await evaluate('app.querySelector(".case-back").click()');
   await waitFor('app.querySelector(".run-cleanup-toggle")');
+  assert.equal(await evaluate('app.querySelector(".case-list-heading .run-cleanup-toggle")'), null);
+  assert.deepEqual(await evaluate(`(() => {
+    const search = app.querySelector(".filters .filter-search-group .search");
+    const toggle = app.querySelector(".filters .filter-search-group .run-cleanup-toggle");
+    const svg = toggle?.querySelector("svg");
+    return {
+      adjacent: search?.nextElementSibling === toggle,
+      label: toggle?.textContent.trim(),
+      hasEmptyBox: Boolean(svg?.querySelector("rect") && !svg?.querySelector("path, polyline")),
+    };
+  })()`), { adjacent: true, label: "Select records", hasEmptyBox: true });
   await evaluate('app.querySelector(".run-cleanup-toggle").click(); window.trigger = app.querySelector(".run-delete-bulk");');
+  assert.deepEqual(await evaluate(`(() => ({
+    toggleHidden: app.querySelector(".run-cleanup-toggle").hidden,
+    status: app.querySelector(".run-cleanup [role=status]").textContent,
+    cancelLabel: app.querySelector(".run-cleanup-cancel").textContent,
+    cancelFocused: document.activeElement === app.querySelector(".run-cleanup-cancel"),
+    deleteHidden: trigger.hidden,
+    deleteDisplay: getComputedStyle(trigger).display,
+  }))()`), {
+    toggleHidden: true,
+    status: "0 selected",
+    cancelLabel: "Cancel",
+    cancelFocused: true,
+    deleteHidden: true,
+    deleteDisplay: "none",
+  });
+  assert.equal(requests.filter((path) => path.includes("/api/runs/delete")).length, 0);
+  await evaluate('runRow("' + run.id + '").querySelector(".run-select").click()');
+  assert.deepEqual(await evaluate('[trigger.hidden, trigger.textContent]'), [false, "Delete 1 selected"]);
+  await evaluate('app.querySelector(".run-cleanup-cancel").click()');
+  assert.deepEqual(await evaluate(`(() => ({
+    cleanupHidden: app.querySelector(".run-cleanup").hidden,
+    toggleHidden: app.querySelector(".run-cleanup-toggle").hidden,
+    toggleFocused: document.activeElement === app.querySelector(".run-cleanup-toggle"),
+    checkboxes: app.querySelectorAll(".run-select").length,
+  }))()`), { cleanupHidden: true, toggleHidden: false, toggleFocused: true, checkboxes: 0 });
+  assert.equal(requests.filter((path) => path.includes("/api/runs/delete")).length, 0);
+  await evaluate('app.querySelector(".run-cleanup-toggle").click()');
   assert.equal(await evaluate('runRow("' + openId + '").querySelector(".run-select").disabled'), true);
   assert.match(await evaluate('runRow("' + openId + '").querySelector(".run-protected").textContent'), /cannot be deleted/);
+  await evaluate('runRow("' + run.id + '").querySelector(".run-select").click();');
+  assert.equal(await evaluate('trigger.hidden'), false);
+  await evaluate('runRow("' + run.id + '").querySelector(".run-select").click();');
+  assert.equal(await evaluate('trigger.hidden'), true);
   await evaluate('runRow("' + run.id + '").querySelector(".run-select").click(); trigger.click();');
   await waitFor('!app.querySelector(".run-delete-submit").disabled');
   assert.deepEqual(await evaluate('[...app.querySelectorAll(".run-delete-names li")].map(item => item.textContent)'), [run.title]);
@@ -1007,6 +1070,245 @@ test("record cleanup keeps filtered and failed selections and announces actual d
   assert.equal(requests.filter((path) => path.endsWith("/api/usage")).length, 2);
 });
 
+test("run selection button sits beside search with progressive disclosure, keyboard focus, WCAG AA contrast, and narrow layout", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, runs, run } = await fixture(t);
+  const secondRun = { ...run, id: otherId, title: "Checkout totals" };
+  await mkdir(join(runs, secondRun.id));
+  await saveJson(join(runs, secondRun.id), "run.json", secondRun);
+  const requests = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Network.requestWillBeSent") requests.push(params.request.url);
+  });
+  await send("Network.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: url + "?lang=ko" });
+  await waitFor('app.querySelectorAll("tbody tr").length === 2');
+
+  const initialKo = await evaluate(`(() => {
+    const heading = app.querySelector(".case-list-heading");
+    const search = app.querySelector(".filters .filter-search-group .search");
+    const toggle = app.querySelector(".filters .filter-search-group .run-cleanup-toggle");
+    const rootStyle = getComputedStyle(document.documentElement);
+    const toggleStyle = getComputedStyle(toggle);
+    return {
+      headingHasToggle: Boolean(heading.querySelector(".run-cleanup-toggle")),
+      hasOldCopy: document.body.textContent.includes("기록 정리"),
+      adjacent: search.nextElementSibling === toggle,
+      label: toggle.textContent.trim(),
+      hasEmptyCheckbox: Boolean(toggle.querySelector("svg rect") && !toggle.querySelector("svg path, svg polyline")),
+      bg: toggleStyle.backgroundColor,
+      failBg: rootStyle.getPropertyValue("--al-fail").trim(),
+      accentBg: rootStyle.getPropertyValue("--al-accent").trim(),
+    };
+  })()`);
+  assert.equal(initialKo.headingHasToggle, false);
+  assert.equal(initialKo.hasOldCopy, false);
+  assert.equal(initialKo.adjacent, true);
+  assert.equal(initialKo.label, "기록 선택");
+  assert.equal(initialKo.hasEmptyCheckbox, true);
+  assert.notEqual(initialKo.bg, "rgb(215, 0, 21)");
+  assert.notEqual(initialKo.bg, "rgb(224, 88, 46)");
+
+  // Keyboard Tab from search reaches 기록 선택, and Enter opens selection mode with 0 selected and NO red delete button.
+  await evaluate('app.querySelector(".search").focus()');
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  assert.equal(await evaluate('document.activeElement === app.querySelector(".run-cleanup-toggle")'), true);
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor('!app.querySelector(".run-cleanup").hidden');
+  assert.deepEqual(await evaluate(`(() => ({
+    status: app.querySelector(".run-cleanup [role=status]").textContent,
+    cancelLabel: app.querySelector(".run-cleanup-cancel").textContent,
+    cancelFocused: document.activeElement === app.querySelector(".run-cleanup-cancel"),
+    deleteHidden: app.querySelector(".run-delete-bulk").hidden,
+    deleteDisplay: getComputedStyle(app.querySelector(".run-delete-bulk")).display,
+  }))()`), {
+    status: "0건 선택",
+    cancelLabel: "취소",
+    cancelFocused: true,
+    deleteHidden: true,
+    deleteDisplay: "none",
+  });
+  assert.equal(requests.filter((path) => path.includes("/api/runs/delete")).length, 0);
+
+  // Selecting runs reveals red destructive button with exact Korean count.
+  await evaluate('app.querySelectorAll("tbody .run-select")[0].click()');
+  assert.deepEqual(await evaluate('[app.querySelector(".run-cleanup [role=status]").textContent, app.querySelector(".run-delete-bulk").hidden, app.querySelector(".run-delete-bulk").textContent]'),
+    ["1건 선택", false, "선택한 1건 삭제"]);
+  await evaluate('app.querySelectorAll("tbody .run-select")[1].click()');
+  assert.deepEqual(await evaluate('[app.querySelector(".run-cleanup [role=status]").textContent, app.querySelector(".run-delete-bulk").textContent]'),
+    ["2건 선택", "선택한 2건 삭제"]);
+
+  // WCAG AA contrast check in both Light and Dark themes for selection button, cancel, and red delete button.
+  const contrastHelper = `(() => {
+    const parseRgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number);
+    const lum = ([r, g, b]) => [r, g, b].map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const ratio = (fg, bg) => {
+      const l1 = lum(parseRgb(fg));
+      const l2 = lum(parseRgb(bg));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const cancel = app.querySelector(".run-cleanup-cancel");
+    const del = app.querySelector(".run-delete-bulk");
+    const status = app.querySelector(".run-cleanup [role=status]");
+    const bar = app.querySelector(".run-cleanup");
+    return {
+      cancel: ratio(getComputedStyle(cancel).color, getComputedStyle(cancel).backgroundColor),
+      del: ratio(getComputedStyle(del).color, getComputedStyle(del).backgroundColor),
+      status: ratio(getComputedStyle(status).color, getComputedStyle(bar).backgroundColor),
+    };
+  })()`;
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}"; document.getAnimations().forEach((a) => a.finish());`);
+    const ratios = await evaluate(contrastHelper);
+    assert.ok(ratios.cancel >= 4.5, `${theme} cancel contrast ${ratios.cancel}`);
+    assert.ok(ratios.del >= 4.5, `${theme} delete contrast ${ratios.del}`);
+    assert.ok(ratios.status >= 4.5, `${theme} status contrast ${ratios.status}`);
+  }
+
+  // Keyboard Enter on 취소 exits selection mode cleanly and restores focus to 기록 선택.
+  await evaluate('app.querySelector(".run-cleanup-cancel").focus()');
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor('app.querySelector(".run-cleanup").hidden');
+  assert.equal(await evaluate('document.activeElement === app.querySelector(".run-cleanup-toggle")'), true);
+  assert.equal(requests.filter((path) => path.includes("/api/runs/delete")).length, 0);
+
+  // Check resting toggle WCAG AA contrast in Light & Dark themes and responsive alignment across widths.
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}"; document.getAnimations().forEach((a) => a.finish());`);
+    const toggleRatio = await evaluate(`(() => {
+      const parseRgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number);
+      const lum = ([r, g, b]) => [r, g, b].map((c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const toggle = app.querySelector(".run-cleanup-toggle");
+      const s = getComputedStyle(toggle);
+      const l1 = lum(parseRgb(s.color));
+      const l2 = lum(parseRgb(s.backgroundColor));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    })()`);
+    assert.ok(toggleRatio >= 4.5, `${theme} toggle contrast ${toggleRatio}`);
+  }
+
+  for (const [width, height] of [[1280, 840], [850, 556], [640, 480]]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    const layout = await evaluate(`(() => {
+      const search = app.querySelector(".search").getBoundingClientRect();
+      const toggle = app.querySelector(".run-cleanup-toggle").getBoundingClientRect();
+      const main = document.querySelector("main").getBoundingClientRect();
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        sameRow: Math.abs((search.top + search.height / 2) - (toggle.top + toggle.height / 2)) <= 2,
+        noOverlap: search.right <= toggle.left + 0.5,
+        withinMain: toggle.right <= main.right + 0.5 && search.left >= main.left - 0.5,
+        heightDelta: Math.abs(search.height - toggle.height),
+      };
+    })()`);
+    assert.deepEqual(layout, { overflowX: false, sameRow: true, noOverlap: true, withinMain: true, heightDelta: 0 },
+      `layout check failed at ${width}x${height}`);
+  }
+
+  // Verify narrow selection bar stays on a single horizontal row at 320x480 and 390x530 (Light & Dark),
+  // preserves accessible delete count, keyboard focus order, hidden-by-filter count, and date column wrapping.
+  for (const [width, height] of [[320, 480], [390, 530]]) {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    await send("Page.navigate", { url: url + "?lang=ko" });
+    await waitFor('app.querySelectorAll("tbody tr").length === 2');
+    await evaluate('app.querySelector(".run-cleanup-toggle").click()');
+    await waitFor('!app.querySelector(".run-cleanup").hidden');
+    await evaluate('app.querySelectorAll("tbody .run-select")[0].click(); app.querySelectorAll("tbody .run-select")[1].click();');
+    await waitFor('!app.querySelector(".run-delete-bulk").hidden');
+    for (const theme of ["light", "dark"]) {
+      await evaluate(`document.documentElement.dataset.theme = "${theme}"; document.getAnimations().forEach((a) => a.finish());`);
+      const narrow = await evaluate(`(() => {
+        const card = app.querySelector(".run-cleanup").getBoundingClientRect();
+        const count = app.querySelector(".run-cleanup-count").getBoundingClientRect();
+        const cancel = app.querySelector(".run-cleanup-cancel").getBoundingClientRect();
+        const del = app.querySelector(".run-delete-bulk").getBoundingClientRect();
+        const row = app.querySelector("tbody tr");
+        const rowRect = row.getBoundingClientRect();
+        const check = row.querySelector(".run-select-cell").getBoundingClientRect();
+        const time = row.querySelector(".time-cell").getBoundingClientRect();
+        const result = row.querySelector(".result-cell").getBoundingClientRect();
+        return {
+          overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          countCancelSameRow: Math.abs((count.top + count.height / 2) - (cancel.top + cancel.height / 2)) <= 2,
+          cancelDeleteSameRow: Math.abs((cancel.top + cancel.height / 2) - (del.top + del.height / 2)) <= 2,
+          noRowOverlap: count.right <= cancel.left + 0.5 && cancel.right <= del.left + 0.5,
+          withinCard: count.left >= card.left - 0.5 && del.right <= card.right + 0.5,
+          singleLineButtons: cancel.height <= 36 && del.height <= 36,
+          deleteAriaLabel: app.querySelector(".run-delete-bulk").getAttribute("aria-label"),
+          deleteText: app.querySelector(".run-delete-bulk").textContent,
+          dateNotCrushed: time.width >= 90 && time.left >= check.right - 0.5 && time.right <= result.left + 0.5 && time.right <= rowRect.right + 0.5,
+        };
+      })()`);
+      assert.deepEqual(narrow, {
+        overflowX: false,
+        countCancelSameRow: true,
+        cancelDeleteSameRow: true,
+        noRowOverlap: true,
+        withinCard: true,
+        singleLineButtons: true,
+        deleteAriaLabel: "선택한 2건 삭제",
+        deleteText: "선택한 2건 삭제",
+        dateNotCrushed: true,
+      }, `narrow selection bar failed at ${width}x${height} (${theme})`);
+    }
+    // Keyboard focus Tab order: 취소 -> 선택한 2건 삭제
+    await evaluate('app.querySelector(".run-cleanup-cancel").focus()');
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    assert.equal(await evaluate('document.activeElement === app.querySelector(".run-delete-bulk")'), true);
+    // Hidden-by-search count stays visible without breaking the single-line action row.
+    await evaluate('const s = app.querySelector(".search"); s.value = "Checkout"; s.dispatchEvent(new Event("input"));');
+    const filteredNarrow = await evaluate(`(() => {
+      const count = app.querySelector(".run-cleanup-count").getBoundingClientRect();
+      const cancel = app.querySelector(".run-cleanup-cancel").getBoundingClientRect();
+      const del = app.querySelector(".run-delete-bulk").getBoundingClientRect();
+      const hidden = app.querySelector(".run-cleanup-hidden").getBoundingClientRect();
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        statusText: app.querySelector(".run-cleanup [role=status]").textContent,
+        rowStillSingleLine: Math.abs((count.top + count.height / 2) - (del.top + del.height / 2)) <= 2 && count.right <= cancel.left + 0.5 && cancel.right <= del.left + 0.5,
+        hiddenBelowRow: hidden.height > 0 && hidden.top >= del.bottom - 1,
+      };
+    })()`);
+    assert.equal(filteredNarrow.overflowX, false);
+    assert.match(filteredNarrow.statusText, /2건 선택 · 검색 결과 밖 1건 포함/);
+    assert.equal(filteredNarrow.rowStillSingleLine, true);
+    assert.equal(filteredNarrow.hiddenBelowRow, true);
+  }
+
+  // Verify ja & en locales also stay single-line at 320x480 without overflow.
+  await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 480, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: url + "?lang=ja" });
+  await waitFor('app.querySelector(".run-cleanup-toggle")?.textContent.includes("記録を選択")');
+  await evaluate('app.querySelector(".run-cleanup-toggle").click()');
+  assert.deepEqual(await evaluate('[app.querySelector(".run-cleanup [role=status]").textContent, app.querySelector(".run-cleanup-cancel").textContent, app.querySelector(".run-delete-bulk").hidden]'),
+    ["0件を選択中", "キャンセル", true]);
+  await evaluate('app.querySelector("tbody .run-select").click()');
+  assert.equal(await evaluate('app.querySelector(".run-delete-bulk").textContent'), "選択した1件を削除");
+  assert.deepEqual(await evaluate(`(() => {
+    const card = app.querySelector(".run-cleanup").getBoundingClientRect();
+    const count = app.querySelector(".run-cleanup-count").getBoundingClientRect();
+    const cancel = app.querySelector(".run-cleanup-cancel").getBoundingClientRect();
+    const del = app.querySelector(".run-delete-bulk").getBoundingClientRect();
+    return {
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      sameRow: Math.abs((count.top + count.height / 2) - (del.top + del.height / 2)) <= 2,
+      withinCard: count.right <= cancel.left + 0.5 && cancel.right <= del.left + 0.5 && del.right <= card.right + 0.5,
+    };
+  })()`), { overflowX: false, sameRow: true, withinCard: true });
+});
+
 test("Pages exposes neither record deletion nor local storage usage", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-static-cleanup-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1021,7 +1323,7 @@ test("Pages exposes neither record deletion nor local storage usage", { skip: !c
   await send("Network.enable");
   await send("Page.navigate", { url: site });
   await waitFor('app.querySelector("tbody tr")');
-  assert.equal(await evaluate('settings.showPopover(); document.querySelector(".run-select, .run-cleanup-toggle, .run-delete-bulk, .settings-usage")'), null);
+  assert.equal(await evaluate('settings.showPopover(); document.querySelector(".run-select, .run-cleanup, .run-cleanup-toggle, .run-cleanup-cancel, .run-delete-bulk, .settings-usage")'), null);
   await evaluate('settings.hidePopover(); app.querySelector(".case-title a").click()');
   await waitFor('app.querySelector(".summary")');
   assert.equal(await evaluate('app.querySelector(".summary .run-delete-toggle")'), null);
@@ -1581,7 +1883,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     initial: ["substituted", "ok", "substituted", "ok", "ok"],
     matches: [["substituted", "demo-iphone-se"], ["ok", "web:412"]],
     defaults: ["Small phones", "Small phones"],
-    labels: ["All · Exhibits 6 · 2 failed", "375px · Exhibits 2 · 1 failed", "1440px · Exhibits 1"],
+    labels: ["All · Evidence 6 · 2 failed", "375px · Evidence 2 · 1 failed", "1440px · Evidence 1"],
     header: "375px",
     used: "Screen width 375px · 1440px · Preset Small phones",
     webGroupControl: false,
@@ -1813,7 +2115,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
         Boolean(report.querySelector('link[rel="icon"][type="image/svg+xml"][href^="data:image/svg+xml;charset=utf-8,"]')) &&
         Boolean(report.querySelector("header.report-brand svg.report-brand-logo")) &&
         sources.every((src, i) => src === expected[i]) &&
-        sources.length === 2 && report.querySelector("style").textContent.includes("url(\"data:font/woff2;"),
+        sources.length === 2 && !/IBM Plex|data:font\/woff2/i.test(report.querySelector("style").textContent),
       language: report.documentElement.lang,
       metadata: [...report.querySelectorAll(".meta code")].map((item) => item.textContent),
     }, "*");
@@ -2340,7 +2642,7 @@ test("grouped report exports selected steps and checks in a light, printable tab
     theme: "light", paper: true, rowBreak: true,
     headers: [["col", "Action"], ["col", "375px"], ["col", "1440px"]],
     rows: [["row", "Apply the SAVE10 coupon"], ["row", "applyCoupon(code, total)"]],
-    results: ["Fail", "Pass", "Fail", "Pass"], values: [["17.99", "18"], ["17.99", "17.99"]],
+    results: ["Failed", "Passed", "Failed", "Passed"], values: [["17.99", "18"], ["17.99", "17.99"]],
     comments: [sampleComments[sample.steps[2].id][0].text, "Phone total differs.", sampleComments[sample.steps[5].id][0].text,
       sampleComments[sample.checks[1].id][0].text, "Desktop expectation holds."],
     inlineImages: true, noExternalAssets: true, narrowLayout: ["table-header-group", "table-row"],
@@ -2744,7 +3046,7 @@ test("screenshot copy feedback stays visible and an available image can still op
 test("export styles guard print media and image orientation detection handles PNG and WebP", async () => {
   const css = await readFile(join(viewer, "viewer.css"), "utf8");
   assert.doesNotMatch(css, /@media\s*\(max-width:\s*(?:760|640|480)px\)\s*\{/);
-  assert.match(css, /@media print\s*\{[\s\S]*?:root,\s*body\s*\{[\s\S]*?background:\s*var\(--al-paper\);[\s\S]*?print-color-adjust:\s*exact;[\s\S]*?-webkit-print-color-adjust:\s*exact;/);
+  assert.match(css, /@media print\s*\{[\s\S]*?:root,\s*body\s*\{[\s\S]*?background:\s*var\(--al-bg\);[\s\S]*?print-color-adjust:\s*exact;[\s\S]*?-webkit-print-color-adjust:\s*exact;/);
   assert.match(css, /\.case-report\s+\.summary\s*\{[^}]*grid-row:\s*auto/);
   assert.match(css, /\.screenshot-pair\.capture-trio\s*\{\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
   assert.doesNotMatch(css, /\.capture-stills\.screenshot-pair\s*\{/);
@@ -2782,8 +3084,11 @@ test("official 05 Proof brand assets align across viewer, standalone export, and
   for (const pathData of wordmarkPaths) assert.ok(reportBrandSvg.includes(pathData));
 
   const tokens = await readFile(join(viewer, "tokens.css"), "utf8");
-  assert.match(tokens, /--al-brand:\s*#E0582E;/);
-  assert.match(tokens, /--al-brand:\s*#F2754B;/);
+  assert.match(tokens, /--al-c-coral-500:\s*#E0582E;/);
+  assert.match(tokens, /--al-c-coral-300:\s*#F2754B;/);
+  assert.match(tokens, /--al-c-cream:\s*#FFF0D6;/);
+  assert.doesNotMatch(tokens, /--al-(?:paper|ink|line|tape|diff|shadow(?![\w-])|brand)\b/);
+  assert.doesNotMatch(tokens, /IBM Plex|fonts\.googleapis/i);
   const indexHtml = await readFile(join(viewer, "index.html"), "utf8");
   assert.doesNotMatch(indexHtml, /<a class="logo"[^>]*>alib<b>ai<\/b><\/a>/);
   assert.match(indexHtml, /<svg class="logo-mark" viewBox="0 0 64 64"/);
@@ -3473,7 +3778,8 @@ test("viewer renders project selector, branch/worktree stack, disambiguated dupl
     return {
       triggerName: trigger.querySelector(".project-selector-name").textContent,
       triggerCount: trigger.querySelector(".project-selector-count").textContent,
-      headingOrder: children.map((node) => node.tagName.toLowerCase() === "h1" ? "h1" : node.classList.contains("project-selector") ? "project" : "cleanup"),
+      headingOrder: children.map((node) => node.tagName.toLowerCase() === "h1" ? "h1" : node.classList.contains("project-selector") ? "project" : "other"),
+      toggleInFilters: Boolean(document.querySelector(".filters .filter-search-group .run-cleanup-toggle")),
       branchTh,
       chips,
       rows,
@@ -3481,9 +3787,10 @@ test("viewer renders project selector, branch/worktree stack, disambiguated dupl
   })()`);
   assert.equal(initialState.triggerName, "app");
   assert.equal(initialState.triggerCount, "2");
-  assert.deepEqual(initialState.headingOrder, ["h1", "project", "cleanup"]);
+  assert.deepEqual(initialState.headingOrder, ["h1", "project"]);
+  assert.equal(initialState.toggleInFilters, true);
   assert.equal(initialState.branchTh, "Branch / Worktree");
-  assert.deepEqual(initialState.chips, ["All 2", "Broken 1", "Holds 1"]);
+  assert.deepEqual(initialState.chips, ["All 2", "Failed 1", "Passed 1"]);
   assert.deepEqual(initialState.rows, [
     { title: "Linked checkout case", branch: "feat/worktree-ui", worktree: "app-feat-wt" },
     { title: "Main checkout case", branch: "main", worktree: "app" },
@@ -3518,7 +3825,7 @@ test("viewer renders project selector, branch/worktree stack, disambiguated dupl
     })),
   }))()`);
   assert.equal(allState.triggerName, "All projects");
-  assert.deepEqual(allState.chips, ["All 4", "Broken 2", "Holds 2"]);
+  assert.deepEqual(allState.chips, ["All 4", "Failed 2", "Passed 2"]);
   const byTitle = Object.fromEntries(allState.rows.map((r) => [r.title, r]));
   assert.equal(byTitle["Linked checkout case"].worktree, "app · app-feat-wt");
   assert.equal(byTitle["Main checkout case"].worktree, "app");
@@ -3779,12 +4086,12 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
   await reloaded;
   await waitFor('window.__mockSubscribedEvents?.includes("alibai://runs-changed") && document.querySelectorAll("tbody tr").length >= 3');
 
-  // Select project "app-alpha", set search query "Checkout", and activate "Holds" filter chip.
+  // Select project "app-alpha", set search query "Checkout", and activate "Passed" filter chip.
   await evaluate('document.querySelector(".project-selector").click()');
   await waitFor('document.querySelector(".project-menu")');
   await evaluate(`[...document.querySelectorAll(".project-menu .preset-option")].find((btn) => btn.textContent.includes("app-alpha")).click()`);
   await evaluate('(() => { const input = document.querySelector(".search"); input.value = "Checkout"; input.dispatchEvent(new Event("input")); })()');
-  await evaluate('[...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Holds")).click()');
+  await evaluate('[...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Passed")).click()');
   await waitFor('document.querySelectorAll("tbody tr").length === 1');
 
   // Add a new passing run to app-alpha and emit alibai://runs-changed immediately.
@@ -3804,7 +4111,7 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
     titles: [...document.querySelectorAll("tbody tr .case-title a")].map((a) => a.textContent),
     project: document.querySelector(".project-selector-name").textContent,
     search: document.querySelector(".search").value,
-    holdsPressed: [...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Holds")).getAttribute("aria-pressed"),
+    holdsPressed: [...document.querySelectorAll(".filters .chip")].find((btn) => btn.textContent.includes("Passed")).getAttribute("aria-pressed"),
   })`);
   assert.deepEqual(listState, {
     titles: ["Checkout live watch", "Checkout baseline"],
@@ -3843,7 +4150,7 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
     dialogOpen: Boolean(document.querySelector("dialog.screenshot-dialog[open]")),
   })`);
   assert.deepEqual(detailState, {
-    verdict: "Alibi holds",
+    verdict: "Passed",
     exhibits: 2,
     draft: "Unsaved draft must survive live refresh",
     dialogOpen: true,
@@ -4128,4 +4435,1038 @@ test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and sta
   assert.deepEqual(await evaluate("window.__mockSubscribedEvents"), []);
 
   await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+});
+
+test("design system v0.3 enforces cream segmented control in light/dark, SVG status badges, glass control layer, and zero IBM Plex", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=en` });
+  await waitFor('document.querySelector(".filters .seg button[aria-pressed=true]")');
+
+  for (const [themeName, expectedSegFg, expectedBg, expectedSurface] of [
+    ["Light", "rgb(29, 29, 31)", "rgb(245, 245, 247)", "rgb(255, 255, 255)"],
+    ["Dark", "rgb(14, 14, 15)", "rgb(14, 14, 15)", "rgb(28, 28, 30)"],
+  ]) {
+    await evaluate(`settings.showPopover(); settings.querySelector('[data-theme="${themeName}"]').click();`);
+    const listAudit = await evaluate(`(() => {
+      const activeFilter = document.querySelector('.filters .seg button[aria-pressed="true"]');
+      const activeTheme = document.querySelector('.settings-options button[data-theme][aria-pressed="true"]');
+      const bodyStyle = getComputedStyle(document.body);
+      const tableBox = getComputedStyle(document.querySelector(".table-box"));
+      const appbar = getComputedStyle(document.querySelector(".appbar"));
+      const settingsStyle = getComputedStyle(document.querySelector(".settings"));
+      return {
+        theme: document.documentElement.dataset.theme,
+        bodyBg: bodyStyle.backgroundColor,
+        bodyFont: bodyStyle.fontFamily,
+        tableSurfaceBg: tableBox.backgroundColor,
+        tableBackdrop: tableBox.backdropFilter,
+        appbarBackdrop: appbar.backdropFilter,
+        settingsBackdrop: settingsStyle.backdropFilter,
+        filterActiveBg: getComputedStyle(activeFilter).backgroundColor,
+        filterActiveFg: getComputedStyle(activeFilter).color,
+        settingsActiveBg: getComputedStyle(activeTheme).backgroundColor,
+        settingsActiveFg: getComputedStyle(activeTheme).color,
+        listText: document.body.textContent,
+      };
+    })()`);
+    assert.equal(listAudit.theme, themeName.toLowerCase());
+    assert.equal(listAudit.bodyBg, expectedBg);
+    assert.doesNotMatch(listAudit.bodyFont, /IBM Plex/i);
+    assert.equal(listAudit.tableSurfaceBg, expectedSurface);
+    assert.equal(listAudit.tableBackdrop, "none");
+    assert.match(listAudit.appbarBackdrop, /blur\(/);
+    assert.match(listAudit.settingsBackdrop, /blur\(/);
+    assert.equal(listAudit.filterActiveBg, "rgb(255, 240, 214)");
+    assert.equal(listAudit.filterActiveFg, expectedSegFg);
+    assert.equal(listAudit.settingsActiveBg, "rgb(255, 240, 214)");
+    assert.equal(listAudit.settingsActiveFg, expectedSegFg);
+    assert.doesNotMatch(listAudit.listText, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
+    await evaluate("settings.hidePopover()");
+  }
+
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".target-segment button[aria-pressed=true]") && document.querySelector(".badge.pass svg")');
+
+  for (const [themeName, expectedSegFg] of [["Light", "rgb(29, 29, 31)"], ["Dark", "rgb(14, 14, 15)"]]) {
+    await evaluate(`settings.showPopover(); settings.querySelector('[data-theme="${themeName}"]').click(); settings.hidePopover();`);
+    const detailAudit = await evaluate(`(() => {
+      const segActive = document.querySelector('.target-segment button[aria-pressed="true"]');
+      const passBadge = document.querySelector(".badge.pass");
+      const failBadge = document.querySelector(".badge.fail");
+      const skipBadge = document.querySelector(".badge.skip");
+      const summary = getComputedStyle(document.querySelector(".summary"));
+      const exhibit = getComputedStyle(document.querySelector(".exhibit"));
+      const labelStyle = getComputedStyle(document.querySelector(".label"));
+      return {
+        segBg: getComputedStyle(segActive).backgroundColor,
+        segFg: getComputedStyle(segActive).color,
+        passHasSvg: Boolean(passBadge?.querySelector("svg")),
+        passText: passBadge?.textContent,
+        failHasSvg: Boolean(failBadge?.querySelector("svg")),
+        failText: failBadge?.textContent,
+        skipHasSvg: Boolean(skipBadge?.querySelector("svg")),
+        skipText: skipBadge?.textContent,
+        summaryBackdrop: summary.backdropFilter,
+        exhibitBackdrop: exhibit.backdropFilter,
+        labelTransform: labelStyle.textTransform,
+        tagTexts: [...document.querySelectorAll(".exhibit-head .tag")].slice(0, 3).map((n) => n.textContent),
+        detailText: document.body.textContent,
+      };
+    })()`);
+    assert.equal(detailAudit.segBg, "rgb(255, 240, 214)");
+    assert.equal(detailAudit.segFg, expectedSegFg);
+    assert.equal(detailAudit.passHasSvg, true);
+    assert.equal(detailAudit.passText, "Passed");
+    assert.equal(detailAudit.failHasSvg, true);
+    assert.equal(detailAudit.failText, "Failed");
+    assert.equal(detailAudit.skipHasSvg, true);
+    assert.equal(detailAudit.skipText, "Info");
+    assert.equal(detailAudit.summaryBackdrop, "none");
+    assert.equal(detailAudit.exhibitBackdrop, "none");
+    assert.equal(detailAudit.labelTransform, "none");
+    assert.deepEqual(detailAudit.tagTexts, ["#A", "#B", "#C"]);
+    assert.doesNotMatch(detailAudit.detailText, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
+  }
+});
+
+test("compare dialog removes overlay caps and help text, aligns captions with actual photos, and stacks actions outside sides across portrait, landscape, design trio, and 667x230", {
+  skip: !chromium, timeout: 25000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+
+  const inspectCompare = () => evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    const stageRect = stage.getBoundingClientRect();
+    const dialogRect = dialog.getBoundingClientRect();
+    const captionsWrap = dialog.querySelector(".compare-captions");
+    const [leftOuter, rightOuter] = [...captionsWrap.querySelectorAll("span")];
+    const captionsRect = captionsWrap.getBoundingClientRect();
+    const leftOuterRect = leftOuter.getBoundingClientRect();
+    const rightOuterRect = rightOuter.getBoundingClientRect();
+    const leftBtns = [...dialog.querySelectorAll(".capture-actions-left :is(button, a)")].map((b) => b.getBoundingClientRect());
+    const rightBtns = [...dialog.querySelectorAll(".capture-actions-right :is(button, a)")].map((b) => b.getBoundingClientRect());
+    const slider = stage.querySelector("input[type=range]");
+    const designFigure = dialog.querySelector(".capture-layout > figure");
+    let design = null;
+    if (designFigure) {
+      const dImg = designFigure.querySelector("img");
+      const dThumb = designFigure.querySelector(".thumb");
+      const dCap = designFigure.querySelector("figcaption");
+      const dTools = [...designFigure.querySelectorAll(".capture-actions-still :is(button, a)")].map((b) => b.getBoundingClientRect());
+      const imgR = dImg.getBoundingClientRect();
+      const thumbR = dThumb.getBoundingClientRect();
+      const capR = dCap.getBoundingClientRect();
+      design = {
+        captionText: dCap.textContent,
+        captionAbovePhoto: capR.bottom <= thumbR.top + 1,
+        captionCenteredDelta: Math.abs((capR.left + capR.width / 2) - (imgR.left + imgR.width / 2)),
+        captionInsideDialog: capR.left >= dialogRect.left - 0.5 && capR.right <= dialogRect.right + 0.5 && capR.top >= dialogRect.top - 0.5,
+        toolsCount: dTools.length,
+        toolsBesidePhoto: dTools.every((r) => r.left >= thumbR.right + 4 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5),
+        toolsVertical: dTools.length < 2 || dTools.every((r, i) => i === 0 || (r.top >= dTools[i - 1].bottom - 0.5 && Math.abs(r.left - dTools[0].left) <= 1)),
+        toolsClearOfBeforeBtns: dTools.every((dr) => leftBtns.every((lr) => dr.right < lr.left)),
+      };
+    }
+    const isVertical = (rects) => rects.length >= 2 && rects.every((r, i) => i === 0 || (r.top >= rects[i - 1].bottom - 0.5 && Math.abs(r.left - rects[0].left) <= 1));
+    const insideDialog = (rects) => rects.every((r) => r.width >= 31 && r.height >= 31 && r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5);
+    return {
+      overlayCapsCount: dialog.querySelectorAll(".compare-cap").length,
+      helpCount: dialog.querySelectorAll(".compare-help").length,
+      compactAttr: stage.getAttribute("data-compact-caps"),
+      sliderAriaLabel: slider.getAttribute("aria-label"),
+      sliderAriaValueText: slider.getAttribute("aria-valuetext"),
+      stageWidth: stageRect.width,
+      stageHeight: stageRect.height,
+      dialogWidth: dialogRect.width,
+      captionsAboveStage: captionsRect.bottom <= stageRect.top + 1,
+      captionsLeftDelta: Math.abs(leftOuterRect.left - stageRect.left),
+      captionsRightDelta: Math.abs(rightOuterRect.right - stageRect.right),
+      captionsWidthMatchesStage: Math.abs(captionsRect.width - stageRect.width) <= 1.5,
+      outerTexts: [leftOuter.textContent, rightOuter.textContent],
+      outerVisible: leftOuterRect.width > 0 && leftOuterRect.height > 0 && rightOuterRect.width > 0 && rightOuterRect.height > 0,
+      outerNonOverlapping: leftOuterRect.right < rightOuterRect.left,
+      outerInsideDialog:
+        leftOuterRect.left >= dialogRect.left - 0.5 && rightOuterRect.right <= dialogRect.right + 0.5 &&
+        leftOuterRect.top >= dialogRect.top - 0.5 && rightOuterRect.bottom <= dialogRect.bottom + 0.5,
+      leftBtnsCount: leftBtns.length,
+      rightBtnsCount: rightBtns.length,
+      leftVertical: isVertical(leftBtns),
+      rightVertical: isVertical(rightBtns),
+      leftOutsideImageWithKnobClearance: leftBtns.every((r) => r.right <= stageRect.left - 28),
+      rightOutsideImageWithKnobClearance: rightBtns.every((r) => r.left >= stageRect.right + 28),
+      allActionsInsideDialog: insideDialog(leftBtns) && insideDialog(rightBtns),
+      photoInsideDialog: stageRect.left >= dialogRect.left - 0.5 && stageRect.right <= dialogRect.right + 0.5 && stageRect.top >= dialogRect.top - 0.5 && stageRect.bottom <= dialogRect.bottom + 0.5,
+      noOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+      design,
+    };
+  })()`);
+
+  // (a) Desktop 1280x800 portrait Before/After pair (exhibit 1 has 375x667 before + after).
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".exhibit:first-child .compare-toggle")');
+  await evaluate('document.querySelector(".exhibit:first-child .compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const desktopPortrait = await inspectCompare();
+  assert.equal(desktopPortrait.overlayCapsCount, 0);
+  assert.equal(desktopPortrait.helpCount, 0);
+  assert.equal(desktopPortrait.compactAttr, null);
+  assert.ok(desktopPortrait.sliderAriaLabel.includes("Before and after"));
+  assert.equal(desktopPortrait.sliderAriaValueText, "50% before, 50% after");
+  assert.equal(desktopPortrait.captionsAboveStage, true);
+  assert.ok(desktopPortrait.captionsLeftDelta <= 1.5, JSON.stringify(desktopPortrait));
+  assert.ok(desktopPortrait.captionsRightDelta <= 1.5, JSON.stringify(desktopPortrait));
+  assert.equal(desktopPortrait.captionsWidthMatchesStage, true, JSON.stringify(desktopPortrait));
+  assert.ok(desktopPortrait.stageWidth < desktopPortrait.dialogWidth - 200, "captions should match image width, not dialog width");
+  assert.deepEqual(desktopPortrait.outerTexts, ["Before", "After"]);
+  assert.equal(desktopPortrait.outerNonOverlapping, true);
+  assert.equal(desktopPortrait.leftVertical, true);
+  assert.equal(desktopPortrait.rightVertical, true);
+  assert.equal(desktopPortrait.leftOutsideImageWithKnobClearance, true, JSON.stringify(desktopPortrait));
+  assert.equal(desktopPortrait.rightOutsideImageWithKnobClearance, true, JSON.stringify(desktopPortrait));
+  assert.equal(desktopPortrait.allActionsInsideDialog, true, JSON.stringify(desktopPortrait));
+  assert.equal(desktopPortrait.photoInsideDialog, true);
+  assert.equal(desktopPortrait.noOverflow, true);
+
+  // (b) Short/narrow 667x230 viewport on portrait Before/After: no caption collision, no clipped photos or buttons.
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width < 120');
+
+  const narrow = await inspectCompare();
+  assert.equal(narrow.overlayCapsCount, 0);
+  assert.equal(narrow.helpCount, 0);
+  assert.equal(narrow.compactAttr, null);
+  assert.ok(narrow.stageWidth > 0 && narrow.stageWidth < 120, `expected narrow stage, got ${narrow.stageWidth}`);
+  assert.ok(narrow.stageHeight > 0, `expected non-collapsed stage height, got ${narrow.stageHeight}`);
+  assert.equal(narrow.captionsAboveStage, true);
+  assert.deepEqual(narrow.outerTexts, ["Before", "After"]);
+  assert.equal(narrow.outerVisible, true);
+  assert.equal(narrow.outerNonOverlapping, true, JSON.stringify(narrow));
+  assert.equal(narrow.outerInsideDialog, true, JSON.stringify(narrow));
+  assert.equal(narrow.leftVertical, true);
+  assert.equal(narrow.rightVertical, true);
+  assert.equal(narrow.leftOutsideImageWithKnobClearance, true, JSON.stringify(narrow));
+  assert.equal(narrow.rightOutsideImageWithKnobClearance, true, JSON.stringify(narrow));
+  assert.equal(narrow.allActionsInsideDialog, true, JSON.stringify(narrow));
+  assert.equal(narrow.photoInsideDialog, true);
+  assert.equal(narrow.noOverflow, true);
+
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (c) Portrait design trio (375x667 design + before + after with Figma link) at 1280x800 and 667x230.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(() => {
+    const mkImg = (w, h, fill) => {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, w, h);
+      return c.toDataURL("image/png");
+    };
+    window.__trioOrigUrl = screenshotUrl;
+    const map = {
+      "screenshots/port-design.png": mkImg(375, 667, "#e8eef5"),
+      "screenshots/port-before.png": mkImg(375, 667, "#f0f0f4"),
+      "screenshots/port-after.png": mkImg(375, 667, "#dce8ff"),
+      "screenshots/land-design.png": mkImg(960, 640, "#e8eef5"),
+      "screenshots/land-before.png": mkImg(1280, 720, "#f0f0f4"),
+      "screenshots/land-after.png": mkImg(1280, 720, "#dce8ff"),
+    };
+    screenshotUrl = (_runId, path) => map[path];
+    window.__portGallery = renderScreenshots("port", {
+      action: "Portrait design trio",
+      design: { image: "screenshots/port-design.png", frameUrl: "https://www.figma.com/design/TestPort123" },
+      before: "screenshots/port-before.png",
+      after: "screenshots/port-after.png",
+    });
+    document.body.append(window.__portGallery);
+  })()`);
+  await waitFor('window.__portGallery.querySelector(".compare-toggle")');
+  await evaluate('window.__portGallery.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const portraitTrio = await inspectCompare();
+  assert.ok(portraitTrio.design, "expected design figure in portrait trio");
+  assert.equal(portraitTrio.design.captionAbovePhoto, true);
+  assert.ok(portraitTrio.design.captionCenteredDelta <= 1.5, JSON.stringify(portraitTrio.design));
+  assert.equal(portraitTrio.design.captionInsideDialog, true);
+  assert.equal(portraitTrio.design.toolsCount, 3);
+  assert.equal(portraitTrio.design.toolsBesidePhoto, true, JSON.stringify(portraitTrio.design));
+  assert.equal(portraitTrio.design.toolsVertical, true, JSON.stringify(portraitTrio.design));
+  assert.equal(portraitTrio.design.toolsClearOfBeforeBtns, true, JSON.stringify(portraitTrio.design));
+  assert.equal(portraitTrio.captionsWidthMatchesStage, true, JSON.stringify(portraitTrio));
+  assert.equal(portraitTrio.noOverflow, true);
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width < 120');
+  const shortPortraitTrio = await inspectCompare();
+  assert.equal(shortPortraitTrio.outerNonOverlapping, true, JSON.stringify(shortPortraitTrio));
+  assert.equal(shortPortraitTrio.allActionsInsideDialog, true, JSON.stringify(shortPortraitTrio));
+  assert.equal(shortPortraitTrio.photoInsideDialog, true, JSON.stringify(shortPortraitTrio));
+  assert.equal(shortPortraitTrio.noOverflow, true, JSON.stringify(shortPortraitTrio));
+  assert.ok(shortPortraitTrio.design.captionCenteredDelta <= 1.5, JSON.stringify(shortPortraitTrio.design));
+  assert.equal(shortPortraitTrio.design.toolsBesidePhoto, true, JSON.stringify(shortPortraitTrio.design));
+  assert.equal(shortPortraitTrio.design.toolsClearOfBeforeBtns, true, JSON.stringify(shortPortraitTrio.design));
+
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click(); window.__portGallery.remove();');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (d) Landscape design trio (960x640 design + 1280x720 before/after) at 1280x800 and 667x230.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(() => {
+    window.__landGallery = renderScreenshots("land", {
+      action: "Landscape design trio",
+      design: { image: "screenshots/land-design.png", frameUrl: "https://www.figma.com/design/TestLand123" },
+      before: "screenshots/land-before.png",
+      after: "screenshots/land-after.png",
+    });
+    document.body.append(window.__landGallery);
+  })()`);
+  await waitFor('window.__landGallery.querySelector(".compare-toggle")');
+  await evaluate('window.__landGallery.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const desktopLandscape = await inspectCompare();
+  assert.equal(desktopLandscape.overlayCapsCount, 0);
+  assert.equal(desktopLandscape.helpCount, 0);
+  assert.ok(desktopLandscape.captionsLeftDelta <= 1.5, JSON.stringify(desktopLandscape));
+  assert.ok(desktopLandscape.captionsRightDelta <= 1.5, JSON.stringify(desktopLandscape));
+  assert.equal(desktopLandscape.captionsWidthMatchesStage, true, JSON.stringify(desktopLandscape));
+  assert.equal(desktopLandscape.leftOutsideImageWithKnobClearance, true);
+  assert.equal(desktopLandscape.rightOutsideImageWithKnobClearance, true);
+  assert.equal(desktopLandscape.allActionsInsideDialog, true);
+  assert.equal(desktopLandscape.noOverflow, true);
+  assert.ok(desktopLandscape.design.captionCenteredDelta <= 1.5, JSON.stringify(desktopLandscape.design));
+  assert.equal(desktopLandscape.design.toolsCount, 3);
+  assert.equal(desktopLandscape.design.toolsBesidePhoto, true, JSON.stringify(desktopLandscape.design));
+  assert.equal(desktopLandscape.design.toolsVertical, true, JSON.stringify(desktopLandscape.design));
+  assert.equal(desktopLandscape.design.toolsClearOfBeforeBtns, true, JSON.stringify(desktopLandscape.design));
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width < 260');
+  const shortLandscape = await inspectCompare();
+  assert.equal(shortLandscape.outerNonOverlapping, true, JSON.stringify(shortLandscape));
+  assert.equal(shortLandscape.allActionsInsideDialog, true, JSON.stringify(shortLandscape));
+  assert.equal(shortLandscape.photoInsideDialog, true, JSON.stringify(shortLandscape));
+  assert.equal(shortLandscape.noOverflow, true, JSON.stringify(shortLandscape));
+  assert.ok(shortLandscape.design.captionCenteredDelta <= 1.5, JSON.stringify(shortLandscape.design));
+  assert.equal(shortLandscape.design.toolsBesidePhoto, true, JSON.stringify(shortLandscape.design));
+  assert.equal(shortLandscape.design.toolsClearOfBeforeBtns, true, JSON.stringify(shortLandscape.design));
+
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click(); window.__landGallery.remove(); screenshotUrl = window.__trioOrigUrl;');
+  await waitFor('!document.querySelector(".compare-dialog")');
+});
+
+test("compare slider uses dual-contrast divider, opaque coral-bordered >=44px knob, image-aligned captions without help text, and works with keyboard/pointer/touch across light & dark themes and bright/dark images", {
+  skip: !chromium, timeout: 25000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".exhibit:first-child .compare-toggle")');
+
+  const press = async (key, code, windowsVirtualKeyCode) => {
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key, code, windowsVirtualKeyCode });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
+  };
+
+  // Test across both Light & Dark themes and both bright (pure white) and dark (pure black) comparison images.
+  await evaluate(`(() => {
+    const makeSolid = (fill) => {
+      const c = document.createElement("canvas");
+      c.width = 640; c.height = 400;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, c.width, c.height);
+      return c.toDataURL("image/png");
+    };
+    window.__brightImg = makeSolid("#FFFFFF");
+    window.__darkImg = makeSolid("#000000");
+  })()`);
+
+  for (const [themeName, expectedKnobBg, expectedCoralBorder] of [
+    ["Light", "rgb(255, 255, 255)", "rgb(224, 88, 46)"],
+    ["Dark", "rgb(28, 28, 30)", "rgb(242, 117, 75)"],
+  ]) {
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: themeName.toLowerCase() }] });
+    await evaluate(`settings.showPopover(); settings.querySelector('[data-theme="${themeName}"]').click(); settings.hidePopover();`);
+
+    for (const imgVar of ["__brightImg", "__darkImg"]) {
+      await evaluate(`(() => {
+        window.__origScreenshotUrl = window.__origScreenshotUrl ?? screenshotUrl;
+        screenshotUrl = () => window[${JSON.stringify(imgVar)}];
+        window.__probeGallery = renderScreenshots("probe", {
+          action: "Solid contrast check",
+          before: "screenshots/a.png",
+          after: "screenshots/b.png",
+        });
+        document.body.append(window.__probeGallery);
+      })()`);
+      await waitFor('window.__probeGallery.querySelector(".compare-toggle")');
+      await evaluate('window.__probeGallery.querySelector(".compare-toggle").click()');
+      await waitFor('window.__probeGallery.querySelector(".compare-dialog[open] .handle-knob")');
+
+      const audit = await evaluate(`(() => {
+        const dialog = window.__probeGallery.querySelector(".compare-dialog[open]");
+        const stage = dialog.querySelector(".comparison");
+        const handle = stage.querySelector(".handle");
+        const knob = stage.querySelector(".handle-knob");
+        const svg = knob.querySelector("svg");
+        const slider = stage.querySelector("input[type=range]");
+        const captions = dialog.querySelector(".compare-captions");
+        const [leftCap, rightCap] = [...captions.querySelectorAll("span")];
+        const handleStyle = getComputedStyle(handle);
+        const knobStyle = getComputedStyle(knob);
+        const stageRect = stage.getBoundingClientRect();
+        const knobRect = knob.getBoundingClientRect();
+        const sliderRect = slider.getBoundingClientRect();
+        const capRect = captions.getBoundingClientRect();
+        const leftRect = leftCap.getBoundingClientRect();
+        const rightRect = rightCap.getBoundingClientRect();
+        return {
+          handleBg: handleStyle.backgroundColor,
+          handleBorderLeft: handleStyle.borderLeftColor,
+          handleBorderRight: handleStyle.borderRightColor,
+          handleShadow: handleStyle.boxShadow,
+          knobHasGlass: knob.classList.contains("glass"),
+          knobBackdrop: knobStyle.backdropFilter,
+          knobBg: knobStyle.backgroundColor,
+          knobBorderColor: knobStyle.borderTopColor,
+          knobBorderWidth: knobStyle.borderTopWidth,
+          knobRadius: knobStyle.borderTopLeftRadius,
+          knobSize: [Math.round(knobRect.width), Math.round(knobRect.height)],
+          sliderHitOk: sliderRect.width >= 44 && sliderRect.height >= 44,
+          hasArrowsSvg: Boolean(svg && svg.querySelector("path")?.getAttribute("d")?.includes("M")),
+          noOverlayCaps: dialog.querySelector(".compare-cap") === null,
+          noHelpText: dialog.querySelector(".compare-help") === null,
+          captionsFlushWithStage:
+            capRect.bottom <= stageRect.top + 1 &&
+            Math.abs(leftRect.left - stageRect.left) <= 1.5 &&
+            Math.abs(rightRect.right - stageRect.right) <= 1.5,
+          sliderAriaOk: Boolean(slider.getAttribute("aria-label") && slider.getAttribute("aria-valuetext")),
+        };
+      })()`);
+
+      assert.equal(audit.handleBg, "rgb(255, 255, 255)");
+      assert.notEqual(audit.handleBorderLeft, "rgb(255, 255, 255)");
+      assert.equal(audit.handleBorderLeft, audit.handleBorderRight);
+      assert.notEqual(audit.handleShadow, "none");
+      assert.equal(audit.knobHasGlass, false);
+      assert.equal(audit.knobBackdrop, "none");
+      assert.equal(audit.knobBg, expectedKnobBg);
+      assert.equal(audit.knobBorderColor, expectedCoralBorder);
+      assert.equal(audit.knobBorderWidth, "2px");
+      assert.equal(audit.knobRadius, "50%");
+      assert.ok(audit.knobSize[0] >= 44 && audit.knobSize[1] >= 44, JSON.stringify(audit.knobSize));
+      assert.equal(audit.sliderHitOk, true);
+      assert.equal(audit.hasArrowsSvg, true);
+      assert.equal(audit.noOverlayCaps, true);
+      assert.equal(audit.noHelpText, true);
+      assert.equal(audit.captionsFlushWithStage, true, JSON.stringify(audit));
+      assert.equal(audit.sliderAriaOk, true);
+
+      // Verify keyboard (ArrowLeft/ArrowRight), pointer drag, and touch drag move split position cleanly.
+      if (themeName === "Light" && imgVar === "__brightImg") {
+        await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").focus()');
+        await press("ArrowRight", "ArrowRight", 39);
+        assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'), "51");
+        assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").getAttribute("aria-valuetext")'), "51% before, 49% after");
+        await press("ArrowLeft", "ArrowLeft", 37);
+        await press("ArrowLeft", "ArrowLeft", 37);
+        assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'), "49");
+        assert.equal(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").getAttribute("aria-valuetext")'), "49% before, 51% after");
+
+        const pts = await evaluate(`(() => {
+          const r = window.__probeGallery.querySelector(".compare-dialog input[type=range]").getBoundingClientRect();
+          return { x1: r.left + r.width * 0.25, x2: r.left + r.width * 0.75, y: r.top + r.height / 2 };
+        })()`);
+        await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pts.x1, y: pts.y, button: "left", buttons: 1, clickCount: 1 });
+        await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pts.x2, y: pts.y, button: "left", buttons: 1 });
+        await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pts.x2, y: pts.y, button: "left", clickCount: 1 });
+        const afterPointer = Number(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'));
+        assert.ok(Math.abs(afterPointer - 75) <= 3, `expected ~75 after pointer drag, got ${afterPointer}`);
+
+        await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+        for (const [type, touchPoints] of [
+          ["touchStart", [{ x: pts.x2, y: pts.y }]],
+          ["touchMove", [{ x: pts.x1, y: pts.y }]],
+          ["touchEnd", []],
+        ]) {
+          await send("Input.dispatchTouchEvent", { type, touchPoints });
+        }
+        await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+        const afterTouch = Number(await evaluate('window.__probeGallery.querySelector(".compare-dialog input[type=range]").value'));
+        assert.ok(afterTouch < 40, `expected <40 after touch drag, got ${afterTouch}`);
+      }
+
+      await evaluate('window.__probeGallery.querySelector(".compare-dialog .dialog-close").click(); window.__probeGallery.remove();');
+    }
+  }
+
+  // Restore original screenshotUrl and check short 667x230 viewport with tall 375x667 image:
+  // no overlay caps or help text, captions readable & non-overlapping, slider & vertical side buttons cleanly visible without clipping.
+  await evaluate('screenshotUrl = window.__origScreenshotUrl;');
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await evaluate('document.querySelector(".exhibit:first-child .compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+  const shortAudit = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    const knob = stage.querySelector(".handle-knob");
+    const slider = stage.querySelector("input[type=range]");
+    const [leftOuter, rightOuter] = [...dialog.querySelectorAll(".compare-captions span")];
+    const sideBtns = [...dialog.querySelectorAll(".capture-actions :is(button, a), .compare-stage > .shot-tools :is(button, a)")];
+    const dialogRect = dialog.getBoundingClientRect();
+    const stageRect = stage.getBoundingClientRect();
+    const knobRect = knob.getBoundingClientRect();
+    const sliderRect = slider.getBoundingClientRect();
+    const lRect = leftOuter.getBoundingClientRect();
+    const rRect = rightOuter.getBoundingClientRect();
+    return {
+      noOverlayCaps: dialog.querySelectorAll(".compare-cap").length === 0 && !stage.hasAttribute("data-compact-caps"),
+      noHelpText: dialog.querySelector(".compare-help") === null,
+      outerReadable: lRect.width > 0 && rRect.width > 0 && lRect.right < rRect.left,
+      knobHitOk: knobRect.width >= 44 && knobRect.height >= 44 && getComputedStyle(knob).pointerEvents === "auto" && Math.abs(sliderRect.width - stageRect.width) <= 1 && Math.abs(sliderRect.height - stageRect.height) <= 1,
+      knobUnclipped: knobRect.left >= dialogRect.left && knobRect.right <= dialogRect.right && knobRect.top >= dialogRect.top && knobRect.bottom <= dialogRect.bottom,
+      sideButtonsUnclipped: sideBtns.length >= 4 && sideBtns.every((btn) => {
+        const r = btn.getBoundingClientRect();
+        return r.width >= 31 && r.height >= 31 && r.left >= dialogRect.left - 0.5 && r.right <= dialogRect.right + 0.5 && r.top >= dialogRect.top - 0.5 && r.bottom <= dialogRect.bottom + 0.5;
+      }),
+      noScrollOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+    };
+  })()`);
+  assert.deepEqual(shortAudit, {
+    noOverlayCaps: true,
+    noHelpText: true,
+    outerReadable: true,
+    knobHitOk: true,
+    knobUnclipped: true,
+    sideButtonsUnclipped: true,
+    noScrollOverflow: true,
+  });
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
+});
+
+test("compare slider initiates mouse and touch drag from outer half of 44px knob at 0% and 100% without occluding adjacent controls", {
+  skip: !chromium, timeout: 25000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelector(".exhibit:first-child .compare-toggle")');
+
+  const checkAdjacentControls = async (label) => {
+    for (const pos of [0, 50, 100]) {
+      await evaluate(`(() => {
+        const s = document.querySelector(".compare-dialog[open] .comparison input[type=range]");
+        s.value = "${pos}";
+        s.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      const hits = await evaluate(`(() => {
+        const dialog = document.querySelector(".compare-dialog[open]");
+        const stage = dialog.querySelector(".comparison");
+        const knob = stage.querySelector(".handle-knob");
+        const slider = stage.querySelector("input[type=range]");
+        const targets = [
+          ["close", dialog.querySelector(".dialog-close")],
+          ...[...dialog.querySelectorAll(".compare-captions span")].map((el, i) => ["caption-" + i, el]),
+          ...[...dialog.querySelectorAll(".capture-actions :is(button, a)")].map((el, i) => ["action-" + i, el]),
+          ...[...dialog.querySelectorAll(".compare-stage > .shot-tools :is(button, a)")].map((el, i) => ["design-tool-" + i, el]),
+        ].filter(([, el]) => el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
+        const knobRect = knob.getBoundingClientRect();
+        const overlaps = (a, b) => !(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top);
+        return targets.map(([name, el]) => {
+          const r = el.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return {
+            name,
+            ok: Boolean(hit && (hit === el || el.contains(hit)) && hit !== knob && hit !== slider && !overlaps(r, knobRect)),
+            hitClass: hit ? hit.className : null,
+            overlapsKnob: overlaps(r, knobRect),
+          };
+        });
+      })()`);
+      assert.ok(hits.length >= 4, `${label} pos=${pos}: expected adjacent controls, got ${JSON.stringify(hits)}`);
+      for (const item of hits) {
+        assert.equal(item.ok, true, `${label} pos=${pos}: control ${item.name} occluded by ${JSON.stringify(item)}`);
+      }
+    }
+  };
+
+  // 1) Short/narrow viewport (667x230): tall 375x667 image scales to ~74px wide so outer halves of 44px knob protrude outside image edges at 0% and 100%.
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await evaluate('document.querySelector(".exhibit:first-child .compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const getGeometry = async (pos) => {
+    await evaluate(`(() => {
+      const s = document.querySelector(".compare-dialog[open] .comparison input[type=range]");
+      s.value = "${pos}";
+      s.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    return evaluate(`(() => {
+      const dialog = document.querySelector(".compare-dialog[open]");
+      const stage = dialog.querySelector(".comparison");
+      const knob = stage.querySelector(".handle-knob");
+      const after = stage.querySelector(".after");
+      const sr = stage.getBoundingClientRect();
+      const kr = knob.getBoundingClientRect();
+      const dr = dialog.getBoundingClientRect();
+      const outerLeftX = kr.left + 6;
+      const outerRightX = kr.right - 6;
+      const cy = kr.top + kr.height / 2;
+      return {
+        stage: { left: sr.left, right: sr.right, width: sr.width, height: sr.height },
+        knob: { left: kr.left, right: kr.right, width: kr.width, height: kr.height, cy },
+        dialog: { left: dr.left, right: dr.right },
+        outerLeftX,
+        outerRightX,
+        hitOuterLeft: document.elementFromPoint(outerLeftX, cy) === knob,
+        hitOuterRight: document.elementFromPoint(outerRightX, cy) === knob,
+        clipPath: getComputedStyle(after).clipPath,
+        positionVar: stage.style.getPropertyValue("--position"),
+      };
+    })()`);
+  };
+
+  // At 0%: verify full After image shown, outer left half protrudes outside stage & hits knob directly.
+  const g0 = await getGeometry(0);
+  assert.equal(g0.positionVar, "0%");
+  assert.match(g0.clipPath, /inset\(0px\s+0px\s+0px\s+0%\)|inset\(0px\)/);
+  assert.ok(g0.knob.left >= g0.dialog.left, `knob clipped on left: ${JSON.stringify(g0)}`);
+  assert.ok(g0.outerLeftX < g0.stage.left - 2, `outerLeftX should be outside image left edge: ${JSON.stringify(g0)}`);
+  assert.equal(g0.hitOuterLeft, true, `expected outer left half to hit .handle-knob: ${JSON.stringify(g0)}`);
+
+  // Mouse drag from outer left half (0%) inward to 50% and 75%.
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: g0.outerLeftX, y: g0.knob.cy, button: "left", buttons: 1, clickCount: 1 });
+  assert.equal(Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value')), 0);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: g0.stage.left + g0.stage.width * 0.5, y: g0.knob.cy, button: "left", buttons: 1 });
+  const m0Mid = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(m0Mid - 50) <= 3, `mouse drag from 0% outer half mid expected ~50, got ${m0Mid}`);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: g0.stage.left + g0.stage.width * 0.75, y: g0.knob.cy, button: "left", buttons: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: g0.stage.left + g0.stage.width * 0.75, y: g0.knob.cy, button: "left", clickCount: 1 });
+  const m0End = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(m0End - 75) <= 3, `mouse drag from 0% outer half end expected ~75, got ${m0End}`);
+
+  // Touch drag (CDP) from outer left half (0%) inward to 50% and 80%.
+  await getGeometry(0);
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: g0.outerLeftX, y: g0.knob.cy }] });
+  assert.equal(Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value')), 0);
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: g0.stage.left + g0.stage.width * 0.5, y: g0.knob.cy }] });
+  const t0Mid = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(t0Mid - 50) <= 3, `touch drag from 0% outer half mid expected ~50, got ${t0Mid}`);
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: g0.stage.left + g0.stage.width * 0.8, y: g0.knob.cy }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  const t0End = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(t0End - 80) <= 3, `touch drag from 0% outer half end expected ~80, got ${t0End}`);
+
+  // At 100%: verify full Before image shown, outer right half protrudes outside stage & hits knob directly.
+  const g100 = await getGeometry(100);
+  assert.equal(g100.positionVar, "100%");
+  assert.equal(g100.clipPath, "inset(0px 0px 0px 100%)");
+  assert.ok(g100.knob.right <= g100.dialog.right, `knob clipped on right: ${JSON.stringify(g100)}`);
+  assert.ok(g100.outerRightX > g100.stage.right + 2, `outerRightX should be outside image right edge: ${JSON.stringify(g100)}`);
+  assert.equal(g100.hitOuterRight, true, `expected outer right half to hit .handle-knob: ${JSON.stringify(g100)}`);
+
+  // Mouse drag from outer right half (100%) inward to 50% and 25%.
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: g100.outerRightX, y: g100.knob.cy, button: "left", buttons: 1, clickCount: 1 });
+  assert.equal(Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value')), 100);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: g100.stage.left + g100.stage.width * 0.5, y: g100.knob.cy, button: "left", buttons: 1 });
+  const m100Mid = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(m100Mid - 50) <= 3, `mouse drag from 100% outer half mid expected ~50, got ${m100Mid}`);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: g100.stage.left + g100.stage.width * 0.25, y: g100.knob.cy, button: "left", buttons: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: g100.stage.left + g100.stage.width * 0.25, y: g100.knob.cy, button: "left", clickCount: 1 });
+  const m100End = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(m100End - 25) <= 3, `mouse drag from 100% outer half end expected ~25, got ${m100End}`);
+
+  // Touch drag (CDP) from outer right half (100%) inward to 50% and 20%.
+  await getGeometry(100);
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: g100.outerRightX, y: g100.knob.cy }] });
+  assert.equal(Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value')), 100);
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: g100.stage.left + g100.stage.width * 0.5, y: g100.knob.cy }] });
+  const t100Mid = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(t100Mid - 50) <= 3, `touch drag from 100% outer half mid expected ~50, got ${t100Mid}`);
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: g100.stage.left + g100.stage.width * 0.2, y: g100.knob.cy }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  const t100End = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(t100End - 20) <= 3, `touch drag from 100% outer half end expected ~20, got ${t100End}`);
+
+  // Synthetic TouchEvent fallback also works cleanly on outer left half at 0%.
+  await getGeometry(0);
+  const synthTouchVal = await evaluate(`(() => {
+    const stage = document.querySelector(".compare-dialog[open] .comparison");
+    const knob = stage.querySelector(".handle-knob");
+    const sr = stage.getBoundingClientRect();
+    const kr = knob.getBoundingClientRect();
+    const mk = (x) => new Touch({ identifier: 7, target: knob, clientX: x, clientY: kr.top + kr.height / 2 });
+    const startTouch = mk(kr.left + 6);
+    const moveTouch = mk(sr.left + sr.width * 0.6);
+    knob.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, cancelable: true, touches: [startTouch], targetTouches: [startTouch], changedTouches: [startTouch] }));
+    knob.dispatchEvent(new TouchEvent("touchmove", { bubbles: true, cancelable: true, touches: [moveTouch], targetTouches: [moveTouch], changedTouches: [moveTouch] }));
+    knob.dispatchEvent(new TouchEvent("touchend", { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [moveTouch] }));
+    return Number(stage.querySelector("input[type=range]").value);
+  })()`);
+  assert.ok(Math.abs(synthTouchVal - 60) <= 3, `synthetic TouchEvent expected ~60, got ${synthTouchVal}`);
+
+  // Adjacent controls unoccluded at 667x230 across 0%, 50%, 100%.
+  await checkAdjacentControls("667x230");
+
+  // 2) Normal desktop viewport (1280x800): accurate image-space mapping (zero 22px offset drift) + unoccluded adjacent controls.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width > 200');
+
+  const d0 = await getGeometry(0);
+  assert.ok(d0.stage.width > 200, `expected wide desktop stage, got ${d0.stage.width}`);
+  assert.ok(d0.outerLeftX < d0.stage.left - 2 && d0.hitOuterLeft, `desktop outer left half should hit knob: ${JSON.stringify(d0)}`);
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: d0.outerLeftX, y: d0.knob.cy, button: "left", buttons: 1, clickCount: 1 });
+  for (const targetPct of [25, 50, 75]) {
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: d0.stage.left + d0.stage.width * (targetPct / 100), y: d0.knob.cy, button: "left", buttons: 1 });
+    const actual = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+    assert.ok(Math.abs(actual - targetPct) <= 2, `desktop drag from 0% outer half to ${targetPct}% drifted: got ${actual}`);
+  }
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: d0.stage.left + d0.stage.width * 0.75, y: d0.knob.cy, button: "left", clickCount: 1 });
+
+  const d100 = await getGeometry(100);
+  assert.ok(d100.outerRightX > d100.stage.right + 2 && d100.hitOuterRight, `desktop outer right half should hit knob: ${JSON.stringify(d100)}`);
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: d100.outerRightX, y: d100.knob.cy, button: "left", buttons: 1, clickCount: 1 });
+  for (const targetPct of [75, 50, 25]) {
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: d100.stage.left + d100.stage.width * (targetPct / 100), y: d100.knob.cy, button: "left", buttons: 1 });
+    const actual = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+    assert.ok(Math.abs(actual - targetPct) <= 2, `desktop drag from 100% outer half to ${targetPct}% drifted: got ${actual}`);
+  }
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: d100.stage.left + d100.stage.width * 0.25, y: d100.knob.cy, button: "left", clickCount: 1 });
+
+  // Clicking directly on image away from knob maps accurately with zero 22px drift.
+  await getGeometry(50);
+  for (const targetPct of [25, 75]) {
+    const clickX = d0.stage.left + d0.stage.width * (targetPct / 100);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: clickX, y: d0.stage.height * 0.2 + (await evaluate('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().top')), button: "left", buttons: 1, clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: clickX, y: d0.stage.height * 0.2 + (await evaluate('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().top')), button: "left", clickCount: 1 });
+    const actual = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+    assert.ok(Math.abs(actual - targetPct) <= 2, `desktop direct click at ${targetPct}% drifted: got ${actual}`);
+  }
+
+  // Adjacent controls unoccluded at 1280x800 across 0%, 50%, 100%.
+  await checkAdjacentControls("1280x800");
+
+  await evaluate('document.querySelector(".compare-dialog .dialog-close").click()');
+});
+
+test("compare dialog handles 320x480 stacked trio, 667x230/320x640 wrapped flush captions, 1280x800 design zoom button & figure AX name, and 375x640 vs 1120x720 mismatched vertical actions", {
+  skip: !chromium, timeout: 30000,
+}, async (t) => {
+  const { url, root, run } = await fixture(t);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${run.id}` });
+  await waitFor('document.querySelector(".exhibit:first-child .compare-toggle")');
+
+  await evaluate(`(() => {
+    const mkImg = (w, h, fill) => {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, w, h);
+      return c.toDataURL("image/png");
+    };
+    window.__revOrigUrl = screenshotUrl;
+    window.__revImgs = {
+      "screenshots/ios-design.png": mkImg(390, 844, "#eceae2"),
+      "screenshots/ios-before.png": mkImg(390, 844, "#f4f2ea"),
+      "screenshots/ios-after.png": mkImg(390, 844, "#e6f0ea"),
+      "screenshots/st-design.png": mkImg(375, 640, "#eceae2"),
+      "screenshots/st-before.png": mkImg(375, 640, "#f4f2ea"),
+      "screenshots/st-after.png": mkImg(375, 640, "#e6f0ea"),
+      "screenshots/st-land-before.png": mkImg(1120, 720, "#f4f2ea"),
+      "screenshots/st-land-after.png": mkImg(1120, 720, "#e6f0ea"),
+    };
+    screenshotUrl = (_runId, path) => window.__revImgs[path] ?? window.__revOrigUrl(_runId, path);
+  })()`);
+
+  // (1) 320x480 design-included iOS trio: stacks vertically with non-zero photos, clickable design zoom, and draggable slider.
+  await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 480, deviceScaleFactor: 1, mobile: true });
+  await evaluate(`(() => {
+    window.__g1 = renderScreenshots("rev1", {
+      action: "예약 상세 열기",
+      design: { image: "screenshots/ios-design.png" },
+      before: "screenshots/ios-before.png",
+      after: "screenshots/ios-after.png",
+    });
+    document.body.append(window.__g1);
+  })()`);
+  await waitFor('window.__g1.querySelector(".compare-toggle")');
+  await evaluate('window.__g1.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const mobile320 = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const layout = dialog.querySelector(".capture-layout");
+    const imgs = [...dialog.querySelectorAll("img")].map((img) => {
+      const r = img.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height) };
+    });
+    const designOpen = dialog.querySelector("figure .capture-actions-still .shot-open");
+    const openR = designOpen.getBoundingClientRect();
+    const layoutStyle = getComputedStyle(layout);
+    return {
+      imgs,
+      stackedSingleCol: layoutStyle.gridTemplateColumns.trim().split(/\\s+/).length === 1,
+      scrollable: layout.scrollHeight >= layout.clientHeight,
+      designOpenVisible: openR.width >= 35 && openR.height >= 35,
+    };
+  })()`);
+  assert.equal(mobile320.stackedSingleCol, true, JSON.stringify(mobile320));
+  assert.equal(mobile320.imgs.length, 3);
+  for (const dim of mobile320.imgs) {
+    assert.ok(dim.w >= 60 && dim.h >= 120, `expected non-zero visible photo at 320x480, got ${JSON.stringify(mobile320)}`);
+  }
+  assert.equal(mobile320.designOpenVisible, true);
+
+  // Scroll the comparison pane into view inside .capture-layout and drag the slider by mouse & touch.
+  const drag320 = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    stage.scrollIntoView({ block: "center" });
+    const sr = stage.getBoundingClientRect();
+    const kr = stage.querySelector(".handle-knob").getBoundingClientRect();
+    return {
+      kx: kr.left + kr.width / 2,
+      ky: kr.top + kr.height / 2,
+      to75: sr.left + sr.width * 0.75,
+      to25: sr.left + sr.width * 0.25,
+    };
+  })()`);
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: drag320.kx, y: drag320.ky, button: "left", buttons: 1, clickCount: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: drag320.to75, y: drag320.ky, button: "left", buttons: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: drag320.to75, y: drag320.ky, button: "left", clickCount: 1 });
+  const valAfterMouse = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(valAfterMouse - 75) <= 4, `320x480 mouse drag expected ~75, got ${valAfterMouse}`);
+
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: drag320.to75, y: drag320.ky }] });
+  await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: drag320.to25, y: drag320.ky }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  const valAfterTouch = Number(await evaluate('document.querySelector(".compare-dialog[open] input[type=range]").value'));
+  assert.ok(Math.abs(valAfterTouch - 25) <= 4, `320x480 touch drag expected ~25, got ${valAfterTouch}`);
+
+  // (2a) 667x230 Studio Times iOS trio in Korean: captions stay strictly flush to actual photo left/right edges without ellipsis or overflow.
+  await send("Emulation.setDeviceMetricsOverride", { width: 667, height: 230, deviceScaleFactor: 1, mobile: true });
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison").getBoundingClientRect().width < 90');
+  const shortKo = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    const sr = stage.getBoundingClientRect();
+    const capWrap = dialog.querySelector(".compare-captions");
+    const cw = capWrap.getBoundingClientRect();
+    const [lSpan, rSpan] = [...capWrap.querySelectorAll("span")];
+    const lr = lSpan.getBoundingClientRect();
+    const rr = rSpan.getBoundingClientRect();
+    const dCap = dialog.querySelector("figure figcaption");
+    const dThumb = dialog.querySelector("figure .thumb");
+    const dcr = dCap.getBoundingClientRect();
+    const dtr = dThumb.getBoundingClientRect();
+    return {
+      stageWidth: sr.width,
+      capWidth: cw.width,
+      leftDelta: Math.abs(lr.left - sr.left),
+      rightDelta: Math.abs(rr.right - sr.right),
+      widthDelta: Math.abs(cw.width - sr.width),
+      nonOverlapping: lr.right < rr.left,
+      noEllipsis: [lSpan, rSpan, dCap].every((el) => getComputedStyle(el).textOverflow !== "ellipsis" && el.scrollWidth <= el.clientWidth + 1),
+      designCapFlush: Math.abs(dcr.width - dtr.width) <= 1.5 && Math.abs((dcr.left + dcr.width / 2) - (dtr.left + dtr.width / 2)) <= 1.5,
+      noOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+    };
+  })()`);
+  assert.ok(shortKo.widthDelta <= 1.5, JSON.stringify(shortKo));
+  assert.ok(shortKo.leftDelta <= 1.5, JSON.stringify(shortKo));
+  assert.ok(shortKo.rightDelta <= 1.5, JSON.stringify(shortKo));
+  assert.equal(shortKo.nonOverlapping, true, JSON.stringify(shortKo));
+  assert.equal(shortKo.noEllipsis, true, JSON.stringify(shortKo));
+  assert.equal(shortKo.designCapFlush, true, JSON.stringify(shortKo));
+  assert.equal(shortKo.noOverflow, true, JSON.stringify(shortKo));
+
+  await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g1.remove();');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (2b) 320x640 Figma design vs current app in Korean: long captions wrap cleanly strictly inside actual photo bounds with zero ellipsis/clipping.
+  await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+  await evaluate(`(() => {
+    window.__g2 = renderScreenshots("rev2", {
+      action: "Figma design vs current",
+      design: { image: "screenshots/st-design.png", frameUrl: "https://www.figma.com/design/ReviewFigma123" },
+      after: "screenshots/st-after.png",
+    });
+    document.body.append(window.__g2);
+  })()`);
+  await waitFor('window.__g2.querySelector(".compare-toggle")');
+  await evaluate('window.__g2.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const wrapped320 = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const stage = dialog.querySelector(".comparison");
+    const sr = stage.getBoundingClientRect();
+    const capWrap = dialog.querySelector(".compare-captions");
+    const cw = capWrap.getBoundingClientRect();
+    const [lSpan, rSpan] = [...capWrap.querySelectorAll("span")];
+    const lr = lSpan.getBoundingClientRect();
+    const rr = rSpan.getBoundingClientRect();
+    return {
+      texts: [lSpan.textContent, rSpan.textContent],
+      widthDelta: Math.abs(cw.width - sr.width),
+      leftDelta: Math.abs(lr.left - sr.left),
+      rightDelta: Math.abs(rr.right - sr.right),
+      nonOverlapping: lr.right < rr.left,
+      wrappedUnclipped: [lSpan, rSpan].every((el) => {
+        const st = getComputedStyle(el);
+        return st.textOverflow !== "ellipsis" && st.overflow !== "hidden" && el.scrollWidth <= el.clientWidth + 1;
+      }),
+      captionsAbovePhoto: cw.bottom <= sr.top + 1,
+      photoVisible: sr.width >= 120 && sr.height >= 180,
+      noOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+    };
+  })()`);
+  assert.ok(wrapped320.widthDelta <= 1.5, JSON.stringify(wrapped320));
+  assert.ok(wrapped320.leftDelta <= 1.5, JSON.stringify(wrapped320));
+  assert.ok(wrapped320.rightDelta <= 1.5, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.nonOverlapping, true, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.wrappedUnclipped, true, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.captionsAbovePhoto, true, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.photoVisible, true, JSON.stringify(wrapped320));
+  assert.equal(wrapped320.noOverflow, true, JSON.stringify(wrapped320));
+
+  await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g2.remove();');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (3) 1280x800 design-included trio (375x640 portrait design + 1120x720 landscape before/after + Figma link):
+  // design external vertical column includes zoom/expand + copy + link with aria-label/title, working zoom dialog, and figure AX name.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(() => {
+    window.__g3 = renderScreenshots("rev3", {
+      action: "Trio with link",
+      design: { image: "screenshots/st-design.png", frameUrl: "https://www.figma.com/design/ReviewTrio123" },
+      before: "screenshots/st-land-before.png",
+      after: "screenshots/st-land-after.png",
+    });
+    document.body.append(window.__g3);
+  })()`);
+  await waitFor('window.__g3.querySelector(".compare-toggle")');
+  await evaluate('window.__g3.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .comparison")');
+
+  const designColumn = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const fig = dialog.querySelector(".capture-layout > figure");
+    const thumbR = fig.querySelector(".thumb").getBoundingClientRect();
+    const btns = [...fig.querySelectorAll(".capture-actions-still :is(button, a)")];
+    const rects = btns.map((b) => b.getBoundingClientRect());
+    const beforeLeft = dialog.querySelector(".capture-actions-left button").getBoundingClientRect().left;
+    return {
+      classes: btns.map((b) => [...b.classList].find((c) => c.startsWith("shot-"))),
+      labelsPresent: btns.every((b) => Boolean(b.getAttribute("aria-label") && b.title)),
+      besideRight: rects.every((r) => r.left >= thumbR.right + 4 && r.right < beforeLeft),
+      vertical: rects.every((r, i) => i === 0 || (r.top >= rects[i - 1].bottom - 0.5 && Math.abs(r.left - rects[0].left) <= 1)),
+      noNestedImgButton: fig.querySelector(".thumb button") === null,
+      labelledBy: fig.getAttribute("aria-labelledby"),
+      captionId: fig.querySelector("figcaption").id,
+    };
+  })()`);
+  assert.deepEqual(designColumn.classes, ["shot-open", "shot-copy", "shot-link"]);
+  assert.equal(designColumn.labelsPresent, true);
+  assert.equal(designColumn.besideRight, true, JSON.stringify(designColumn));
+  assert.equal(designColumn.vertical, true, JSON.stringify(designColumn));
+  assert.equal(designColumn.noNestedImgButton, true);
+  assert.ok(designColumn.labelledBy && designColumn.labelledBy === designColumn.captionId);
+
+  const { nodes: axNodes } = await send("Accessibility.getFullAXTree");
+  assert.ok(
+    axNodes.some(({ role, name }) => role?.value === "figure" && name?.value === "Figma 프레임 (직접 등록한 내보내기 이미지)"),
+    "expected accessible figure name from aria-labelledby",
+  );
+
+  await evaluate('const btn = document.querySelector(".compare-dialog[open] figure .capture-actions-still .shot-open"); btn.focus(); btn.click();');
+  await waitFor('document.querySelectorAll(".screenshot-dialog[open]").length === 2');
+  const zoomedAlt = await evaluate('document.querySelectorAll(".screenshot-dialog[open]")[1].querySelector("img").alt');
+  assert.match(zoomedAlt, /Figma 프레임/);
+  await evaluate('document.querySelectorAll(".screenshot-dialog[open]")[1].querySelector(".dialog-close").click()');
+  await waitFor('document.querySelectorAll(".screenshot-dialog").length === 1');
+  assert.equal(
+    await evaluate('document.activeElement === document.querySelector(".compare-dialog[open] figure .capture-actions-still .shot-open")'),
+    true,
+  );
+
+  await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g3.remove();');
+  await waitFor('!document.querySelector(".compare-dialog")');
+
+  // (4) Mismatched 375x640 portrait vs 1120x720 landscape before/after:
+  // vertical side action columns beside each photo + captions attached directly above actual rendered img bounds.
+  await evaluate(`(() => {
+    window.__g4 = renderScreenshots("rev4", {
+      action: "Mismatch",
+      before: "screenshots/st-before.png",
+      after: "screenshots/st-land-after.png",
+    });
+    document.body.append(window.__g4);
+  })()`);
+  await waitFor('window.__g4.querySelector(".compare-toggle")');
+  await evaluate('window.__g4.querySelector(".compare-toggle").click()');
+  await waitFor('document.querySelector(".compare-dialog[open] .compare-side-by-side")');
+
+  const mismatchAudit = await evaluate(`(() => {
+    const dialog = document.querySelector(".compare-dialog[open]");
+    const dr = dialog.getBoundingClientRect();
+    const figs = [...dialog.querySelectorAll(".compare-side-by-side figure")];
+    const items = figs.map((fig, index) => {
+      const capR = fig.querySelector("figcaption").getBoundingClientRect();
+      const imgR = fig.querySelector("img").getBoundingClientRect();
+      const btns = [...fig.querySelectorAll(".capture-actions :is(button, a)")].map((b) => b.getBoundingClientRect());
+      return {
+        gapAboveImg: Math.round((imgR.top - capR.bottom) * 10) / 10,
+        captionCenterDelta: Math.abs((capR.left + capR.width / 2) - (imgR.left + imgR.width / 2)),
+        btnCount: btns.length,
+        vertical: btns.length >= 2 && btns.every((r, i) => i === 0 || (r.top >= btns[i - 1].bottom - 0.5 && Math.abs(r.left - btns[0].left) <= 1)),
+        outsideCorrectSide: index === 0
+          ? btns.every((r) => r.right <= imgR.left - 4 && r.left >= dr.left - 0.5)
+          : btns.every((r) => r.left >= imgR.right + 4 && r.right <= dr.right + 0.5),
+        alignedWithImgTop: Math.abs(btns[0].top - imgR.top) <= 2,
+      };
+    });
+    return {
+      hasBottomRow: dialog.querySelector(".capture-actions-row") !== null,
+      items,
+      noOverflow: dialog.scrollHeight <= dialog.clientHeight && dialog.scrollWidth <= dialog.clientWidth,
+    };
+  })()`);
+  assert.equal(mismatchAudit.hasBottomRow, false);
+  assert.equal(mismatchAudit.items.length, 2);
+  for (const item of mismatchAudit.items) {
+    assert.ok(item.gapAboveImg >= 2 && item.gapAboveImg <= 14, `expected caption attached directly above actual image, got ${JSON.stringify(item)}`);
+    assert.ok(item.captionCenterDelta <= 1.5, JSON.stringify(item));
+    assert.equal(item.btnCount, 2);
+    assert.equal(item.vertical, true, JSON.stringify(item));
+    assert.equal(item.outsideCorrectSide, true, JSON.stringify(item));
+    assert.equal(item.alignedWithImgTop, true, JSON.stringify(item));
+  }
+  assert.equal(mismatchAudit.noOverflow, true);
+
+  await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g4.remove(); screenshotUrl = window.__revOrigUrl;');
+  await waitFor('!document.querySelector(".compare-dialog")');
 });

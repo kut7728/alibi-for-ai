@@ -64,7 +64,7 @@ let activeComments;
 const selections = new Map();
 const exhibitGroups = { width: "screenWidth", device: "deviceLabel", os: "osLabel" };
 
-const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational" };
+const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", skip: "skip" };
 const t = (key, values) => translate(locale, key, values);
 const sameData = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -89,10 +89,37 @@ function heading(text) {
   return node;
 }
 
+const badgeIconPaths = {
+  pass: "M3.5 6.2 5.2 7.9 8.6 4.2",
+  fail: "M4.1 4.1 7.9 7.9M7.9 4.1 4.1 7.9",
+  skip: "M3.8 6h4.4",
+};
+
+function badgeIcon(result) {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 12 12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+  const circle = document.createElementNS(namespace, "circle");
+  circle.setAttribute("cx", "6");
+  circle.setAttribute("cy", "6");
+  circle.setAttribute("r", "5");
+  circle.setAttribute("fill", "currentColor");
+  circle.setAttribute("fill-opacity", "0.16");
+  const path = document.createElementNS(namespace, "path");
+  path.setAttribute("d", badgeIconPaths[result] ?? badgeIconPaths.skip);
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.6");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.append(circle, path);
+  return svg;
+}
+
 function badge(result, key) {
-  const node = el("span", `badge ${result}`, t(key));
-  if (key === "holdsVerdict" || key === "brokenVerdict") node.lang = "en";
-  return node;
+  const tone = result === "pass" || result === "fail" || result === "skip" ? result : `${result} skip`;
+  return el("span", `badge ${tone}`, badgeIcon(result), t(key));
 }
 
 function link(text, href, className) {
@@ -109,6 +136,21 @@ function icon(path) {
   const stroke = document.createElementNS(namespace, "path");
   stroke.setAttribute("d", path);
   svg.append(stroke);
+  return svg;
+}
+
+function emptyCheckboxIcon() {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  const box = document.createElementNS(namespace, "rect");
+  box.setAttribute("x", "2.25");
+  box.setAttribute("y", "2.25");
+  box.setAttribute("width", "11.5");
+  box.setAttribute("height", "11.5");
+  box.setAttribute("rx", "2.75");
+  svg.append(box);
   return svg;
 }
 
@@ -192,6 +234,7 @@ function applyTheme() {
   for (const button of themeButtons) {
     button.setAttribute("aria-pressed", String(button.dataset.theme === theme));
   }
+  window.AlibaiDesktopUI?.syncExternal?.();
 }
 
 settings.addEventListener("beforetoggle", ({ newState }) => {
@@ -210,6 +253,7 @@ function renderDesktopSettings() {
     settingsAutostartError.hidden = !autostartFailed;
     settingsAutostartError.textContent = autostartFailed ? t("autostartError") : "";
   }
+  window.AlibaiDesktopUI?.syncExternal?.();
 }
 
 async function refreshAutostart() {
@@ -329,6 +373,7 @@ function applyLocale() {
   }
   for (const button of themeButtons) button.textContent = t(button.dataset.theme.toLowerCase());
   if (demoFiles) files = localizeDemoFiles(demoFiles);
+  window.AlibaiDesktopUI?.syncExternal?.();
   render();
 }
 
@@ -653,20 +698,32 @@ function showList() {
   projectTrigger.setAttribute("aria-haspopup", "dialog");
   projectTrigger.setAttribute("aria-expanded", "false");
   projectTrigger.hidden = true;
-  const manage = targetButton(t("recordCleanup"), "run-cleanup-toggle", () => setCleanup(!cleaning));
-  const listHeading = el("header", "case-list-heading", title, projectTrigger, projectOutlet, ...(!demoRunsUrl ? [manage] : []));
-  const selected = el("strong", "");
-  selected.setAttribute("role", "status");
+  const manage = targetButton("", "run-cleanup-toggle", () => setCleanup(true));
+  manage.append(emptyCheckboxIcon(), el("span", "", t("selectRecords")));
+  const listHeading = el("header", "case-list-heading", title, projectTrigger, projectOutlet);
+  const selectedCount = el("strong", "run-cleanup-count");
+  const selectedSep = el("span", "run-cleanup-sep");
+  selectedSep.setAttribute("aria-hidden", "true");
+  selectedSep.hidden = true;
+  const selectedHidden = el("span", "run-cleanup-hidden muted");
+  selectedHidden.hidden = true;
+  const selectedStatus = el("div", "run-cleanup-status", selectedCount, selectedSep, selectedHidden);
+  selectedStatus.setAttribute("role", "status");
+  const cancelCleanup = targetButton(t("cancel"), "run-cleanup-cancel", () => setCleanup(false));
   const bulkDelete = targetButton("", "comment-submit danger run-delete-bulk", () => {
     const runs = [...selection.values()];
     if (runs.length) runDeletionDialog(bulkDelete, runs, finishDeletion);
   });
   bulkDelete.setAttribute("aria-haspopup", "dialog");
+  bulkDelete.hidden = true;
+  bulkDelete.disabled = true;
+  const cleanupActions = el("div", "run-cleanup-actions", cancelCleanup, bulkDelete);
   const failures = el("ul", "run-delete-errors");
   failures.setAttribute("role", "status");
+  const cleanupHint = el("p", "run-cleanup-hint muted", t("cleanupHint"));
   const cleanup = el("section", "run-cleanup",
-    el("div", "run-cleanup-bar", el("div", "", selected, el("p", "muted", t("cleanupHint"))), bulkDelete), failures);
-  cleanup.setAttribute("aria-label", t("recordCleanup"));
+    el("div", "run-cleanup-bar", selectedStatus, cleanupActions, cleanupHint), failures);
+  cleanup.setAttribute("aria-label", t("selectRecords"));
   cleanup.hidden = true;
   const receipt = el("p", "run-delete-receipt");
   receipt.setAttribute("role", "status");
@@ -694,8 +751,7 @@ function showList() {
   function setCleanup(active, focus = true) {
     cleaning = active;
     cleanup.hidden = !active;
-    manage.textContent = t(active ? "finishCleanup" : "recordCleanup");
-    manage.setAttribute("aria-pressed", String(active));
+    manage.hidden = active;
     if (active) {
       header.prepend(selectionHeader);
       receipt.textContent = "";
@@ -707,10 +763,13 @@ function showList() {
     }
     cachedRows.clear();
     refreshView();
-    if (focus) manage.focus({ preventScroll: true });
+    if (focus) (active ? cancelCleanup : (manage.disabled ? title : manage)).focus({ preventScroll: true });
   }
   const status = el("p", "empty");
   status.setAttribute("role", "status");
+  const verdictSegment = el("div", "seg glass");
+  verdictSegment.setAttribute("role", "group");
+  verdictSegment.setAttribute("aria-label", t("verdict"));
   const buttons = Object.entries({ all: "all", fail: "broken", pass: "holds" }).map(([key, label]) => {
     const button = el("button", "chip");
     button.type = "button";
@@ -718,20 +777,31 @@ function showList() {
       filter = key;
       updateRows();
     });
-    controls.append(button);
+    verdictSegment.append(button);
     return { key, label, button };
   });
-  controls.append(search);
+  const searchGroup = el("div", "filter-search-group", search, ...(!demoRunsUrl ? [manage] : []));
+  controls.append(verdictSegment, searchGroup);
 
   function updateSelection() {
     const eligible = visibleRuns().filter(({ verdict }) => verdict);
     const visible = eligible.filter(({ id }) => selection.has(id)).length;
     const hidden = selection.size - visible;
     const count = formats.count.format(selection.size);
-    const message = t(hidden ? "cleanupHiddenSelection" : "cleanupSelected", { count, hidden: formats.count.format(hidden) });
-    if (selected.textContent !== message) selected.textContent = message;
-    bulkDelete.disabled = selection.size === 0;
-    bulkDelete.textContent = t("deleteSelectedRuns", { count });
+    const countText = t("cleanupSelected", { count });
+    if (selectedCount.textContent !== countText) selectedCount.textContent = countText;
+    const hiddenText = hidden ? t("cleanupHiddenCount", { hidden: formats.count.format(hidden) }) : "";
+    selectedSep.hidden = !hidden;
+    selectedSep.textContent = hidden ? " · " : "";
+    selectedHidden.hidden = !hidden;
+    if (selectedHidden.textContent !== hiddenText) selectedHidden.textContent = hiddenText;
+    const hasSelection = selection.size > 0;
+    const deleteLabel = hasSelection ? t("deleteSelectedRuns", { count }) : "";
+    bulkDelete.hidden = !hasSelection;
+    bulkDelete.disabled = !hasSelection;
+    bulkDelete.textContent = deleteLabel;
+    if (deleteLabel) bulkDelete.setAttribute("aria-label", deleteLabel);
+    else bulkDelete.removeAttribute("aria-label");
     selectVisible.disabled = eligible.length === 0;
     selectVisible.checked = visible > 0 && visible === eligible.length;
     selectVisible.indeterminate = visible > 0 && visible < eligible.length;
@@ -1039,7 +1109,7 @@ function showCase(run, params = new URLSearchParams()) {
       !sameData(run.steps, latest.steps) || !sameData(run.checks, latest.checks);
     if (run.verdict !== latest.verdict) {
       announcement.textContent = t(verdicts[latest.verdict] ?? "inProgress");
-      announcement.lang = ["pass", "fail"].includes(latest.verdict) ? "en" : locale;
+      announcement.lang = locale;
     }
     run = latest;
     if (exhibitsChanged) exhibits = timeline(run);
@@ -1153,7 +1223,7 @@ function showEvidence(evidence, run, exhibits, state) {
   const pdf = el("button", "evidence-button report-pdf", "PDF");
   const exportStatus = el("p", "export-status");
   exportStatus.setAttribute("role", "status");
-  const remote = el("div", "export-remote",
+  const remote = el("div", "export-remote glass",
     el("div", "remote-selection", count, clear), el("div", "report-actions", pdf, html), exportStatus);
   remote.setAttribute("role", "group");
   remote.setAttribute("aria-label", t("reportActions"));
@@ -1514,13 +1584,27 @@ function renderLiveScreenshots(runId, step, sides) {
     }
 
     function fixedStill(side) {
-      const figure = still(side);
-      const thumb = figure.querySelector(".thumb");
-      const tools = thumb.querySelector(".shot-tools");
-      const viewport = el("div", "compare-viewport");
-      thumb.replaceWith(viewport);
-      viewport.append(thumb);
-      if (tools) figure.append(tools);
+      const [label, path] = side;
+      const image = pictures.get(side);
+      const thumb = el("div", "thumb");
+      const captionId = `compare-caption-${crypto.randomUUID()}`;
+      const caption = el("figcaption", "label", t(label));
+      caption.id = captionId;
+      const stage = el("div", "compare-stage compare-stage-still", caption, thumb);
+      if (image) {
+        thumb.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
+        thumb.append(image);
+        const actions = el("div", "capture-actions capture-actions-still",
+          ...screenshotActions(gallery, step.action, label, image, frameUrl(side), false));
+        stage.append(actions);
+        stage.style.setProperty("--photo-ratio", image.naturalWidth / image.naturalHeight);
+        stage.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
+      } else {
+        thumb.append(el("div", "missing", t(path ? "screenshotError" : "noScreenshot")));
+      }
+      const viewport = el("div", "compare-viewport", stage);
+      const figure = el("figure", "", viewport);
+      figure.setAttribute("aria-labelledby", captionId);
       return figure;
     }
 
@@ -1550,11 +1634,14 @@ function renderLiveScreenshots(runId, step, sides) {
       const leftRatio = leftImage.naturalWidth / leftImage.naturalHeight;
       const rightRatio = rightImage.naturalWidth / rightImage.naturalHeight;
       const mismatched = Math.abs(leftRatio - rightRatio) / Math.max(leftRatio, rightRatio) > 0.02;
-      const actions = el("div", "capture-actions", ...pair.map(([label], index) => {
+      const actionGroups = pair.map(([label], index) => {
         const image = images[index];
-        return el("div", "", ...screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false));
-      }));
+        return screenshotActions(gallery, step.action, label, image, frameUrl(pair[index]), false);
+      });
+      const width = Math.max(...images.map((image) => image.naturalWidth));
+      const height = Math.max(...images.map((image) => image.naturalHeight));
       let frame;
+      let comparisonControl;
       if (mismatched) {
         const notice = el("p", "compare-mismatch", t("dimensionMismatch", {
           before: `${leftImage.naturalWidth}×${leftImage.naturalHeight}`,
@@ -1564,17 +1651,34 @@ function renderLiveScreenshots(runId, step, sides) {
         const sideBySide = el("div", "compare-side-by-side", ...pair.map(([label], index) => {
           const image = images[index];
           image.classList.remove("after");
-          return el("figure", "",
-            el("figcaption", "label", t(label), el("span", "mono muted", `${image.naturalWidth}×${image.naturalHeight}`)),
-            el("div", "thumb", image));
+          const captionId = `compare-caption-${crypto.randomUUID()}`;
+          const caption = el("figcaption", "label",
+            el("span", "", t(label)),
+            el("span", "mono muted", `${image.naturalWidth}×${image.naturalHeight}`));
+          caption.id = captionId;
+          const thumb = el("div", "thumb", image);
+          thumb.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
+          const sideActions = el("div",
+            `capture-actions ${index === 0 ? "capture-actions-left" : "capture-actions-right"}`,
+            ...actionGroups[index]);
+          const stage = el("div",
+            `compare-stage compare-stage-mismatch ${index === 0 ? "compare-stage-mismatch-left" : "compare-stage-mismatch-right"}`,
+            caption,
+            ...(index === 0 ? [sideActions, thumb] : [thumb, sideActions]));
+          stage.style.setProperty("--photo-ratio", image.naturalWidth / image.naturalHeight);
+          const viewport = el("div", "compare-viewport", stage);
+          const figure = el("figure", "", viewport);
+          figure.setAttribute("aria-labelledby", captionId);
+          return figure;
         }));
-        frame = el("div", "capture-frame capture-mismatched", notice, sideBySide, actions);
+        frame = el("div", "capture-frame capture-mismatched", notice, sideBySide);
       } else {
-        frame = el("div", "capture-frame", ...comparisonContent(step.action, images, pair.map(([label]) => label), position), actions);
+        const sideActions = actionGroups.map((controls, index) =>
+          el("div", `capture-actions ${index === 0 ? "capture-actions-left" : "capture-actions-right"}`, ...controls));
+        comparisonControl = comparisonContent(step.action, images, pair.map(([label]) => label), position, sideActions, width / height);
+        frame = el("div", "capture-frame", ...comparisonControl.nodes);
       }
       const layout = el("div", "capture-layout", ...groups.flatMap(({ sides }) => sides === pair ? [frame] : sides.map(fixedStill)));
-      const width = Math.max(...images.map((image) => image.naturalWidth));
-      const height = Math.max(...images.map((image) => image.naturalHeight));
       layout.style.setProperty("--capture-ratio", width / height);
       layout.classList.toggle("portrait", !mismatched && width < height);
       const slider = frame.querySelector("input");
@@ -1584,7 +1688,10 @@ function renderLiveScreenshots(runId, step, sides) {
       }
       const dialog = screenshotDialog(step.action, step.action, "closeComparison", layout);
       dialog.classList.add("compare-dialog");
+      let stopCaptionSync;
       dialog.addEventListener("close", () => {
+        stopCaptionSync?.();
+        comparisonControl?.cleanup();
         if (slider) position = slider.value;
         for (const [image, mount] of mounts) mount.append(image);
         stills.style.minHeight = "";
@@ -1594,6 +1701,7 @@ function renderLiveScreenshots(runId, step, sides) {
       }, { once: true });
       enlarge.focus({ preventScroll: true });
       showScreenshotDialog(gallery, dialog, enlarge);
+      stopCaptionSync = syncCompareCaptions(layout);
     });
     gallery.append(el("div", "capture-footer", ...(note ? [note] : []), enlarge));
   });
@@ -1672,13 +1780,61 @@ function isBeforeAfter(labels) {
     (labels[0] === "baseBuild" && labels[1] === "finalBuild");
 }
 
+function syncCompareCaptions(layout) {
+  const stages = [...layout.querySelectorAll(".compare-viewport")].map((viewport) => {
+    const stage = viewport.querySelector(".compare-stage");
+    const caption = stage?.querySelector(":scope > .compare-captions, :scope > figcaption");
+    return stage && caption ? { viewport, stage, caption } : null;
+  }).filter(Boolean);
+  if (!stages.length) return;
+  const shareAcrossTrio = layout.classList.contains("capture-trio") &&
+    !layout.querySelector(".capture-mismatched");
+  const sync = () => {
+    for (let pass = 0; pass < 3; pass++) {
+      let changed = false;
+      const heights = stages.map(({ viewport, caption }) => {
+        const capH = Math.ceil(caption.getBoundingClientRect().height);
+        const vpH = viewport.clientHeight;
+        const limit = vpH > 0 ? Math.max(20, Math.floor(vpH * 0.45)) : capH;
+        return Math.max(20, Math.min(capH, limit));
+      });
+      const shared = shareAcrossTrio ? Math.max(...heights) : null;
+      stages.forEach(({ stage }, index) => {
+        const next = `${shared ?? heights[index]}px`;
+        if (stage.style.getPropertyValue("--compare-caption-h") !== next) {
+          stage.style.setProperty("--compare-caption-h", next);
+          changed = true;
+        }
+      });
+      if (!changed) break;
+    }
+  };
+  sync();
+  if (typeof ResizeObserver !== "function") return;
+  const observer = new ResizeObserver(sync);
+  for (const { viewport } of stages) observer.observe(viewport);
+  return () => observer.disconnect();
+}
+
 function comparisonLabel(action, labels) {
   return isBeforeAfter(labels) ? t("comparison", { action }) : t("namedComparison", { action, left: t(labels[0]), right: t(labels[1]) });
 }
 
-function comparisonContent(action, images, labels, position) {
+function comparisonContent(action, images, labels, position, sideActions = [], ratio) {
   const label = comparisonLabel(action, labels);
-  const handle = el("span", "handle");
+  const knobSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  knobSvg.setAttribute("viewBox", "0 0 18 18");
+  knobSvg.setAttribute("fill", "none");
+  knobSvg.setAttribute("aria-hidden", "true");
+  const knobPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  knobPath.setAttribute("d", "M6.5 5 2.5 9l4 4M11.5 5l4 4-4 4");
+  knobPath.setAttribute("stroke", "currentColor");
+  knobPath.setAttribute("stroke-width", "2");
+  knobPath.setAttribute("stroke-linecap", "round");
+  knobPath.setAttribute("stroke-linejoin", "round");
+  knobSvg.append(knobPath);
+  const knob = el("span", "handle-knob", knobSvg);
+  const handle = el("span", "handle", knob);
   handle.setAttribute("aria-hidden", "true");
   const slider = el("input", "");
   slider.type = "range";
@@ -1688,25 +1844,95 @@ function comparisonContent(action, images, labels, position) {
   slider.setAttribute("aria-label", label);
   const [before, after] = images;
   after.classList.add("after");
-  const comparison = el("div", "comparison", ...images, handle, slider);
-  const proportion = el("span", "mono");
-  proportion.setAttribute("aria-hidden", "true");
+  const comparison = el("div", "comparison", ...images, slider, handle);
   const update = () => {
     comparison.style.setProperty("--position", `${slider.value}%`);
     const position = Number(slider.value) / 100;
-    proportion.textContent = `${formats.percent.format(position)} / ${formats.percent.format(1 - position)}`;
     slider.setAttribute("aria-valuetext", t(isBeforeAfter(labels) ? "position" : "namedPosition", {
       before: formats.percent.format(position), after: formats.percent.format(1 - position),
       left: t(labels[0]), right: t(labels[1]),
     }));
   };
+  let activePointerId = null;
+  let touchDragging = false;
+  const setPositionFromClientX = (clientX) => {
+    const rect = comparison.getBoundingClientRect();
+    if (!rect.width) return;
+    const next = Math.round(Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100)));
+    if (String(next) !== slider.value) {
+      slider.value = String(next);
+      update();
+    }
+  };
+  const onPointerMove = (event) => {
+    if (activePointerId !== event.pointerId) return;
+    setPositionFromClientX(event.clientX);
+  };
+  const endPointerDrag = (event) => {
+    if (activePointerId === null || (event && activePointerId !== event.pointerId)) return;
+    const pointerId = activePointerId;
+    activePointerId = null;
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", endPointerDrag);
+    window.removeEventListener("pointercancel", endPointerDrag);
+    try {
+      if (knob.hasPointerCapture?.(pointerId)) knob.releasePointerCapture(pointerId);
+    } catch {}
+  };
+  knob.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    activePointerId = event.pointerId;
+    try { knob.setPointerCapture?.(event.pointerId); } catch {}
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", endPointerDrag);
+    window.addEventListener("pointercancel", endPointerDrag);
+    slider.focus({ preventScroll: true });
+    setPositionFromClientX(event.clientX);
+  });
+  const onTouchMove = (event) => {
+    if (!touchDragging || !event.touches.length) return;
+    event.preventDefault();
+    setPositionFromClientX(event.touches[0].clientX);
+  };
+  const endTouchDrag = () => {
+    if (!touchDragging) return;
+    touchDragging = false;
+    window.removeEventListener("touchmove", onTouchMove);
+    window.removeEventListener("touchend", endTouchDrag);
+    window.removeEventListener("touchcancel", endTouchDrag);
+  };
+  knob.addEventListener("touchstart", (event) => {
+    if (activePointerId !== null || !event.touches.length) return;
+    event.preventDefault();
+    touchDragging = true;
+    window.addEventListener("touchmove", onTouchMove, { passive: false });
+    window.addEventListener("touchend", endTouchDrag);
+    window.addEventListener("touchcancel", endTouchDrag);
+    slider.focus({ preventScroll: true });
+    setPositionFromClientX(event.touches[0].clientX);
+  }, { passive: false });
   slider.addEventListener("input", update);
   update();
-  return [
-    el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side)))),
-    el("div", "compare-viewport", comparison),
-    el("p", "compare-help muted", t("sliderHelp"), proportion),
-  ];
+  const cleanup = () => {
+    endPointerDrag();
+    endTouchDrag();
+  };
+  const captions = el("div", "compare-captions label", ...labels.map((side) => el("span", "", t(side))));
+  const [leftActions, rightActions] = sideActions;
+  const stage = el("div", "compare-stage",
+    captions,
+    ...(leftActions ? [leftActions] : []),
+    comparison,
+    ...(rightActions ? [rightActions] : []));
+  if (ratio) {
+    stage.style.setProperty("--photo-ratio", ratio);
+    stage.classList.toggle("portrait", ratio < 1);
+  }
+  return {
+    nodes: [el("div", "compare-viewport", stage)],
+    cleanup,
+  };
 }
 
 function renderCheck(check) {
@@ -1996,6 +2222,57 @@ if (desktopListen) {
   desktopListen("alibai://download-finished", (event) => {
     showDownloadToast(event?.payload ?? {});
   }).catch(() => {});
+}
+
+if (desktopInvoke && window.AlibaiDesktopUI) {
+  void window.AlibaiDesktopUI.init({
+    t,
+    getLocale: () => locale,
+    setLocale: (next) => {
+      if (!Object.hasOwn(messages, next)) return;
+      locale = next;
+      savePreference("alibai-lang", locale);
+      applyLocale();
+      if (!onTargets()) render();
+    },
+    getTheme: () => theme,
+    setTheme: (next) => {
+      theme = next;
+      savePreference("alibai-theme", theme);
+      applyTheme();
+    },
+    getAutostart: () => autostartEnabled,
+    toggleAutostart: async () => {
+      if (autostartPending) return;
+      const request = ++autostartRequest;
+      autostartPending = true;
+      autostartFailed = false;
+      renderDesktopSettings();
+      try {
+        const actual = await desktopInvoke("set_autostart_enabled", { enabled: !autostartEnabled });
+        if (request === autostartRequest) {
+          autostartEnabled = Boolean(actual);
+          autostartFailed = false;
+        }
+      } catch {
+        if (request === autostartRequest) autostartFailed = true;
+      } finally {
+        if (request === autostartRequest) {
+          autostartPending = false;
+          renderDesktopSettings();
+        }
+      }
+    },
+    openRun: (runId) => {
+      location.hash = `#case/${runId}`;
+    },
+    getRuns: () => files?.runs ?? [],
+    refreshRuns: () => refreshRunsNow(),
+    refreshTargets: (nextState) => refreshTargetsFromServer(nextState),
+    desktopInvoke,
+    desktopListen,
+    isDemo: Boolean(demoRunsUrl),
+  });
 }
 
 window.addEventListener("hashchange", () => render(true));

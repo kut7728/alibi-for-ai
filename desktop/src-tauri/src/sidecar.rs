@@ -11,6 +11,34 @@ use url::Url;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+pub const DESKTOP_SESSION_TOKEN_ENV: &str = "ALIBAI_DESKTOP_SESSION_TOKEN";
+
+/// Generates a 256-bit (64 lowercase hex char) per-launch desktop session token
+/// using OS CSPRNG (`/dev/urandom` on Unix).
+pub fn generate_desktop_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+            let _ = file.read_exact(&mut bytes);
+        }
+    }
+    if bytes.iter().all(|&b| b == 0) {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_mut(8) {
+            let v = RandomState::new().build_hasher().finish().to_ne_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ReadyPayload {
@@ -199,6 +227,7 @@ impl SidecarProcess {
         sidecar_bin: &Path,
         assets_dir: Option<&Path>,
         port: u16,
+        session_token: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<(Self, ReadyPayload), String> {
         if cancel.load(Ordering::SeqCst) {
@@ -221,6 +250,9 @@ impl SidecarProcess {
 
         if let Some(dir) = assets_dir {
             command.env("ALIBAI_ASSETS_DIR", dir);
+        }
+        if let Some(token) = session_token.map(str::trim).filter(|t| !t.is_empty()) {
+            command.env(DESKTOP_SESSION_TOKEN_ENV, token);
         }
 
         Self::spawn_command_cancellable(command, STARTUP_TIMEOUT, cancel)

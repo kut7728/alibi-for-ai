@@ -1,6 +1,6 @@
 [package]
 name = "alibai-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Alibai macOS desktop viewer"
 edition = "2021"
 license = "MIT"
@@ -37,6 +37,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSPrintOperation",
     "NSResponder",
     "NSWindow",
+    "NSWorkspace",
 ] }
 objc2-foundation = { version = "0.3", features = ["NSBundle", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL"] }
 objc2-user-notifications = { version = "0.3", features = [

@@ -1,24 +1,21 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { fstatSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
 import { resolveAssetsDir } from "./assets";
+import { parseCleanupRequest, runDesktopCleanup } from "./cleanup";
 import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } from "./desktop-app";
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
 import { DataDirError, RunStore, sharedDataDir, type CommentChange } from "./store";
 import { runId, type ProjectMetadata, type Run } from "./report";
+import { inspectSkills, installSkillsForAgents, isSkillInstallTarget, type SkillInstallTarget } from "./skill";
 
 const host = "127.0.0.1";
-const fonts = [
-  "IBMPlexSans-Regular-Latin1.woff2", "IBMPlexSans-SemiBold-Latin1.woff2",
-  "IBMPlexSansCondensed-Bold-Latin1.woff2",
-  "IBMPlexMono-Regular-Latin1.woff2", "IBMPlexMono-SemiBold-Latin1.woff2", "IBMPlexMono-Bold-Latin1.woff2",
-];
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/favicon.ico", ["favicon.ico", "image/x-icon"]],
@@ -27,15 +24,32 @@ const assets = new Map([
   ["/favicon-32x32.png", ["favicon-32x32.png", "image/png"]],
   ["/apple-touch-icon.png", ["apple-touch-icon.png", "image/png"]],
   ["/symbol.svg", ["symbol.svg", "image/svg+xml"]],
+  ["/agent-claude.png", ["agent-claude.png", "image/png"]],
+  ["/agent-codex.png", ["agent-codex.png", "image/png"]],
+  ["/agent-cursor.svg", ["agent-cursor.svg", "image/svg+xml"]],
+  ["/agent-antigravity.svg", ["agent-antigravity.svg", "image/svg+xml"]],
+  ["/agent-opencode.png", ["agent-opencode.png", "image/png"]],
+  ["/agent-copilot.svg", ["agent-copilot.svg", "image/svg+xml"]],
+  ["/agent-gemini.png", ["agent-gemini.png", "image/png"]],
+  ["/agent-cline.png", ["agent-cline.png", "image/png"]],
+  ["/agent-kiro.svg", ["agent-kiro.svg", "image/svg+xml"]],
+  ["/agent-pi.svg", ["agent-pi.svg", "image/svg+xml"]],
+  ["/agent-grok.png", ["agent-grok.png", "image/png"]],
+  ["/agent-kimi.png", ["agent-kimi.png", "image/png"]],
+  ["/agent-hermes.png", ["agent-hermes.png", "image/png"]],
+  ["/agent-qwen.png", ["agent-qwen.png", "image/png"]],
+  ["/agent-dsh.png", ["agent-dsh.png", "image/png"]],
+  ["/agent-muse.png", ["agent-muse.png", "image/png"]],
   ["/tokens.css", ["tokens.css", "text/css; charset=utf-8"]],
   ["/viewer.css", ["viewer.css", "text/css; charset=utf-8"]],
+  ["/desktop-ui.css", ["desktop-ui.css", "text/css; charset=utf-8"]],
   ["/grouped-view.js", ["grouped-view.js", "text/javascript; charset=utf-8"]],
   ["/viewer.js", ["viewer.js", "text/javascript; charset=utf-8"]],
+  ["/desktop-ui.js", ["desktop-ui.js", "text/javascript; charset=utf-8"]],
   ["/messages.js", ["messages.js", "text/javascript; charset=utf-8"]],
   ["/evidence.js", ["evidence.js", "text/javascript; charset=utf-8"]],
   ["/devices.js", ["devices.js", "text/javascript; charset=utf-8"]],
   ["/targets.js", ["targets.js", "text/javascript; charset=utf-8"]],
-  ...fonts.map((file): [string, string[]] => [`/fonts/${file}`, [`fonts/${file}`, "font/woff2"]]),
 ]);
 const imageTypes = new Map([
   [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".webp", "image/webp"],
@@ -74,6 +88,16 @@ function isConfirmedRun(value: unknown): value is { id: string; comments: number
   if (!value || typeof value !== "object" || Object.keys(value).length !== 2) return false;
   const { id, comments } = value as { id?: unknown; comments?: number };
   return isRunId(id) && typeof comments === "number" && Number.isSafeInteger(comments) && comments >= 0;
+}
+
+function parseSkillInstall(value: unknown): { agents: SkillInstallTarget[]; force: boolean } | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const record = value as Record<string, unknown>;
+  if (!Object.keys(record).every((key) => key === "agents" || key === "force")) return;
+  if (!Array.isArray(record.agents) || record.agents.length === 0) return;
+  if (!record.agents.every(isSkillInstallTarget)) return;
+  if (record.force !== undefined && typeof record.force !== "boolean") return;
+  return { agents: [...new Set(record.agents)], force: Boolean(record.force) };
 }
 
 function parseRunDeletion(value: unknown) {
@@ -138,6 +162,7 @@ function summarizeProjects(runs: Run[], defaultProject?: ProjectMetadata) {
 export type StartViewerOptions = {
   port?: number;
   assetsDir?: string;
+  desktopSessionToken?: string;
 };
 
 function readSeaAsset(key: string): Buffer | undefined {
@@ -168,6 +193,8 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
   const store = new RunStore(dataDir);
   const readAsset = resolveAssetReader(options.assetsDir);
   const listenPort = options.port ?? 0;
+  const rawDesktopToken = (options.desktopSessionToken ?? process.env.ALIBAI_DESKTOP_SESSION_TOKEN ?? "").trim();
+  const desktopTokenBuffer = rawDesktopToken.length >= 32 ? Buffer.from(rawDesktopToken, "utf8") : null;
   let defaultProject: ProjectMetadata | undefined;
   if (root) {
     try {
@@ -221,18 +248,83 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
     const site = request.headers["sec-fetch-site"];
     if (path !== "/" && site && site !== "same-origin" && site !== "none") return text(403, "Forbidden.");
     const sameOrigin = !request.headers.origin || request.headers.origin === `http://${request.headers.host}`;
+    const hasStrictOrigin = typeof request.headers.origin === "string" &&
+      request.headers.origin === `http://${request.headers.host}`;
+    const hasValidDesktopToken = () => {
+      if (!desktopTokenBuffer) return false;
+      const provided = request.headers["x-alibai-desktop-token"];
+      if (typeof provided !== "string") return false;
+      const candidate = Buffer.from(provided.trim(), "utf8");
+      return candidate.length === desktopTokenBuffer.length && timingSafeEqual(candidate, desktopTokenBuffer);
+    };
+    const contentType = () => request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
     const acceptsJson = () => {
       if (!sameOrigin) {
         text(403, "Forbidden.");
         return false;
       }
-      if (request.headers["content-type"]?.split(";", 1)[0].trim() !== "application/json") {
+      if (contentType() !== "application/json") {
         text(415, "Expected application/json.");
         return false;
       }
       return true;
     };
     try {
+      if (path === "/api/skills") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
+        if (!hasValidDesktopToken()) return text(403, "Forbidden.");
+        if (request.method === "GET") return json(inspectSkills());
+        response.setHeader("Allow", "GET");
+        return text(405, "Method not allowed.");
+      }
+      if (path === "/api/skills/install") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        if (!hasValidDesktopToken() || !hasStrictOrigin) return text(403, "Forbidden.");
+        if (request.headers["content-type"]?.split(";", 1)[0].trim() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid skill install request.");
+        }
+        const parsed = parseSkillInstall(body.value);
+        if (!parsed) return text(400, "Invalid skill install request.");
+        return json(installSkillsForAgents(parsed.agents, parsed.force));
+      }
+      if (path === "/api/desktop/cleanup") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        const rawOrigin = request.headers.origin;
+        const explicitSameOrigin = typeof rawOrigin === "string" &&
+          rawOrigin.length > 0 &&
+          rawOrigin !== "null" &&
+          rawOrigin === `http://${request.headers.host}`;
+        const explicitSameOriginSite = site === "same-origin";
+        if (!hasValidDesktopToken() || !explicitSameOrigin || !explicitSameOriginSite) {
+          return text(403, "Forbidden.");
+        }
+        if (contentType() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid cleanup request.");
+        }
+        const parsed = parseCleanupRequest(body.value);
+        if (!parsed) return text(400, "Invalid cleanup request.");
+        if (parsed.scope === "skills" || parsed.scope === "skills_and_data") sharedConfigDir();
+        if (parsed.scope === "skills_and_data" || parsed.scope === "pending_runs") sharedDataDir();
+        return json(await runDesktopCleanup(store, parsed.scope, root));
+      }
       if (path === "/api/devices") {
         if (request.method === "GET") return json(await loadDeviceState(root));
         if (request.method === "PUT") {
@@ -284,12 +376,17 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
         return text(405, "Method not allowed.");
       }
       if (path === "/api/runs/delete") {
-        sharedDataDir();
         if (request.method !== "POST") {
           response.setHeader("Allow", "POST");
           return text(405, "Method not allowed.");
         }
-        if (!acceptsJson()) return;
+        if (!hasStrictOrigin || (site !== undefined && site !== "same-origin")) {
+          return text(403, "Forbidden.");
+        }
+        if (contentType() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        sharedDataDir();
         const body = await readJson(request);
         if ("status" in body) {
           request.resume();

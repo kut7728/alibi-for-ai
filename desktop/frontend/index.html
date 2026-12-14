@@ -8,41 +8,55 @@
   <style>
     :root {
       color-scheme: light dark;
-      --paper: #F3F4F7;
-      --surface: #FFFFFF;
-      --surface-2: #E9ECF1;
-      --line: #D6DAE2;
-      --brand-accent: #E0582E;
-      --brand-accent-hover: #C94B24;
-      --brand-accent-ink: #FFFFFF;
-      --brand-wordmark: #14171D;
-      --brand-subtitle: #5A6172;
-      --status-text: #5A6172;
-      --fail: #C2332A;
-      --fail-bg: #FBE5E2;
-      --fail-line: #F0C2BC;
+      --al-bg: #F5F5F7;
+      --al-surface: #FFFFFF;
+      --al-surface-2: #ECECF0;
+      --al-fill: #E3E3E8;
+      --al-separator: #D2D2D7;
+      --al-control-border: #808086;
+      --al-label: #1D1D1F;
+      --al-label-2: #636368;
+      --al-accent: #E0582E;
+      --al-on-accent: #0E0E0F;
+      --al-fail: #D70015;
+      --al-fail-bg: #FDECEE;
+      --al-focus: var(--al-accent);
+      --al-shadow-card: 0 1px 2px rgba(0, 0, 0, .04);
+      --al-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Apple SD Gothic Neo", "Pretendard", "Segoe UI", system-ui, sans-serif;
+      --al-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      --al-radius-md: 10px;
+      --al-radius-lg: 16px;
+      --al-radius-pill: 999px;
+      --al-control-h: 32px;
+      --al-ease: cubic-bezier(.2, .8, .2, 1);
+      --al-dur: 180ms;
     }
 
     @media (prefers-color-scheme: dark) {
       :root {
-        --paper: #0E1014;
-        --surface: #161A21;
-        --surface-2: #1E232C;
-        --line: #2A313C;
-        --brand-accent: #F2754B;
-        --brand-accent-hover: #FF875E;
-        --brand-accent-ink: #160D0A;
-        --brand-wordmark: #F3F4F7;
-        --brand-subtitle: #A3AAB8;
-        --status-text: #A3AAB8;
-        --fail: #F06A5E;
-        --fail-bg: #3B1815;
-        --fail-line: #612924;
+        --al-bg: #0E0E0F;
+        --al-surface: #1C1C1E;
+        --al-surface-2: #2C2C2E;
+        --al-fill: #2C2C2E;
+        --al-separator: #38383A;
+        --al-control-border: #6E6E73;
+        --al-label: #F5F5F7;
+        --al-label-2: #A1A1A6;
+        --al-accent: #F2754B;
+        --al-on-accent: #0E0E0F;
+        --al-fail: #FF6680;
+        --al-fail-bg: #3A1219;
+        --al-shadow-card: none;
       }
     }
 
     * {
       box-sizing: border-box;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--al-focus);
+      outline-offset: 2px;
     }
 
     html,
@@ -55,9 +69,9 @@
       display: grid;
       place-items: center;
       padding: 24px;
-      background: var(--paper);
-      color: var(--brand-wordmark);
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "IBM Plex Sans", system-ui, sans-serif;
+      background: var(--al-bg);
+      color: var(--al-label);
+      font-family: var(--al-font-sans);
       -webkit-font-smoothing: antialiased;
     }
 
@@ -68,9 +82,10 @@
       gap: 20px;
       width: min(440px, 100%);
       padding: 36px 40px;
-      border-radius: 14px;
-      background: var(--surface);
-      border: 1px solid var(--line);
+      border-radius: var(--al-radius-lg);
+      background: var(--al-surface);
+      box-shadow: var(--al-shadow-card);
+      border: 1px solid var(--al-separator);
       text-align: center;
     }
 
@@ -81,19 +96,19 @@
     }
 
     .brand-accent-fill {
-      fill: var(--brand-accent);
+      fill: var(--al-accent);
     }
 
     .brand-accent-stroke {
-      stroke: var(--brand-accent);
+      stroke: var(--al-accent);
     }
 
     .brand-wordmark {
-      fill: var(--brand-wordmark);
+      fill: var(--al-label);
     }
 
     .brand-subtitle {
-      fill: var(--brand-subtitle);
+      fill: var(--al-label-2);
     }
 
     .status {
@@ -104,11 +119,11 @@
       margin: 0;
       font-size: 13px;
       line-height: 1.4;
-      color: var(--status-text);
+      color: var(--al-label-2);
     }
 
     .shell[data-state="failed"] .status {
-      color: var(--fail);
+      color: var(--al-fail);
       font-weight: 600;
     }
 
@@ -116,13 +131,13 @@
       width: 8px;
       height: 8px;
       flex: 0 0 auto;
-      border-radius: 999px;
-      background: var(--brand-accent);
+      border-radius: var(--al-radius-pill);
+      background: var(--al-accent);
       animation: alibai-pulse 1.4s ease-in-out infinite;
     }
 
     .shell[data-state="failed"] .pulse {
-      background: var(--fail);
+      background: var(--al-fail);
       animation: none;
       opacity: 1;
     }
@@ -131,11 +146,10 @@
       width: 100%;
       margin: 0;
       padding: 10px 12px;
-      border-radius: 8px;
-      background: var(--fail-bg);
-      border: 1px solid var(--fail-line);
-      color: var(--brand-wordmark);
-      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      border-radius: var(--al-radius-md);
+      background: var(--al-fail-bg);
+      color: var(--al-fail);
+      font-family: var(--al-font-mono);
       font-size: 12px;
       line-height: 1.45;
       text-align: left;
@@ -152,39 +166,47 @@
 
     .btn {
       appearance: none;
-      border-radius: 8px;
-      padding: 8px 16px;
-      font: inherit;
-      font-size: 13px;
-      font-weight: 600;
-      line-height: 1.25;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: var(--al-control-h);
+      border: 0;
+      border-radius: var(--al-radius-pill);
+      padding: 0 16px;
+      font: 600 13px/1 var(--al-font-sans);
       cursor: pointer;
-      transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+      transition: filter var(--al-dur) var(--al-ease), transform var(--al-dur) var(--al-ease);
+    }
+
+    .btn:hover:not(:disabled) {
+      filter: brightness(.96);
+    }
+
+    .btn:active:not(:disabled) {
+      transform: scale(.97);
     }
 
     .btn:disabled {
-      opacity: 0.6;
-      cursor: default;
+      opacity: 0.45;
+      cursor: not-allowed;
+      filter: none;
+      transform: none;
     }
 
     .btn-primary {
-      border: 1px solid transparent;
-      background: var(--brand-accent);
-      color: var(--brand-accent-ink);
-    }
-
-    .btn-primary:hover:not(:disabled) {
-      background: var(--brand-accent-hover);
+      background: var(--al-accent);
+      color: var(--al-on-accent);
     }
 
     .btn-secondary {
-      border: 1px solid var(--line);
-      background: var(--surface-2);
-      color: var(--brand-wordmark);
+      background: var(--al-fill);
+      color: var(--al-label);
     }
 
-    .btn-secondary:hover:not(:disabled) {
-      border-color: var(--brand-subtitle);
+    @media (prefers-color-scheme: dark) {
+      .btn:hover:not(:disabled) {
+        filter: brightness(1.15);
+      }
     }
 
     [hidden] {
@@ -206,6 +228,12 @@
       .pulse {
         animation: none;
         opacity: 1;
+      }
+      .btn {
+        transition: none;
+      }
+      .btn:active:not(:disabled) {
+        transform: none;
       }
     }
   </style>
