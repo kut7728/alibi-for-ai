@@ -335,6 +335,12 @@
       stEditInitialAppDefault: false,
       stEditInitialWebDefault: false,
       stSelectedPresetName: "",
+      stPresetDeleteConfirmName: null,
+      stPresetDeleteLastTriggerName: null,
+
+      // Language persistence error state
+      languageError: null,
+      languageBusy: false,
 
       // Start step (Step 5)
       promptVariant: "ui", // 'ui' | 'logic'
@@ -1480,7 +1486,53 @@
       await host.refreshRuns();
     }
 
+    function focusSettingsTabButton(tabId, preferNarrow = false) {
+      if (!overlayEl) return;
+      const narrowBtn = overlayEl.querySelector(`.al-settings-tabs button[data-settings-tab-narrow="${tabId}"]`);
+      const sidebarBtn = overlayEl.querySelector(`.al-settings-nav button[data-settings-tab="${tabId}"]`);
+      const closeBtn = overlayEl.querySelector('button[data-settings-close="true"]');
+      const candidates = preferNarrow
+        ? [narrowBtn, sidebarBtn, closeBtn]
+        : [sidebarBtn, narrowBtn, closeBtn];
+      for (const el of candidates) {
+        if (el && !el.disabled && typeof el.focus === "function" && el.offsetParent !== null) {
+          el.focus({ preventScroll: true });
+          return;
+        }
+      }
+      if (closeBtn && !closeBtn.disabled && typeof closeBtn.focus === "function") {
+        closeBtn.focus({ preventScroll: true });
+      }
+    }
+
+    async function selectDesktopLanguage(code) {
+      if (code === host.getLocale()) {
+        if (state.languageError) {
+          state.languageError = null;
+          render();
+        }
+        return;
+      }
+      state.languageBusy = true;
+      state.languageError = null;
+      render();
+      try {
+        const result = await host.setLocale(code);
+        if (result && result.ok === false && !result.stale) {
+          state.languageError = result.error || t("stGeneralLangSaveError");
+          showToast(t("stGeneralLangSaveError"), "fail");
+        }
+      } catch (err) {
+        state.languageError = String(err?.message ?? err ?? t("stGeneralLangSaveError"));
+        showToast(t("stGeneralLangSaveError"), "fail");
+      } finally {
+        state.languageBusy = false;
+        render();
+      }
+    }
+
     async function openOnboarding() {
+      if (state.cleanupBusy) return;
       state.obSessionSeq++;
       state.obNavToken++;
       resetSkillsSessionTransient();
@@ -1520,50 +1572,65 @@
     }
 
     async function openSettings(tab = "general", triggerCheck = false) {
+      const normalizedTab = ["general", "cli", "agents", "devices", "updates"].includes(tab) ? tab : "general";
       const wasOpen = state.mode === "settings";
+
+      // Protect in-flight cleanup IPC: never close, reset, or switch away while cleanup is running.
+      if (wasOpen && state.cleanupBusy) {
+        return;
+      }
+
+      // Preserve open pre-write confirmation dialogs (cleanup or preset delete) on repeated tray re-entry.
+      if (wasOpen && (state.cleanupConfirmScope || state.stPresetDeleteConfirmName)) {
+        return;
+      }
+
       if (!wasOpen) {
         const ae = document.activeElement;
         lastFocusBeforeSettings = ae && ae !== document.body && (!overlayEl || !overlayEl.contains(ae))
           ? ae
           : document.getElementById("settings-toggle");
-      }
-      state.obSessionSeq++;
-      state.obNavToken++;
-      resetSkillsSessionTransient();
-      resetOnboardingTransientState();
-      state.mode = "settings";
-      state.settingsTab = ["general", "cli", "agents", "devices", "updates"].includes(tab) ? tab : "general";
-      state.skillsLastResult = null;
-      state.skillsManualPick = false;
-      state.skillsShowAddDrawer = false;
-      state.stUndetectedExpanded = false;
-      state.stDevicesMode = "list";
-      state.cleanupConfirmScope = null;
-      state.cleanupLastTriggerScope = null;
-      state.cleanupActiveScope = null;
-      state.cleanupBusy = false;
-      state.cleanupResult = null;
-      render();
-      if (!wasOpen) {
-        const initialFocus =
-          overlayEl?.querySelector(`.al-settings-nav button[data-settings-tab="${state.settingsTab}"]`) ||
-          overlayEl?.querySelector(`button[data-settings-close="true"]`);
-        if (initialFocus && typeof initialFocus.focus === "function" && initialFocus.offsetParent !== null) {
-          initialFocus.focus({ preventScroll: true });
-        } else {
-          const fallbackFocus =
-            overlayEl?.querySelector(`.al-settings-tabs button[data-settings-tab-narrow="${state.settingsTab}"]`) ||
-            overlayEl?.querySelector(`button[data-settings-close="true"]`);
-          fallbackFocus?.focus?.({ preventScroll: true });
+        state.obSessionSeq++;
+        state.obNavToken++;
+        resetSkillsSessionTransient();
+        resetOnboardingTransientState();
+        state.mode = "settings";
+        state.settingsTab = normalizedTab;
+        state.skillsLastResult = null;
+        state.skillsManualPick = false;
+        state.skillsShowAddDrawer = false;
+        state.stUndetectedExpanded = false;
+        state.stDevicesMode = "list";
+        state.cleanupConfirmScope = null;
+        state.cleanupLastTriggerScope = null;
+        state.cleanupActiveScope = null;
+        state.cleanupBusy = false;
+        state.cleanupResult = null;
+        state.stPresetDeleteConfirmName = null;
+        state.stPresetDeleteLastTriggerName = null;
+        state.languageError = null;
+        render();
+        focusSettingsTabButton(state.settingsTab);
+      } else {
+        const tabChanged = state.settingsTab !== normalizedTab;
+        if (tabChanged) {
+          state.skillsForceOverwriteTargets.clear();
+          state.skillsConflictTarget = null;
+          state.settingsTab = normalizedTab;
+          state.skillsShowAddDrawer = false;
+          render();
+          focusSettingsTabButton(state.settingsTab);
         }
       }
+
+      const skipDevicesReload = wasOpen && state.stDevicesMode === "edit";
       await Promise.all([
         loadCliStatus(),
         loadSkills(false),
-        loadDevices(false),
+        skipDevicesReload ? Promise.resolve() : loadDevices(false),
         loadUpdaterStatus(),
       ]);
-      if (triggerCheck) {
+      if (triggerCheck && !state.cleanupBusy) {
         await triggerUpdateCheck();
       }
     }
@@ -1581,6 +1648,9 @@
         state.cleanupLastTriggerScope = null;
         state.cleanupActiveScope = null;
         state.cleanupResult = null;
+        state.stPresetDeleteConfirmName = null;
+        state.stPresetDeleteLastTriggerName = null;
+        state.languageError = null;
         state.mode = null;
         render();
         const target = restoreEl && restoreEl.isConnected
@@ -1588,6 +1658,67 @@
           : document.getElementById("settings-toggle");
         if (target && typeof target.focus === "function") {
           target.focus({ preventScroll: true });
+        }
+      }
+    }
+
+    function openPresetDeleteConfirm(name) {
+      if (state.devicesBusy || state.cleanupBusy) return;
+      state.stPresetDeleteConfirmName = name;
+      state.stPresetDeleteLastTriggerName = name;
+      render();
+      const cancelBtn = overlayEl?.querySelector('button[data-preset-delete-cancel="true"]');
+      if (cancelBtn && typeof cancelBtn.focus === "function") {
+        cancelBtn.focus({ preventScroll: true });
+      }
+    }
+
+    function dismissPresetDeleteConfirm() {
+      if (state.devicesBusy) return;
+      const restoreName = state.stPresetDeleteLastTriggerName || state.stPresetDeleteConfirmName;
+      state.stPresetDeleteConfirmName = null;
+      render();
+      if (restoreName) {
+        const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
+        const trigger = overlayEl?.querySelector(`button[data-focus-key="st-preset-delete:${esc(restoreName)}"]`);
+        if (trigger && typeof trigger.focus === "function") {
+          trigger.focus({ preventScroll: true });
+          return;
+        }
+      }
+      focusSettingsTabButton("devices");
+    }
+
+    async function executePresetDelete(name) {
+      if (state.devicesBusy) return;
+      state.devicesBusy = true;
+      state.devicesError = null;
+      render();
+      let deleted = false;
+      try {
+        await sendDeviceChange({ action: "delete", name });
+        state.stPresetDeleteConfirmName = null;
+        state.stPresetDeleteLastTriggerName = null;
+        if (state.stSelectedPresetName === name) state.stSelectedPresetName = "";
+        deleted = true;
+        showToast(t("stDevicesDeletedToast", { name }));
+      } catch (err) {
+        state.stPresetDeleteConfirmName = null;
+        state.devicesError = String(err?.message ?? err);
+      } finally {
+        state.devicesBusy = false;
+        render();
+        if (deleted) {
+          const fallback =
+            overlayEl?.querySelector('button[data-focus-key="st-devices-create-first"]') ||
+            overlayEl?.querySelector('button[data-focus-key="st-devices-new"]');
+          if (fallback && typeof fallback.focus === "function") {
+            fallback.focus({ preventScroll: true });
+          } else {
+            focusSettingsTabButton("devices");
+          }
+        } else {
+          focusSettingsTabButton("devices");
         }
       }
     }
@@ -2117,6 +2248,7 @@
       dialog.setAttribute("aria-describedby", descId);
       dialog.dataset.cleanupDialog = "true";
       dialog.dataset.cleanupDialogScope = scope;
+      dialog.tabIndex = -1;
 
       dialog.addEventListener("keydown", (ev) => {
         if (ev.key !== "Tab") return;
@@ -2137,6 +2269,77 @@
       backdrop.addEventListener("click", (ev) => {
         if (ev.target === backdrop && !state.cleanupBusy) {
           dismissCleanupConfirm();
+        }
+      });
+      return backdrop;
+    }
+
+    function renderPresetDeleteConfirmDialog() {
+      const name = state.stPresetDeleteConfirmName;
+      if (!name) return null;
+      const titleId = "al-preset-delete-dialog-title";
+      const descId = "al-preset-delete-dialog-desc";
+      const defLabel = state.deviceData ? defaultBadgeLabel(state.deviceData, name) : "";
+
+      const cancelBtn = node("button", "al-btn al-btn--outline", t("stDevicesCancel"));
+      cancelBtn.type = "button";
+      cancelBtn.disabled = state.devicesBusy;
+      cancelBtn.dataset.presetDeleteCancel = "true";
+      cancelBtn.dataset.focusKey = "st-preset-delete-cancel";
+      cancelBtn.addEventListener("click", () => dismissPresetDeleteConfirm());
+
+      const confirmBtn = node("button", "al-btn al-btn--danger",
+        state.devicesBusy ? t("stDevicesDeletingCta") : t("stDevicesDeleteConfirmCta"),
+      );
+      confirmBtn.type = "button";
+      confirmBtn.disabled = state.devicesBusy;
+      confirmBtn.dataset.presetDeleteConfirm = name;
+      confirmBtn.dataset.focusKey = "st-preset-delete-confirm";
+      confirmBtn.addEventListener("click", () => void executePresetDelete(name));
+
+      const titleEl = node("h2", "al-cleanup-dialog__title", t("stDevicesDeleteConfirmTitle", { name }));
+      titleEl.id = titleId;
+
+      const descEl = node("p", "al-cleanup-dialog__desc", t("stDevicesDeleteConfirmDesc"));
+      descEl.id = descId;
+
+      const defaultNote = defLabel
+        ? node("p", "al-cleanup-dialog__desc", t("stDevicesDeleteConfirmDefaultNote", { scope: defLabel }))
+        : null;
+
+      const dialog = node("div", "al-cleanup-dialog",
+        titleEl,
+        descEl,
+        defaultNote,
+        node("div", "al-cleanup-dialog__actions", cancelBtn, confirmBtn),
+      );
+      dialog.setAttribute("role", "alertdialog");
+      dialog.setAttribute("aria-modal", "true");
+      dialog.setAttribute("aria-labelledby", titleId);
+      dialog.setAttribute("aria-describedby", descId);
+      dialog.dataset.presetDeleteDialog = "true";
+      dialog.dataset.presetDeleteName = name;
+      dialog.tabIndex = -1;
+
+      dialog.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Tab") return;
+        const focusables = [...dialog.querySelectorAll("button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex='-1'])")];
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+        }
+      });
+
+      const backdrop = node("div", "al-cleanup-modal-backdrop", dialog);
+      backdrop.addEventListener("click", (ev) => {
+        if (ev.target === backdrop && !state.devicesBusy) {
+          dismissPresetDeleteConfirm();
         }
       });
       return backdrop;
@@ -2680,8 +2883,7 @@
           btn.dataset.obLang = code;
           btn.setAttribute("aria-pressed", String(host.getLocale() === code));
           btn.addEventListener("click", () => {
-            host.setLocale(code);
-            render();
+            void selectDesktopLanguage(code);
           });
           langSeg.append(btn);
         }
@@ -2693,6 +2895,13 @@
           ),
           langSeg,
         );
+
+        if (state.languageError) {
+          const langErr = node("div", "al-st-row__err", createIcon("alert"), node("span", "", state.languageError));
+          langErr.setAttribute("role", "alert");
+          langErr.dataset.stLangError = "true";
+          content.append(langErr);
+        }
 
         if (state.obFinishError) {
           const errBanner = buildBanner("fail", "alert", t("obFinishSaveErrorTitle"), state.obFinishError);
@@ -2837,6 +3046,7 @@
         // Sticky toolbar (top of scrollable list)
         const redetectBtn = node("button", "ob-linkbtn", createIcon("refresh"), t("obAgentsRedetect"));
         redetectBtn.type = "button";
+        redetectBtn.dataset.focusKey = "st-agents-redetect";
         redetectBtn.disabled = state.skillsBusy;
         redetectBtn.dataset.obAgentsRedetect = "true";
         redetectBtn.addEventListener("click", async () => {
@@ -4331,15 +4541,16 @@
         { id: "updates", label: t("stNavUpdates"), icon: "update", alert: updateAlert, alertLabel: t("stBadgeNewVersion") },
       ];
 
-      const switchSettingsTab = (tabId) => {
+      const switchSettingsTab = (tabId, preferNarrow = false) => {
+        if (state.cleanupBusy || state.cleanupConfirmScope || state.stPresetDeleteConfirmName) return;
         if (state.settingsTab !== tabId) {
           state.skillsForceOverwriteTargets.clear();
           state.skillsConflictTarget = null;
         }
         state.settingsTab = tabId;
         state.skillsShowAddDrawer = false;
-        state.stDevicesMode = "list";
         render();
+        focusSettingsTabButton(tabId, preferNarrow);
       };
 
       const nav = node("nav", "al-settings-nav");
@@ -4362,9 +4573,10 @@
           alertDot,
         );
         btn.type = "button";
+        btn.disabled = state.cleanupBusy;
         btn.dataset.settingsTab = item.id;
         if (state.settingsTab === item.id) btn.setAttribute("aria-current", "page");
-        btn.addEventListener("click", () => switchSettingsTab(item.id));
+        btn.addEventListener("click", () => switchSettingsTab(item.id, false));
         nav.append(btn);
 
         const narrowDot = item.alert ? node("span", "al-settings-tabs__dot") : null;
@@ -4375,9 +4587,10 @@
           narrowDot,
         );
         narrowBtn.type = "button";
+        narrowBtn.disabled = state.cleanupBusy;
         narrowBtn.dataset.settingsTabNarrow = item.id;
         if (state.settingsTab === item.id) narrowBtn.setAttribute("aria-current", "page");
-        narrowBtn.addEventListener("click", () => switchSettingsTab(item.id));
+        narrowBtn.addEventListener("click", () => switchSettingsTab(item.id, true));
         narrowTabs.append(narrowBtn);
       }
 
@@ -4402,9 +4615,17 @@
           const b = node("button", "", label);
           b.type = "button";
           b.dataset.stLang = code;
+          if (state.languageBusy) b.setAttribute("aria-busy", "true");
           b.setAttribute("aria-pressed", String(host.getLocale() === code));
-          b.addEventListener("click", () => { host.setLocale(code); render(); });
+          b.addEventListener("click", () => { void selectDesktopLanguage(code); });
           langSeg.append(b);
+        }
+
+        let langErr = null;
+        if (state.languageError) {
+          langErr = node("div", "al-st-row__err", createIcon("alert"), node("span", "", state.languageError));
+          langErr.setAttribute("role", "alert");
+          langErr.dataset.stLangError = "true";
         }
 
         const themeSeg = node("div", "al-seg");
@@ -4434,6 +4655,7 @@
           node("div", "al-st-row al-st-row--keep",
             node("div", "al-st-row__main", node("div", "al-st-row__title", t("languageLabel"))),
             node("div", "al-st-row__ctl", langSeg),
+            langErr,
           ),
           node("div", "al-st-row",
             node("div", "al-st-row__main", node("div", "al-st-row__title", t("theme"))),
@@ -4659,6 +4881,7 @@
         if (!needsPriv && !hasFail) {
           manageAction = node("button", `al-btn${status === "not_installed" ? " al-btn--prominent" : ""}`, manageLabel);
           manageAction.type = "button";
+          manageAction.dataset.focusKey = "st-cli-manage";
           manageAction.disabled = state.cliBusy;
           manageAction.addEventListener("click", () => {
             if (status === "broken_symlink") void runCliRepair();
@@ -4743,6 +4966,7 @@
 
         const redetectBtn = node("button", "al-btn", createIcon("refresh"), t("obAgentsRedetect"));
         redetectBtn.type = "button";
+        redetectBtn.dataset.focusKey = "st-agents-redetect";
         redetectBtn.disabled = state.skillsBusy;
         redetectBtn.addEventListener("click", async () => {
           await loadSkills(true);
@@ -4813,6 +5037,7 @@
           const sharedActionBtn = node("button", "al-btn",
             shared.status === "outdated" ? t("stAgentsUpdateSharedCta") : t("stAgentsInstallSharedCta"));
           sharedActionBtn.type = "button";
+          sharedActionBtn.dataset.focusKey = "st-agents-shared-action";
           sharedActionBtn.disabled = state.skillsBusy;
           sharedActionBtn.addEventListener("click", () => void installSelectedSkills([SHARED_SKILL_ID]));
           sharedCtl.append(sharedActionBtn);
@@ -5011,6 +5236,7 @@
         );
         submitBtn.type = "button";
         submitBtn.dataset.stAgentsApply = "true";
+        submitBtn.dataset.focusKey = "st-agents-submit";
         submitBtn.disabled = state.skillsBusy || submitTargets.length === 0;
         submitBtn.addEventListener("click", () => void installSelectedSkills(submitTargets));
 
@@ -5028,6 +5254,7 @@
 
         const rescanBtn = node("button", "al-btn", createIcon("refresh"), t("stDevicesRescan"));
         rescanBtn.type = "button";
+        rescanBtn.dataset.focusKey = "st-devices-rescan";
         rescanBtn.disabled = state.devicesBusy;
         rescanBtn.addEventListener("click", async () => {
           await loadDevices(false);
@@ -5068,11 +5295,13 @@
           }
           state.stEditCustomWidth = "";
           render();
+          overlayEl?.querySelector("#al-st-preset-name")?.focus?.({ preventScroll: true });
         };
 
         if (state.stDevicesMode !== "edit") {
           const newBtn = node("button", "al-btn", createIcon("plus"), t("stDevicesNewPreset"));
           newBtn.type = "button";
+          newBtn.dataset.focusKey = "st-devices-new";
           newBtn.addEventListener("click", () => openEditor(null));
           headerActions.push(newBtn);
         }
@@ -5087,43 +5316,52 @@
           const saveSettingsPreset = async (allowOverwrite) => {
             const nextName = (state.stEditName || "").trim() || t("obDevicesDefaultPresetName");
             const isNew = state.stEditingOriginalName === null;
+            const isRename = Boolean(state.stEditingOriginalName && state.stEditingOriginalName !== nextName);
             if (isNew && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, nextName)) {
               state.stOverwriteConflictName = nextName;
               state.devicesError = null;
               render();
               return;
             }
+            const editedPreset = buildEditorPresetPayload(
+              state.stEditSelectedTargetKeys,
+              state.stEditTargetCatalog,
+              state.stEditWebWidths,
+            );
+            const defaultScopes = {};
+            if (state.stEditAppDefault !== state.stEditInitialAppDefault) {
+              defaultScopes.app = state.stEditAppDefault;
+            }
+            if (state.stEditWebDefault !== state.stEditInitialWebDefault) {
+              defaultScopes.web = state.stEditWebDefault;
+            }
+            const hasDefaultScopeChanges = Object.keys(defaultScopes).length > 0;
             state.devicesBusy = true;
             state.devicesError = null;
             render();
+            let saved = false;
             try {
-              if (state.stEditingOriginalName && state.stEditingOriginalName !== nextName) {
+              if (isRename) {
                 await sendDeviceChange({
                   action: "rename",
                   name: state.stEditingOriginalName,
                   newName: nextName,
+                  preset: editedPreset,
+                  ...(hasDefaultScopeChanges ? { defaultScopes } : {}),
+                });
+              } else {
+                await sendDeviceChange({
+                  action: "save",
+                  name: nextName,
+                  preset: editedPreset,
+                  createOnly: isNew && !allowOverwrite,
+                  ...(hasDefaultScopeChanges ? { defaultScopes } : {}),
                 });
               }
-              await sendDeviceChange({
-                action: "save",
-                name: nextName,
-                preset: buildEditorPresetPayload(
-                  state.stEditSelectedTargetKeys,
-                  state.stEditTargetCatalog,
-                  state.stEditWebWidths,
-                ),
-                createOnly: isNew && !allowOverwrite,
-              });
-              await applyEditedPlatformDefaults(
-                nextName,
-                state.stEditAppDefault,
-                state.stEditWebDefault,
-                state.stEditInitialAppDefault,
-                state.stEditInitialWebDefault,
-              );
               state.stOverwriteConflictName = null;
               state.stDevicesMode = "list";
               state.stSelectedPresetName = nextName;
+              saved = true;
               showToast(t("obDevicesToastSaved", { name: nextName }));
             } catch (err) {
               if (err?.status === 409 && isNew && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, nextName)) {
@@ -5135,6 +5373,15 @@
             } finally {
               state.devicesBusy = false;
               render();
+              if (saved) {
+                const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
+                const editTarget = overlayEl?.querySelector(`button[data-focus-key="st-preset-edit:${esc(nextName)}"]`);
+                if (editTarget && typeof editTarget.focus === "function") {
+                  editTarget.focus({ preventScroll: true });
+                } else {
+                  focusSettingsTabButton("devices");
+                }
+              }
             }
           };
 
@@ -5155,6 +5402,7 @@
 
           const appDefSwitch = node("button", "al-switch");
           appDefSwitch.type = "button";
+          appDefSwitch.dataset.focusKey = "st-edit-app-default";
           appDefSwitch.setAttribute("role", "switch");
           appDefSwitch.setAttribute("aria-checked", String(state.stEditAppDefault));
           appDefSwitch.setAttribute("aria-label", t("stDevicesDefaultAppLabel"));
@@ -5162,6 +5410,7 @@
 
           const webDefSwitch = node("button", "al-switch");
           webDefSwitch.type = "button";
+          webDefSwitch.dataset.focusKey = "st-edit-web-default";
           webDefSwitch.setAttribute("role", "switch");
           webDefSwitch.setAttribute("aria-checked", String(state.stEditWebDefault));
           webDefSwitch.setAttribute("aria-label", t("stDevicesDefaultWebLabel"));
@@ -5171,6 +5420,7 @@
           if (state.stOverwriteConflictName) {
             const overwriteBtn = node("button", "al-btn al-btn--danger", t("obDevicesOverwriteCta"));
             overwriteBtn.type = "button";
+            overwriteBtn.dataset.focusKey = "st-edit-overwrite";
             overwriteBtn.disabled = state.devicesBusy;
             overwriteBtn.addEventListener("click", () => void saveSettingsPreset(true));
             conflictRow = node("div", "al-st-row",
@@ -5215,6 +5465,7 @@
                 `${dev.device} · ${dev.os}`,
               );
               chip.type = "button";
+              chip.dataset.focusKey = `st-edit-mobile:${key}`;
               chip.setAttribute("aria-pressed", String(activeChip));
               chip.addEventListener("click", () => {
                 if (activeChip) {
@@ -5235,6 +5486,7 @@
                 `${saved.device} · ${saved.os} (${t("stDevicesOfflineBadge")})`,
               );
               chip.type = "button";
+              chip.dataset.focusKey = `st-edit-mobile:${key}`;
               chip.setAttribute("aria-pressed", String(activeChip));
               chip.addEventListener("click", () => {
                 if (activeChip) {
@@ -5258,6 +5510,7 @@
               `${w}px`,
             );
             chip.type = "button";
+            chip.dataset.focusKey = `st-edit-web-width:${w}`;
             chip.setAttribute("aria-pressed", String(activeChip));
             chip.addEventListener("click", () => {
               if (activeChip) state.stEditWebWidths = state.stEditWebWidths.filter((x) => x !== w);
@@ -5268,6 +5521,7 @@
           }
           const customInput = node("input", "al-input al-input--sm");
           customInput.type = "number";
+          customInput.dataset.focusKey = "st-edit-custom-width";
           customInput.min = "240";
           customInput.max = "3840";
           customInput.placeholder = t("obDevicesCustomWidthPlaceholder");
@@ -5275,6 +5529,7 @@
           customInput.addEventListener("input", () => { state.stEditCustomWidth = customInput.value; });
           const addBtn = node("button", "al-btn", createIcon("plus"), t("obDevicesAddWidth"));
           addBtn.type = "button";
+          addBtn.dataset.focusKey = "st-edit-add-width";
           addBtn.addEventListener("click", () => {
             const val = Number.parseInt(state.stEditCustomWidth, 10);
             if (!Number.isInteger(val) || val < 240 || val > 3840) {
@@ -5299,15 +5554,25 @@
 
           const cancelBtn = node("button", "al-btn", t("stDevicesCancel"));
           cancelBtn.type = "button";
+          cancelBtn.dataset.focusKey = "st-edit-cancel";
           cancelBtn.addEventListener("click", () => {
+            const returnName = state.stEditingOriginalName;
             state.stOverwriteConflictName = null;
+            state.devicesError = null;
             state.stDevicesMode = "list";
             render();
+            if (returnName) {
+              const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
+              overlayEl?.querySelector(`button[data-focus-key="st-preset-edit:${esc(returnName)}"]`)?.focus?.({ preventScroll: true });
+            } else {
+              overlayEl?.querySelector('button[data-focus-key="st-devices-new"]')?.focus?.({ preventScroll: true });
+            }
           });
 
           const totalEditTargets = state.stEditSelectedTargetKeys.length + state.stEditWebWidths.length;
           const saveBtn = node("button", "al-btn al-btn--prominent", t("stDevicesSaveChanges"));
           saveBtn.type = "button";
+          saveBtn.dataset.focusKey = "st-edit-save";
           saveBtn.disabled = state.devicesBusy || totalEditTargets === 0;
           saveBtn.addEventListener("click", () => void saveSettingsPreset(false));
 
@@ -5328,6 +5593,7 @@
         } else if (names.length === 0) {
           const createFirstBtn = node("button", "al-btn al-btn--prominent al-st-empty__cta", createIcon("plus"), t("stDevicesCreateFirst"));
           createFirstBtn.type = "button";
+          createFirstBtn.dataset.focusKey = "st-devices-create-first";
           createFirstBtn.addEventListener("click", () => openEditor(null));
           paneBody.append(
             node("div", "al-st-empty",
@@ -5361,6 +5627,7 @@
             if (!isDef) {
               const defBtn = node("button", "al-btn", t("stDevicesSetDefault"));
               defBtn.type = "button";
+              defBtn.dataset.focusKey = `st-preset-default:${name}`;
               defBtn.disabled = state.devicesBusy;
               defBtn.addEventListener("click", async (ev) => {
                 ev.stopPropagation();
@@ -5379,24 +5646,18 @@
             }
             const editBtn = node("button", "al-btn", t("stDevicesEdit"));
             editBtn.type = "button";
+            editBtn.dataset.focusKey = `st-preset-edit:${name}`;
             editBtn.addEventListener("click", (ev) => { ev.stopPropagation(); openEditor(name); });
             end.append(editBtn);
 
             const delBtn = node("button", "al-btn al-btn--danger", t("stDevicesDelete"));
             delBtn.type = "button";
+            delBtn.dataset.presetDeleteTrigger = name;
+            delBtn.dataset.focusKey = `st-preset-delete:${name}`;
             delBtn.disabled = state.devicesBusy;
-            delBtn.addEventListener("click", async (ev) => {
+            delBtn.addEventListener("click", (ev) => {
               ev.stopPropagation();
-              state.devicesBusy = true;
-              try {
-                await sendDeviceChange({ action: "delete", name });
-                showToast(t("stDevicesDeletedToast", { name }));
-              } catch (err) {
-                state.devicesError = String(err?.message ?? err);
-              } finally {
-                state.devicesBusy = false;
-                render();
-              }
+              openPresetDeleteConfirm(name);
             });
             end.append(delBtn);
 
@@ -5437,11 +5698,14 @@
           phase === "checking" ? t("stUpdatesChecking") : t("stUpdatesCheckCta"),
         );
         checkBtn.type = "button";
+        checkBtn.dataset.focusKey = "st-updates-check";
         checkBtn.disabled = phase === "checking" || phase === "downloading" || phase === "installing";
         checkBtn.addEventListener("click", () => void triggerUpdateCheck());
 
         const autoSwitch = node("button", "al-switch");
         autoSwitch.type = "button";
+        autoSwitch.dataset.stAutoCheckUpdates = "true";
+        autoSwitch.dataset.focusKey = "st-updates-auto-check";
         autoSwitch.setAttribute("role", "switch");
         autoSwitch.setAttribute("aria-checked", String(Boolean(up.autoCheckEnabled)));
         autoSwitch.setAttribute("aria-label", t("stUpdatesAutoTitle"));
@@ -5465,6 +5729,7 @@
           const retryBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obRecheck"));
           retryBtn.type = "button";
           retryBtn.dataset.stUpdatesRetry = "true";
+          retryBtn.dataset.focusKey = "st-updates-retry";
           retryBtn.addEventListener("click", () => void triggerUpdateCheck());
           appErr = node("div", "al-st-row__extra",
             node("div", "al-st-row__err", createIcon("alert"), node("span", "", up.error || t("stUpdatesErrorDesc"))),
@@ -5495,6 +5760,7 @@
         if (phase === "available" || phase === "downloading" || phase === "installing") {
           const installBtn = node("button", "al-btn al-btn--prominent", t("stUpdatesInstallRestart"));
           installBtn.type = "button";
+          installBtn.dataset.focusKey = "st-updates-install";
           installBtn.disabled = phase !== "available";
           installBtn.addEventListener("click", () => void triggerUpdateInstall());
 
@@ -5571,10 +5837,12 @@
           );
           jumpBtn.type = "button";
           jumpBtn.dataset.stUpdatesJumpAgents = "true";
+          jumpBtn.dataset.focusKey = "st-updates-jump-agents";
           jumpBtn.addEventListener("click", () => {
             state.skillsSelected = new Set(outdatedAgents.filter((a) => !a.usesSharedPathOnly).map((a) => a.id));
             state.settingsTab = "agents";
             render();
+            focusSettingsTabButton("agents");
           });
           syncedRows.append(
             node("div", "al-st-row",
@@ -5622,7 +5890,7 @@
       win.setAttribute("aria-modal", "true");
       win.setAttribute("aria-label", t("desktopSettingsTitle"));
       win.addEventListener("keydown", (ev) => {
-        if (ev.key !== "Tab" || state.cleanupConfirmScope) return;
+        if (ev.key !== "Tab" || state.cleanupConfirmScope || state.stPresetDeleteConfirmName) return;
         const focusables = [...win.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
           .filter((el) => el.offsetParent !== null);
         if (focusables.length === 0) return;
@@ -5638,9 +5906,9 @@
       });
 
       const shell = node("div", "al-settings-shell", win);
-      const backdrop = node("div", "al-desktop-overlay al-desktop-overlay--modal", shell, renderCleanupConfirmDialog());
+      const backdrop = node("div", "al-desktop-overlay al-desktop-overlay--modal", shell, renderCleanupConfirmDialog(), renderPresetDeleteConfirmDialog());
       backdrop.addEventListener("click", (ev) => {
-        if ((ev.target === backdrop || ev.target === shell) && !state.cleanupConfirmScope && !state.cleanupBusy) closeOverlay();
+        if ((ev.target === backdrop || ev.target === shell) && !state.cleanupConfirmScope && !state.stPresetDeleteConfirmName && !state.cleanupBusy) closeOverlay();
       });
       return backdrop;
     }
@@ -5691,12 +5959,16 @@
       if (d.cleanupConfirm) return `button[data-cleanup-confirm="${esc(d.cleanupConfirm)}"]`;
       if (d.cleanupPending) return `button[data-cleanup-pending="true"]`;
       if (d.cleanupDismiss) return `button[data-cleanup-dismiss="true"]`;
+      if (d.presetDeleteCancel) return `button[data-preset-delete-cancel="true"]`;
+      if (d.presetDeleteConfirm) return `button[data-preset-delete-confirm="${esc(d.presetDeleteConfirm)}"]`;
+      if (d.presetDeleteTrigger) return `button[data-preset-delete-trigger="${esc(d.presetDeleteTrigger)}"]`;
       if (d.settingsTab) return `button[data-settings-tab="${esc(d.settingsTab)}"]`;
       if (d.settingsTabNarrow) return `button[data-settings-tab-narrow="${esc(d.settingsTabNarrow)}"]`;
       if (d.settingsClose) return `button[data-settings-close="true"]`;
       if (d.stLang) return `button[data-st-lang="${esc(d.stLang)}"]`;
       if (d.stTheme) return `button[data-st-theme="${esc(d.stTheme)}"]`;
       if (d.stAutostart) return `button[data-st-autostart="true"]`;
+      if (d.stAutoCheckUpdates) return `button[data-st-auto-check-updates="true"]`;
       if (d.stReopenOnboarding) return `button[data-st-reopen-onboarding="true"]`;
       if (d.stUndetectedToggle) return `button[data-st-undetected-toggle="true"]`;
       if (d.stSelectAllAgents) return `button[data-st-select-all-agents="true"]`;
@@ -5731,7 +6003,8 @@
             [".al-settings-pane-body", overlayEl.querySelector(".al-settings-pane-body")?.scrollTop ?? null],
           ]
         : [];
-      const activeEl = sameView && overlayEl.contains(document.activeElement) ? document.activeElement : null;
+      const prevOverlayHadFocus = Boolean(overlayEl && overlayEl.contains(document.activeElement));
+      const activeEl = sameView && prevOverlayHadFocus ? document.activeElement : null;
       const focusSelector = activeEl ? captureFocusSelector(activeEl) : null;
       const selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
       const selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
@@ -5767,6 +6040,21 @@
             const target = overlayEl.querySelector(sel);
             if (target) target.scrollTop = top;
           }
+        }
+      }
+
+      // Guarantee Settings focus never falls back to document.body after a re-render.
+      if (state.mode === "settings" && prevOverlayHadFocus && !overlayEl.contains(document.activeElement)) {
+        if (state.cleanupConfirmScope) {
+          const el = overlayEl.querySelector('button[data-cleanup-cancel="true"]:not([disabled])') ||
+            overlayEl.querySelector('[data-cleanup-dialog="true"]');
+          el?.focus?.({ preventScroll: true });
+        } else if (state.stPresetDeleteConfirmName) {
+          const el = overlayEl.querySelector('button[data-preset-delete-cancel="true"]:not([disabled])') ||
+            overlayEl.querySelector('[data-preset-delete-dialog="true"]');
+          el?.focus?.({ preventScroll: true });
+        } else {
+          focusSettingsTabButton(state.settingsTab);
         }
       }
     }
@@ -5829,10 +6117,17 @@
           ev.preventDefault();
           if (state.mode === "settings") closeOverlay();
           else void openSettings("general");
+        } else if (ev.key === "Escape" && state.mode === "settings" && state.cleanupBusy) {
+          ev.preventDefault();
+          ev.stopPropagation();
         } else if (ev.key === "Escape" && state.mode === "settings" && state.cleanupConfirmScope) {
           ev.preventDefault();
           ev.stopPropagation();
           dismissCleanupConfirm();
+        } else if (ev.key === "Escape" && state.mode === "settings" && state.stPresetDeleteConfirmName) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          dismissPresetDeleteConfirm();
         } else if (ev.key === "Escape" && state.mode === "settings") {
           ev.preventDefault();
           closeOverlay();
@@ -5883,12 +6178,19 @@
       render();
     }
 
+    function reportLanguageError(error) {
+      state.languageError = error || t("stGeneralLangSaveError");
+      showToast(t("stGeneralLangSaveError"), "fail");
+      render();
+    }
+
     return {
       init,
       openOnboarding,
       openSettings,
       closeOverlay,
       syncExternal,
+      reportLanguageError,
       isActive: () => active,
       getState: () => ({ mode: state.mode, obStep: state.obStep, settingsTab: state.settingsTab }),
     };

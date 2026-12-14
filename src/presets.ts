@@ -321,6 +321,14 @@ export async function changeConfig(
               stateChanged = true;
             }
           }
+        } else if ((change.action === "save" || change.action === "rename") && !change.screen && change.defaultScopes) {
+          for (const screen of ["app", "web"] as const) {
+            if (change.defaultScopes[screen] === false &&
+                defaultForScreen(legacyInfo.raw, screen) !== undefined && !cleared.has(screen)) {
+              cleared.add(screen);
+              stateChanged = true;
+            }
+          }
         }
         if (stateChanged) {
           const nextEntry: LegacyFileState = {

@@ -2378,6 +2378,7 @@ label.ob-agent-row__name {
 .al-settings-pane-title {
   margin: 0;
   margin-right: auto;
+  min-width: 0;
   font-family: var(--al-font-display);
   font-size: 15px;
   font-weight: 700;
@@ -2392,6 +2393,12 @@ label.ob-agent-row__name {
   align-items: center;
   gap: 8px;
   flex: none;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.al-settings-pane-actions > button[data-settings-close="true"] {
+  flex-shrink: 0;
 }
 
 .al-settings-tabs {
@@ -2531,6 +2538,7 @@ label.ob-agent-row__name {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  max-width: min(380px, 55%);
   max-width: min(380px, 55cqw);
   font-variant-numeric: tabular-nums;
 }
@@ -3025,7 +3033,148 @@ label.ob-agent-row__name {
   }
   .al-st-row--keep .al-st-row__val {
     text-align: right;
+    max-width: min(360px, 72%);
     max-width: min(360px, 72cqw);
+  }
+}
+
+/* Fallback for macOS 12.0 WKWebView (Safari 15) where CSS Container Queries are unsupported */
+@supports not (container-type: inline-size) {
+  @media (max-width: 739px) {
+    .al-mac-window--settings {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .al-settings-sidebar {
+      display: none;
+    }
+    .al-settings-tabs {
+      display: flex;
+      gap: 2px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--al-separator);
+      overflow-x: auto;
+      flex: none;
+      background: var(--al-bg);
+    }
+    .al-settings-tabs__item {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      min-width: 64px;
+      padding: 4px 8px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--al-label-2);
+      font-family: var(--al-font-sans);
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+      cursor: pointer;
+      flex: none;
+    }
+    .al-settings-tabs__item svg {
+      width: 18px;
+      height: 18px;
+    }
+    .al-settings-tabs__item[aria-current="page"] {
+      color: var(--al-accent-text);
+      background: var(--al-accent-soft);
+    }
+    .al-settings-tabs__dot {
+      position: absolute;
+      top: 4px;
+      right: 8px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--al-accent);
+    }
+    .al-settings-pane-header {
+      padding: 8px 16px;
+      height: auto;
+      min-height: 52px;
+      flex-wrap: wrap;
+    }
+    .al-settings-pane-actions {
+      flex-wrap: wrap;
+    }
+    .al-settings-pane-body {
+      padding: 4px 16px 20px;
+    }
+    .al-settings-pane-footer {
+      padding: 10px 16px;
+      flex-wrap: wrap;
+    }
+  }
+
+  @media (max-width: 574px), (min-width: 740px) and (max-width: 834px) {
+    .al-st-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .al-st-row--lead {
+      grid-template-columns: auto minmax(0, 1fr);
+    }
+    .al-st-row--lead .al-st-row__ctl {
+      grid-column: 2;
+    }
+    .al-st-row__ctl {
+      justify-content: flex-start;
+      flex-wrap: wrap;
+    }
+    .al-st-row__val {
+      text-align: left;
+      max-width: 100%;
+    }
+    .al-st-row--keep {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .al-st-row--keep .al-st-row__ctl {
+      justify-content: flex-end;
+    }
+    .al-st-row--keep .al-st-row__val {
+      text-align: right;
+      max-width: min(360px, 72%);
+    }
+  }
+
+  @media (max-width: 620px) {
+    .ob-agents-list,
+    .ob-agents-more {
+      margin-left: 1px;
+      padding-left: 10px;
+    }
+    .ob-agents-more {
+      grid-template-columns: 1fr;
+    }
+    .ob-step-heading.ob-step-heading--fixed {
+      margin-top: 10px;
+      padding-bottom: 6px;
+    }
+    .ob-step-heading--fixed h1 {
+      font-size: 20px;
+    }
+    .ob-step4-split {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
+    }
+    .ob-step4-meta__field {
+      flex: 1 1 100%;
+    }
+    .ob-step4-input {
+      flex: 1 1 0;
+      width: auto;
+      min-width: 0;
+    }
+  }
+
+  @media (max-width: 460px) {
+    .ob-step-heading--fixed p {
+      display: none;
+    }
   }
 }
 
@@ -3283,6 +3432,14 @@ label.ob-agent-row__name {
   font-weight: 700;
   color: var(--al-label);
   line-height: 1.3;
+}
+
+.al-cleanup-dialog__desc {
+  margin: 0;
+  font-size: var(--al-text-footnote);
+  line-height: 1.5;
+  color: var(--al-label-2);
+  overflow-wrap: anywhere;
 }
 
 .al-cleanup-dialog__section {
