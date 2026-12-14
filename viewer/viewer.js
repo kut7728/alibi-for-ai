@@ -71,7 +71,7 @@ const sameData = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const RUNS_TABLE_NARROW_MAX_WIDTH = 820;
 const RUNS_COL_STORAGE_KEY = "alibai-runs-columns";
 const RUNS_COL_MIN_TITLE = 170;
-const RUNS_COL_MIN_BRANCH = 136;
+const RUNS_COL_MIN_BRANCH = 188;
 const RUNS_COL_SELECT_W = 48;
 const RUNS_COL_EXHIBITS_W = 112;
 const RUNS_COL_STARTED_W = 134;
@@ -1316,10 +1316,12 @@ function showList() {
 
   function updateRows() {
     for (const { key, button } of buttons) button.setAttribute("aria-pressed", String(key === filter));
+    const activeProjectCount = (files?.projects ?? []).filter((project) => (project.count ?? 0) > 0).length;
+    const showMultiProjectPrefix = selectedProject === null && activeProjectCount > 1;
     const matching = visibleRuns();
     const nextRows = matching.map((run) => {
       const cached = cachedRows.get(run.id);
-      if (cached && sameData(cached.run, run)) return cached.row;
+      if (cached && cached.showMultiProjectPrefix === showMultiProjectPrefix && sameData(cached.run, run)) return cached.row;
       const result = run.verdict;
       const exhibits = [...run.steps, ...run.checks];
       const caseLink = link(run.title, `#case/${run.id}`);
@@ -1351,7 +1353,7 @@ function showList() {
       if (worktreeName) {
         const meta = el("span", "worktree-meta worktree-label");
         const projectName = run.project?.name;
-        const showProjectPrefix = selectedProject === null && (files?.projects?.length ?? 0) > 1 && projectName && projectName !== worktreeName;
+        const showProjectPrefix = showMultiProjectPrefix && projectName && projectName !== worktreeName;
         const displayWorktree = showProjectPrefix ? `${projectName} · ${worktreeName}` : worktreeName;
         setMiddleEllipsis(meta, displayWorktree);
         meta.title = showProjectPrefix ? `${projectName} · ${run.project.worktree}` : run.project.worktree;
@@ -1415,7 +1417,7 @@ function showList() {
       });
       row.setAttribute("role", "row");
       for (const cell of row.cells) cell.setAttribute("role", "cell");
-      cachedRows.set(run.id, { run, row });
+      cachedRows.set(run.id, { run, row, showMultiProjectPrefix });
       return row;
     });
     if (nextRows.length !== rows.children.length || nextRows.some((row, index) => row !== rows.children[index])) {

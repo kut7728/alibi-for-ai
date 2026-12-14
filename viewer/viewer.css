@@ -598,6 +598,10 @@ table.runs-table { font-variant-numeric: tabular-nums; }
 }
 .name-end {
   flex: none;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .branch-open,

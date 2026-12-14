@@ -5716,7 +5716,7 @@ test("Item #583: runs table final design renders App/Web outline icons, bottom l
   const appBranch = "fix/ticket-use-hold-confirmation-add-warning-tab";
   const appWorktree = "/tmp/synthetic-workspace/worktrees/qa-worktree-for-multiple-mobile-targets-a";
   const webFailBranch = "feat/login-form-error-message-spacing";
-  const priorBranch = "fix/payment-completion-layout";
+  const priorBranch = "fix/payment-completion-layout-suffixxyz";
   const priorWorktree = "/tmp/synthetic-workspace/worktrees/qa-responsive-checkout-review";
   const currentIso = `${nowYear}-06-14T06:27:59.000Z`;
   const failIso = `${nowYear}-06-14T02:04:18.000Z`;
@@ -6029,6 +6029,92 @@ test("Item #583: runs table final design renders App/Web outline icons, bottom l
   await evaluate('(() => { const s = document.querySelector(".search"); s.value = ""; s.dispatchEvent(new Event("input")); })()');
   await waitFor('!document.querySelector("table.runs-table").hidden');
   assert.equal(await evaluate('document.querySelector(".platform-legend").hidden'), false);
+
+  // 2b. Desktop minimum branch width (1280px & 830px): middle-ellipsis tail (-suffixxyz / -targets-a) stays unclipped inside label!
+  for (const w of [1280, 830]) {
+    await send("Emulation.setDeviceMetricsOverride", { width: w, height: 840, deviceScaleFactor: 2, mobile: false });
+    await waitFor('getComputedStyle(document.querySelector(".runs-table tbody")).display === "table-row-group"');
+    await evaluate('document.querySelector(\'[data-col-resize="title-branch"]\').focus()');
+    for (let step = 0; step < 12; step++) {
+      const atMax = await evaluate(`(() => {
+        const sep = document.querySelector('[data-col-resize="title-branch"]');
+        return Number(sep.getAttribute("aria-valuenow")) >= Number(sep.getAttribute("aria-valuemax"));
+      })()`);
+      if (atMax) break;
+      await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, modifiers: 8 });
+      await send("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, modifiers: 8 });
+    }
+    const minBranchAudit = await evaluate(`(() => {
+      const checkLabel = (el) => {
+        const labelRect = el.getBoundingClientRect();
+        const start = el.querySelector(".name-start");
+        const end = el.querySelector(".name-end");
+        const startRect = start.getBoundingClientRect();
+        const endRect = end.getBoundingClientRect();
+        return {
+          endText: end.textContent,
+          endInsideRight: endRect.right <= labelRect.right + 0.5,
+          endUnclipped: end.scrollWidth <= end.clientWidth + 0.5,
+          startVisible: startRect.width > 12,
+        };
+      };
+      const priorRow = document.querySelector('tbody tr[data-run-id="${priorWebRunId}"]');
+      const appRow = document.querySelector('tbody tr[data-run-id="${appRunId}"]');
+      const sep = document.querySelector('[data-col-resize="title-branch"]');
+      return {
+        atMax: Number(sep.getAttribute("aria-valuenow")) === Number(sep.getAttribute("aria-valuemax")),
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        branchTail: checkLabel(priorRow.querySelector(".branch-label")),
+        wtTail: checkLabel(appRow.querySelector(".worktree-label")),
+      };
+    })()`);
+    assert.deepEqual(minBranchAudit, {
+      atMax: true,
+      overflowX: false,
+      branchTail: { endText: "-suffixxyz", endInsideRight: true, endUnclipped: true, startVisible: true },
+      wtTail: { endText: "-targets-a", endInsideRight: true, endUnclipped: true, startVisible: true },
+    }, `desktop min branch tail check failed at ${w}px: ${JSON.stringify(minBranchAudit)}`);
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Home", code: "Home", windowsVirtualKeyCode: 36 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Home", code: "Home", windowsVirtualKeyCode: 36 });
+  }
+
+  // 2c. Auto-refresh project-count transitions (1+unassigned -> 2+unassigned -> 1+unassigned) refresh cached row worktree prefix!
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  const secondProjectRunId = "40000000-0000-4000-8000-000000000584";
+  const secondWorktree = "/tmp/second-workspace/worktrees/beta-feature-tree";
+  await mkdir(join(runs, secondProjectRunId), { recursive: true });
+  await saveJson(join(runs, secondProjectRunId), "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 2,
+    id: secondProjectRunId,
+    title: "Second project auto-refresh prefix check",
+    platform: "web",
+    createdAt: currentIso,
+    endedAt: currentIso,
+    verdict: "pass",
+    git: { ...sample.git, branch: "feat/second-project-refresh" },
+    project: { name: "second-mobile-app", commonDir: "/tmp/second-workspace/.git", worktree: secondWorktree },
+    steps: [],
+    checks: sample.checks.slice(0, 1).map((c) => ({ ...c, result: "pass" })),
+  });
+  await waitFor(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.textContent === "synthetic-mobile-app · qa-worktree-for-multiple-mobile-targets-a"`, 8000);
+  const twoProjectsState = await evaluate(`({
+    appWt: document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.textContent,
+    appWtTitle: document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.title,
+    secondWt: document.querySelector('tbody tr[data-run-id="${secondProjectRunId}"] .worktree-label')?.textContent,
+  })`);
+  assert.deepEqual(twoProjectsState, {
+    appWt: "synthetic-mobile-app · qa-worktree-for-multiple-mobile-targets-a",
+    appWtTitle: `synthetic-mobile-app · ${appWorktree}`,
+    secondWt: "second-mobile-app · beta-feature-tree",
+  });
+
+  await rm(join(runs, secondProjectRunId), { recursive: true, force: true });
+  await waitFor(`!document.querySelector('tbody tr[data-run-id="${secondProjectRunId}"]') && document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.textContent === "qa-worktree-for-multiple-mobile-targets-a"`, 8000);
+  assert.equal(
+    await evaluate(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.title`),
+    appWorktree,
+  );
 
   // 3. Narrow windows (640x480 and 390x530): compact timestamp visible, legend below list, zero overflow!
   for (const [w, h] of [[640, 480], [390, 530]]) {
