@@ -61,8 +61,7 @@ export type RunCleanupSkipReason =
   | "in_progress"
   | "invalid_run"
   | "ownership_uncertain"
-  | "symlink_boundary"
-  | "modified_since_initial";
+  | "symlink_boundary";
 export type RunCleanupRemoved = { id: string; title: string; path: string; bytes: number };
 export type RunCleanupSkipped = { id: string; title?: string; path: string; reason: RunCleanupSkipReason };
 export type RunCleanupFailed = {
@@ -71,7 +70,6 @@ export type RunCleanupFailed = {
   path: string;
   code: "permission_denied" | "locked" | "failed";
   error: string;
-  digest: string | null;
 };
 export type RunCleanupResult = {
   removed: RunCleanupRemoved[];
@@ -179,44 +177,6 @@ async function updatePendingManifest(
     },
     false,
   );
-}
-
-async function hashRunDirectoryTree(directory: string): Promise<string | null> {
-  const hash = createHash("sha256");
-  const walk = async (dir: string, relPrefix: string): Promise<boolean> => {
-    let entries: Dirent[];
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return false;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (relPrefix === "" && entry.name === ".lock") continue;
-      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      const full = join(dir, entry.name);
-      if (entry.isSymbolicLink()) {
-        hash.update(`S:${rel}\0`);
-      } else if (entry.isDirectory()) {
-        hash.update(`D:${rel}\0`);
-        if (!(await walk(full, rel))) return false;
-      } else if (entry.isFile()) {
-        const bytes = await readOptionalFile(full).catch(() => undefined);
-        if (bytes === undefined) return false;
-        hash.update(`F:${rel}:${bytes.length}\0`);
-        hash.update(bytes);
-        hash.update("\0");
-      } else {
-        hash.update(`O:${rel}\0`);
-      }
-    }
-    return true;
-  };
-  return (await walk(directory, "")) ? `live:${hash.digest("hex")}` : null;
-}
-
-function stagedRunDigest(runJsonSha256: string): string {
-  return `staged:${runJsonSha256}`;
 }
 
 function fileStamp(file: BigIntStats): string {
@@ -475,21 +435,15 @@ export class RunStore {
   }
 
   /**
-   * Deletes completed inspection runs (with screenshots & comments) while strictly
-   * preserving in-progress runs, invalid/unverified records, symlink boundaries, foreign
-   * files/folders, and any unrelated files under the data or runs directories.
-   *
-   * When `options.expectedRunDigests` is supplied (scoped retry), touches ONLY those exact
-   * run IDs whose immutable digest still matches the initial failed snapshot, and finishes
-   * previously manifest-staged `.cleanup-pending/<id>` entries without sweeping new runs.
+   * Deletes completed inspection runs (with screenshots & comments) and app-verified
+   * `.cleanup-pending/<id>` leftovers from prior failed cleanups, while strictly preserving
+   * in-progress runs, invalid/unverified records, symlink boundaries, foreign files/folders,
+   * and any unrelated files under the data or runs directories.
    */
-  async cleanupCompletedRuns(
-    options: { expectedRunDigests?: ReadonlyMap<string, string> } = {},
-  ): Promise<RunCleanupResult> {
+  async cleanupCompletedRuns(): Promise<RunCleanupResult> {
     const removed: RunCleanupRemoved[] = [];
     const skipped: RunCleanupSkipped[] = [];
     const failed: RunCleanupFailed[] = [];
-    const expectedDigests = options.expectedRunDigests ?? null;
     const pendingRoot = join(this.runs, ".cleanup-pending");
 
     for (const dir of [this.home, this.runs]) {
@@ -513,7 +467,6 @@ export class RunStore {
           path: dir,
           code: isPerm ? "permission_denied" : "failed",
           error: (error as Error).message,
-          digest: null,
         });
         return { removed, skipped, failed, alreadyAbsent: false };
       }
@@ -532,12 +485,11 @@ export class RunStore {
         path: this.runs,
         code: isPerm ? "permission_denied" : "failed",
         error: (error as Error).message,
-        digest: null,
       });
       return { removed, skipped, failed, alreadyAbsent: false };
     }
 
-    const handledIds = new Set<string>();
+    const blockedPendingIds = new Set<string>();
 
     // Phase 1: Finish previously staged completed runs recorded in `.cleanup-pending/manifest.json`.
     let pendingRootExists = false;
@@ -569,12 +521,10 @@ export class RunStore {
           for (const item of pendingEntries) {
             const name = item.name;
             const pendingRecord = join(pendingRoot, name);
-            const expectedDigest = expectedDigests ? expectedDigests.get(name) : undefined;
-            if (expectedDigests && expectedDigest === undefined) continue;
 
             if (item.isSymbolicLink()) {
               skipped.push({ id: name, path: pendingRecord, reason: "symlink_boundary" });
-              handledIds.add(name);
+              blockedPendingIds.add(name);
               continue;
             }
 
@@ -582,22 +532,9 @@ export class RunStore {
             if (!manifestEntry || !item.isDirectory() || name.length !== 36 || !runId.test(name)) {
               // Unrecorded or foreign entry inside `.cleanup-pending/`: NEVER auto-delete.
               skipped.push({ id: name, path: pendingRecord, reason: "ownership_uncertain" });
-              handledIds.add(name);
+              blockedPendingIds.add(name);
               continue;
             }
-
-            const entryDigest = stagedRunDigest(manifestEntry.runJsonSha256);
-            if (expectedDigest !== undefined && expectedDigest !== entryDigest) {
-              // On scoped retry, only touch this staged entry if its manifest digest matches
-              // the originally failed staged run (not a live run retry for the same UUID).
-              if (expectedDigest.startsWith("staged:")) {
-                skipped.push({ id: name, title: manifestEntry.title, path: pendingRecord, reason: "modified_since_initial" });
-                handledIds.add(name);
-              }
-              continue;
-            }
-
-            handledIds.add(name);
 
             let title = manifestEntry.title;
             let bytes = manifestEntry.bytes;
@@ -613,24 +550,26 @@ export class RunStore {
                   path: pendingRecord,
                   code: "permission_denied",
                   error: (error as Error).message,
-                  digest: entryDigest,
                 });
               } else {
                 skipped.push({ id: name, title, path: pendingRecord, reason: "ownership_uncertain" });
               }
+              blockedPendingIds.add(name);
               continue;
             }
 
             if (runJsonBytes !== undefined) {
               const actualSha = createHash("sha256").update(runJsonBytes).digest("hex");
               if (actualSha !== manifestEntry.runJsonSha256) {
-                skipped.push({ id: name, title, path: pendingRecord, reason: "modified_since_initial" });
+                skipped.push({ id: name, title, path: pendingRecord, reason: "ownership_uncertain" });
+                blockedPendingIds.add(name);
                 continue;
               }
               try {
                 const staged = await this.read(pendingRecord, name);
                 if (staged.run.verdict === undefined) {
                   skipped.push({ id: name, title: staged.run.title, path: pendingRecord, reason: "in_progress" });
+                  blockedPendingIds.add(name);
                   continue;
                 }
                 title = staged.run.title;
@@ -644,11 +583,11 @@ export class RunStore {
                     path: pendingRecord,
                     code: "permission_denied",
                     error: (error as Error).message,
-                    digest: entryDigest,
                   });
                 } else {
                   skipped.push({ id: name, title, path: pendingRecord, reason: "invalid_run" });
                 }
+                blockedPendingIds.add(name);
                 continue;
               }
             } else {
@@ -673,12 +612,13 @@ export class RunStore {
                   path: pendingRecord,
                   code: isPerm ? "permission_denied" : "failed",
                   error: (error as Error).message,
-                  digest: entryDigest,
                 });
+                blockedPendingIds.add(name);
                 continue;
               }
               if (remaining.length > 0) {
                 skipped.push({ id: name, title, path: pendingRecord, reason: "ownership_uncertain" });
+                blockedPendingIds.add(name);
                 continue;
               }
               bytes = 0;
@@ -716,13 +656,13 @@ export class RunStore {
                 path: pendingRecord,
                 code: isPerm ? "permission_denied" : "failed",
                 error: message,
-                digest: entryDigest,
               });
+              blockedPendingIds.add(name);
             }
           }
 
           // Prune stale manifest entries whose staged directory is already absent.
-          if (!expectedDigests && manifestRead.exists) {
+          if (manifestRead.exists) {
             const staleIds = Object.keys(manifest.entries).filter((id) => !presentPendingNames.has(id));
             if (staleIds.length > 0) {
               await updatePendingManifest(pendingRoot, (current) => {
@@ -747,26 +687,19 @@ export class RunStore {
           path: pendingRoot,
           code: isPerm ? "permission_denied" : "failed",
           error: (error as Error).message,
-          digest: null,
         });
       }
     }
 
-    // Phase 2: Inspect live runs in `this.runs` (scoped to `expectedRunDigests` when retrying).
+    // Phase 2: Inspect live runs in `this.runs`.
     const candidates = entries
       .filter((item) => item.name.length === 36 && runId.test(item.name))
-      .filter((item) => {
-        if (!expectedDigests) return true;
-        const expected = expectedDigests.get(item.name);
-        return expected !== undefined && expected.startsWith("live:");
-      })
-      .filter((item) => !handledIds.has(item.name))
+      .filter((item) => !blockedPendingIds.has(item.name))
       .sort((a, b) => a.name.localeCompare(b.name));
 
     for (const item of candidates) {
       const id = item.name;
       const directory = join(this.runs, id);
-      const expectedLiveDigest = expectedDigests ? expectedDigests.get(id) : undefined;
       if (item.isSymbolicLink()) {
         skipped.push({ id, path: directory, reason: "symlink_boundary" });
         continue;
@@ -779,7 +712,7 @@ export class RunStore {
       } catch (error) {
         if (hasCode(error, "ENOENT")) continue;
         if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) {
-          failed.push({ id, path: directory, code: "permission_denied", error: (error as Error).message, digest: null });
+          failed.push({ id, path: directory, code: "permission_denied", error: (error as Error).message });
         } else {
           skipped.push({ id, path: directory, reason: "invalid_run" });
         }
@@ -791,15 +724,8 @@ export class RunStore {
         continue;
       }
 
-      const preLockLiveDigest = await hashRunDirectoryTree(directory);
-      if (expectedLiveDigest !== undefined && preLockLiveDigest !== expectedLiveDigest) {
-        skipped.push({ id, title: stored.run.title, path: directory, reason: "modified_since_initial" });
-        continue;
-      }
-
       let detachedPendingPath: string | null = null;
       let detachedTitle = stored.run.title;
-      let failureDigest: string | null = preLockLiveDigest;
       try {
         const deleted = await this.withRunLock(directory, id, async (markLockMoved) => {
           const verifiedDir = await this.existingDirectory(id);
@@ -807,11 +733,6 @@ export class RunStore {
           const latest = await this.read(verifiedDir, id);
           if (latest.run.verdict === undefined) {
             return { status: "in_progress" as const, title: latest.run.title };
-          }
-          const lockedLiveDigest = await hashRunDirectoryTree(verifiedDir);
-          failureDigest = lockedLiveDigest;
-          if (expectedLiveDigest !== undefined && lockedLiveDigest !== expectedLiveDigest) {
-            return { status: "modified_since_initial" as const, title: latest.run.title };
           }
           const rawRunJson = await readOptionalFile(join(verifiedDir, "run.json"));
           if (rawRunJson === undefined) return null;
@@ -848,7 +769,6 @@ export class RunStore {
           }
 
           detachedPendingPath = pendingRecord;
-          failureDigest = stagedRunDigest(runJsonSha256);
           this.runCache.delete(id);
           this.commentCache.delete(id);
 
@@ -866,8 +786,6 @@ export class RunStore {
         if (!deleted) continue;
         if (deleted.status === "in_progress") {
           skipped.push({ id, title: deleted.title, path: directory, reason: "in_progress" });
-        } else if (deleted.status === "modified_since_initial") {
-          skipped.push({ id, title: deleted.title, path: directory, reason: "modified_since_initial" });
         } else {
           removed.push({ id: deleted.id, title: deleted.title, path: directory, bytes: deleted.bytes });
         }
@@ -882,7 +800,6 @@ export class RunStore {
           path: detachedPendingPath ?? directory,
           code: isPerm ? "permission_denied" : isLocked ? "locked" : "failed",
           error: message,
-          digest: failureDigest,
         });
       }
     }

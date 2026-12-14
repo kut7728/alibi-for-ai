@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
 import { resolveAssetsDir } from "./assets";
-import { CleanupRequestError, DesktopCleanupManager, parseCleanupRequest } from "./cleanup";
+import { parseCleanupRequest, runDesktopCleanup } from "./cleanup";
 import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } from "./desktop-app";
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
@@ -205,7 +205,6 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
     }
   }
   const snapshots = new WeakMap<object, Map<string, { body: string; etag: string }>>();
-  const cleanupManager = new DesktopCleanupManager();
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
@@ -323,14 +322,8 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
         const parsed = parseCleanupRequest(body.value);
         if (!parsed) return text(400, "Invalid cleanup request.");
         sharedConfigDir();
-        if (parsed.kind === "initial" && parsed.scope === "skills_and_data") sharedDataDir();
-        if (parsed.kind === "retry") sharedDataDir();
-        try {
-          return json(await cleanupManager.execute(store, parsed, root));
-        } catch (error) {
-          if (error instanceof CleanupRequestError) return text(400, error.message);
-          throw error;
-        }
+        if (parsed.scope === "skills_and_data") sharedDataDir();
+        return json(await runDesktopCleanup(store, parsed.scope, root));
       }
       if (path === "/api/devices") {
         if (request.method === "GET") return json(await loadDeviceState(root));

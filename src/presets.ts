@@ -503,7 +503,7 @@ export function selectPreset(state: ReturnType<typeof deviceState>, name?: strin
   return { source: "booted", preset: null, targets };
 }
 
-export type PresetsCleanupSkipReason = "ownership_uncertain" | "symlink_boundary" | "modified_since_initial";
+export type PresetsCleanupSkipReason = "ownership_uncertain" | "symlink_boundary";
 
 export type PresetsCleanupResult = {
   path: string;
@@ -512,12 +512,6 @@ export type PresetsCleanupResult = {
   alreadyAbsent: boolean;
   skipped: Array<{ path: string; reason: PresetsCleanupSkipReason }>;
   failed: Array<{ path: string; code: "permission_denied" | "locked" | "failed"; error: string }>;
-  /**
-   * Exact readable revision hash of `config.json` captured inside the config lock right before
-   * a failed mutation. Always `null` when locking or reading `config.json` failed, so an
-   * unreadable or locked config NEVER creates or refreshes a direct retry baseline.
-   */
-  retryableRevision: string | null;
 };
 
 /**
@@ -526,12 +520,9 @@ export type PresetsCleanupResult = {
  * project presets in `alibai.config.json` never reappear) and any other non-preset fields.
  * Never touches `desktop.json`, unrelated sibling files, or project `alibai.config.json`.
  */
-export async function clearSharedPresets(
-  options: { expectedRevision?: string | null } = {},
-): Promise<PresetsCleanupResult> {
+export async function clearSharedPresets(): Promise<PresetsCleanupResult> {
   const directory = sharedConfigDir();
   const path = sharedConfigPath();
-  let verifiedRetryableRevision: string | null = null;
   const empty = (alreadyAbsent: boolean): PresetsCleanupResult => ({
     path,
     removedPresets: [],
@@ -539,7 +530,6 @@ export async function clearSharedPresets(
     alreadyAbsent,
     skipped: [],
     failed: [],
-    retryableRevision: null,
   });
 
   try {
@@ -594,16 +584,6 @@ export async function clearSharedPresets(
 
       const rawContents = await readOptionalFile(path);
       if (rawContents === undefined) return empty(true);
-      const currentRevision = revisionHash(rawContents);
-
-      if (options.expectedRevision !== undefined) {
-        if (options.expectedRevision === null || currentRevision !== options.expectedRevision) {
-          return {
-            ...empty(false),
-            skipped: [{ path, reason: "modified_since_initial" }],
-          };
-        }
-      }
 
       let rawValue: unknown;
       try {
@@ -654,8 +634,6 @@ export async function clearSharedPresets(
         preserved[key] = value;
       }
 
-      // Only record a retryable revision AFTER holding the lock and verifying the exact readable config.
-      verifiedRetryableRevision = currentRevision;
       if (Object.keys(preserved).length > 0) {
         await saveJson(directory, sharedFileName, { presets: {}, ...preserved });
       } else {
@@ -669,7 +647,6 @@ export async function clearSharedPresets(
         alreadyAbsent: false,
         skipped: [],
         failed: [],
-        retryableRevision: null,
       };
     });
   } catch (error) {
@@ -680,7 +657,6 @@ export async function clearSharedPresets(
     return {
       ...empty(false),
       failed: [{ path, code: isPerm ? "permission_denied" : isLocked ? "locked" : "failed", error: message }],
-      retryableRevision: verifiedRetryableRevision,
     };
   }
 }

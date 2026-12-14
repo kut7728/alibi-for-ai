@@ -321,27 +321,21 @@ fn uninstall_cli_command(
     Ok(result)
 }
 
-fn build_sidecar_cleanup_payload(
-    scope: Option<&str>,
-    retry_id: Option<&str>,
-) -> Result<String, String> {
-    match (scope, retry_id) {
-        (Some(raw_scope), None) => match raw_scope {
-            "skills" | "skills_and_data" => Ok(format!(r#"{{"scope":"{raw_scope}"}}"#)),
-            _ => Err("Invalid desktop cleanup scope.".to_owned()),
-        },
-        (None, Some(raw_retry)) => {
-            if raw_retry.len() == 32
-                && raw_retry
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                Ok(format!(r#"{{"retryId":"{raw_retry}"}}"#))
-            } else {
-                Err("Invalid desktop cleanup retry identifier.".to_owned())
-            }
-        }
-        _ => Err("Desktop cleanup requires either scope or retryId.".to_owned()),
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopCleanupCommandRequest {
+    scope: String,
+}
+
+fn build_sidecar_cleanup_payload(value: &serde_json::Value) -> Result<String, String> {
+    let parsed: DesktopCleanupCommandRequest = serde_json::from_value(value.clone())
+        .map_err(|_| {
+            "Desktop cleanup accepts strictly { scope: \"skills\" | \"skills_and_data\" }."
+                .to_owned()
+        })?;
+    match parsed.scope.as_str() {
+        "skills" | "skills_and_data" => Ok(format!(r#"{{"scope":"{}"}}"#, parsed.scope)),
+        _ => Err("Invalid desktop cleanup scope.".to_owned()),
     }
 }
 
@@ -456,11 +450,13 @@ fn post_sidecar_desktop_cleanup(
 async fn run_desktop_cleanup_command(
     window: WebviewWindow,
     app: AppHandle,
-    scope: Option<String>,
-    retry_id: Option<String>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<serde_json::Value, String> {
     require_local_viewer_origin(&window, &app)?;
-    let payload_json = build_sidecar_cleanup_payload(scope.as_deref(), retry_id.as_deref())?;
+    let tauri::ipc::InvokeBody::Json(raw_body) = request.body() else {
+        return Err("Desktop cleanup requires a JSON request body.".to_owned());
+    };
+    let payload_json = build_sidecar_cleanup_payload(raw_body)?;
     let sidecar_url = app
         .state::<SidecarUrlState>()
         .0
@@ -1008,22 +1004,20 @@ mod origin_tests {
     #[test]
     fn validates_sidecar_cleanup_payload_strictly_without_allowing_paths() {
         assert_eq!(
-            build_sidecar_cleanup_payload(Some("skills"), None).unwrap(),
+            build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "skills" })).unwrap(),
             r#"{"scope":"skills"}"#
         );
         assert_eq!(
-            build_sidecar_cleanup_payload(Some("skills_and_data"), None).unwrap(),
+            build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "skills_and_data" }))
+                .unwrap(),
             r#"{"scope":"skills_and_data"}"#
         );
-        let valid_retry = "a".repeat(32);
-        assert_eq!(
-            build_sidecar_cleanup_payload(None, Some(&valid_retry)).unwrap(),
-            format!(r#"{{"retryId":"{valid_retry}"}}"#)
-        );
-        assert!(build_sidecar_cleanup_payload(Some("../etc"), None).is_err());
-        assert!(build_sidecar_cleanup_payload(None, Some("not-a-32-hex-token")).is_err());
-        assert!(build_sidecar_cleanup_payload(Some("skills"), Some(&valid_retry)).is_err());
-        assert!(build_sidecar_cleanup_payload(None, None).is_err());
+        let retry_token = "a".repeat(32);
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({ "retryId": retry_token })).is_err());
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "skills", "retryId": retry_token })).is_err());
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "skills", "path": "/etc/passwd" })).is_err());
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "../etc" })).is_err());
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({})).is_err());
     }
 
     #[test]

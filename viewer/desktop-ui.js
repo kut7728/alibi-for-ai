@@ -1507,40 +1507,34 @@
       }
     }
 
-    async function executeCleanup(scope, retryId = null) {
+    async function executeCleanup(scope) {
       if (state.cleanupBusy) return;
       const normalizedScope = scope === "all" ? "all" : "cli_and_skills";
-      const isRetry = Boolean(retryId);
-      const shouldRunCli = !isRetry;
       const seq = ++cleanupActionSeq;
       state.cleanupBusy = true;
       render();
 
       let cliResult = { removed: [], skipped: [], failed: [], alreadyAbsent: true, status: null };
-      if (shouldRunCli) {
-        try {
-          cliResult = await host.desktopInvoke("uninstall_cli_command");
-        } catch (err) {
-          cliResult = {
-            removed: [],
-            skipped: [],
-            failed: [{
-              path: state.cliStatus?.linkPath || "/usr/local/bin/alibai",
-              code: "failed",
-              error: String(err?.message ?? err),
-              manualCommand: null,
-            }],
-            alreadyAbsent: false,
-            status: null,
-          };
-        }
+      try {
+        cliResult = await host.desktopInvoke("uninstall_cli_command");
+      } catch (err) {
+        cliResult = {
+          removed: [],
+          skipped: [],
+          failed: [{
+            path: state.cliStatus?.linkPath || "/usr/local/bin/alibai",
+            code: "failed",
+            error: String(err?.message ?? err),
+            manualCommand: null,
+          }],
+          alreadyAbsent: false,
+          status: null,
+        };
       }
 
       let sidecarResult = null;
       let sidecarError = null;
-      const ipcPayload = isRetry
-        ? { scope: null, retryId }
-        : { scope: normalizedScope === "all" ? "skills_and_data" : "skills", retryId: null };
+      const ipcPayload = { scope: normalizedScope === "all" ? "skills_and_data" : "skills" };
       try {
         sidecarResult = await host.desktopInvoke("run_desktop_cleanup_command", ipcPayload);
       } catch (err) {
@@ -1556,22 +1550,11 @@
         (sidecarResult?.presets?.failed?.length ?? 0) > 0 ||
         Boolean(sidecarError);
       const hasFailure = cliFailed || sidecarFailed;
-      // Route to explicit "Review & Confirm Again" whenever CLI failed, IPC/response failed,
-      // the server flagged unproven/modified targets, or a failure has no proven retryId.
-      const requiresReconfirm =
-        cliFailed ||
-        Boolean(sidecarError) ||
-        Boolean(sidecarResult?.requiresReconfirm) ||
-        (sidecarFailed && !sidecarResult?.retryId);
-      const nextRetryId = requiresReconfirm ? null : (sidecarResult?.retryId ?? null);
 
       state.cleanupConfirmScope = null;
       state.cleanupBusy = false;
       state.cleanupResult = {
         scope: normalizedScope,
-        isRetry,
-        retryId: nextRetryId,
-        requiresReconfirm,
         cli: cliResult,
         skills: sidecarResult?.skills ?? null,
         runs: sidecarResult?.runs ?? null,
@@ -1581,16 +1564,14 @@
 
       // Immediately refresh CLI, Agents/Skills, Devices/Presets, and main viewer runs/empty state.
       // NEVER resets onboardingCompleted and NEVER auto-reinstalls CLI or skills.
-      if (shouldRunCli) {
-        if (cliResult?.status) {
-          state.cliStatus = cliResult.status;
-          state.cliActionError = null;
-          state.cliPermissionManualCmd = null;
-          state.cliConfirmSwitch = false;
-          state.cliPendingAction = null;
-        } else {
-          void loadCliStatus();
-        }
+      if (cliResult?.status) {
+        state.cliStatus = cliResult.status;
+        state.cliActionError = null;
+        state.cliPermissionManualCmd = null;
+        state.cliConfirmSwitch = false;
+        state.cliPendingAction = null;
+      } else {
+        void loadCliStatus();
       }
 
       state.skillsLastResult = null;
@@ -1635,7 +1616,6 @@
       if (reason === "custom_modified") return t("stCleanupReasonCustomModified");
       if (reason === "in_progress") return t("stCleanupReasonInProgress");
       if (reason === "invalid_run") return t("stCleanupReasonInvalidRun");
-      if (reason === "modified_since_initial") return t("stCleanupReasonModifiedSinceInitial");
       return t("stCleanupReasonOwnershipUncertain");
     }
 
@@ -1774,21 +1754,14 @@
             : t("stCleanupResultDoneTitle");
 
       const headerActions = [];
-      if (result.requiresReconfirm) {
+      if (hasFailures) {
         const reconfirmBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("stCleanupReconfirmCta"));
         reconfirmBtn.type = "button";
         reconfirmBtn.disabled = state.cleanupBusy;
         reconfirmBtn.dataset.cleanupReconfirm = "true";
-        // Opens explicit fresh confirmation dialog with zero writes until newly confirmed.
+        // Opens explicit fresh confirmation dialog with zero CLI or cleanup API calls until confirmed.
         reconfirmBtn.addEventListener("click", () => openCleanupConfirm(result.scope));
         headerActions.push(reconfirmBtn);
-      } else if (hasFailures && result.retryId) {
-        const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("stCleanupRetryCta"));
-        retryBtn.type = "button";
-        retryBtn.disabled = state.cleanupBusy;
-        retryBtn.dataset.cleanupRetry = "true";
-        retryBtn.addEventListener("click", () => void executeCleanup(result.scope, result.retryId));
-        headerActions.push(retryBtn);
       }
       const dismissBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("stCleanupDismissCta"));
       dismissBtn.type = "button";
@@ -1826,7 +1799,7 @@
 
       if (alreadyClean) {
         panel.append(node("p", "al-cleanup-result__sub", t("stCleanupResultAlreadyCleanDesc")));
-      } else if (result.requiresReconfirm) {
+      } else if (hasFailures) {
         panel.append(node("p", "al-cleanup-result__sub", t("stCleanupReconfirmHint")));
       }
 
@@ -5098,7 +5071,6 @@
       if (d.cleanupTrigger) return `button[data-cleanup-trigger="${esc(d.cleanupTrigger)}"]`;
       if (d.cleanupCancel) return `button[data-cleanup-cancel="true"]`;
       if (d.cleanupConfirm) return `button[data-cleanup-confirm="${esc(d.cleanupConfirm)}"]`;
-      if (d.cleanupRetry) return `button[data-cleanup-retry="true"]`;
       if (d.cleanupReconfirm) return `button[data-cleanup-reconfirm="true"]`;
       if (d.cleanupDismiss) return `button[data-cleanup-dismiss="true"]`;
       if (el.id) return `#${esc(el.id)}`;
