@@ -920,22 +920,25 @@ test("Settings 4 tabs: broken CLI repair, npm conflict, partial skill retry, out
   // Verify native Reduce Transparency attribute applied
   await waitFor('document.documentElement.dataset.reduceTransparency === "true"');
 
-  // Open Settings via Cmd+, keyboard shortcut
+  // Open Settings via Cmd+, keyboard shortcut -> opens General tab first
   await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true }))');
-  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "CLI"');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
 
-  // Verify broken CLI banner + sidebar 복구 badge + 1-click repair
+  // Switch to CLI tab and verify broken CLI inline error + sidebar alert dot + 1-click repair
+  assert.ok(await evaluate('Boolean(document.querySelector(\'[data-settings-tab="cli"] [data-alert-dot="cli"]\'))'));
   assert.match(await evaluate('document.querySelector(\'[data-settings-tab="cli"]\').textContent'), /복구/);
-  await evaluate('document.querySelector(".al-banner--fail .al-btn--prominent").click()');
-  await waitFor('window.__mock.repaired === true && !document.querySelector(".al-banner--fail")');
+  await evaluate('document.querySelector(\'[data-settings-tab="cli"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "CLI"');
+  await evaluate('document.querySelector(\'button[data-st-cli-repair="true"]\').click()');
+  await waitFor('window.__mock.repaired === true && !document.querySelector(\'button[data-st-cli-repair="true"]\')');
 
   // Verify npm PATH conflict + legacy < 0.10.0 alibai runs import guidance
   await evaluate('window.__mock.cliMode = "npm_conflict"');
-  await evaluate('document.querySelector(".al-settings-pane-body .al-btn--outline").click()');
+  await evaluate('document.querySelector(\'button[data-st-cli-recheck="true"]\').click()');
   await waitFor('document.querySelector(".al-code-card code")?.textContent === "npm uninstall -g alibai"');
   assert.match(await evaluate('document.querySelector(".al-settings-pane-body").textContent'), /alibai runs import/);
 
-  // Switch to Updates tab -> verify outdated skill alert banner & updater check
+  // Switch to Updates tab -> verify outdated skill row & updater check
   await evaluate('document.querySelector(\'[data-settings-tab="updates"]\').click()');
   await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "업데이트"');
   assert.match(await evaluate('document.querySelector(".al-settings-pane-body").textContent'), /앱에 포함된 CLI는 앱 업데이트 시 함께 갱신/);
@@ -949,18 +952,18 @@ test("Settings 4 tabs: broken CLI repair, npm conflict, partial skill retry, out
   assert.equal(await evaluate('window.__mock.installCalls'), 1);
 
   // Retry via "다시 확인" -> available again -> click "설치 후 재시작" -> downloading progress bar
-  await evaluate('Array.from(document.querySelectorAll(".al-banner--fail .al-btn")).find((b) => b.textContent.includes("다시 확인")).click()');
+  await evaluate('document.querySelector(\'button[data-st-updates-retry="true"]\').click()');
   await waitFor('document.querySelector(".al-settings-pane-body").textContent.includes("Alibai v0.2.0 업데이트 가능")');
   await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn")).find((b) => b.textContent.includes("설치 후 재시작")).click()');
   await waitFor('document.querySelector("progress.al-progress")?.value === 50');
   assert.equal(await evaluate('window.__mock.installCalls'), 2);
 
   // Click "에이전트 탭에서 업데이트" -> jumps straight to Agents tab with outdated claude pre-selected and local logos rendered!
-  await evaluate('Array.from(document.querySelectorAll(".al-banner .al-btn")).find((b) => b.textContent.includes("에이전트 탭에서 업데이트")).click()');
+  await evaluate('document.querySelector(\'button[data-st-updates-jump-agents="true"]\').click()');
   await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "에이전트"');
   assert.ok(await evaluate('document.querySelectorAll(".al-settings-pane-body img.al-agent-mark").length >= 2'));
 
-  // Test Devices tab preserves existing preset & shows shared notice
+  // Test Devices tab preserves existing preset & shows shared notice footnote
   await evaluate('document.querySelector(\'[data-settings-tab="devices"]\').click()');
   await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "테스트 기기"');
   await waitFor('document.querySelector(".al-settings-pane-body").textContent.includes("기존 프리셋")');
@@ -1509,7 +1512,7 @@ test("regression #5: shared presets collision protection, disconnected device & 
   await waitFor('document.querySelector(".al-settings-pane-body")?.textContent.includes("AppOnly")');
 
   // Click Edit on AppOnly
-  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-row")).find((r) => r.textContent.includes("AppOnly")).querySelectorAll("button").forEach((b) => { if (b.textContent === "편집") b.click(); })');
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-st-row")).find((r) => r.textContent.includes("AppOnly")).querySelectorAll("button").forEach((b) => { if (b.textContent === "편집") b.click(); })');
   await waitFor('Boolean(document.getElementById("al-st-preset-name"))');
   await waitFor('!Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn--prominent")).find((b) => b.textContent.includes("변경 저장"))?.disabled');
   assert.match(await evaluate('document.querySelector(".al-settings-pane-body").textContent'), /iPhone 15 Pro · iOS 17\.5 \(연결 안 됨\)/);
@@ -1534,7 +1537,7 @@ test("regression #5: shared presets collision protection, disconnected device & 
     input.dispatchEvent(new Event("input", { bubbles: true }));
   })()`);
   await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn--prominent")).find((b) => b.textContent.includes("변경 저장")).click()');
-  await waitFor('document.querySelector(".al-banner--fail")?.textContent.includes("이미 있습니다")');
+  await waitFor('document.querySelector(\'[data-st-overwrite-conflict="true"]\')?.textContent.includes("이미 있습니다")');
   const stillProtected = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
   assert.deepEqual(stillProtected.presets.WebOnly.web.widths, [1440]);
 });
@@ -1645,7 +1648,7 @@ test("regression #5 rescan-while-editing: preserves detected mobile target when 
 
   // Wait for Test Devices list and open Edit for AppOnly while iPhone 16 Pro IS detected!
   await waitFor('document.querySelector(".al-settings-pane-body")?.textContent.includes("AppOnly")');
-  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-row")).find((r) => r.textContent.includes("AppOnly")).querySelectorAll("button").forEach((b) => { if (b.textContent === "편집") b.click(); })');
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-st-row")).find((r) => r.textContent.includes("AppOnly")).querySelectorAll("button").forEach((b) => { if (b.textContent === "편집") b.click(); })');
   await waitFor('Boolean(document.getElementById("al-st-preset-name"))');
   await waitFor('!Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn--prominent")).find((b) => b.textContent.includes("변경 저장"))?.disabled');
   assert.match(await evaluate('document.querySelector(".al-settings-pane-body").textContent'), /iPhone 16 Pro · iOS 18\.2/);
@@ -1789,7 +1792,7 @@ test("edge-case #1: platform-qualified target keys preserve iOS and Android targ
   await loaded;
 
   await waitFor('document.querySelector(".al-settings-pane-body")?.textContent.includes("DualPlatform")');
-  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-row")).find((r) => r.textContent.includes("DualPlatform")).querySelectorAll("button").forEach((b) => { if (b.textContent === "편집") b.click(); })');
+  await evaluate('Array.from(document.querySelectorAll(".al-settings-pane-body .al-st-row")).find((r) => r.textContent.includes("DualPlatform")).querySelectorAll("button").forEach((b) => { if (b.textContent === "편집") b.click(); })');
   await waitFor('Boolean(document.getElementById("al-st-preset-name"))');
   await waitFor('!Array.from(document.querySelectorAll(".al-settings-pane-body .al-btn--prominent")).find((b) => b.textContent.includes("변경 저장"))?.disabled');
 
@@ -5951,4 +5954,248 @@ test("Item #564 Req 4: Step 3 agent i icon visual circle is ~half diameter with 
     };
   })()`);
   assert.equal(expandedScroll.fullyVisible, true, `640x480 expanded last row clipped: ${JSON.stringify(expandedScroll)}`);
+});
+
+test("Desktop Settings renewal: row-centric layout, General tab prefs, mouse & keyboard close + focus return, Agents disclosure, narrow Japanese zero-overflow, Light/Dark WCAG AA contrast, and CSP compliance", { skip: !chromium, timeout: 45000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude", "codex", "cursor"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") consoleErrors.push(params.exceptionDetails?.text || "exception");
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1060, height: 780, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__stRenewal = { autostart: false, langCalls: [], cliUninstallCalls: 0, cleanupCalls: 0 };
+      window.__TAURI__ = {
+        event: { listen: async () => () => {} },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return window.__stRenewal.autostart;
+            if (cmd === "set_autostart_enabled") {
+              window.__stRenewal.autostart = Boolean(args?.enabled);
+              return window.__stRenewal.autostart;
+            }
+            if (cmd === "set_desktop_language") {
+              window.__stRenewal.langCalls.push(args?.language);
+              return null;
+            }
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            if (cmd === "uninstall_cli_command") { window.__stRenewal.cliUninstallCalls++; return { removed: [], skipped: [], failed: [] }; }
+            if (cmd === "run_desktop_cleanup_command") { window.__stRenewal.cleanupCalls++; return {}; }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await loaded;
+  await waitFor("window.AlibaiDesktopUI && window.AlibaiDesktopUI.isActive()");
+
+  // 1. Open via gear button -> opens General tab by default, flat row-centric structure, zero inline styles!
+  await evaluate('document.getElementById("settings-toggle").focus(); document.getElementById("settings-toggle").click();');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+
+  const structure = await evaluate(`(() => {
+    const win = document.querySelector(".al-mac-window--settings");
+    const tabs = [...win.querySelectorAll(".al-settings-nav [data-settings-tab]")].map((b) => b.dataset.settingsTab);
+    return {
+      tabs,
+      hasFloatingGlassHeader: Boolean(win.querySelector(".al-settings-pane-header.al-glass")),
+      hasSidebarGlass: Boolean(win.querySelector(".al-settings-sidebar.al-glass")),
+      groupCards: win.querySelectorAll(".al-group").length,
+      pillBadges: win.querySelectorAll(".al-badge").length,
+      inlineStyleEls: win.querySelectorAll("[style]").length,
+      verText: win.querySelector(".al-settings-sidebar__ver")?.textContent?.trim(),
+    };
+  })()`);
+  assert.deepEqual(structure.tabs, ["general", "cli", "agents", "devices", "updates"]);
+  assert.equal(structure.hasFloatingGlassHeader, false);
+  assert.equal(structure.hasSidebarGlass, false);
+  assert.equal(structure.groupCards, 0);
+  assert.equal(structure.pillBadges, 0);
+  assert.equal(structure.inlineStyleEls, 0, "Settings DOM must not use inline styles blocked by CSP");
+  assert.equal(structure.verText, "Alibai v0.2.1");
+
+  // 2. General tab controls persist Language, Theme, and Launch at login
+  await evaluate('document.querySelector(\'button[data-st-theme="Dark"]\').click()');
+  assert.equal(await evaluate('document.documentElement.dataset.theme'), "dark");
+  await evaluate('document.querySelector(\'button[data-st-autostart="true"]\').click()');
+  await waitFor('document.querySelector(\'button[data-st-autostart="true"]\')?.getAttribute("aria-checked") === "true"');
+  assert.equal(await evaluate('window.__stRenewal.autostart'), true);
+
+  await evaluate('document.querySelector(\'button[data-st-lang="en"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "General"');
+  assert.ok((await evaluate('window.__stRenewal.langCalls')).includes("en"));
+  await evaluate('document.querySelector(\'button[data-st-lang="ko"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+
+  // 3. Keyboard Tab trap + Escape close restores focus to trigger; Close button & backdrop also close cleanly!
+  await evaluate(`(() => {
+    const win = document.querySelector(".al-mac-window--settings");
+    const focusables = [...win.querySelectorAll('button:not([disabled]), input:not([disabled])')].filter((el) => el.offsetParent !== null);
+    focusables.at(-1).focus();
+    win.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+  })()`);
+  assert.equal(await evaluate('document.activeElement?.dataset?.settingsTab'), "general", "Tab from last Settings control must wrap to first");
+
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+  await waitFor('!document.querySelector(".al-mac-window--settings")');
+  assert.equal(await evaluate('document.activeElement?.id'), "settings-toggle", "Escape close must restore focus to trigger");
+
+  // Reopen & close via mouse Close button
+  await evaluate('document.getElementById("settings-toggle").click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-settings-close="true"]\'))');
+  await evaluate('document.querySelector(\'button[data-settings-close="true"]\').click()');
+  await waitFor('!document.querySelector(".al-mac-window--settings")');
+
+  // Reopen & close via backdrop click
+  await evaluate('document.getElementById("settings-toggle").click()');
+  await waitFor('Boolean(document.querySelector(".al-desktop-overlay--modal"))');
+  await evaluate('document.querySelector(".al-desktop-overlay--modal").click()');
+  await waitFor('!document.querySelector(".al-mac-window--settings")');
+
+  // 4. Agents tab: undetected disclosure collapses 13 agents by default, expands on click, sticky footer shows selection count
+  await evaluate('void window.AlibaiDesktopUI.openSettings("agents")');
+  await waitFor('Boolean(document.querySelector(\'button[data-st-undetected-toggle="true"]\'))');
+  assert.equal(await evaluate('document.querySelector(\'button[data-st-undetected-toggle="true"]\').getAttribute("aria-expanded")'), "false");
+  assert.equal(await evaluate('document.getElementById("al-st-undetected-panel").hidden'), true);
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-settings-pane-footer"))'), true);
+
+  await evaluate('document.querySelector(\'button[data-st-undetected-toggle="true"]\').click()');
+  await waitFor('document.getElementById("al-st-undetected-panel")?.hidden === false');
+  assert.equal(await evaluate('document.querySelectorAll(".al-settings-pane-body input[data-agent-id]").length'), 16);
+
+  // 5. CLI tab: verify WCAG AA contrast in both Light and Dark themes + zero-write cleanup modal cancel
+  await evaluate('document.querySelector(\'[data-settings-tab="cli"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-cleanup-trigger="all"]\'))');
+  await evaluate('document.querySelector(\'button[data-cleanup-trigger="all"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'[data-cleanup-dialog="true"]\'))');
+  await evaluate('document.querySelector(\'button[data-cleanup-cancel="true"]\').click()');
+  await waitFor('!document.querySelector(\'[data-cleanup-dialog="true"]\')');
+  assert.equal(await evaluate('window.__stRenewal.cliUninstallCalls'), 0);
+  assert.equal(await evaluate('window.__stRenewal.cleanupCalls'), 0);
+
+  for (const theme of ["Light", "Dark"]) {
+    await evaluate(`document.querySelector('#settings button[data-theme="${theme}"]').click()`);
+    const contrast = await evaluate(`(() => {
+      const parse = (rgb) => rgb.match(/\\d+(\\.\\d+)?/g).slice(0, 3).map(Number);
+      const lum = ([r, g, b]) => [r, g, b].map((v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      }).reduce((a, v, i) => a + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const ratio = (c1, c2) => {
+        const l1 = lum(parse(c1)), l2 = lum(parse(c2));
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const activeNav = getComputedStyle(document.querySelector('.al-settings-nav__item[aria-current="page"]'));
+      const dangerBtn = getComputedStyle(document.querySelector('button[data-cleanup-trigger="all"]'));
+      const winBg = getComputedStyle(document.querySelector('.al-mac-window--settings')).backgroundColor;
+      const bodySub = getComputedStyle(document.querySelector('.al-st-row__sub'));
+      return {
+        navRatio: Number(ratio(activeNav.color, activeNav.backgroundColor).toFixed(2)),
+        dangerRatio: Number(ratio(dangerBtn.color, dangerBtn.backgroundColor).toFixed(2)),
+        subRatio: Number(ratio(bodySub.color, winBg).toFixed(2)),
+      };
+    })()`);
+    assert.ok(contrast.navRatio >= 4.5, `${theme} active nav contrast < 4.5: ${JSON.stringify(contrast)}`);
+    assert.ok(contrast.dangerRatio >= 4.5, `${theme} danger button contrast < 4.5: ${JSON.stringify(contrast)}`);
+    assert.ok(contrast.subRatio >= 4.5, `${theme} secondary text contrast < 4.5: ${JSON.stringify(contrast)}`);
+  }
+
+  // 6. Narrow Japanese viewports (640x480 Light and 480x860 Dark): sidebar hides, top tab bar shows, zero overflow or overlapping buttons
+  await evaluate('document.querySelector(\'#settings button[data-lang="ja"]\').click()');
+  await waitFor('document.querySelector(\'button[data-cleanup-trigger="all"]\')?.textContent.includes("CLI・スキル・データを削除")');
+
+  for (const vp of [
+    { width: 640, height: 480, theme: "Light" },
+    { width: 480, height: 860, theme: "Dark" },
+  ]) {
+    await send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: false });
+    await evaluate(`document.querySelector('#settings button[data-theme="${vp.theme}"]').click()`);
+    const metrics = await evaluate(`(() => {
+      const win = document.querySelector(".al-mac-window--settings");
+      const side = document.querySelector(".al-settings-sidebar");
+      const tabs = document.querySelector(".al-settings-tabs");
+      const body = document.querySelector(".al-settings-pane-body");
+      const btns = [...body.querySelectorAll("button")].filter((b) => b.offsetParent !== null).map((b) => {
+        const r = b.getBoundingClientRect();
+        return { text: b.textContent.trim(), left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+      });
+      const winRect = win.getBoundingClientRect();
+      let overlap = false;
+      for (let i = 0; i < btns.length; i++) {
+        for (let j = i + 1; j < btns.length; j++) {
+          const a = btns[i], b = btns[j];
+          if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) overlap = true;
+        }
+      }
+      const clipped = btns.some((b) => b.right > winRect.right + 1 || b.left < winRect.left - 1);
+      return {
+        sideHidden: getComputedStyle(side).display === "none",
+        tabsVisible: getComputedStyle(tabs).display === "flex",
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        winOverflow: win.scrollWidth - win.clientWidth,
+        bodyOverflow: body.scrollWidth - body.clientWidth,
+        overlap,
+        clipped,
+      };
+    })()`);
+    assert.equal(metrics.sideHidden, true, `${vp.width}x${vp.height} sidebar must hide: ${JSON.stringify(metrics)}`);
+    assert.equal(metrics.tabsVisible, true, `${vp.width}x${vp.height} top tabs must appear: ${JSON.stringify(metrics)}`);
+    assert.equal(metrics.docOverflow, 0, `${vp.width}x${vp.height} doc horizontal overflow: ${JSON.stringify(metrics)}`);
+    assert.equal(metrics.winOverflow, 0, `${vp.width}x${vp.height} window horizontal overflow: ${JSON.stringify(metrics)}`);
+    assert.equal(metrics.bodyOverflow, 0, `${vp.width}x${vp.height} body horizontal overflow: ${JSON.stringify(metrics)}`);
+    assert.equal(metrics.overlap, false, `${vp.width}x${vp.height} buttons overlap: ${JSON.stringify(metrics)}`);
+    assert.equal(metrics.clipped, false, `${vp.width}x${vp.height} buttons clipped: ${JSON.stringify(metrics)}`);
+  }
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });

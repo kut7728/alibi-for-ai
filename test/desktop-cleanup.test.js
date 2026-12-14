@@ -872,8 +872,15 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   assert.equal(await evaluate(`window.__mockState.cliUninstallCalls`), 0);
   assert.equal(existsSync(join(dataDir, "runs", completedId)), true);
 
-  // 3. Verify EN & JA translations cleanly (buttons + Action 2 pending-leftover scope note)!
-  await evaluate(`document.querySelector('.al-settings-sidebar__footer button[aria-pressed="false"]').click()`);
+  // 3. Verify EN & JA translations cleanly via the General tab language control (buttons + Action 2 pending-leftover scope note)!
+  const switchSettingsLang = async (langCode) => {
+    await evaluate(`document.querySelector('[data-settings-tab="general"]').click()`);
+    await waitFor(`Boolean(document.querySelector('button[data-st-lang="${langCode}"]'))`);
+    await evaluate(`document.querySelector('button[data-st-lang="${langCode}"]').click()`);
+    await evaluate(`document.querySelector('[data-settings-tab="cli"]').click()`);
+    await waitFor(`Boolean(document.querySelector('button[data-cleanup-trigger="cli_and_skills"]'))`);
+  };
+  await switchSettingsLang("en");
   assert.match(await evaluate(`document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').textContent`), /Remove CLI & Skills/);
   assert.match(await evaluate(`document.querySelector('button[data-cleanup-trigger="all"]').textContent`), /Remove CLI, Skills & Data/);
   await evaluate(`document.querySelector('button[data-cleanup-trigger="all"]').click()`);
@@ -882,7 +889,7 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   await evaluate(`document.querySelector('button[data-cleanup-cancel="true"]').click()`);
   await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
 
-  await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[2].click()`);
+  await switchSettingsLang("ja");
   assert.match(await evaluate(`document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').textContent`), /CLIとスキルを削除/);
   assert.match(await evaluate(`document.querySelector('button[data-cleanup-trigger="all"]').textContent`), /CLI・スキル・データを削除/);
   await evaluate(`document.querySelector('button[data-cleanup-trigger="all"]').click()`);
@@ -891,7 +898,7 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   await evaluate(`document.querySelector('button[data-cleanup-cancel="true"]').click()`);
   await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
   // Switch back to KO
-  await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[1].click()`);
+  await switchSettingsLang("ko");
 
   // 4. Action 1: Remove CLI & Skills -> removes app CLI + official skills, preserves custom skill, npm CLI, runs, presets!
   await evaluate(`document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').click()`);
@@ -994,7 +1001,7 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
     assert.equal(await evaluate(`document.activeElement?.dataset?.cleanupPending`), "true");
 
     // Check EN & JA pending-runs button and dialog copy
-    await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[0].click()`);
+    await switchSettingsLang("en");
     assert.match(await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').textContent`), /Clean Up Leftover Pending Runs/);
     await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').click()`);
     await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="pending_runs"]'))`);
@@ -1002,7 +1009,7 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
     await evaluate(`document.querySelector('button[data-cleanup-cancel="true"]').click()`);
     await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
 
-    await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[2].click()`);
+    await switchSettingsLang("ja");
     assert.match(await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').textContent`), /残った整理待ち記録を削除/);
     await evaluate(`document.querySelector('button[data-cleanup-pending="true"]').click()`);
     await waitFor(`Boolean(document.querySelector('[data-cleanup-dialog-scope="pending_runs"]'))`);
@@ -1010,7 +1017,7 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
     await evaluate(`document.querySelector('button[data-cleanup-cancel="true"]').click()`);
     await waitFor(`!document.querySelector('[data-cleanup-dialog="true"]')`);
     // Switch back to KO
-    await evaluate(`document.querySelectorAll('.al-settings-sidebar__footer .al-seg')[0].querySelectorAll('button')[1].click()`);
+    await switchSettingsLang("ko");
 
     // Recreate live run at SAME ID (identical bytes), reinstall shared skill, mark CLI installed, and save a preset!
     await mkdir(join(dataDir, "runs", pendingRunId, "screenshots"), { recursive: true });
@@ -1056,7 +1063,7 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
 
   // Check Settings Devices tab refreshed to empty state & Agents tab refreshed!
   await evaluate(`document.querySelector('[data-settings-tab="devices"]').click()`);
-  await waitFor(`Boolean(document.querySelector('.al-empty-box'))`);
+  await waitFor(`Boolean(document.querySelector('.al-st-empty'))`);
   assert.equal(await evaluate(`window.__mockState.onboardingSetCalls`), 0);
   assert.equal(await evaluate(`window.__mockState.cliInstallCalls`), 0);
   assert.equal(await evaluate(`localStorage.getItem("alibai-theme")`), "Dark");
@@ -1085,8 +1092,8 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
 
   // Create a fresh device preset from Devices tab
   await evaluate(`document.querySelector('[data-settings-tab="devices"]').click()`);
-  await waitFor(`Boolean(document.querySelector('.al-empty-box button'))`);
-  await evaluate(`document.querySelector('.al-empty-box button').click()`);
+  await waitFor(`Boolean(document.querySelector('.al-st-empty button'))`);
+  await evaluate(`document.querySelector('.al-st-empty button').click()`);
   await waitFor(`Boolean(document.getElementById("al-st-preset-name"))`);
   await evaluate(`
     const input = document.getElementById("al-st-preset-name");
