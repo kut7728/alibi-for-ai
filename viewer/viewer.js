@@ -1445,11 +1445,8 @@ function showList() {
   const warningList = el("ul", "");
   const warning = el("details", "warning", warningTitle, warningList);
   const empty = el("section", "empty-state",
-    emptyStateMascot(),
-    el("h2", "", t("noCases")),
-    el("p", "", t("startCase")),
-    el("pre", "", el("code", "", 'alibai run start --title "..."')),
-    link(t("readme"), "https://github.com/kut7728/alibi-for-ai#readme"));
+    el("div", "empty-speech", el("h2", "", t("noCases"))),
+    emptyStateMascot());
   app.append(warning, controls);
   if (!demoRunsUrl) app.append(receipt, cleanup);
   app.append(runsListRegion, branchMetaPopover, status, empty);

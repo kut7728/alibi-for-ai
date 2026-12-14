@@ -6152,7 +6152,7 @@ test("Item #583: runs table final design renders App/Web outline icons, bottom l
   assert.equal(detailCheck.startedTitle, currentIso);
 });
 
-test("Item #585: truly empty case list centers static mascot (128px wide / 96px narrow) with theme tokens and keeps filter/search 0-match distinct", {
+test("Item #585: truly empty case list centers static mascot (128px wide / 96px narrow) with calm speech bubble greeting, no link/command/body clutter, theme tokens, and keeps filter/search 0-match distinct", {
   skip: !chromium,
   timeout: 30000,
 }, async (t) => {
@@ -6189,6 +6189,8 @@ test("Item #585: truly empty case list centers static mascot (128px wide / 96px 
     const header = document.querySelector(".case-list-heading").getBoundingClientRect();
     const empty = document.querySelector(".empty-state");
     const emptyRect = empty.getBoundingClientRect();
+    const speech = empty.querySelector(".empty-speech");
+    const speechRect = speech.getBoundingClientRect();
     const mascot = empty.querySelector(".empty-mascot");
     const mascotRect = mascot.getBoundingClientRect();
     const svg = mascot.querySelector("svg");
@@ -6202,8 +6204,11 @@ test("Item #585: truly empty case list centers static mascot (128px wide / 96px 
       animations: svg.getAnimations({ subtree: true }).length,
       centeredX: Math.abs((emptyRect.left + emptyRect.width / 2) - window.innerWidth / 2) <= 2,
       belowHeading: emptyRect.top > header.bottom + 20,
-      headingText: empty.querySelector("h2").textContent,
-      cmdText: empty.querySelector("pre code").textContent,
+      speechAboveMascotClosely: speechRect.bottom <= mascotRect.top + 8 && mascotRect.top - speechRect.bottom <= 16,
+      headingText: speech.querySelector("h2").textContent,
+      hasLink: Boolean(empty.querySelector("a")),
+      hasCommand: Boolean(empty.querySelector("pre, code")),
+      hasParagraph: Boolean(empty.querySelector("p")),
       controlsHidden: document.querySelector(".filters").hidden,
       legendHidden: document.querySelector(".platform-legend").hidden,
       statusHidden: document.querySelector("p.empty").hidden,
@@ -6219,12 +6224,21 @@ test("Item #585: truly empty case list centers static mascot (128px wide / 96px 
     animations: 0,
     centeredX: true,
     belowHeading: true,
-    headingText: "기록된 사건 없음",
-    cmdText: 'alibai run start --title "..."',
+    speechAboveMascotClosely: true,
+    headingText: "아직 사건이 없어요",
+    hasLink: false,
+    hasCommand: false,
+    hasParagraph: false,
     controlsHidden: true,
     legendHidden: true,
     statusHidden: true,
   });
+
+  // Check localized friendly speech-bubble headings across en / ja / ko
+  for (const [loc, expectedHeading] of [["en", "No cases yet"], ["ja", "まだ事件はありません"], ["ko", "아직 사건이 없어요"]]) {
+    await send("Page.navigate", { url: `${url}?lang=${loc}` });
+    await waitFor(`document.documentElement.lang === "${loc}" && document.querySelector(".empty-speech h2")?.textContent === ${JSON.stringify(expectedHeading)}`);
+  }
 
   // Check Light & Dark theme mascot tokens, CSP-safe computed SVG fills, & WCAG AA contrast
   for (const [theme, expectedPaper, expectedBodyFill, expectedPaperFill] of [
@@ -6244,35 +6258,36 @@ test("Item #585: truly empty case list centers static mascot (128px wide / 96px 
         return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
       };
       const empty = document.querySelector(".empty-state");
-      const bg = getComputedStyle(empty).backgroundColor;
+      const speech = empty.querySelector(".empty-speech");
+      const bubbleBg = getComputedStyle(speech).backgroundColor;
       return {
         paper: getComputedStyle(document.documentElement).getPropertyValue("--al-mascot-paper").trim().toUpperCase(),
         bodyFill: getComputedStyle(empty.querySelector(".al-mascot-body")).fill,
         paperFill: getComputedStyle(empty.querySelector(".al-mascot-paper")).fill,
-        linkContrast: ratio(getComputedStyle(empty.querySelector("a")).color, bg),
-        bodyContrast: ratio(getComputedStyle(empty.querySelector("p")).color, bg),
+        headingContrast: ratio(getComputedStyle(speech.querySelector("h2")).color, bubbleBg),
       };
     })()`);
     assert.equal(themeCheck.paper, expectedPaper);
     assert.equal(themeCheck.bodyFill, expectedBodyFill, `${theme} mascot body fill must render under CSP`);
     assert.equal(themeCheck.paperFill, expectedPaperFill, `${theme} mascot folder fill must render under CSP`);
-    assert.ok(themeCheck.linkContrast >= 4.5, `${theme} empty link contrast ${themeCheck.linkContrast}`);
-    assert.ok(themeCheck.bodyContrast >= 4.5, `${theme} empty body contrast ${themeCheck.bodyContrast}`);
+    assert.ok(themeCheck.headingContrast >= 4.5, `${theme} speech bubble heading contrast ${themeCheck.headingContrast}`);
   }
 
-  // Narrow viewport (390x700): 96px mascot, centered, zero overflow
+  // Narrow viewport (390x700): 96px mascot, speech bubble closely above mascot, centered, zero overflow
   await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
   const narrow = await evaluate(`(() => {
     const emptyRect = document.querySelector(".empty-state").getBoundingClientRect();
+    const speechRect = document.querySelector(".empty-speech").getBoundingClientRect();
     const mascotRect = document.querySelector(".empty-mascot").getBoundingClientRect();
     return {
       overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       mascotW: Math.round(mascotRect.width),
       mascotH: Math.round(mascotRect.height),
       centeredX: Math.abs((emptyRect.left + emptyRect.width / 2) - window.innerWidth / 2) <= 2,
+      speechAboveMascotClosely: speechRect.bottom <= mascotRect.top + 8 && mascotRect.top - speechRect.bottom <= 16,
     };
   })()`);
-  assert.deepEqual(narrow, { overflowX: false, mascotW: 96, mascotH: 96, centeredX: true });
+  assert.deepEqual(narrow, { overflowX: false, mascotW: 96, mascotH: 96, centeredX: true, speechAboveMascotClosely: true });
 
   // Navigating to Targets clears is-empty-list
   await evaluate('location.hash = "#targets/app"');

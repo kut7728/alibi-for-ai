@@ -362,17 +362,40 @@ main.is-empty-list > .empty-state {
   display: grid;
   justify-items: center;
   text-align: center;
-  gap: var(--al-space-3);
-  width: min(100%, 440px);
-  padding: 40px 32px 32px;
-  background: var(--al-surface);
+  gap: 4px;
+  width: min(100%, 320px);
+  padding: var(--al-space-4);
+}
+.empty-speech {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  padding: 9px 18px;
+  margin-bottom: 4px;
   border-radius: var(--al-radius-lg);
+  border: 1px solid var(--al-separator);
+  background: var(--al-surface);
   box-shadow: var(--al-shadow-card);
+}
+.empty-speech::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -6px;
+  width: 10px;
+  height: 10px;
+  background: var(--al-surface);
+  border-right: 1px solid var(--al-separator);
+  border-bottom: 1px solid var(--al-separator);
+  border-bottom-right-radius: 2px;
+  transform: translateX(-50%) rotate(45deg);
 }
 .empty-state .empty-mascot {
   width: 128px;
   height: 128px;
-  margin-bottom: 4px;
+  margin-top: -6px;
 }
 .empty-state .empty-mascot svg {
   width: 100%;
@@ -389,31 +412,17 @@ main.is-empty-list > .empty-state {
 .al-mascot-paper { fill: var(--al-mascot-paper); }
 .al-mascot-paper-line { fill: var(--al-mascot-paper-line); }
 .empty-state h2 {
-  font-size: var(--al-text-title3);
+  font-size: var(--al-text-headline);
   font-weight: 600;
-}
-.empty-state p { color: var(--al-label-2); }
-.empty-state pre {
-  margin-top: 4px;
-  padding: 6px 10px;
-  border-radius: var(--al-radius-sm);
-  background: var(--al-surface-2);
-  font-size: var(--al-text-footnote);
-  max-width: 100%;
-  overflow-x: auto;
-}
-.empty-state a {
-  color: var(--al-accent-text);
-  font-size: var(--al-text-footnote);
-  text-decoration: none;
-}
-.empty-state a:hover {
-  text-decoration: underline;
+  line-height: 1.35;
+  color: var(--al-label);
+  letter-spacing: -0.01em;
 }
 @media screen and (max-width: 520px) {
-  .empty-state { padding: 28px 20px 24px; }
-  .empty-state .empty-mascot { width: 96px; height: 96px; }
-  .empty-state h2 { font-size: 1.0625rem; }
+  .empty-state { padding: var(--al-space-3); }
+  .empty-speech { padding: 8px 15px; }
+  .empty-state .empty-mascot { width: 96px; height: 96px; margin-top: -4px; }
+  .empty-state h2 { font-size: var(--al-text-footnote); }
 }
 table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: var(--al-text-footnote); }
 th {
