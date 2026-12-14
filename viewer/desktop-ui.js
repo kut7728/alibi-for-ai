@@ -274,6 +274,8 @@
     let savedDevicesListScroll = null;
     let pendingLanguageFocus = null;
     let pendingManualUpdateCheck = null;
+    let manualUpdateCheckSeq = 0;
+    let updaterNonCheckingEventSeq = 0;
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
@@ -1361,6 +1363,7 @@
         return;
       }
       const pending = pendingManualUpdateCheck;
+      if (pending) pending.settled = true;
       pendingManualUpdateCheck = null;
       if (pending && phase === "error") {
         state.updaterManualErrorSeq++;
@@ -1401,20 +1404,35 @@
       const scrollBeforeCheck = shouldRestoreFocus
         ? (overlayEl?.querySelector(".al-settings-pane-body")?.scrollTop ?? null)
         : null;
-      pendingManualUpdateCheck = {
+      const checkSeq = ++manualUpdateCheckSeq;
+      const nonCheckingSeqAtStart = updaterNonCheckingEventSeq;
+      const checkReq = {
         sourceFocusKey: shouldRestoreFocus ? sourceFocusKey : null,
         scrollTop: scrollBeforeCheck,
+        settled: false,
       };
+      pendingManualUpdateCheck = checkReq;
+      let nextStatus = null;
       try {
-        state.updaterStatus = await host.desktopInvoke("check_for_updates");
+        nextStatus = await host.desktopInvoke("check_for_updates");
       } catch (err) {
-        state.updaterStatus = {
+        nextStatus = {
           ...(state.updaterStatus ?? {}),
           phase: "error",
           currentVersion: state.appVersion,
           error: String(err?.message ?? err),
         };
       }
+      if (checkSeq !== manualUpdateCheckSeq) {
+        return;
+      }
+      if (
+        nextStatus?.phase === "checking" &&
+        (checkReq.settled || updaterNonCheckingEventSeq !== nonCheckingSeqAtStart)
+      ) {
+        return;
+      }
+      state.updaterStatus = nextStatus;
       settleManualUpdateCheck(state.updaterStatus);
     }
 
@@ -7015,6 +7033,9 @@
 
         host.desktopListen("alibai://updater-status", (event) => {
           if (event?.payload && typeof event.payload === "object") {
+            if (event.payload.phase !== "checking") {
+              updaterNonCheckingEventSeq++;
+            }
             state.updaterStatus = event.payload;
             if (pendingManualUpdateCheck) {
               settleManualUpdateCheck(event.payload);
