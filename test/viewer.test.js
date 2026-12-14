@@ -6152,10 +6152,11 @@ test("Item #583: runs table final design renders App/Web outline icons, bottom l
   assert.equal(detailCheck.startedTitle, currentIso);
 });
 
-test("Item #585: truly empty case list centers static mascot (128px wide / 96px narrow) with calm speech bubble greeting, no link/command/body clutter, theme tokens, and keeps filter/search 0-match distinct", {
+test("Item #585: truly empty case list restores centered card UI (mascot, friendly heading, first-record guidance, no speech bubble/link/command) with theme tokens and keeps filter/search/project 0-match distinct", {
   skip: !chromium,
   timeout: 30000,
 }, async (t) => {
+  const { execFileSync } = require("node:child_process");
   const baseDir = await mkdtemp(join(tmpdir(), "alibai-empty-mascot-"));
   const dataDir = join(baseDir, "data");
   const configDir = join(baseDir, "config");
@@ -6189,11 +6190,15 @@ test("Item #585: truly empty case list centers static mascot (128px wide / 96px 
     const header = document.querySelector(".case-list-heading").getBoundingClientRect();
     const empty = document.querySelector(".empty-state");
     const emptyRect = empty.getBoundingClientRect();
-    const speech = empty.querySelector(".empty-speech");
-    const speechRect = speech.getBoundingClientRect();
+    const emptyStyle = getComputedStyle(empty);
     const mascot = empty.querySelector(".empty-mascot");
     const mascotRect = mascot.getBoundingClientRect();
+    const heading = empty.querySelector("h2");
+    const headingRect = heading.getBoundingClientRect();
+    const guidance = empty.querySelector("p");
+    const guidanceRect = guidance.getBoundingClientRect();
     const svg = mascot.querySelector("svg");
+    const childOrder = [...empty.children].map((node) => node.className || node.tagName.toLowerCase());
     return {
       isEmptyList: app.classList.contains("is-empty-list"),
       overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
@@ -6204,11 +6209,17 @@ test("Item #585: truly empty case list centers static mascot (128px wide / 96px 
       animations: svg.getAnimations({ subtree: true }).length,
       centeredX: Math.abs((emptyRect.left + emptyRect.width / 2) - window.innerWidth / 2) <= 2,
       belowHeading: emptyRect.top > header.bottom + 20,
-      speechAboveMascotClosely: speechRect.bottom <= mascotRect.top + 8 && mascotRect.top - speechRect.bottom <= 16,
-      headingText: speech.querySelector("h2").textContent,
+      cardWidth: Math.round(emptyRect.width),
+      cardPadding: [emptyStyle.paddingTop, emptyStyle.paddingRight, emptyStyle.paddingBottom, emptyStyle.paddingLeft].join(" "),
+      cardRadius: emptyStyle.borderRadius,
+      hasSpeechBubble: Boolean(empty.querySelector(".empty-speech")),
+      childOrder,
+      mascotAboveHeading: mascotRect.bottom <= headingRect.top + 1,
+      headingAboveGuidance: headingRect.bottom <= guidanceRect.top + 1,
+      headingText: heading.textContent,
+      guidanceText: guidance.textContent,
       hasLink: Boolean(empty.querySelector("a")),
       hasCommand: Boolean(empty.querySelector("pre, code")),
-      hasParagraph: Boolean(empty.querySelector("p")),
       controlsHidden: document.querySelector(".filters").hidden,
       legendHidden: document.querySelector(".platform-legend").hidden,
       statusHidden: document.querySelector("p.empty").hidden,
@@ -6224,26 +6235,49 @@ test("Item #585: truly empty case list centers static mascot (128px wide / 96px 
     animations: 0,
     centeredX: true,
     belowHeading: true,
-    speechAboveMascotClosely: true,
+    cardWidth: 440,
+    cardPadding: "40px 32px 32px 32px",
+    cardRadius: "16px",
+    hasSpeechBubble: false,
+    childOrder: ["empty-mascot", "h2", "p"],
+    mascotAboveHeading: true,
+    headingAboveGuidance: true,
     headingText: "아직 사건이 없어요",
+    guidanceText: "Git 작업 트리에서 사건 기록을 시작하세요.",
     hasLink: false,
     hasCommand: false,
-    hasParagraph: false,
     controlsHidden: true,
     legendHidden: true,
     statusHidden: true,
   });
 
-  // Check localized friendly speech-bubble headings across en / ja / ko
-  for (const [loc, expectedHeading] of [["en", "No cases yet"], ["ja", "まだ事件はありません"], ["ko", "아직 사건이 없어요"]]) {
+  // Check localized friendly headings and reused first-record guidance across en / ja / ko
+  for (const [loc, expectedHeading, expectedGuidance] of [
+    ["en", "No cases yet", "Start a case from your Git working tree."],
+    ["ja", "まだ事件はありません", "Git の作業ツリーで事件の記録を開始してください。"],
+    ["ko", "아직 사건이 없어요", "Git 작업 트리에서 사건 기록을 시작하세요."],
+  ]) {
     await send("Page.navigate", { url: `${url}?lang=${loc}` });
-    await waitFor(`document.documentElement.lang === "${loc}" && document.querySelector(".empty-speech h2")?.textContent === ${JSON.stringify(expectedHeading)}`);
+    await waitFor(`document.documentElement.lang === "${loc}" && document.querySelector(".empty-state h2")?.textContent === ${JSON.stringify(expectedHeading)}`);
+    assert.deepEqual(await evaluate(`({
+      heading: document.querySelector(".empty-state h2")?.textContent,
+      guidance: document.querySelector(".empty-state p")?.textContent,
+      hasSpeech: Boolean(document.querySelector(".empty-speech")),
+      hasLink: Boolean(document.querySelector(".empty-state a")),
+      hasCommand: Boolean(document.querySelector(".empty-state pre, .empty-state code")),
+    })`), {
+      heading: expectedHeading,
+      guidance: expectedGuidance,
+      hasSpeech: false,
+      hasLink: false,
+      hasCommand: false,
+    });
   }
 
-  // Check Light & Dark theme mascot tokens, CSP-safe computed SVG fills, & WCAG AA contrast
-  for (const [theme, expectedPaper, expectedBodyFill, expectedPaperFill] of [
-    ["light", "#FFF0D6", "rgb(224, 88, 46)", "rgb(255, 240, 214)"],
-    ["dark", "#F1E2C8", "rgb(242, 117, 75)", "rgb(241, 226, 200)"],
+  // Check Light & Dark theme card styling, mascot tokens, CSP-safe computed SVG fills, & WCAG AA contrast
+  for (const [theme, expectedBg, expectedHasShadow, expectedPaper, expectedBodyFill, expectedPaperFill] of [
+    ["light", "rgb(255, 255, 255)", true, "#FFF0D6", "rgb(224, 88, 46)", "rgb(255, 240, 214)"],
+    ["dark", "rgb(28, 28, 30)", false, "#F1E2C8", "rgb(242, 117, 75)", "rgb(241, 226, 200)"],
   ]) {
     await evaluate(`document.documentElement.dataset.theme = "${theme}";`);
     const themeCheck = await evaluate(`(() => {
@@ -6258,36 +6292,63 @@ test("Item #585: truly empty case list centers static mascot (128px wide / 96px 
         return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
       };
       const empty = document.querySelector(".empty-state");
-      const speech = empty.querySelector(".empty-speech");
-      const bubbleBg = getComputedStyle(speech).backgroundColor;
+      const emptyStyle = getComputedStyle(empty);
+      const cardBg = emptyStyle.backgroundColor;
       return {
+        cardBg,
+        cardRadius: emptyStyle.borderRadius,
+        hasShadow: emptyStyle.boxShadow !== "none",
         paper: getComputedStyle(document.documentElement).getPropertyValue("--al-mascot-paper").trim().toUpperCase(),
         bodyFill: getComputedStyle(empty.querySelector(".al-mascot-body")).fill,
         paperFill: getComputedStyle(empty.querySelector(".al-mascot-paper")).fill,
-        headingContrast: ratio(getComputedStyle(speech.querySelector("h2")).color, bubbleBg),
+        headingContrast: ratio(getComputedStyle(empty.querySelector("h2")).color, cardBg),
+        guidanceContrast: ratio(getComputedStyle(empty.querySelector("p")).color, cardBg),
       };
     })()`);
+    assert.equal(themeCheck.cardBg, expectedBg);
+    assert.equal(themeCheck.cardRadius, "16px");
+    assert.equal(themeCheck.hasShadow, expectedHasShadow);
     assert.equal(themeCheck.paper, expectedPaper);
     assert.equal(themeCheck.bodyFill, expectedBodyFill, `${theme} mascot body fill must render under CSP`);
     assert.equal(themeCheck.paperFill, expectedPaperFill, `${theme} mascot folder fill must render under CSP`);
-    assert.ok(themeCheck.headingContrast >= 4.5, `${theme} speech bubble heading contrast ${themeCheck.headingContrast}`);
+    assert.ok(themeCheck.headingContrast >= 4.5, `${theme} card heading contrast ${themeCheck.headingContrast}`);
+    assert.ok(themeCheck.guidanceContrast >= 4.5, `${theme} card guidance contrast ${themeCheck.guidanceContrast}`);
   }
 
-  // Narrow viewport (390x700): 96px mascot, speech bubble closely above mascot, centered, zero overflow
+  // Narrow viewport (390x700): 96px mascot inside centered card, mascot -> heading -> guidance, zero overflow
   await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
   const narrow = await evaluate(`(() => {
-    const emptyRect = document.querySelector(".empty-state").getBoundingClientRect();
-    const speechRect = document.querySelector(".empty-speech").getBoundingClientRect();
-    const mascotRect = document.querySelector(".empty-mascot").getBoundingClientRect();
+    const empty = document.querySelector(".empty-state");
+    const emptyRect = empty.getBoundingClientRect();
+    const emptyStyle = getComputedStyle(empty);
+    const mascotRect = empty.querySelector(".empty-mascot").getBoundingClientRect();
+    const headingRect = empty.querySelector("h2").getBoundingClientRect();
+    const guidanceRect = empty.querySelector("p").getBoundingClientRect();
     return {
       overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       mascotW: Math.round(mascotRect.width),
       mascotH: Math.round(mascotRect.height),
       centeredX: Math.abs((emptyRect.left + emptyRect.width / 2) - window.innerWidth / 2) <= 2,
-      speechAboveMascotClosely: speechRect.bottom <= mascotRect.top + 8 && mascotRect.top - speechRect.bottom <= 16,
+      cardPadding: [emptyStyle.paddingTop, emptyStyle.paddingRight, emptyStyle.paddingBottom, emptyStyle.paddingLeft].join(" "),
+      mascotAboveHeading: mascotRect.bottom <= headingRect.top + 1,
+      headingAboveGuidance: headingRect.bottom <= guidanceRect.top + 1,
+      hasSpeechBubble: Boolean(empty.querySelector(".empty-speech")),
+      hasLink: Boolean(empty.querySelector("a")),
+      hasCommand: Boolean(empty.querySelector("pre, code")),
     };
   })()`);
-  assert.deepEqual(narrow, { overflowX: false, mascotW: 96, mascotH: 96, centeredX: true, speechAboveMascotClosely: true });
+  assert.deepEqual(narrow, {
+    overflowX: false,
+    mascotW: 96,
+    mascotH: 96,
+    centeredX: true,
+    cardPadding: "28px 20px 24px 20px",
+    mascotAboveHeading: true,
+    headingAboveGuidance: true,
+    hasSpeechBubble: false,
+    hasLink: false,
+    hasCommand: false,
+  });
 
   // Navigating to Targets clears is-empty-list
   await evaluate('location.hash = "#targets/app"');
@@ -6334,5 +6395,28 @@ test("Item #585: truly empty case list centers static mascot (128px wide / 96px 
     emptyHidden: true,
     isEmptyList: false,
     statusText: "조건에 맞는 사건이 없습니다.",
+  });
+
+  // Project scope 0-match (current Git repo has 0 runs while another stored run exists): keeps .empty-state hidden and shows p.empty
+  const emptyRepo = join(baseDir, "empty-project-585");
+  await mkdir(emptyRepo, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: emptyRepo, encoding: "utf8" });
+  const { server: projectServer, url: projectUrl } = await startViewer(emptyRepo);
+  t.after(() => new Promise((resolve) => {
+    projectServer.close(resolve);
+    projectServer.closeAllConnections();
+  }));
+  await send("Page.navigate", { url: `${projectUrl}?lang=ko` });
+  await waitFor('document.querySelector("p.empty") && !document.querySelector("p.empty").hidden');
+  assert.deepEqual(await evaluate(`({
+    emptyHidden: document.querySelector(".empty-state").hidden,
+    isEmptyList: document.querySelector("#app").classList.contains("is-empty-list"),
+    statusText: document.querySelector("p.empty").textContent,
+    controlsHidden: document.querySelector(".filters").hidden,
+  })`), {
+    emptyHidden: true,
+    isEmptyList: false,
+    statusText: "조건에 맞는 사건이 없습니다.",
+    controlsHidden: true,
   });
 });
