@@ -242,6 +242,7 @@
   function createController() {
     let host = null;
     let active = false;
+    let initPending = false;
     let overlayEl = null;
     let lastRenderedViewKey = "";
     let toastEl = null;
@@ -1512,7 +1513,7 @@
 
     async function selectDesktopLanguage(code) {
       if (isLanguageBusy()) return;
-      if (code === host.getLocale()) {
+      if (host?.isLocaleSynced ? host.isLocaleSynced(code) : code === host.getLocale()) {
         if (state.languageError) {
           state.languageError = null;
           render();
@@ -1561,6 +1562,8 @@
 
     async function openOnboarding() {
       if (state.cleanupBusy) return;
+      const legacyPopover = document.getElementById("settings");
+      if (legacyPopover?.matches?.(":popover-open")) legacyPopover.hidePopover();
       pendingLanguageFocus = null;
       state.obSessionSeq++;
       state.obNavToken++;
@@ -1615,6 +1618,8 @@
       }
 
       if (!wasOpen) {
+        const legacyPopover = document.getElementById("settings");
+        if (legacyPopover?.matches?.(":popover-open")) legacyPopover.hidePopover();
         const ae = document.activeElement;
         lastFocusBeforeSettings = ae && ae !== document.body && (!overlayEl || !overlayEl.contains(ae))
           ? ae
@@ -6122,18 +6127,30 @@
 
     async function init(options) {
       host = options;
-      if (!host || host.isDemo || !host.desktopInvoke) return;
+      if (!host || host.isDemo || !host.desktopInvoke) {
+        initPending = false;
+        host?.onDesktopInitSettled?.(false);
+        return;
+      }
 
+      initPending = true;
       let desktopState;
       try {
         desktopState = await host.desktopInvoke("get_desktop_state");
       } catch {
         // Minimal mock or non-desktop context: stay cleanly dormant.
+        initPending = false;
+        host.onDesktopInitSettled?.(false);
         return;
       }
-      if (!desktopState || typeof desktopState !== "object") return;
+      if (!desktopState || typeof desktopState !== "object") {
+        initPending = false;
+        host.onDesktopInitSettled?.(false);
+        return;
+      }
 
       active = true;
+      initPending = false;
       state.appVersion = desktopState.appVersion || "0.1.0";
       state.desktopSessionToken = typeof desktopState.desktopSessionToken === "string" ? desktopState.desktopSessionToken : "";
       applyReduceTransparency(Boolean(desktopState.reduceTransparency));
@@ -6143,6 +6160,7 @@
           ? desktopState.runsTableColumns
           : null,
       });
+      host.onDesktopInitSettled?.(true);
 
       // Intercept gear button in desktop mode to open the Settings window directly.
       const gearBtn = document.getElementById("settings-toggle");
@@ -6279,6 +6297,7 @@
       clearLanguageError,
       reportLanguageError,
       isLanguageBusy,
+      isInitializing: () => initPending,
       isActive: () => active,
       getState: () => ({ mode: state.mode, obStep: state.obStep, settingsTab: state.settingsTab }),
     };

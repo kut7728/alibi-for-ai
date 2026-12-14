@@ -544,11 +544,12 @@ function applyLocale() {
   renderDesktopSettings();
   refreshDownloadToastLocale();
   showStorageUsage();
+  const locked = isLanguageControlsLocked();
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
     button.setAttribute("aria-pressed", String(button.dataset.lang === locale));
-    button.disabled = languageSaveInFlight;
-    if (languageSaveInFlight) button.setAttribute("aria-busy", "true");
+    button.disabled = locked;
+    if (locked) button.setAttribute("aria-busy", "true");
     else button.removeAttribute("aria-busy");
   }
   for (const button of themeButtons) button.textContent = t(button.dataset.theme.toLowerCase());
@@ -572,27 +573,66 @@ function localizeDemoFiles(data) {
 }
 
 let languageSaveInFlight = false;
+let desktopInitState = desktopInvoke && window.AlibaiDesktopUI ? "pending" : "none";
+let desktopPersistedLocale = null;
+
+function isLanguageControlsLocked() {
+  return languageSaveInFlight || desktopInitState === "pending";
+}
+
+function parseSupportedUrlLang(searchParams) {
+  const raw = searchParams.get("lang");
+  if (!raw) return null;
+  try {
+    const parsed = new Intl.Locale(raw).language;
+    return Object.hasOwn(messages, parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function syncUrlLang(nextLocale, { forceSet = false } = {}) {
+  const current = new URL(location.href);
+  if (!forceSet && !current.searchParams.has("lang")) return;
+  if (current.searchParams.get("lang") === nextLocale) return;
+  current.searchParams.set("lang", nextLocale);
+  history.replaceState(history.state, "", current);
+}
+
+function isDesktopLocaleSynced(next) {
+  if (next !== locale || next !== desktopPersistedLocale) return false;
+  const currentUrlLang = parseSupportedUrlLang(new URL(location.href).searchParams);
+  return !currentUrlLang || currentUrlLang === next;
+}
 
 function syncLanguageControlsBusy() {
+  const locked = isLanguageControlsLocked();
   for (const button of languageButtons) {
-    button.disabled = languageSaveInFlight;
-    if (languageSaveInFlight) button.setAttribute("aria-busy", "true");
+    button.disabled = locked;
+    if (locked) button.setAttribute("aria-busy", "true");
     else button.removeAttribute("aria-busy");
   }
-  window.AlibaiDesktopUI?.setLanguageBusy?.(languageSaveInFlight);
+  window.AlibaiDesktopUI?.setLanguageBusy?.(locked);
+}
+
+function settleDesktopInit(ready) {
+  if (desktopInitState !== "pending") return;
+  desktopInitState = ready ? "ready" : "failed";
+  syncLanguageControlsBusy();
 }
 
 async function setViewerLocale(next, { updateUrl = false, persistDesktop = true } = {}) {
   if (!Object.hasOwn(messages, next)) return { ok: false, error: "Unsupported language." };
   if (languageSaveInFlight) return { ok: false, busy: true };
-  const desktopPrefsActive = Boolean(persistDesktop && desktopInvoke && window.AlibaiDesktopUI?.isActive?.());
+  if (persistDesktop && desktopInitState === "pending") {
+    return { ok: false, busy: true };
+  }
+  const desktopPrefsActive = Boolean(
+    persistDesktop && desktopInvoke && desktopInitState === "ready" && window.AlibaiDesktopUI?.isActive?.(),
+  );
   if (desktopPrefsActive) {
-    if (next === locale) {
-      if (updateUrl) {
-        const current = new URL(location.href);
-        current.searchParams.set("lang", locale);
-        history.replaceState(history.state, "", current);
-      }
+    if (isDesktopLocaleSynced(next)) {
+      syncUrlLang(locale, { forceSet: updateUrl });
       window.AlibaiDesktopUI?.clearLanguageError?.();
       return { ok: true };
     }
@@ -609,26 +649,25 @@ async function setViewerLocale(next, { updateUrl = false, persistDesktop = true 
       saveError = String(err?.message ?? err ?? "Failed to save language.");
     } finally {
       languageSaveInFlight = false;
+      const locked = isLanguageControlsLocked();
       for (const button of languageButtons) {
-        button.disabled = false;
-        button.removeAttribute("aria-busy");
+        button.disabled = locked;
+        if (locked) button.setAttribute("aria-busy", "true");
+        else button.removeAttribute("aria-busy");
       }
     }
     if (!saved) {
-      window.AlibaiDesktopUI?.setLanguageBusy?.(false);
+      window.AlibaiDesktopUI?.setLanguageBusy?.(isLanguageControlsLocked());
       if (prevLangButton && prevLangButton.isConnected && document.activeElement === document.body) {
         prevLangButton.focus({ preventScroll: true });
       }
       return { ok: false, error: saveError };
     }
+    desktopPersistedLocale = next;
     locale = next;
     savePreference("alibai-lang", locale);
-    if (updateUrl) {
-      const current = new URL(location.href);
-      current.searchParams.set("lang", locale);
-      history.replaceState(history.state, "", current);
-    }
-    window.AlibaiDesktopUI?.setLanguageBusy?.(false, { skipRender: true, clearError: true });
+    syncUrlLang(locale, { forceSet: updateUrl });
+    window.AlibaiDesktopUI?.setLanguageBusy?.(isLanguageControlsLocked(), { skipRender: true, clearError: true });
     applyLocale();
     if (prevLangButton && prevLangButton.isConnected && document.activeElement === document.body) {
       prevLangButton.focus({ preventScroll: true });
@@ -638,9 +677,7 @@ async function setViewerLocale(next, { updateUrl = false, persistDesktop = true 
   locale = next;
   savePreference("alibai-lang", locale);
   if (updateUrl) {
-    const current = new URL(location.href);
-    current.searchParams.set("lang", locale);
-    history.replaceState(history.state, "", current);
+    syncUrlLang(locale, { forceSet: true });
   }
   applyLocale();
   return { ok: true };
@@ -2835,11 +2872,13 @@ if (desktopListen) {
 }
 
 if (desktopInvoke && window.AlibaiDesktopUI) {
-  void window.AlibaiDesktopUI.init({
+  window.AlibaiDesktopUI.init({
     t,
     getLocale: () => locale,
+    isLocaleSynced: (next) => isDesktopLocaleSynced(next),
     setLocale: (next) => setViewerLocale(next, { updateUrl: false, persistDesktop: true }),
-    isLanguageBusy: () => languageSaveInFlight,
+    isLanguageBusy: () => isLanguageControlsLocked(),
+    onDesktopInitSettled: (ready) => settleDesktopInit(ready),
     hydrateDesktopPrefs: ({ language, runsTableColumns } = {}) => {
       const parsedCols = parseRunsColumns(runsTableColumns);
       if (parsedCols) {
@@ -2847,12 +2886,13 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
         savePreference(RUNS_COL_STORAGE_KEY, JSON.stringify(parsedCols));
         applyRunsColumnsNow?.();
       }
-      const explicitUrlLang = url.searchParams.get("lang");
-      if (!explicitUrlLang && language && Object.hasOwn(messages, language)) {
-        if (language !== locale) {
-          void setViewerLocale(language, { updateUrl: false, persistDesktop: false });
+      desktopPersistedLocale = language && Object.hasOwn(messages, language) ? language : null;
+      const explicitUrlLang = parseSupportedUrlLang(new URL(location.href).searchParams);
+      if (!explicitUrlLang && desktopPersistedLocale) {
+        if (desktopPersistedLocale !== locale) {
+          void setViewerLocale(desktopPersistedLocale, { updateUrl: false, persistDesktop: false });
         } else {
-          savePreference("alibai-lang", language);
+          savePreference("alibai-lang", desktopPersistedLocale);
         }
       }
     },
@@ -2893,6 +2933,8 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
     desktopInvoke,
     desktopListen,
     isDemo: Boolean(demoRunsUrl),
+  }).catch(() => {
+    settleDesktopInit(false);
   });
 }
 
