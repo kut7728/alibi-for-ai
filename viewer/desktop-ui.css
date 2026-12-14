@@ -101,6 +101,11 @@
   box-shadow: var(--al-shadow-card);
 }
 
+.al-seg button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 /* Buttons */
 .al-btn {
   display: inline-flex;

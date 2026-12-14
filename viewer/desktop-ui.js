@@ -259,6 +259,7 @@
     let devicesLoadSeq = 0;
     let cleanupActionSeq = 0;
     let lastFocusBeforeSettings = null;
+    let pendingLanguageFocus = null;
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
@@ -1505,7 +1506,12 @@
       }
     }
 
+    function isLanguageBusy() {
+      return Boolean(state.languageBusy || host?.isLanguageBusy?.());
+    }
+
     async function selectDesktopLanguage(code) {
+      if (isLanguageBusy()) return;
       if (code === host.getLocale()) {
         if (state.languageError) {
           state.languageError = null;
@@ -1513,26 +1519,49 @@
         }
         return;
       }
+      const activeEl = document.activeElement;
+      const interactedSelector = state.mode === "onboarding"
+        ? `button[data-ob-lang="${code}"]`
+        : state.mode === "settings"
+          ? `button[data-st-lang="${code}"]`
+          : null;
+      if (interactedSelector && (
+        !activeEl ||
+        activeEl === document.body ||
+        activeEl.matches?.("button[data-st-lang], button[data-ob-lang]")
+      )) {
+        pendingLanguageFocus = {
+          targetSelector: captureFocusSelector(activeEl) || interactedSelector,
+          fallbackSelector: null,
+        };
+      }
       state.languageBusy = true;
       state.languageError = null;
       render();
+      let needsRender = false;
       try {
         const result = await host.setLocale(code);
-        if (result && result.ok === false && !result.stale) {
+        if (result && result.ok === false && !result.busy) {
           state.languageError = result.error || t("stGeneralLangSaveError");
           showToast(t("stGeneralLangSaveError"), "fail");
+          needsRender = true;
         }
       } catch (err) {
         state.languageError = String(err?.message ?? err ?? t("stGeneralLangSaveError"));
         showToast(t("stGeneralLangSaveError"), "fail");
+        needsRender = true;
       } finally {
-        state.languageBusy = false;
-        render();
+        if (state.languageBusy) {
+          state.languageBusy = false;
+          needsRender = true;
+        }
+        if (needsRender) render();
       }
     }
 
     async function openOnboarding() {
       if (state.cleanupBusy) return;
+      pendingLanguageFocus = null;
       state.obSessionSeq++;
       state.obNavToken++;
       resetSkillsSessionTransient();
@@ -1640,6 +1669,7 @@
         if (state.cleanupBusy) return;
         const restoreEl = lastFocusBeforeSettings;
         lastFocusBeforeSettings = null;
+        pendingLanguageFocus = null;
         state.obSessionSeq++;
         state.obNavToken++;
         resetSkillsSessionTransient();
@@ -2873,14 +2903,18 @@
       if (state.obStep === 1) {
         const mark = createAppIcon(69);
         mark.setAttribute("class", "ob-welcome-mark");
+        const langBusy = isLanguageBusy();
         const langSeg = node("div", "al-seg ob-welcome-lang");
         langSeg.setAttribute("role", "group");
         langSeg.setAttribute("aria-label", t("languageLabel"));
+        if (langBusy) langSeg.setAttribute("aria-busy", "true");
         for (const [code, label] of [["en", "English"], ["ko", "한국어"], ["ja", "日本語"]]) {
           const btn = node("button", "", label);
           btn.type = "button";
           btn.lang = code;
           btn.dataset.obLang = code;
+          btn.disabled = langBusy;
+          if (langBusy) btn.setAttribute("aria-busy", "true");
           btn.setAttribute("aria-pressed", String(host.getLocale() === code));
           btn.addEventListener("click", () => {
             void selectDesktopLanguage(code);
@@ -4608,14 +4642,17 @@
       if (state.settingsTab === "general") {
         paneTitle = t("stNavGeneral");
 
+        const langBusy = isLanguageBusy();
         const langSeg = node("div", "al-seg");
         langSeg.setAttribute("role", "group");
         langSeg.setAttribute("aria-label", t("languageLabel"));
+        if (langBusy) langSeg.setAttribute("aria-busy", "true");
         for (const [code, label] of [["en", "EN"], ["ko", "한"], ["ja", "日"]]) {
           const b = node("button", "", label);
           b.type = "button";
           b.dataset.stLang = code;
-          if (state.languageBusy) b.setAttribute("aria-busy", "true");
+          b.disabled = langBusy;
+          if (langBusy) b.setAttribute("aria-busy", "true");
           b.setAttribute("aria-pressed", String(host.getLocale() === code));
           b.addEventListener("click", () => { void selectDesktopLanguage(code); });
           langSeg.append(b);
@@ -5989,6 +6026,7 @@
           overlayEl = null;
         }
         lastRenderedViewKey = "";
+        if (!isLanguageBusy()) pendingLanguageFocus = null;
         return;
       }
       const nextViewKey = state.mode === "onboarding"
@@ -6043,7 +6081,7 @@
         }
       }
 
-      // Guarantee Settings focus never falls back to document.body after a re-render.
+      // Guarantee Settings/Onboarding focus never falls back to document.body after a re-render.
       if (state.mode === "settings" && prevOverlayHadFocus && !overlayEl.contains(document.activeElement)) {
         if (state.cleanupConfirmScope) {
           const el = overlayEl.querySelector('button[data-cleanup-cancel="true"]:not([disabled])') ||
@@ -6055,6 +6093,29 @@
           el?.focus?.({ preventScroll: true });
         } else {
           focusSettingsTabButton(state.settingsTab);
+        }
+      } else if (state.mode === "onboarding" && prevOverlayHadFocus && !overlayEl.contains(document.activeElement)) {
+        const fallback = overlayEl.querySelector('button[data-ob-nav="next"]:not([disabled]), button:not([disabled])');
+        fallback?.focus?.({ preventScroll: true });
+      }
+
+      if (isLanguageBusy()) {
+        if (pendingLanguageFocus && !pendingLanguageFocus.fallbackSelector) {
+          pendingLanguageFocus.fallbackSelector = captureFocusSelector(document.activeElement);
+        }
+      } else if (pendingLanguageFocus) {
+        const pending = pendingLanguageFocus;
+        pendingLanguageFocus = null;
+        const curSel = captureFocusSelector(document.activeElement);
+        const stillOnFallback = !document.activeElement
+          || document.activeElement === document.body
+          || !overlayEl.contains(document.activeElement)
+          || (pending.fallbackSelector && curSel === pending.fallbackSelector);
+        if (stillOnFallback && pending.targetSelector) {
+          const restoreTarget = overlayEl.querySelector(pending.targetSelector);
+          if (restoreTarget && !restoreTarget.disabled && typeof restoreTarget.focus === "function") {
+            restoreTarget.focus({ preventScroll: true });
+          }
         }
       }
     }
@@ -6178,6 +6239,30 @@
       render();
     }
 
+    function setLanguageBusy(busy, { skipRender = false, clearError = false } = {}) {
+      const nextBusy = Boolean(busy);
+      if (nextBusy && !state.languageBusy && !pendingLanguageFocus) {
+        const activeEl = document.activeElement;
+        if (activeEl?.matches?.("button[data-st-lang], button[data-ob-lang]")) {
+          pendingLanguageFocus = {
+            targetSelector: captureFocusSelector(activeEl),
+            fallbackSelector: null,
+          };
+        }
+      }
+      const changed = state.languageBusy !== nextBusy || (clearError && state.languageError !== null);
+      state.languageBusy = nextBusy;
+      if (clearError) state.languageError = null;
+      if (!skipRender && changed) render();
+    }
+
+    function clearLanguageError() {
+      if (state.languageError) {
+        state.languageError = null;
+        render();
+      }
+    }
+
     function reportLanguageError(error) {
       state.languageError = error || t("stGeneralLangSaveError");
       showToast(t("stGeneralLangSaveError"), "fail");
@@ -6190,7 +6275,10 @@
       openSettings,
       closeOverlay,
       syncExternal,
+      setLanguageBusy,
+      clearLanguageError,
       reportLanguageError,
+      isLanguageBusy,
       isActive: () => active,
       getState: () => ({ mode: state.mode, obStep: state.obStep, settingsTab: state.settingsTab }),
     };

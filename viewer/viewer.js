@@ -547,6 +547,9 @@ function applyLocale() {
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
     button.setAttribute("aria-pressed", String(button.dataset.lang === locale));
+    button.disabled = languageSaveInFlight;
+    if (languageSaveInFlight) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
   }
   for (const button of themeButtons) button.textContent = t(button.dataset.theme.toLowerCase());
   if (demoFiles) files = localizeDemoFiles(demoFiles);
@@ -568,20 +571,69 @@ function localizeDemoFiles(data) {
   return { ...data, runs };
 }
 
-let localeRequestSeq = 0;
+let languageSaveInFlight = false;
+
+function syncLanguageControlsBusy() {
+  for (const button of languageButtons) {
+    button.disabled = languageSaveInFlight;
+    if (languageSaveInFlight) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+  }
+  window.AlibaiDesktopUI?.setLanguageBusy?.(languageSaveInFlight);
+}
 
 async function setViewerLocale(next, { updateUrl = false, persistDesktop = true } = {}) {
   if (!Object.hasOwn(messages, next)) return { ok: false, error: "Unsupported language." };
-  const reqSeq = ++localeRequestSeq;
+  if (languageSaveInFlight) return { ok: false, busy: true };
   const desktopPrefsActive = Boolean(persistDesktop && desktopInvoke && window.AlibaiDesktopUI?.isActive?.());
   if (desktopPrefsActive) {
+    if (next === locale) {
+      if (updateUrl) {
+        const current = new URL(location.href);
+        current.searchParams.set("lang", locale);
+        history.replaceState(history.state, "", current);
+      }
+      window.AlibaiDesktopUI?.clearLanguageError?.();
+      return { ok: true };
+    }
+    const prevActive = document.activeElement;
+    const prevLangButton = prevActive && [...languageButtons].includes(prevActive) ? prevActive : null;
+    languageSaveInFlight = true;
+    syncLanguageControlsBusy();
+    let saved = false;
+    let saveError = null;
     try {
       await desktopInvoke("set_desktop_language", { language: next });
+      saved = true;
     } catch (err) {
-      if (reqSeq !== localeRequestSeq) return { ok: false, stale: true };
-      return { ok: false, error: String(err?.message ?? err ?? "Failed to save language.") };
+      saveError = String(err?.message ?? err ?? "Failed to save language.");
+    } finally {
+      languageSaveInFlight = false;
+      for (const button of languageButtons) {
+        button.disabled = false;
+        button.removeAttribute("aria-busy");
+      }
     }
-    if (reqSeq !== localeRequestSeq) return { ok: false, stale: true };
+    if (!saved) {
+      window.AlibaiDesktopUI?.setLanguageBusy?.(false);
+      if (prevLangButton && prevLangButton.isConnected && document.activeElement === document.body) {
+        prevLangButton.focus({ preventScroll: true });
+      }
+      return { ok: false, error: saveError };
+    }
+    locale = next;
+    savePreference("alibai-lang", locale);
+    if (updateUrl) {
+      const current = new URL(location.href);
+      current.searchParams.set("lang", locale);
+      history.replaceState(history.state, "", current);
+    }
+    window.AlibaiDesktopUI?.setLanguageBusy?.(false, { skipRender: true, clearError: true });
+    applyLocale();
+    if (prevLangButton && prevLangButton.isConnected && document.activeElement === document.body) {
+      prevLangButton.focus({ preventScroll: true });
+    }
+    return { ok: true };
   }
   locale = next;
   savePreference("alibai-lang", locale);
@@ -597,7 +649,7 @@ async function setViewerLocale(next, { updateUrl = false, persistDesktop = true 
 for (const button of languageButtons) {
   button.addEventListener("click", async () => {
     const result = await setViewerLocale(button.dataset.lang, { updateUrl: true, persistDesktop: true });
-    if (result && !result.ok && !result.stale) {
+    if (result && !result.ok && !result.busy) {
       window.AlibaiDesktopUI?.reportLanguageError?.(result.error);
     }
   });
@@ -2787,6 +2839,7 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
     t,
     getLocale: () => locale,
     setLocale: (next) => setViewerLocale(next, { updateUrl: false, persistDesktop: true }),
+    isLanguageBusy: () => languageSaveInFlight,
     hydrateDesktopPrefs: ({ language, runsTableColumns } = {}) => {
       const parsedCols = parseRunsColumns(runsTableColumns);
       if (parsedCols) {
