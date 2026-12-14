@@ -9,6 +9,7 @@ const { test } = require("node:test");
 const { startViewer } = require("../dist/viewer");
 const { RunStore } = require("../dist/store");
 const { hashSkillDirectory, installSkill } = require("../dist/skill");
+const { importPresets, legacyConfigPath, loadDeviceState } = require("../dist/presets");
 
 const REAL_HOME = process.env.HOME;
 const chromium = process.env.ALIBAI_TEST_CHROMIUM;
@@ -181,57 +182,72 @@ async function connectChromium(t, root) {
   return { send, evaluate, waitFor };
 }
 
-test("/api/desktop/cleanup enforces desktop auth, strict origin, method, content-type, and rejects arbitrary path payloads", async (t) => {
+test("/api/desktop/cleanup enforces desktop auth, strict same-origin + Sec-Fetch-Site, method, content-type, and rejects arbitrary paths or forged retryIds", async (t) => {
   const plain = await isolatedCleanupFixture(t, { desktop: false });
   assert.equal((await fetch(`${plain.url}api/desktop/cleanup`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Origin: plain.url.replace(/\/$/, "") },
+    headers: { "Content-Type": "application/json", Origin: plain.url.replace(/\/$/, ""), "Sec-Fetch-Site": "same-origin" },
     body: JSON.stringify({ scope: "skills" }),
   })).status, 404);
 
   const managed = await isolatedCleanupFixture(t, { desktop: true });
   const origin = managed.url.replace(/\/$/, "");
   const tokenHeaders = { "X-Alibai-Desktop-Token": managed.desktopSessionToken };
+  const strictHeaders = { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin", ...tokenHeaders };
 
   // Wrong HTTP method -> 405
   assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, { headers: tokenHeaders })).status, 405);
   // Missing / wrong token -> 403
   assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Origin: origin },
+    headers: { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin" },
     body: JSON.stringify({ scope: "skills" }),
   })).status, 403);
   assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Origin: origin, "X-Alibai-Desktop-Token": "0".repeat(64) },
+    headers: { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-origin", "X-Alibai-Desktop-Token": "0".repeat(64) },
     body: JSON.stringify({ scope: "skills" }),
   })).status, 403);
-  // Missing / cross-origin Origin or cross-site Sec-Fetch-Site -> 403
-  assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...tokenHeaders },
-    body: JSON.stringify({ scope: "skills" }),
-  })).status, 403);
-  assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Origin: "http://evil.example", ...tokenHeaders },
-    body: JSON.stringify({ scope: "skills" }),
-  })).status, 403);
-  assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "cross-site", ...tokenHeaders },
-    body: JSON.stringify({ scope: "skills" }),
-  })).status, 403);
+  // Missing, empty, "null", or cross-origin Origin -> 403 (fail-closed)
+  for (const badOriginHeaders of [
+    { "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin", ...tokenHeaders },
+    { "Content-Type": "application/json", Origin: "", "Sec-Fetch-Site": "same-origin", ...tokenHeaders },
+    { "Content-Type": "application/json", Origin: "null", "Sec-Fetch-Site": "same-origin", ...tokenHeaders },
+    { "Content-Type": "application/json", Origin: "http://evil.example", "Sec-Fetch-Site": "same-origin", ...tokenHeaders },
+  ]) {
+    assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, {
+      method: "POST",
+      headers: badOriginHeaders,
+      body: JSON.stringify({ scope: "skills" }),
+    })).status, 403);
+  }
+  // Missing, empty, or non-same-origin Sec-Fetch-Site -> 403 (fail-closed)
+  for (const badSiteHeaders of [
+    { "Content-Type": "application/json", Origin: origin, ...tokenHeaders },
+    { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "", ...tokenHeaders },
+    { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "none", ...tokenHeaders },
+    { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "same-site", ...tokenHeaders },
+    { "Content-Type": "application/json", Origin: origin, "Sec-Fetch-Site": "cross-site", ...tokenHeaders },
+  ]) {
+    assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, {
+      method: "POST",
+      headers: badSiteHeaders,
+      body: JSON.stringify({ scope: "skills" }),
+    })).status, 403);
+  }
   // Non-JSON content-type -> 415
   assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, {
     method: "POST",
-    headers: { "Content-Type": "text/plain", Origin: origin, ...tokenHeaders },
+    headers: { "Content-Type": "text/plain", Origin: origin, "Sec-Fetch-Site": "same-origin", ...tokenHeaders },
     body: "skills",
   })).status, 415);
-  // Arbitrary path payload fields or invalid scopes -> 400
+  // Arbitrary path payload fields, invalid scopes, or forged/unknown retryIds -> 400
   for (const badBody of [
     { scope: "skills", path: "/etc/passwd" },
     { scope: "skills_and_data", targetDir: "/tmp" },
+    { scope: "skills", retryId: "a".repeat(32) },
+    { retryId: "a".repeat(32) }, // forged / unknown session
+    { retryId: "../escape" },
     { scope: "everything" },
     {},
     null,
@@ -239,7 +255,7 @@ test("/api/desktop/cleanup enforces desktop auth, strict origin, method, content
   ]) {
     assert.equal((await fetch(`${managed.url}api/desktop/cleanup`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: origin, ...tokenHeaders },
+      headers: strictHeaders,
       body: JSON.stringify(badBody),
     })).status, 400, `Expected 400 for ${JSON.stringify(badBody)}`);
   }
@@ -251,6 +267,7 @@ test("/api/desktop/cleanup enforces exact Action 1 and Action 2 removal & preser
   const headers = {
     "Content-Type": "application/json",
     Origin: origin,
+    "Sec-Fetch-Site": "same-origin",
     "X-Alibai-Desktop-Token": desktopSessionToken,
   };
 
@@ -383,19 +400,21 @@ test("/api/desktop/cleanup enforces exact Action 1 and Action 2 removal & preser
     assert.equal(body2.skills.failed[0].code, "permission_denied");
     assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai")), true);
 
-    // Fix permission and retry -> succeeds idempotently!
+    // Fix permission and retry via scoped retryId -> succeeds cleanly!
+    assert.ok(body2.retryId, "Expected server retryId for failed skill");
     await chmod(claudeSkillsDir, 0o755);
     const retryRes = await fetch(`${url}api/desktop/cleanup`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ scope: "skills_and_data" }),
+      body: JSON.stringify({ retryId: body2.retryId }),
     });
     assert.equal(retryRes.status, 200);
     const retryBody = await retryRes.json();
+    assert.equal(retryBody.isRetry, true);
+    assert.equal(retryBody.retryId, null);
     assert.deepEqual(retryBody.skills.removed.map((x) => x.target), ["claude"]);
     assert.equal(retryBody.skills.failed.length, 0);
     assert.equal(retryBody.runs.removed.length, 0);
-    assert.equal(retryBody.runs.skipped.length, 1);
     assert.equal(retryBody.presets.alreadyAbsent, true);
   }
 
@@ -411,6 +430,219 @@ test("/api/desktop/cleanup enforces exact Action 1 and Action 2 removal & preser
   assert.equal(idempotentBody.skills.failed.length, 0);
   assert.equal(idempotentBody.runs.removed.length, 0);
   assert.equal(idempotentBody.presets.alreadyAbsent, true);
+});
+
+test("mid-deletion run failure preserves identity without ghost runs, retry is strictly scoped to failed items, and presets cleanup preserves legacyState", async (t) => {
+  const { root, homeDir, configDir, dataDir, url, desktopSessionToken } = await isolatedCleanupFixture(t);
+  const origin = url.replace(/\/$/, "");
+  const headers = {
+    "Content-Type": "application/json",
+    Origin: origin,
+    "Sec-Fetch-Site": "same-origin",
+    "X-Alibai-Desktop-Token": desktopSessionToken,
+  };
+
+  // Finding 5: Seed a legacy project alibai.config.json and import it into shared config.json (creating legacyState).
+  const projectDir = join(root, "legacy-project");
+  await mkdir(projectDir, { recursive: true });
+  const legacyFile = legacyConfigPath(projectDir);
+  await writeFile(legacyFile, JSON.stringify({
+    presets: { LegacyMobile: { targets: [], web: { widths: [390, 1280] } } },
+    defaultPreset: "LegacyMobile",
+  }, null, 2) + "\n", "utf8");
+  const imported = await importPresets(legacyFile);
+  assert.deepEqual(imported.imported, ["LegacyMobile"]);
+
+  const sharedCfgPath = join(configDir, "config.json");
+
+  // Seed official skills (shared + claude), completed run (with nested screenshot), and in-progress run.
+  installSkill(undefined, ["shared", "claude"], false);
+  const { store, completedId, inProgressId } = await seedCompletedAndInProgressRuns(dataDir, root);
+  const screenshotsDir = join(dataDir, "runs", completedId, "screenshots");
+  const claudeSkillsDir = join(homeDir, ".claude", "skills");
+
+  const canChmodTest = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+  if (canChmodTest) {
+    // Cause mid-deletion failure inside the completed run's screenshots dir AND permission failure on claude skill!
+    await chmod(screenshotsDir, 0o555);
+    await chmod(claudeSkillsDir, 0o555);
+    t.after(async () => {
+      await chmod(screenshotsDir, 0o755).catch(() => {});
+      await chmod(join(dataDir, "runs", ".cleanup-pending", completedId, "screenshots"), 0o755).catch(() => {});
+      await chmod(claudeSkillsDir, 0o755).catch(() => {});
+    });
+  }
+
+  // Initial Action 2 execution
+  const initialRes = await fetch(`${url}api/desktop/cleanup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "skills_and_data" }),
+  });
+  assert.equal(initialRes.status, 200);
+  const initial = await initialRes.json();
+
+  // Finding 5: Shared presets cleared AND legacyState preserved so LegacyMobile does NOT reappear!
+  assert.deepEqual(initial.presets.removedPresets, ["LegacyMobile"]);
+  assert.equal(initial.presets.defaultsCleared, true);
+  assert.equal(existsSync(sharedCfgPath), true);
+  const afterClearCfg = JSON.parse(await readFile(sharedCfgPath, "utf8"));
+  assert.deepEqual(afterClearCfg.presets, {});
+  assert.equal(afterClearCfg.defaultPreset, undefined);
+  assert.equal(afterClearCfg.defaultPresets, undefined);
+  assert.ok(afterClearCfg.legacyState && Object.keys(afterClearCfg.legacyState).length === 1);
+  assert.equal(existsSync(legacyFile), true, "legacy project alibai.config.json must stay untouched");
+
+  const reloadedDeviceState = await loadDeviceState(projectDir);
+  assert.deepEqual(reloadedDeviceState.presets, {}, "Legacy project presets must NOT reappear after cleanup");
+  assert.equal(reloadedDeviceState.defaultPreset, undefined);
+  assert.equal(reloadedDeviceState.defaultPresets, undefined);
+
+  if (canChmodTest) {
+    // Finding 3: Mid-deletion failure moved run to `.cleanup-pending/<id>` preserving run.json & screenshots,
+    // with ZERO ghost/invalid runs on live `/api/runs`!
+    assert.ok(initial.retryId);
+    assert.equal(initial.runs.failed.length, 1);
+    assert.equal(initial.runs.failed[0].id, completedId);
+    assert.equal(initial.runs.failed[0].code, "permission_denied");
+    assert.equal(initial.skills.failed.length, 1);
+    assert.equal(initial.skills.failed[0].target, "claude");
+    const pendingRunDir = join(dataDir, "runs", ".cleanup-pending", completedId);
+    assert.equal(existsSync(join(pendingRunDir, "run.json")), true, "run.json must remain intact in .cleanup-pending");
+    assert.equal(existsSync(join(pendingRunDir, "screenshots", "checkout.png")), true);
+
+    const liveRuns = await (await fetch(`${url}api/runs`)).json();
+    assert.equal(liveRuns.invalidRuns.length, 0, "must not leave corrupted/ghost invalid run in live viewer");
+    assert.deepEqual(liveRuns.runs.map((r) => r.id), [inProgressId]);
+
+    // Retrying while STILL blocked still reports accurate failure for both and returns a fresh retryId!
+    const stillBlockedRes = await fetch(`${url}api/desktop/cleanup`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ retryId: initial.retryId }),
+    });
+    assert.equal(stillBlockedRes.status, 200);
+    const stillBlocked = await stillBlockedRes.json();
+    assert.equal(stillBlocked.runs.failed.length, 1);
+    assert.equal(stillBlocked.runs.failed[0].id, completedId);
+    assert.equal(stillBlocked.skills.failed.length, 1);
+    assert.ok(stillBlocked.retryId);
+    assert.notEqual(stillBlocked.retryId, initial.retryId);
+
+    // Finding 4: BEFORE unblocking & retrying, user adds a NEW completed run, NEW preset, AND reinstalls `shared` skill!
+    installSkill(undefined, ["shared"], false);
+    const newCompletedId = randomUUID();
+    await store.start({
+      formatVersion: 2,
+      id: newCompletedId,
+      title: "Brand New Post-Confirm Run",
+      platform: "web",
+      createdAt: "2026-12-10T12:00:00.000Z",
+      endedAt: "2026-12-10T12:01:00.000Z",
+      verdict: "pass",
+      summary: "Created after initial confirmation.",
+      git: { baseSha: "c".repeat(40), branch: "main", headSha: "c".repeat(40), dirty: false },
+      project: { name: "demo-repo", commonDir: join(root, "repo/.git"), worktree: join(root, "repo") },
+      steps: [],
+      checks: [],
+    });
+    const freshPresetCfg = JSON.parse(await readFile(sharedCfgPath, "utf8"));
+    freshPresetCfg.presets = { CreatedAfterFail: { targets: [], web: { widths: [1440] } } };
+    await writeFile(sharedCfgPath, JSON.stringify(freshPresetCfg, null, 2) + "\n", "utf8");
+
+    // Unblock permissions on the originally failed run & claude skill, then retry via scoped retryId!
+    await chmod(join(pendingRunDir, "screenshots"), 0o755);
+    await chmod(claudeSkillsDir, 0o755);
+
+    const retryOkRes = await fetch(`${url}api/desktop/cleanup`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ retryId: stillBlocked.retryId }),
+    });
+    assert.equal(retryOkRes.status, 200);
+    const retryOk = await retryOkRes.json();
+    assert.equal(retryOk.isRetry, true);
+    assert.equal(retryOk.retryId, null);
+    assert.equal(retryOk.runs.failed.length, 0);
+    assert.deepEqual(retryOk.runs.removed.map((r) => r.id), [completedId]);
+    assert.equal(retryOk.skills.failed.length, 0);
+    assert.deepEqual(retryOk.skills.removed.map((s) => s.target), ["claude"]);
+
+    // Verify ALL remaining files of the originally failed run were removed cleanly!
+    assert.equal(existsSync(pendingRunDir), false);
+    assert.equal(existsSync(join(dataDir, "runs", ".cleanup-pending")), false);
+    assert.equal(existsSync(join(homeDir, ".claude", "skills", "alibai")), false);
+
+    // Verify newly added run, newly added preset, and newly reinstalled `shared` skill are 100% PRESERVED!
+    assert.equal(existsSync(join(dataDir, "runs", newCompletedId, "run.json")), true, "new run must NOT be swept by retry");
+    assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true, "reinstalled shared skill must NOT be swept by retry");
+    const preservedPresets = JSON.parse(await readFile(sharedCfgPath, "utf8"));
+    assert.ok(preservedPresets.presets.CreatedAfterFail, "new preset must NOT be swept by retry");
+
+    // Consumed retryId cannot be replayed -> 400!
+    assert.equal((await fetch(`${url}api/desktop/cleanup`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ retryId: stillBlocked.retryId }),
+    })).status, 400);
+  }
+});
+
+test("preset cleanup retry detects concurrent preset modification and preserves user's newly saved presets", async (t) => {
+  const canChmodTest = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+  if (!canChmodTest) return;
+
+  const { configDir, url, desktopSessionToken } = await isolatedCleanupFixture(t);
+  const origin = url.replace(/\/$/, "");
+  const headers = {
+    "Content-Type": "application/json",
+    Origin: origin,
+    "Sec-Fetch-Site": "same-origin",
+    "X-Alibai-Desktop-Token": desktopSessionToken,
+  };
+
+  const sharedCfgPath = join(configDir, "config.json");
+  await writeFile(sharedCfgPath, JSON.stringify({
+    presets: { OldPreset: { targets: [], web: { widths: [375] } } },
+    defaultPreset: "OldPreset",
+  }, null, 2) + "\n", "utf8");
+
+  // Lock configDir so acquiring `.config.json.lock` fails with permission_denied while config.json stays readable.
+  await chmod(configDir, 0o555);
+  t.after(async () => {
+    await chmod(configDir, 0o755).catch(() => {});
+  });
+
+  const failedRes = await fetch(`${url}api/desktop/cleanup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "skills_and_data" }),
+  });
+  assert.equal(failedRes.status, 200);
+  const failedBody = await failedRes.json();
+  assert.equal(failedBody.presets.failed.length, 1);
+  assert.equal(failedBody.presets.failed[0].code, "permission_denied");
+  assert.ok(failedBody.retryId);
+
+  // Unlock configDir and modify presets BEFORE retrying!
+  await chmod(configDir, 0o755);
+  await writeFile(sharedCfgPath, JSON.stringify({
+    presets: { NewlySavedPreset: { targets: [], web: { widths: [1440] } } },
+    defaultPreset: "NewlySavedPreset",
+  }, null, 2) + "\n", "utf8");
+
+  const retryRes = await fetch(`${url}api/desktop/cleanup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ retryId: failedBody.retryId }),
+  });
+  assert.equal(retryRes.status, 200);
+  const retryBody = await retryRes.json();
+  assert.equal(retryBody.presets.removedPresets.length, 0);
+  assert.equal(retryBody.presets.skipped.length, 1);
+  assert.equal(retryBody.presets.skipped[0].reason, "modified_since_initial");
+  const preserved = JSON.parse(await readFile(sharedCfgPath, "utf8"));
+  assert.ok(preserved.presets.NewlySavedPreset, "newly saved preset must be preserved on retry");
 });
 
 test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Action 1 & 2, partial failure retry, refresh, no onboarding reopen, i18n, and plain browser guard", { skip: !chromium }, async (t) => {
@@ -440,6 +672,7 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
         cliInstalled: true,
         cliInstallCalls: 0,
         cliUninstallCalls: 0,
+        sidecarCleanupCalls: 0,
         failCliUninstallOnce: false,
         npmPath: "/opt/homebrew/bin/alibai",
         bundledLinkPath: "/usr/local/bin/alibai",
@@ -528,6 +761,20 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
                 alreadyAbsent: false,
                 status: await window.__TAURI__.core.invoke("get_cli_status"),
               };
+            }
+            if (cmd === "run_desktop_cleanup_command") {
+              s.sidecarCleanupCalls++;
+              const body = args?.retryId ? { retryId: args.retryId } : { scope: args?.scope };
+              const res = await fetch("./api/desktop/cleanup", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "X-Alibai-Desktop-Token": ${JSON.stringify(desktopSessionToken)},
+                },
+                body: JSON.stringify(body),
+              });
+              if (!res.ok) throw new Error((await res.text()).trim() || "HTTP " + res.status);
+              return res.json();
             }
             throw new Error("Unexpected command: " + cmd);
           },
@@ -623,10 +870,16 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   assert.equal(existsSync(join(dataDir, "runs", inProgressId)), true);
   assert.equal(existsSync(presetsPath), false);
 
-  // Click Retry -> succeeds with 0 failures!
+  // Click Retry -> ONLY retries failed CLI (does NOT re-call sidecar cleanup or touch newly reinstalled skill)!
+  installSkill(undefined, ["shared"], false);
+  const sidecarCallsBeforeCliRetry = await evaluate(`window.__mockState.sidecarCleanupCalls`);
   await evaluate(`document.querySelector('button[data-cleanup-retry="true"]').click()`);
   await waitFor(`!document.querySelector('[data-cleanup-section="failed"]') && Boolean(document.querySelector('[data-cleanup-result="true"]'))`);
   assert.equal(await evaluate(`window.__mockState.cliInstalled`), false);
+  assert.equal(await evaluate(`window.__mockState.sidecarCleanupCalls`), sidecarCallsBeforeCliRetry, "CLI-only retry must NOT re-run sidecar cleanup");
+  assert.equal(existsSync(join(homeDir, ".agents", "skills", "alibai", "SKILL.md")), true, "reinstalled skill must stay intact during CLI-only retry");
+  // Clean up the reinstalled shared skill before continuing the Devices/reinstall verification below.
+  await rm(join(homeDir, ".agents", "skills", "alibai"), { recursive: true, force: true });
 
   // Check Settings Devices tab refreshed to empty state & Agents tab refreshed!
   await evaluate(`document.querySelector('[data-settings-tab="devices"]').click()`);
