@@ -64,6 +64,26 @@ function acceptTargetState(state) {
   }
 }
 
+async function refreshTargetsFromServer(nextState) {
+  try {
+    const [state, model] = await Promise.all([
+      nextState ? Promise.resolve(nextState) : loadTestTargets(),
+      deviceModel(),
+    ]);
+    targetModel = model;
+    for (const prefs of Object.values(targetScreens)) {
+      prefs.edits.clear();
+      prefs.preset = null;
+    }
+    targetState = undefined;
+    acceptTargetState(state);
+    targetError = "";
+    updateTargets();
+  } catch {
+    // Keep existing targets view if refresh fails.
+  }
+}
+
 function savedDraft(screen) {
   const name = selectedPresetName(screen);
   return name === null ? { targets: bootedTargets() } : targetState.presets[name];

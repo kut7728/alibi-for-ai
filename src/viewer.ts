@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
 import { resolveAssetsDir } from "./assets";
+import { parseCleanupRequest, runDesktopCleanup } from "./cleanup";
 import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } from "./desktop-app";
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
@@ -294,6 +295,29 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
         const parsed = parseSkillInstall(body.value);
         if (!parsed) return text(400, "Invalid skill install request.");
         return json(installSkillsForAgents(parsed.agents, parsed.force));
+      }
+      if (path === "/api/desktop/cleanup") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        if (!hasValidDesktopToken() || !hasStrictOrigin || (site !== undefined && site !== "same-origin")) {
+          return text(403, "Forbidden.");
+        }
+        if (contentType() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid cleanup request.");
+        }
+        const parsed = parseCleanupRequest(body.value);
+        if (!parsed) return text(400, "Invalid cleanup request.");
+        sharedConfigDir();
+        if (parsed.scope === "skills_and_data") sharedDataDir();
+        return json(await runDesktopCleanup(store, parsed.scope, root));
       }
       if (path === "/api/devices") {
         if (request.method === "GET") return json(await loadDeviceState(root));

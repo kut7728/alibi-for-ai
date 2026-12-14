@@ -10,7 +10,7 @@ mod tray;
 mod updater;
 mod watcher;
 
-use cli_install::{CliActionResult, CliStatus};
+use cli_install::{CliActionResult, CliStatus, CliUninstallResult};
 use deeplink::DeepLinkState;
 use desktop_prefs::{load_desktop_prefs, update_desktop_prefs};
 use export::ExportState;
@@ -290,6 +290,17 @@ fn install_cli_command(
 fn repair_cli_command(window: WebviewWindow, app: AppHandle) -> Result<CliActionResult, String> {
     require_local_viewer_origin(&window, &app)?;
     let result = cli_install::install_current_cli(false, true);
+    let _ = tray::refresh_recent_cases(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+fn uninstall_cli_command(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<CliUninstallResult, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let result = cli_install::uninstall_current_cli();
     let _ = tray::refresh_recent_cases(&app);
     Ok(result)
 }
@@ -645,6 +656,7 @@ pub fn run() {
             get_cli_status,
             install_cli_command,
             repair_cli_command,
+            uninstall_cli_command,
             get_updater_status,
             check_for_updates,
             install_available_update,

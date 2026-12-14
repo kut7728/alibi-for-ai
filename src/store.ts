@@ -57,6 +57,16 @@ type ExhibitComment = { id: string; text: string; createdAt: string; updatedAt?:
 type Comments = Record<string, ExhibitComment[]>;
 export type CommentChange = { id: string } & ({ action: "add" | "edit"; text: string } | { action: "delete" });
 export type StoredScreenshot = { path: string; viewport?: string; dimensions?: ImageDimensions; sha256?: string };
+export type RunCleanupSkipReason = "in_progress" | "invalid_run" | "ownership_uncertain" | "symlink_boundary";
+export type RunCleanupRemoved = { id: string; title: string; path: string; bytes: number };
+export type RunCleanupSkipped = { id: string; title?: string; path: string; reason: RunCleanupSkipReason };
+export type RunCleanupFailed = { id: string; title?: string; path: string; code: "permission_denied" | "locked" | "failed"; error: string };
+export type RunCleanupResult = {
+  removed: RunCleanupRemoved[];
+  skipped: RunCleanupSkipped[];
+  failed: RunCleanupFailed[];
+  alreadyAbsent: boolean;
+};
 
 function fileStamp(file: BigIntStats): string {
   return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
@@ -282,6 +292,156 @@ export class RunStore {
       await rmdir(staging).catch(() => {});
       return { id, bytes };
     }, false);
+  }
+
+  /**
+   * Deletes all completed inspection runs (with screenshots & comments) while strictly
+   * preserving in-progress runs, invalid/unverified records, symlink boundaries, and any
+   * unrelated files under the data or runs directories.
+   */
+  async cleanupCompletedRuns(): Promise<RunCleanupResult> {
+    const removed: RunCleanupRemoved[] = [];
+    const skipped: RunCleanupSkipped[] = [];
+    const failed: RunCleanupFailed[] = [];
+
+    for (const dir of [this.home, this.runs]) {
+      try {
+        const st = await lstat(dir);
+        if (st.isSymbolicLink()) {
+          skipped.push({ id: "*", path: dir, reason: "symlink_boundary" });
+          return { removed, skipped, failed, alreadyAbsent: false };
+        }
+        if (!st.isDirectory()) {
+          skipped.push({ id: "*", path: dir, reason: "ownership_uncertain" });
+          return { removed, skipped, failed, alreadyAbsent: false };
+        }
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) {
+          return { removed, skipped, failed, alreadyAbsent: true };
+        }
+        const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+        failed.push({
+          id: "*",
+          path: dir,
+          code: isPerm ? "permission_denied" : "failed",
+          error: (error as Error).message,
+        });
+        return { removed, skipped, failed, alreadyAbsent: false };
+      }
+    }
+
+    let entries: Dirent[];
+    try {
+      entries = await readdir(this.runs, { withFileTypes: true });
+    } catch (error) {
+      if (hasCode(error, "ENOENT")) {
+        return { removed, skipped, failed, alreadyAbsent: true };
+      }
+      const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+      failed.push({
+        id: "*",
+        path: this.runs,
+        code: isPerm ? "permission_denied" : "failed",
+        error: (error as Error).message,
+      });
+      return { removed, skipped, failed, alreadyAbsent: false };
+    }
+
+    const candidates = entries
+      .filter((item) => item.name.length === 36 && runId.test(item.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const item of candidates) {
+      const id = item.name;
+      const directory = join(this.runs, id);
+      if (item.isSymbolicLink()) {
+        skipped.push({ id, path: directory, reason: "symlink_boundary" });
+        continue;
+      }
+      if (!item.isDirectory()) continue;
+
+      let stored: StoredRun;
+      try {
+        stored = await this.read(directory, id);
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) continue;
+        if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) {
+          failed.push({ id, path: directory, code: "permission_denied", error: (error as Error).message });
+        } else {
+          skipped.push({ id, path: directory, reason: "invalid_run" });
+        }
+        continue;
+      }
+
+      if (stored.run.verdict === undefined) {
+        skipped.push({ id, title: stored.run.title, path: directory, reason: "in_progress" });
+        continue;
+      }
+
+      try {
+        const deleted = await this.withRunLock(directory, id, async (markLockMoved) => {
+          const verifiedDir = await this.existingDirectory(id);
+          if (!verifiedDir) return null;
+          const latest = await this.read(verifiedDir, id);
+          if (latest.run.verdict === undefined) {
+            return { skippedInProgress: true as const, title: latest.run.title };
+          }
+          const bytes = await directoryBytes(verifiedDir);
+          const staging = await mkdtemp(join(this.runs, ".delete-"));
+          const stagedRecord = join(staging, id);
+          try {
+            await rename(verifiedDir, stagedRecord);
+            markLockMoved();
+          } catch (error) {
+            await rmdir(staging).catch(() => {});
+            throw error;
+          }
+          this.runCache.delete(id);
+          this.commentCache.delete(id);
+          try {
+            await rm(stagedRecord, { recursive: true });
+          } catch (error) {
+            // If deletion inside staged failed (e.g., EACCES), try restoring so retry is clean.
+            try {
+              await rename(stagedRecord, verifiedDir);
+              await rmdir(staging).catch(() => {});
+            } catch {
+              // Keep original error if restore fails.
+            }
+            throw error;
+          }
+          await rmdir(staging).catch(() => {});
+          return { skippedInProgress: false as const, id, title: latest.run.title, bytes };
+        }, false);
+
+        if (!deleted) continue;
+        if (deleted.skippedInProgress) {
+          skipped.push({ id, title: deleted.title, path: directory, reason: "in_progress" });
+        } else {
+          removed.push({ id: deleted.id, title: deleted.title, path: directory, bytes: deleted.bytes });
+        }
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) continue;
+        const message = (error as Error).message;
+        const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+        const isLocked = /locked|another process|busy/i.test(message);
+        failed.push({
+          id,
+          title: stored.run.title,
+          path: directory,
+          code: isPerm ? "permission_denied" : isLocked ? "locked" : "failed",
+          error: message,
+        });
+      }
+    }
+
+    this.listed = { runs: [], invalidRuns: [] };
+    return {
+      removed,
+      skipped,
+      failed,
+      alreadyAbsent: removed.length === 0 && skipped.length === 0 && failed.length === 0,
+    };
   }
 
   async comments(id: string): Promise<Comments | undefined> {

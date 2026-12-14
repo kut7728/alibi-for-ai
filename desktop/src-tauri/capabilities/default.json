@@ -16,6 +16,7 @@
     "allow-get-cli-status",
     "allow-install-cli-command",
     "allow-repair-cli-command",
+    "allow-uninstall-cli-command",
     "allow-get-updater-status",
     "allow-check-for-updates",
     "allow-install-available-update",

@@ -251,6 +251,7 @@
     let skillsTargetInstallSeq = new Map();
     let skillsInFlightCount = 0;
     let devicesLoadSeq = 0;
+    let cleanupActionSeq = 0;
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
@@ -333,6 +334,12 @@
 
       // Updater state
       updaterStatus: null,
+
+      // Settings Cleanup & Reset state
+      cleanupConfirmScope: null, // null | 'cli_and_skills' | 'all'
+      cleanupLastTriggerScope: null,
+      cleanupBusy: false,
+      cleanupResult: null,
     };
 
     const t = (key, values) => host.t(key, values);
@@ -1440,6 +1447,10 @@
       state.skillsManualPick = false;
       state.skillsShowAddDrawer = false;
       state.stDevicesMode = "list";
+      state.cleanupConfirmScope = null;
+      state.cleanupLastTriggerScope = null;
+      state.cleanupBusy = false;
+      state.cleanupResult = null;
       render();
       await Promise.all([
         loadCliStatus(),
@@ -1454,13 +1465,516 @@
 
     function closeOverlay() {
       if (state.mode === "settings") {
+        if (state.cleanupBusy) return;
         state.obSessionSeq++;
         state.obNavToken++;
         resetSkillsSessionTransient();
         resetOnboardingTransientState();
+        state.cleanupConfirmScope = null;
+        state.cleanupLastTriggerScope = null;
+        state.cleanupResult = null;
         state.mode = null;
         render();
       }
+    }
+
+    function openCleanupConfirm(scope) {
+      if (state.cleanupBusy) return;
+      state.cleanupConfirmScope = scope;
+      state.cleanupLastTriggerScope = scope;
+      render();
+      const cancelBtn = overlayEl?.querySelector('button[data-cleanup-cancel="true"]');
+      if (cancelBtn && typeof cancelBtn.focus === "function") {
+        cancelBtn.focus({ preventScroll: true });
+      }
+    }
+
+    function dismissCleanupConfirm() {
+      if (state.cleanupBusy) return;
+      const restoreScope = state.cleanupLastTriggerScope || state.cleanupConfirmScope;
+      state.cleanupConfirmScope = null;
+      render();
+      if (restoreScope) {
+        const trigger = overlayEl?.querySelector(`button[data-cleanup-trigger="${restoreScope}"]`);
+        if (trigger && typeof trigger.focus === "function") {
+          trigger.focus({ preventScroll: true });
+        }
+      }
+    }
+
+    async function executeCleanup(scope) {
+      if (state.cleanupBusy) return;
+      const normalizedScope = scope === "all" ? "all" : "cli_and_skills";
+      const seq = ++cleanupActionSeq;
+      state.cleanupBusy = true;
+      render();
+
+      let cliResult;
+      try {
+        cliResult = await host.desktopInvoke("uninstall_cli_command");
+      } catch (err) {
+        cliResult = {
+          removed: [],
+          skipped: [],
+          failed: [{
+            path: state.cliStatus?.linkPath || "/usr/local/bin/alibai",
+            code: "failed",
+            error: String(err?.message ?? err),
+            manualCommand: null,
+          }],
+          alreadyAbsent: false,
+          status: null,
+        };
+      }
+
+      let sidecarResult = null;
+      let sidecarError = null;
+      try {
+        const res = await fetch("./api/desktop/cleanup", {
+          method: "POST",
+          headers: skillHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ scope: normalizedScope === "all" ? "skills_and_data" : "skills" }),
+        });
+        if (!res.ok) {
+          const msg = await res.text().catch(() => "");
+          throw new Error(msg.trim() || `HTTP ${res.status}`);
+        }
+        sidecarResult = await res.json();
+      } catch (err) {
+        sidecarError = String(err?.message ?? err);
+      }
+
+      if (seq !== cleanupActionSeq) return;
+
+      state.cleanupConfirmScope = null;
+      state.cleanupBusy = false;
+      state.cleanupResult = {
+        scope: normalizedScope,
+        cli: cliResult,
+        skills: sidecarResult?.skills ?? null,
+        runs: sidecarResult?.runs ?? null,
+        presets: sidecarResult?.presets ?? null,
+        sidecarError,
+      };
+
+      // Immediately refresh CLI, Agents/Skills, Devices/Presets, and main viewer runs/empty state.
+      // NEVER resets onboardingCompleted and NEVER auto-reinstalls CLI or skills.
+      if (cliResult?.status) {
+        state.cliStatus = cliResult.status;
+        state.cliActionError = null;
+        state.cliPermissionManualCmd = null;
+        state.cliConfirmSwitch = false;
+        state.cliPendingAction = null;
+      } else {
+        void loadCliStatus();
+      }
+
+      state.skillsLastResult = null;
+      state.skillsLastBackups = [];
+      state.skillsConflictTarget = null;
+      state.skillsForceOverwriteTargets.clear();
+      state.skillsSelected = new Set();
+      if (sidecarResult?.snapshots?.skills) {
+        state.skillsSnapshot = sidecarResult.snapshots.skills;
+        state.skillsVerified = true;
+      } else {
+        void loadSkills(false);
+      }
+
+      if (normalizedScope === "all") {
+        state.devicesError = null;
+        state.stDevicesMode = "list";
+        state.stSelectedPresetName = "";
+        state.stOverwriteConflictName = null;
+        if (sidecarResult?.snapshots?.devices) {
+          state.deviceData = sidecarResult.snapshots.devices;
+          await host.refreshTargets?.(sidecarResult.snapshots.devices);
+        } else {
+          void loadDevices(false);
+          await host.refreshTargets?.();
+        }
+        await host.refreshRuns?.();
+      }
+
+      const hasFailure =
+        (cliResult?.failed?.length ?? 0) > 0 ||
+        (sidecarResult?.skills?.failed?.length ?? 0) > 0 ||
+        (sidecarResult?.runs?.failed?.length ?? 0) > 0 ||
+        (sidecarResult?.presets?.failed?.length ?? 0) > 0 ||
+        Boolean(sidecarError);
+      showToast(t(hasFailure ? "stCleanupToastPartial" : "stCleanupToastDone"), hasFailure ? "fail" : "pass");
+      render();
+      const resultPanel = overlayEl?.querySelector('[data-cleanup-result="true"]');
+      if (resultPanel && typeof resultPanel.scrollIntoView === "function") {
+        resultPanel.scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    function cleanupSkipReasonLabel(reason) {
+      if (reason === "separate_npm_cli") return t("stCleanupReasonSeparateNpmCli");
+      if (reason === "separate_other_cli") return t("stCleanupReasonSeparateOtherCli");
+      if (reason === "symlink_boundary") return t("stCleanupReasonSymlinkBoundary");
+      if (reason === "custom_modified") return t("stCleanupReasonCustomModified");
+      if (reason === "in_progress") return t("stCleanupReasonInProgress");
+      if (reason === "invalid_run") return t("stCleanupReasonInvalidRun");
+      return t("stCleanupReasonOwnershipUncertain");
+    }
+
+    function cleanupFailureCodeLabel(code) {
+      if (code === "permission_denied") return t("stCleanupFailPerm");
+      if (code === "locked") return t("stCleanupFailLocked");
+      return t("stCleanupFailGeneric");
+    }
+
+    function renderCleanupResultPanel() {
+      const result = state.cleanupResult;
+      if (!result) return null;
+
+      const removedEntries = [];
+      const skippedEntries = [];
+      const failedEntries = [];
+
+      for (const item of result.cli?.removed ?? []) {
+        removedEntries.push({
+          label: t("stCleanupItemCli"),
+          path: item.path,
+          detail: t("stCleanupRemovedCli"),
+        });
+      }
+      for (const item of result.skills?.removed ?? []) {
+        removedEntries.push({
+          label: t("stCleanupItemSkill", { name: item.name }),
+          path: item.path || item.displayPath,
+          detail: t("stCleanupRemovedSkill"),
+        });
+      }
+      for (const item of result.runs?.removed ?? []) {
+        removedEntries.push({
+          label: t("stCleanupItemRun", { title: item.title || item.id }),
+          path: item.path,
+          detail: t("stCleanupRemovedRun"),
+        });
+      }
+      if (result.presets && ((result.presets.removedPresets?.length ?? 0) > 0 || result.presets.defaultsCleared)) {
+        const names = result.presets.removedPresets ?? [];
+        removedEntries.push({
+          label: t("stCleanupItemPresets"),
+          path: result.presets.path,
+          detail: names.length > 0
+            ? t("stCleanupRemovedPresets", { count: names.length, names: names.join(", ") })
+            : t("stCleanupRemovedPresetsDefaultsOnly"),
+        });
+      }
+
+      for (const item of result.cli?.skipped ?? []) {
+        skippedEntries.push({
+          label: t("stCleanupItemCli"),
+          path: item.path,
+          reason: cleanupSkipReasonLabel(item.reason),
+        });
+      }
+      for (const item of result.skills?.skipped ?? []) {
+        skippedEntries.push({
+          label: t("stCleanupItemSkill", { name: item.name }),
+          path: item.path || item.displayPath,
+          reason: cleanupSkipReasonLabel(item.reason),
+        });
+      }
+      for (const item of result.runs?.skipped ?? []) {
+        skippedEntries.push({
+          label: item.title ? t("stCleanupItemRun", { title: item.title }) : t("stCleanupItemRuns"),
+          path: item.path,
+          reason: cleanupSkipReasonLabel(item.reason),
+        });
+      }
+      for (const item of result.presets?.skipped ?? []) {
+        skippedEntries.push({
+          label: t("stCleanupItemPresets"),
+          path: item.path,
+          reason: cleanupSkipReasonLabel(item.reason),
+        });
+      }
+
+      for (const item of result.cli?.failed ?? []) {
+        failedEntries.push({
+          label: t("stCleanupItemCli"),
+          path: item.path,
+          code: item.code,
+          error: item.error,
+          manualCommand: item.manualCommand || null,
+        });
+      }
+      for (const item of result.skills?.failed ?? []) {
+        failedEntries.push({
+          label: t("stCleanupItemSkill", { name: item.name }),
+          path: item.path || item.displayPath,
+          code: item.code,
+          error: item.error,
+          manualCommand: null,
+        });
+      }
+      for (const item of result.runs?.failed ?? []) {
+        failedEntries.push({
+          label: item.title ? t("stCleanupItemRun", { title: item.title }) : t("stCleanupItemRuns"),
+          path: item.path,
+          code: item.code,
+          error: item.error,
+          manualCommand: null,
+        });
+      }
+      for (const item of result.presets?.failed ?? []) {
+        failedEntries.push({
+          label: t("stCleanupItemPresets"),
+          path: item.path,
+          code: item.code,
+          error: item.error,
+          manualCommand: null,
+        });
+      }
+      if (result.sidecarError) {
+        failedEntries.push({
+          label: t("stCleanupGroupTitle"),
+          path: null,
+          code: "failed",
+          error: result.sidecarError,
+          manualCommand: null,
+        });
+      }
+
+      const hasFailures = failedEntries.length > 0;
+      const hasSkipped = skippedEntries.length > 0;
+      const hasRemoved = removedEntries.length > 0;
+      const alreadyClean = !hasFailures && !hasSkipped && !hasRemoved;
+      const tone = hasFailures ? "fail" : hasSkipped ? "info" : "pass";
+      const titleText = hasFailures
+        ? t("stCleanupResultPartialTitle")
+        : alreadyClean
+          ? t("stCleanupResultAlreadyCleanTitle")
+          : hasSkipped
+            ? t("stCleanupResultSkippedTitle")
+            : t("stCleanupResultDoneTitle");
+
+      const headerActions = [];
+      if (hasFailures) {
+        const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("stCleanupRetryCta"));
+        retryBtn.type = "button";
+        retryBtn.disabled = state.cleanupBusy;
+        retryBtn.dataset.cleanupRetry = "true";
+        retryBtn.addEventListener("click", () => void executeCleanup(result.scope));
+        headerActions.push(retryBtn);
+      }
+      const dismissBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("stCleanupDismissCta"));
+      dismissBtn.type = "button";
+      dismissBtn.disabled = state.cleanupBusy;
+      dismissBtn.dataset.cleanupDismiss = "true";
+      dismissBtn.addEventListener("click", () => {
+        const restoreScope = result.scope;
+        state.cleanupResult = null;
+        render();
+        overlayEl?.querySelector(`button[data-cleanup-trigger="${restoreScope}"]`)?.focus({ preventScroll: true });
+      });
+      headerActions.push(dismissBtn);
+
+      const badge = hasFailures
+        ? buildBadge("fail", "alert", `${t("stCleanupFailedSection")} ${failedEntries.length}`)
+        : hasSkipped
+          ? buildBadge("accent", "info", `${t("stCleanupSkippedSection")} ${skippedEntries.length}`)
+          : buildBadge("pass", "check", t("stCleanupResultDoneTitle"));
+
+      const panel = node("div", `al-cleanup-result al-cleanup-result--${tone}`);
+      panel.setAttribute("role", hasFailures ? "alert" : "status");
+      panel.dataset.cleanupResult = "true";
+      panel.dataset.cleanupResultScope = result.scope;
+      panel.dataset.cleanupResultTone = tone;
+
+      panel.append(
+        node("div", "al-cleanup-result__head",
+          node("div", "al-cleanup-result__title-wrap",
+            badge,
+            node("p", "al-cleanup-result__title", titleText),
+          ),
+          node("div", "al-inline-actions", ...headerActions),
+        ),
+      );
+
+      if (alreadyClean) {
+        panel.append(node("p", "al-cleanup-result__sub", t("stCleanupResultAlreadyCleanDesc")));
+      }
+
+      if (hasFailures) {
+        const list = node("ul", "al-cleanup-result__items");
+        for (const item of failedEntries) {
+          const li = node("li", "al-cleanup-result__item al-cleanup-result__item--failed",
+            node("div", "al-cleanup-result__item-head",
+              node("span", "al-cleanup-result__item-name", item.label),
+              buildBadge("fail", "alert", cleanupFailureCodeLabel(item.code)),
+            ),
+            item.path ? node("span", "al-cleanup-result__item-path", item.path) : null,
+            node("span", "al-cleanup-result__item-reason", item.error),
+          );
+          if (item.manualCommand) {
+            li.append(buildCodeCard(item.manualCommand));
+          }
+          list.append(li);
+        }
+        const sec = node("div", "al-cleanup-result__group",
+          node("p", "al-cleanup-result__group-title", `${t("stCleanupFailedSection")} (${failedEntries.length})`),
+          list,
+        );
+        sec.dataset.cleanupSection = "failed";
+        panel.append(sec);
+      }
+
+      if (hasSkipped) {
+        const list = node("ul", "al-cleanup-result__items");
+        for (const item of skippedEntries) {
+          list.append(
+            node("li", "al-cleanup-result__item",
+              node("div", "al-cleanup-result__item-head",
+                node("span", "al-cleanup-result__item-name", item.label),
+              ),
+              item.path ? node("span", "al-cleanup-result__item-path", item.path) : null,
+              node("span", "al-cleanup-result__item-reason", item.reason),
+            ),
+          );
+        }
+        const sec = node("div", "al-cleanup-result__group",
+          node("p", "al-cleanup-result__group-title", `${t("stCleanupSkippedSection")} (${skippedEntries.length})`),
+          list,
+        );
+        sec.dataset.cleanupSection = "skipped";
+        panel.append(sec);
+      }
+
+      if (hasRemoved) {
+        const list = node("ul", "al-cleanup-result__items");
+        for (const item of removedEntries) {
+          list.append(
+            node("li", "al-cleanup-result__item",
+              node("div", "al-cleanup-result__item-head",
+                node("span", "al-cleanup-result__item-name", item.label),
+              ),
+              item.path ? node("span", "al-cleanup-result__item-path", item.path) : null,
+              node("span", "al-cleanup-result__item-reason", item.detail),
+            ),
+          );
+        }
+        const sec = node("div", "al-cleanup-result__group",
+          node("p", "al-cleanup-result__group-title", `${t("stCleanupRemovedSection")} (${removedEntries.length})`),
+          list,
+        );
+        sec.dataset.cleanupSection = "removed";
+        panel.append(sec);
+      }
+
+      return panel;
+    }
+
+    function renderCleanupConfirmDialog() {
+      const scope = state.cleanupConfirmScope;
+      if (!scope) return null;
+      const isAll = scope === "all";
+      const titleId = "al-cleanup-dialog-title";
+      const descId = "al-cleanup-dialog-desc";
+
+      const removeItems = isAll
+        ? [
+            t("stCleanupRemoveCliItem"),
+            t("stCleanupRemoveSkillsItem"),
+            t("stCleanupRemoveRunsItem"),
+            t("stCleanupRemovePresetsItem"),
+          ]
+        : [
+            t("stCleanupRemoveCliItem"),
+            t("stCleanupRemoveSkillsItem"),
+          ];
+
+      const preserveItems = isAll
+        ? [
+            t("stCleanupPreserveInProgressItem"),
+            t("stCleanupPreserveExternalItem"),
+            t("stCleanupPreserveAppPrefsItem"),
+          ]
+        : [
+            t("stCleanupPreserveRunsPresetsItem"),
+            t("stCleanupPreserveExternalItem"),
+            t("stCleanupPreserveAppPrefsItem"),
+          ];
+
+      const cancelBtn = node("button", "al-btn al-btn--outline", t("stCleanupCancelCta"));
+      cancelBtn.type = "button";
+      cancelBtn.disabled = state.cleanupBusy;
+      cancelBtn.dataset.cleanupCancel = "true";
+      cancelBtn.addEventListener("click", () => dismissCleanupConfirm());
+
+      const confirmBtn = node(
+        "button",
+        `al-btn ${isAll ? "al-btn--danger-solid" : "al-btn--danger"}`,
+        state.cleanupBusy
+          ? t("stCleanupRunningCta")
+          : isAll
+            ? t("stCleanupAllCta")
+            : t("stCleanupCliSkillsCta"),
+      );
+      confirmBtn.type = "button";
+      confirmBtn.disabled = state.cleanupBusy;
+      confirmBtn.dataset.cleanupConfirm = scope;
+      confirmBtn.addEventListener("click", () => void executeCleanup(scope));
+
+      const titleEl = node("h2", "al-cleanup-dialog__title",
+        isAll ? t("stCleanupConfirmAllTitle") : t("stCleanupConfirmCliSkillsTitle"),
+      );
+      titleEl.id = titleId;
+
+      const bodyDesc = node("div", "al-cleanup-dialog__section",
+        node("h3", "al-cleanup-dialog__heading", t("stCleanupWillRemoveHeading")),
+        node("ul", "al-cleanup-dialog__list", ...removeItems.map((item) => node("li", "", item))),
+      );
+      bodyDesc.id = descId;
+
+      const preserveSec = node("div", "al-cleanup-dialog__section",
+        node("h3", "al-cleanup-dialog__heading", t("stCleanupWillPreserveHeading")),
+        node("ul", "al-cleanup-dialog__list", ...preserveItems.map((item) => node("li", "", item))),
+      );
+
+      const dialog = node("div", "al-cleanup-dialog",
+        titleEl,
+        isAll
+          ? buildBanner("fail", "alert", t("stCleanupIrreversibleTitle"), t("stCleanupIrreversibleDesc"))
+          : null,
+        bodyDesc,
+        preserveSec,
+        node("div", "al-cleanup-dialog__actions", cancelBtn, confirmBtn),
+      );
+      dialog.setAttribute("role", "alertdialog");
+      dialog.setAttribute("aria-modal", "true");
+      dialog.setAttribute("aria-labelledby", titleId);
+      dialog.setAttribute("aria-describedby", descId);
+      dialog.dataset.cleanupDialog = "true";
+      dialog.dataset.cleanupDialogScope = scope;
+
+      dialog.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Tab") return;
+        const focusables = [...dialog.querySelectorAll("button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex='-1'])")];
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+        }
+      });
+
+      const backdrop = node("div", "al-cleanup-modal-backdrop", dialog);
+      backdrop.addEventListener("click", (ev) => {
+        if (ev.target === backdrop && !state.cleanupBusy) {
+          dismissCleanupConfirm();
+        }
+      });
+      return backdrop;
     }
 
     // ------------------------------------------------------------------------
@@ -3600,7 +4114,41 @@
 
         const onboardingBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stCliRunOnboardingCta"));
         onboardingBtn.type = "button";
+        onboardingBtn.disabled = state.cleanupBusy;
         onboardingBtn.addEventListener("click", () => void openOnboarding());
+
+        const cleanupCliSkillsBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("stCleanupCliSkillsCta"));
+        cleanupCliSkillsBtn.type = "button";
+        cleanupCliSkillsBtn.disabled = state.cleanupBusy;
+        cleanupCliSkillsBtn.dataset.cleanupTrigger = "cli_and_skills";
+        cleanupCliSkillsBtn.addEventListener("click", () => openCleanupConfirm("cli_and_skills"));
+
+        const cleanupAllBtn = node("button", "al-btn al-btn--danger-solid al-btn--sm", t("stCleanupAllCta"));
+        cleanupAllBtn.type = "button";
+        cleanupAllBtn.disabled = state.cleanupBusy;
+        cleanupAllBtn.dataset.cleanupTrigger = "all";
+        cleanupAllBtn.addEventListener("click", () => openCleanupConfirm("all"));
+
+        const cleanupSection = node("div", "",
+          node("div", "al-group-header", node("p", "al-group-title", t("stCleanupGroupTitle"))),
+          node("div", "al-group",
+            node("div", "al-row al-row--top",
+              node("div", "al-row__main",
+                node("div", "al-row__title", t("stCleanupCliSkillsTitle")),
+                node("div", "al-row__sub", t("stCleanupCliSkillsSub")),
+              ),
+              node("div", "al-row__end", cleanupCliSkillsBtn),
+            ),
+            node("div", "al-row al-row--top",
+              node("div", "al-row__main",
+                node("div", "al-row__title", t("stCleanupAllTitle")),
+                node("div", "al-row__sub", t("stCleanupAllSub")),
+              ),
+              node("div", "al-row__end", cleanupAllBtn),
+            ),
+          ),
+        );
+        cleanupSection.dataset.cleanupSectionRoot = "true";
 
         paneBody.append(
           node("div", "",
@@ -3622,6 +4170,8 @@
               ),
             ),
           ),
+          cleanupSection,
+          renderCleanupResultPanel(),
         );
       }
 
@@ -4458,6 +5008,7 @@
 
       const closeBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("closeSettings"));
       closeBtn.type = "button";
+      closeBtn.disabled = state.cleanupBusy;
       closeBtn.addEventListener("click", closeOverlay);
       headerActions.push(closeBtn);
 
@@ -4472,9 +5023,9 @@
       win.setAttribute("aria-modal", "true");
       win.setAttribute("aria-label", t("desktopSettingsTitle"));
 
-      const backdrop = node("div", "al-desktop-overlay al-desktop-overlay--modal", win);
+      const backdrop = node("div", "al-desktop-overlay al-desktop-overlay--modal", win, renderCleanupConfirmDialog());
       backdrop.addEventListener("click", (ev) => {
-        if (ev.target === backdrop) closeOverlay();
+        if (ev.target === backdrop && !state.cleanupConfirmScope && !state.cleanupBusy) closeOverlay();
       });
       return backdrop;
     }
@@ -4515,6 +5066,11 @@
       if (d.promptMode) return `button[data-prompt-mode="${esc(d.promptMode)}"]`;
       if (d.obNav) return `button[data-ob-nav="${esc(d.obNav)}"]`;
       if (d.stepJump) return `button[data-step-jump="${esc(d.stepJump)}"]`;
+      if (d.cleanupTrigger) return `button[data-cleanup-trigger="${esc(d.cleanupTrigger)}"]`;
+      if (d.cleanupCancel) return `button[data-cleanup-cancel="true"]`;
+      if (d.cleanupConfirm) return `button[data-cleanup-confirm="${esc(d.cleanupConfirm)}"]`;
+      if (d.cleanupRetry) return `button[data-cleanup-retry="true"]`;
+      if (d.cleanupDismiss) return `button[data-cleanup-dismiss="true"]`;
       if (el.id) return `#${esc(el.id)}`;
       return null;
     }
@@ -4636,6 +5192,10 @@
           ev.preventDefault();
           if (state.mode === "settings") closeOverlay();
           else void openSettings("cli");
+        } else if (ev.key === "Escape" && state.mode === "settings" && state.cleanupConfirmScope) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          dismissCleanupConfirm();
         } else if (ev.key === "Escape" && state.mode === "settings") {
           ev.preventDefault();
           closeOverlay();

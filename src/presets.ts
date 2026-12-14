@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -8,7 +8,7 @@ import {
   applyPresetChange, compatibleAndroidTarget, defaultForScreen, deviceState, isConfig, isPresetChange,
   type Config, type Preset, type PresetChange, type Resolution, type TargetScreen,
 } from "./device-state";
-import { readOptionalFile, saveJson, withDirectoryLock } from "./files";
+import { hasCode, readOptionalFile, saveJson, withDirectoryLock } from "./files";
 import { parseJson } from "./report";
 
 const sharedFileName = "config.json";
@@ -501,4 +501,121 @@ export function selectPreset(state: ReturnType<typeof deviceState>, name?: strin
     };
   }
   return { source: "booted", preset: null, targets };
+}
+
+export type PresetsCleanupSkipReason = "ownership_uncertain" | "symlink_boundary";
+
+export type PresetsCleanupResult = {
+  path: string;
+  removedPresets: string[];
+  defaultsCleared: boolean;
+  alreadyAbsent: boolean;
+  skipped: Array<{ path: string; reason: PresetsCleanupSkipReason }>;
+  failed: Array<{ path: string; code: "permission_denied" | "failed"; error: string }>;
+};
+
+/**
+ * Removes Alibai-managed test device presets and App/Web default assignments stored in
+ * `<sharedConfigDir>/config.json`. Never touches `desktop.json`, unrelated files in the
+ * config directory, or pre-import legacy project `alibai.config.json` files.
+ */
+export async function clearSharedPresets(): Promise<PresetsCleanupResult> {
+  const directory = sharedConfigDir();
+  const path = sharedConfigPath();
+  const empty = (alreadyAbsent: boolean): PresetsCleanupResult => ({
+    path,
+    removedPresets: [],
+    defaultsCleared: false,
+    alreadyAbsent,
+    skipped: [],
+    failed: [],
+  });
+
+  try {
+    const dirStat = await lstat(directory);
+    if (dirStat.isSymbolicLink()) {
+      return { ...empty(false), skipped: [{ path, reason: "symlink_boundary" }] };
+    }
+    if (!dirStat.isDirectory()) {
+      return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+    }
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return empty(true);
+    const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+    return {
+      ...empty(false),
+      failed: [{ path, code: isPerm ? "permission_denied" : "failed", error: (error as Error).message }],
+    };
+  }
+
+  try {
+    const fileStat = await lstat(path);
+    if (fileStat.isSymbolicLink()) {
+      return { ...empty(false), skipped: [{ path, reason: "symlink_boundary" }] };
+    }
+    if (!fileStat.isFile()) {
+      return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+    }
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return empty(true);
+    const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+    return {
+      ...empty(false),
+      failed: [{ path, code: isPerm ? "permission_denied" : "failed", error: (error as Error).message }],
+    };
+  }
+
+  try {
+    return await withDirectoryLock(join(directory, `.${sharedFileName}.lock`), sharedFileName, "these presets", async () => {
+      let currentStat;
+      try {
+        currentStat = await lstat(path);
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) return empty(true);
+        throw error;
+      }
+      if (currentStat.isSymbolicLink()) {
+        return { ...empty(false), skipped: [{ path, reason: "symlink_boundary" }] };
+      }
+      if (!currentStat.isFile()) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+      }
+
+      let current: SharedSnapshot;
+      try {
+        current = await readSharedSnapshot(path);
+      } catch (error) {
+        if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) throw error;
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+      }
+
+      const removedPresets = Object.keys(current.config.presets);
+      const defaultsCleared = Boolean(
+        current.config.defaultPreset ||
+        current.config.defaultPresets?.app ||
+        current.config.defaultPresets?.web,
+      );
+      const hasLegacyState = Object.keys(current.legacyState).length > 0;
+      if (removedPresets.length === 0 && !defaultsCleared && !hasLegacyState) {
+        return empty(true);
+      }
+
+      await rm(path);
+      return {
+        path,
+        removedPresets,
+        defaultsCleared,
+        alreadyAbsent: false,
+        skipped: [],
+        failed: [],
+      };
+    });
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return empty(true);
+    const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+    return {
+      ...empty(false),
+      failed: [{ path, code: isPerm ? "permission_denied" : "failed", error: (error as Error).message }],
+    };
+  }
 }

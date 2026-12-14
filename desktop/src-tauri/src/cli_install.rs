@@ -104,6 +104,52 @@ pub struct CliActionResult {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliCleanupItemReason {
+    SeparateNpmCli,
+    SeparateOtherCli,
+    OwnershipUncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliCleanupRemovedItem {
+    pub path: String,
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliCleanupSkippedItem {
+    pub path: String,
+    pub target: Option<String>,
+    pub reason: CliCleanupItemReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliCleanupFailedItem {
+    pub path: String,
+    pub code: String,
+    pub error: String,
+    pub manual_command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliUninstallResult {
+    pub removed: Vec<CliCleanupRemovedItem>,
+    pub skipped: Vec<CliCleanupSkippedItem>,
+    pub failed: Vec<CliCleanupFailedItem>,
+    pub already_absent: bool,
+    pub status: CliStatus,
+}
+
+pub fn format_manual_uninstall_command(link_path: &Path) -> String {
+    format!("sudo rm -f {}", shell_quote(link_path))
+}
+
 pub fn shell_quote(path: &Path) -> String {
     let raw = path.display().to_string();
     let escaped = raw.replace('\'', "'\\''");
@@ -273,6 +319,46 @@ fn is_broken_app_symlink(candidate: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Strict check used before deleting a broken symlink during manual cleanup:
+/// only accepts dangling symlinks whose raw target is an absolute path ending in
+/// `.app/Contents/MacOS/alibai-sidecar`.
+fn is_strict_broken_app_sidecar_symlink(candidate: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(candidate).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    if fs::canonicalize(candidate).is_ok() {
+        return None;
+    }
+    let raw_target = fs::read_link(candidate).ok()?;
+    if !raw_target.is_absolute() {
+        return None;
+    }
+    let target_str = raw_target.to_string_lossy();
+    if target_str.contains(".app/Contents/MacOS/alibai-sidecar")
+        && target_str.ends_with("/Contents/MacOS/alibai-sidecar")
+    {
+        Some(raw_target)
+    } else {
+        None
+    }
+}
+
+fn is_app_owned_cli_symlink(candidate: &Path, sidecar_canonical: Option<&Path>) -> bool {
+    let Ok(meta) = fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    if let Some(expected) = sidecar_canonical {
+        if points_to_canonical_target(candidate, expected) {
+            return true;
+        }
+    }
+    is_strict_broken_app_sidecar_symlink(candidate).is_some()
 }
 
 fn classify_existing_cli(candidate: &Path, resolved_target: Option<&Path>) -> ExistingCliKind {
@@ -931,6 +1017,170 @@ pub fn install_current_cli(replace_existing: bool, repair_only: bool) -> CliActi
     )
 }
 
+pub fn uninstall_cli(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    probe_versions: bool,
+) -> CliUninstallResult {
+    let sidecar_canonical = validate_bundled_sidecar(sidecar_bin, false)
+        .ok()
+        .map(|(canonical, _)| canonical);
+
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    candidates.push((target_link.to_path_buf(), true));
+    for dir in collect_search_dirs_with_extra(path_dirs, extra_dirs) {
+        let candidate = dir.join("alibai");
+        if candidates
+            .iter()
+            .any(|(existing, _)| paths_refer_to_same_slot(existing, &candidate))
+        {
+            continue;
+        }
+        candidates.push((candidate, false));
+    }
+
+    let mut removed = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+
+    for (candidate, is_primary_target) in candidates {
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(err)
+                if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory =>
+            {
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                if is_primary_target {
+                    failed.push(CliCleanupFailedItem {
+                        path: candidate.display().to_string(),
+                        code: "permission_denied".to_owned(),
+                        error: format!("Permission denied accessing {}: {err}", candidate.display()),
+                        manual_command: Some(format_manual_uninstall_command(&candidate)),
+                    });
+                }
+                continue;
+            }
+            Err(err) => {
+                if is_primary_target {
+                    failed.push(CliCleanupFailedItem {
+                        path: candidate.display().to_string(),
+                        code: "failed".to_owned(),
+                        error: format!("Failed to inspect {}: {err}", candidate.display()),
+                        manual_command: None,
+                    });
+                }
+                continue;
+            }
+        };
+
+        let resolved_target = describe_existing_target(&candidate);
+        if is_app_owned_cli_symlink(&candidate, sidecar_canonical.as_deref()) {
+            // Re-verify immediately before unlinking to defend against concurrent replacement.
+            if !is_app_owned_cli_symlink(&candidate, sidecar_canonical.as_deref()) {
+                skipped.push(CliCleanupSkippedItem {
+                    path: candidate.display().to_string(),
+                    target: describe_existing_target(&candidate).map(|p| p.display().to_string()),
+                    reason: CliCleanupItemReason::OwnershipUncertain,
+                });
+                continue;
+            }
+            match fs::remove_file(&candidate) {
+                Ok(()) => {
+                    removed.push(CliCleanupRemovedItem {
+                        path: candidate.display().to_string(),
+                        target: resolved_target.map(|p| p.display().to_string()),
+                    });
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // Already removed concurrently; treat as idempotent.
+                }
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    failed.push(CliCleanupFailedItem {
+                        path: candidate.display().to_string(),
+                        code: "permission_denied".to_owned(),
+                        error: format!(
+                            "Permission denied removing {}: {err}",
+                            candidate.display()
+                        ),
+                        manual_command: Some(format_manual_uninstall_command(&candidate)),
+                    });
+                }
+                Err(err) => {
+                    failed.push(CliCleanupFailedItem {
+                        path: candidate.display().to_string(),
+                        code: "failed".to_owned(),
+                        error: format!("Failed to remove {}: {err}", candidate.display()),
+                        manual_command: None,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Preserve any non-app-owned binary/symlink and report its exact path & reason.
+        let reason = if meta.file_type().is_symlink() && sidecar_canonical.is_none() {
+            CliCleanupItemReason::OwnershipUncertain
+        } else {
+            match classify_existing_cli(&candidate, resolved_target.as_deref()) {
+                ExistingCliKind::Npm => CliCleanupItemReason::SeparateNpmCli,
+                ExistingCliKind::BrokenAppSymlink => CliCleanupItemReason::OwnershipUncertain,
+                ExistingCliKind::Other => {
+                    let target_mentions_alibai = resolved_target.as_ref().is_some_and(|p| {
+                        let lower = p.to_string_lossy().to_ascii_lowercase();
+                        lower.contains("alibai")
+                    });
+                    if meta.file_type().is_symlink() && target_mentions_alibai {
+                        CliCleanupItemReason::OwnershipUncertain
+                    } else {
+                        CliCleanupItemReason::SeparateOtherCli
+                    }
+                }
+            }
+        };
+
+        skipped.push(CliCleanupSkippedItem {
+            path: candidate.display().to_string(),
+            target: resolved_target.map(|p| p.display().to_string()),
+            reason,
+        });
+    }
+
+    let already_absent = removed.is_empty() && skipped.is_empty() && failed.is_empty();
+    let status = inspect_cli_status(
+        target_link,
+        sidecar_bin,
+        path_dirs,
+        extra_dirs,
+        probe_versions,
+    );
+
+    CliUninstallResult {
+        removed,
+        skipped,
+        failed,
+        already_absent,
+        status,
+    }
+}
+
+pub fn uninstall_current_cli() -> CliUninstallResult {
+    let target_link = configured_target_link_path();
+    let path_dirs = current_path_dirs();
+    let extra_dirs = configured_extra_search_dirs();
+    let sidecar = resolve_sidecar_path().ok();
+    uninstall_cli(
+        &target_link,
+        sidecar.as_deref(),
+        &path_dirs,
+        &extra_dirs,
+        true,
+    )
+}
+
 pub fn dialog_copy(outcome: &InstallOutcome) -> (MessageDialogKind, String, String) {
     match outcome {
         InstallOutcome::Installed { link_path, .. } => (
@@ -1544,5 +1794,131 @@ mod tests {
         assert!(!is_legacy_outdated_version(Some("0.10.0")));
         assert!(!is_legacy_outdated_version(Some("1.0.0")));
         assert!(!is_legacy_outdated_version(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstalls_only_app_owned_cli_symlinks_and_preserves_separate_installs_with_reasons() {
+        let root = make_temp_dir("uninstall-ownership");
+        let sidecar = create_fake_binary(
+            &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let other_app_sidecar = create_fake_binary(
+            &root.join("Other/Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let npm_cli = create_fake_binary(
+            &root.join("npm/lib/node_modules/alibai/dist/cli.js"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+
+        let usr_bin = root.join("usr-local-bin");
+        let npm_bin = root.join("npm-bin");
+        let other_bin = root.join("other-bin");
+        let third_bin = root.join("third-bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        fs::create_dir_all(&npm_bin).unwrap();
+        fs::create_dir_all(&other_bin).unwrap();
+        fs::create_dir_all(&third_bin).unwrap();
+
+        let target_link = usr_bin.join("alibai");
+        std::os::unix::fs::symlink(&sidecar, &target_link).unwrap();
+
+        let npm_link = npm_bin.join("alibai");
+        std::os::unix::fs::symlink(&npm_cli, &npm_link).unwrap();
+
+        let standalone_bin = create_fake_binary(&other_bin.join("alibai"), "#!/bin/sh\necho custom\n");
+
+        let other_app_link = third_bin.join("alibai");
+        std::os::unix::fs::symlink(&other_app_sidecar, &other_app_link).unwrap();
+
+        let search = vec![
+            usr_bin.clone(),
+            npm_bin.clone(),
+            other_bin.clone(),
+            third_bin.clone(),
+        ];
+
+        let res = uninstall_cli(&target_link, Some(&sidecar), &search, &[], true);
+        assert_eq!(res.removed.len(), 1);
+        assert_eq!(res.removed[0].path, target_link.display().to_string());
+        assert!(res.failed.is_empty());
+        assert!(!res.already_absent);
+        assert!(fs::symlink_metadata(&target_link).is_err(), "app symlink must be removed");
+        assert!(sidecar.exists(), "bundled sidecar must never be removed");
+
+        // All three non-app-owned CLIs must be preserved AND reported with exact paths & reasons.
+        assert!(fs::symlink_metadata(&npm_link).is_ok());
+        assert!(fs::symlink_metadata(&standalone_bin).is_ok());
+        assert!(fs::symlink_metadata(&other_app_link).is_ok());
+        assert_eq!(res.skipped.len(), 3);
+        assert!(res.skipped.iter().any(|s| {
+            s.path == npm_link.display().to_string()
+                && s.reason == CliCleanupItemReason::SeparateNpmCli
+        }));
+        assert!(res.skipped.iter().any(|s| {
+            s.path == standalone_bin.display().to_string()
+                && s.reason == CliCleanupItemReason::SeparateOtherCli
+        }));
+        assert!(res.skipped.iter().any(|s| {
+            s.path == other_app_link.display().to_string()
+                && s.reason == CliCleanupItemReason::OwnershipUncertain
+        }));
+
+        // Idempotent when already removed and no other entries on PATH.
+        let clean_res = uninstall_cli(&target_link, Some(&sidecar), std::slice::from_ref(&usr_bin), &[], true);
+        assert!(clean_res.removed.is_empty());
+        assert!(clean_res.skipped.is_empty());
+        assert!(clean_res.failed.is_empty());
+        assert!(clean_res.already_absent);
+        assert_eq!(clean_res.status.status, CliStatusKind::NotInstalled);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstalls_broken_app_symlink_and_handles_permission_denied_with_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("uninstall-perm-retry");
+        let sidecar = create_fake_binary(
+            &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target_link = bin_dir.join("alibai");
+
+        // Broken app sidecar symlink in read-only parent directory triggers permission_denied.
+        let moved_old = root.join("Downloads/Alibai.app/Contents/MacOS/alibai-sidecar");
+        std::os::unix::fs::symlink(&moved_old, &target_link).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let denied = uninstall_cli(&target_link, Some(&sidecar), std::slice::from_ref(&bin_dir), &[], true);
+        assert!(denied.removed.is_empty());
+        assert_eq!(denied.failed.len(), 1);
+        assert_eq!(denied.failed[0].code, "permission_denied");
+        assert!(denied.failed[0].manual_command.as_deref().unwrap().contains("sudo rm -f"));
+        assert!(fs::symlink_metadata(&target_link).is_ok());
+
+        // Restore write permission and retry -> succeeds cleanly.
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let retried = uninstall_cli(&target_link, Some(&sidecar), std::slice::from_ref(&bin_dir), &[], true);
+        assert_eq!(retried.removed.len(), 1);
+        assert!(retried.failed.is_empty());
+        assert!(fs::symlink_metadata(&target_link).is_err());
+        assert_eq!(retried.status.status, CliStatusKind::NotInstalled);
+
+        // Sidecar missing -> live symlink ownership is uncertain -> preserved safely.
+        std::os::unix::fs::symlink(&sidecar, &target_link).unwrap();
+        let uncertain = uninstall_cli(&target_link, None, std::slice::from_ref(&bin_dir), &[], true);
+        assert!(uncertain.removed.is_empty());
+        assert_eq!(uncertain.skipped.len(), 1);
+        assert_eq!(uncertain.skipped[0].reason, CliCleanupItemReason::OwnershipUncertain);
+        assert!(fs::symlink_metadata(&target_link).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

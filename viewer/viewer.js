@@ -2268,6 +2268,7 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
     },
     getRuns: () => files?.runs ?? [],
     refreshRuns: () => refreshRunsNow(),
+    refreshTargets: (nextState) => refreshTargetsFromServer(nextState),
     desktopInvoke,
     desktopListen,
     isDemo: Boolean(demoRunsUrl),
