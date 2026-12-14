@@ -330,11 +330,13 @@ struct DesktopCleanupCommandRequest {
 fn build_sidecar_cleanup_payload(value: &serde_json::Value) -> Result<String, String> {
     let parsed: DesktopCleanupCommandRequest = serde_json::from_value(value.clone())
         .map_err(|_| {
-            "Desktop cleanup accepts strictly { scope: \"skills\" | \"skills_and_data\" }."
+            "Desktop cleanup accepts strictly { scope: \"skills\" | \"skills_and_data\" | \"pending_runs\" }."
                 .to_owned()
         })?;
     match parsed.scope.as_str() {
-        "skills" | "skills_and_data" => Ok(format!(r#"{{"scope":"{}"}}"#, parsed.scope)),
+        "skills" | "skills_and_data" | "pending_runs" => {
+            Ok(format!(r#"{{"scope":"{}"}}"#, parsed.scope))
+        }
         _ => Err("Invalid desktop cleanup scope.".to_owned()),
     }
 }
@@ -1011,6 +1013,11 @@ mod origin_tests {
             build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "skills_and_data" }))
                 .unwrap(),
             r#"{"scope":"skills_and_data"}"#
+        );
+        assert_eq!(
+            build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "pending_runs" }))
+                .unwrap(),
+            r#"{"scope":"pending_runs"}"#
         );
         let retry_token = "a".repeat(32);
         assert!(build_sidecar_cleanup_payload(&serde_json::json!({ "retryId": retry_token })).is_err());

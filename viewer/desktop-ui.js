@@ -1494,10 +1494,12 @@
       const restoreScope = state.cleanupLastTriggerScope || state.cleanupConfirmScope;
       state.cleanupConfirmScope = null;
       render();
-      const reconfirmBtn = overlayEl?.querySelector('button[data-cleanup-reconfirm="true"]');
-      if (reconfirmBtn && typeof reconfirmBtn.focus === "function") {
-        reconfirmBtn.focus({ preventScroll: true });
-        return;
+      if (restoreScope === "pending_runs") {
+        const pendingBtn = overlayEl?.querySelector('button[data-cleanup-pending="true"]');
+        if (pendingBtn && typeof pendingBtn.focus === "function") {
+          pendingBtn.focus({ preventScroll: true });
+          return;
+        }
       }
       if (restoreScope) {
         const trigger = overlayEl?.querySelector(`button[data-cleanup-trigger="${restoreScope}"]`);
@@ -1509,32 +1511,46 @@
 
     async function executeCleanup(scope) {
       if (state.cleanupBusy) return;
-      const normalizedScope = scope === "all" ? "all" : "cli_and_skills";
+      const normalizedScope = scope === "pending_runs"
+        ? "pending_runs"
+        : scope === "all"
+          ? "all"
+          : "cli_and_skills";
+      const isPendingOnly = normalizedScope === "pending_runs";
       const seq = ++cleanupActionSeq;
       state.cleanupBusy = true;
       render();
 
-      let cliResult = { removed: [], skipped: [], failed: [], alreadyAbsent: true, status: null };
-      try {
-        cliResult = await host.desktopInvoke("uninstall_cli_command");
-      } catch (err) {
-        cliResult = {
-          removed: [],
-          skipped: [],
-          failed: [{
-            path: state.cliStatus?.linkPath || "/usr/local/bin/alibai",
-            code: "failed",
-            error: String(err?.message ?? err),
-            manualCommand: null,
-          }],
-          alreadyAbsent: false,
-          status: null,
-        };
+      let cliResult = null;
+      if (!isPendingOnly) {
+        cliResult = { removed: [], skipped: [], failed: [], alreadyAbsent: true, status: null };
+        try {
+          cliResult = await host.desktopInvoke("uninstall_cli_command");
+        } catch (err) {
+          cliResult = {
+            removed: [],
+            skipped: [],
+            failed: [{
+              path: state.cliStatus?.linkPath || "/usr/local/bin/alibai",
+              code: "failed",
+              error: String(err?.message ?? err),
+              manualCommand: null,
+            }],
+            alreadyAbsent: false,
+            status: null,
+          };
+        }
       }
 
       let sidecarResult = null;
       let sidecarError = null;
-      const ipcPayload = { scope: normalizedScope === "all" ? "skills_and_data" : "skills" };
+      const ipcPayload = {
+        scope: isPendingOnly
+          ? "pending_runs"
+          : normalizedScope === "all"
+            ? "skills_and_data"
+            : "skills",
+      };
       try {
         sidecarResult = await host.desktopInvoke("run_desktop_cleanup_command", ipcPayload);
       } catch (err) {
@@ -1550,6 +1566,9 @@
         (sidecarResult?.presets?.failed?.length ?? 0) > 0 ||
         Boolean(sidecarError);
       const hasFailure = cliFailed || sidecarFailed;
+      const pendingLeftovers = Array.isArray(sidecarResult?.pendingLeftovers)
+        ? sidecarResult.pendingLeftovers
+        : [];
 
       state.cleanupConfirmScope = null;
       state.cleanupBusy = false;
@@ -1559,31 +1578,34 @@
         skills: sidecarResult?.skills ?? null,
         runs: sidecarResult?.runs ?? null,
         presets: sidecarResult?.presets ?? null,
+        pendingLeftovers,
         sidecarError,
       };
 
-      // Immediately refresh CLI, Agents/Skills, Devices/Presets, and main viewer runs/empty state.
+      // Immediately refresh affected Settings tabs and main viewer runs/empty state.
       // NEVER resets onboardingCompleted and NEVER auto-reinstalls CLI or skills.
-      if (cliResult?.status) {
-        state.cliStatus = cliResult.status;
-        state.cliActionError = null;
-        state.cliPermissionManualCmd = null;
-        state.cliConfirmSwitch = false;
-        state.cliPendingAction = null;
-      } else {
-        void loadCliStatus();
-      }
+      if (!isPendingOnly) {
+        if (cliResult?.status) {
+          state.cliStatus = cliResult.status;
+          state.cliActionError = null;
+          state.cliPermissionManualCmd = null;
+          state.cliConfirmSwitch = false;
+          state.cliPendingAction = null;
+        } else {
+          void loadCliStatus();
+        }
 
-      state.skillsLastResult = null;
-      state.skillsLastBackups = [];
-      state.skillsConflictTarget = null;
-      state.skillsForceOverwriteTargets.clear();
-      state.skillsSelected = new Set();
-      if (sidecarResult?.snapshots?.skills) {
-        state.skillsSnapshot = sidecarResult.snapshots.skills;
-        state.skillsVerified = true;
-      } else {
-        void loadSkills(false);
+        state.skillsLastResult = null;
+        state.skillsLastBackups = [];
+        state.skillsConflictTarget = null;
+        state.skillsForceOverwriteTargets.clear();
+        state.skillsSelected = new Set();
+        if (sidecarResult?.snapshots?.skills) {
+          state.skillsSnapshot = sidecarResult.snapshots.skills;
+          state.skillsVerified = true;
+        } else {
+          void loadSkills(false);
+        }
       }
 
       if (normalizedScope === "all") {
@@ -1598,6 +1620,8 @@
           void loadDevices(false);
           await host.refreshTargets?.();
         }
+        await host.refreshRuns?.();
+      } else if (isPendingOnly) {
         await host.refreshRuns?.();
       }
 
@@ -1616,6 +1640,9 @@
       if (reason === "custom_modified") return t("stCleanupReasonCustomModified");
       if (reason === "in_progress") return t("stCleanupReasonInProgress");
       if (reason === "invalid_run") return t("stCleanupReasonInvalidRun");
+      if (reason === "pending_dir_replaced") return t("stCleanupReasonPendingDirReplaced");
+      if (reason === "modified_pending_artifact") return t("stCleanupReasonModifiedPendingArtifact");
+      if (reason === "unexpected_pending_entry") return t("stCleanupReasonUnexpectedPendingEntry");
       return t("stCleanupReasonOwnershipUncertain");
     }
 
@@ -1753,22 +1780,24 @@
             ? t("stCleanupResultSkippedTitle")
             : t("stCleanupResultDoneTitle");
 
+      const pendingLeftovers = Array.isArray(result.pendingLeftovers) ? result.pendingLeftovers : [];
+      const hasPendingLeftovers = hasFailures && pendingLeftovers.length > 0;
       const headerActions = [];
-      if (hasFailures) {
-        const reconfirmBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("stCleanupReconfirmCta"));
-        reconfirmBtn.type = "button";
-        reconfirmBtn.disabled = state.cleanupBusy;
-        reconfirmBtn.dataset.cleanupReconfirm = "true";
-        // Opens explicit fresh confirmation dialog with zero CLI or cleanup API calls until confirmed.
-        reconfirmBtn.addEventListener("click", () => openCleanupConfirm(result.scope));
-        headerActions.push(reconfirmBtn);
+      if (hasPendingLeftovers) {
+        const pendingBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("stCleanupPendingCta"));
+        pendingBtn.type = "button";
+        pendingBtn.disabled = state.cleanupBusy;
+        pendingBtn.dataset.cleanupPending = "true";
+        // Opens distinct pending-only confirmation dialog with 0 CLI or cleanup API calls until confirmed.
+        pendingBtn.addEventListener("click", () => openCleanupConfirm("pending_runs"));
+        headerActions.push(pendingBtn);
       }
       const dismissBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("stCleanupDismissCta"));
       dismissBtn.type = "button";
       dismissBtn.disabled = state.cleanupBusy;
       dismissBtn.dataset.cleanupDismiss = "true";
       dismissBtn.addEventListener("click", () => {
-        const restoreScope = result.scope;
+        const restoreScope = result.scope === "pending_runs" ? "all" : result.scope;
         state.cleanupResult = null;
         render();
         overlayEl?.querySelector(`button[data-cleanup-trigger="${restoreScope}"]`)?.focus({ preventScroll: true });
@@ -1799,8 +1828,8 @@
 
       if (alreadyClean) {
         panel.append(node("p", "al-cleanup-result__sub", t("stCleanupResultAlreadyCleanDesc")));
-      } else if (hasFailures) {
-        panel.append(node("p", "al-cleanup-result__sub", t("stCleanupReconfirmHint")));
+      } else if (hasPendingLeftovers) {
+        panel.append(node("p", "al-cleanup-result__sub", t("stCleanupPendingHint")));
       }
 
       if (hasFailures) {
@@ -1875,33 +1904,43 @@
     function renderCleanupConfirmDialog() {
       const scope = state.cleanupConfirmScope;
       if (!scope) return null;
+      const isPending = scope === "pending_runs";
       const isAll = scope === "all";
+      const pendingCount = Math.max(1, state.cleanupResult?.pendingLeftovers?.length ?? 0);
       const titleId = "al-cleanup-dialog-title";
       const descId = "al-cleanup-dialog-desc";
 
-      const removeItems = isAll
-        ? [
-            t("stCleanupRemoveCliItem"),
-            t("stCleanupRemoveSkillsItem"),
-            t("stCleanupRemoveRunsItem"),
-            t("stCleanupRemovePresetsItem"),
-          ]
-        : [
-            t("stCleanupRemoveCliItem"),
-            t("stCleanupRemoveSkillsItem"),
-          ];
+      const removeItems = isPending
+        ? [t("stCleanupRemovePendingItem", { count: pendingCount })]
+        : isAll
+          ? [
+              t("stCleanupRemoveCliItem"),
+              t("stCleanupRemoveSkillsItem"),
+              t("stCleanupRemoveRunsItem"),
+              t("stCleanupRemovePresetsItem"),
+            ]
+          : [
+              t("stCleanupRemoveCliItem"),
+              t("stCleanupRemoveSkillsItem"),
+            ];
 
-      const preserveItems = isAll
+      const preserveItems = isPending
         ? [
-            t("stCleanupPreserveInProgressItem"),
-            t("stCleanupPreserveExternalItem"),
+            t("stCleanupPreservePendingScopeItem"),
+            t("stCleanupPreservePendingModifiedItem"),
             t("stCleanupPreserveAppPrefsItem"),
           ]
-        : [
-            t("stCleanupPreserveRunsPresetsItem"),
-            t("stCleanupPreserveExternalItem"),
-            t("stCleanupPreserveAppPrefsItem"),
-          ];
+        : isAll
+          ? [
+              t("stCleanupPreserveInProgressItem"),
+              t("stCleanupPreserveExternalItem"),
+              t("stCleanupPreserveAppPrefsItem"),
+            ]
+          : [
+              t("stCleanupPreserveRunsPresetsItem"),
+              t("stCleanupPreserveExternalItem"),
+              t("stCleanupPreserveAppPrefsItem"),
+            ];
 
       const cancelBtn = node("button", "al-btn al-btn--outline", t("stCleanupCancelCta"));
       cancelBtn.type = "button";
@@ -1911,12 +1950,14 @@
 
       const confirmBtn = node(
         "button",
-        `al-btn ${isAll ? "al-btn--danger-solid" : "al-btn--danger"}`,
+        `al-btn ${isAll || isPending ? "al-btn--danger-solid" : "al-btn--danger"}`,
         state.cleanupBusy
           ? t("stCleanupRunningCta")
-          : isAll
-            ? t("stCleanupAllCta")
-            : t("stCleanupCliSkillsCta"),
+          : isPending
+            ? t("stCleanupPendingCta")
+            : isAll
+              ? t("stCleanupAllCta")
+              : t("stCleanupCliSkillsCta"),
       );
       confirmBtn.type = "button";
       confirmBtn.disabled = state.cleanupBusy;
@@ -1924,7 +1965,11 @@
       confirmBtn.addEventListener("click", () => void executeCleanup(scope));
 
       const titleEl = node("h2", "al-cleanup-dialog__title",
-        isAll ? t("stCleanupConfirmAllTitle") : t("stCleanupConfirmCliSkillsTitle"),
+        isPending
+          ? t("stCleanupConfirmPendingTitle")
+          : isAll
+            ? t("stCleanupConfirmAllTitle")
+            : t("stCleanupConfirmCliSkillsTitle"),
       );
       titleEl.id = titleId;
 
@@ -1941,9 +1986,11 @@
 
       const dialog = node("div", "al-cleanup-dialog",
         titleEl,
-        isAll
-          ? buildBanner("fail", "alert", t("stCleanupIrreversibleTitle"), t("stCleanupIrreversibleDesc"))
-          : null,
+        isPending
+          ? buildBanner("fail", "alert", t("stCleanupIrreversibleTitle"), t("stCleanupPendingIrreversibleDesc"))
+          : isAll
+            ? buildBanner("fail", "alert", t("stCleanupIrreversibleTitle"), t("stCleanupIrreversibleDesc"))
+            : null,
         bodyDesc,
         preserveSec,
         node("div", "al-cleanup-dialog__actions", cancelBtn, confirmBtn),
@@ -5071,7 +5118,7 @@
       if (d.cleanupTrigger) return `button[data-cleanup-trigger="${esc(d.cleanupTrigger)}"]`;
       if (d.cleanupCancel) return `button[data-cleanup-cancel="true"]`;
       if (d.cleanupConfirm) return `button[data-cleanup-confirm="${esc(d.cleanupConfirm)}"]`;
-      if (d.cleanupReconfirm) return `button[data-cleanup-reconfirm="true"]`;
+      if (d.cleanupPending) return `button[data-cleanup-pending="true"]`;
       if (d.cleanupDismiss) return `button[data-cleanup-dismiss="true"]`;
       if (el.id) return `#${esc(el.id)}`;
       return null;

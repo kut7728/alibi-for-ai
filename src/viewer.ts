@@ -321,8 +321,8 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
         }
         const parsed = parseCleanupRequest(body.value);
         if (!parsed) return text(400, "Invalid cleanup request.");
-        sharedConfigDir();
-        if (parsed.scope === "skills_and_data") sharedDataDir();
+        if (parsed.scope === "skills" || parsed.scope === "skills_and_data") sharedConfigDir();
+        if (parsed.scope === "skills_and_data" || parsed.scope === "pending_runs") sharedDataDir();
         return json(await runDesktopCleanup(store, parsed.scope, root));
       }
       if (path === "/api/devices") {

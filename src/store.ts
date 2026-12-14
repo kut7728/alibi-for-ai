@@ -61,7 +61,10 @@ export type RunCleanupSkipReason =
   | "in_progress"
   | "invalid_run"
   | "ownership_uncertain"
-  | "symlink_boundary";
+  | "symlink_boundary"
+  | "pending_dir_replaced"
+  | "modified_pending_artifact"
+  | "unexpected_pending_entry";
 export type RunCleanupRemoved = { id: string; title: string; path: string; bytes: number };
 export type RunCleanupSkipped = { id: string; title?: string; path: string; reason: RunCleanupSkipReason };
 export type RunCleanupFailed = {
@@ -71,10 +74,16 @@ export type RunCleanupFailed = {
   code: "permission_denied" | "locked" | "failed";
   error: string;
 };
+export type PendingCleanupLeftover = {
+  id: string;
+  title: string;
+  path: string;
+};
 export type RunCleanupResult = {
   removed: RunCleanupRemoved[];
   skipped: RunCleanupSkipped[];
   failed: RunCleanupFailed[];
+  pendingLeftovers: PendingCleanupLeftover[];
   alreadyAbsent: boolean;
 };
 
@@ -82,45 +91,95 @@ const PENDING_MANIFEST_FILE = "manifest.json";
 const PENDING_MANIFEST_LOCK = ".manifest.lock";
 const PENDING_MANIFEST_TMP_PATTERN = /^\.manifest\.json-[0-9a-f-]+\.tmp$/;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const UINT_STRING_PATTERN = /^\d+$/;
+
+type PendingManifestFileEntry = {
+  kind: "file";
+  sha256: string;
+  size: number;
+};
 
 type PendingCleanupManifestEntry = {
   id: string;
   title: string;
-  runJsonSha256: string;
+  dirDev: string;
+  dirIno: string;
   stagedAt: string;
   bytes: number;
+  dirs: string[];
+  files: Record<string, PendingManifestFileEntry>;
 };
 
 type PendingCleanupManifest = {
-  version: 1;
+  version: 2;
   entries: Record<string, PendingCleanupManifestEntry>;
 };
+
+function isSafeRelativeInventoryPath(rel: string): boolean {
+  if (!rel || rel.startsWith("/") || rel.endsWith("/") || rel.includes("\\") || rel.includes("\0")) return false;
+  const parts = rel.split("/");
+  return parts.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+function isPendingManifestFileEntry(value: unknown): value is PendingManifestFileEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entry = value as Partial<PendingManifestFileEntry>;
+  return (
+    entry.kind === "file" &&
+    typeof entry.sha256 === "string" &&
+    SHA256_HEX_PATTERN.test(entry.sha256) &&
+    typeof entry.size === "number" &&
+    Number.isInteger(entry.size) &&
+    entry.size >= 0
+  );
+}
 
 function isPendingManifestEntry(id: string, value: unknown): value is PendingCleanupManifestEntry {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const entry = value as Partial<PendingCleanupManifestEntry>;
-  return (
-    entry.id === id &&
-    typeof entry.title === "string" &&
-    typeof entry.runJsonSha256 === "string" &&
-    SHA256_HEX_PATTERN.test(entry.runJsonSha256) &&
-    typeof entry.stagedAt === "string" &&
-    typeof entry.bytes === "number" &&
-    Number.isFinite(entry.bytes) &&
-    entry.bytes >= 0
-  );
+  if (
+    entry.id !== id ||
+    typeof entry.title !== "string" ||
+    typeof entry.dirDev !== "string" ||
+    !UINT_STRING_PATTERN.test(entry.dirDev) ||
+    typeof entry.dirIno !== "string" ||
+    !UINT_STRING_PATTERN.test(entry.dirIno) ||
+    typeof entry.stagedAt !== "string" ||
+    typeof entry.bytes !== "number" ||
+    !Number.isFinite(entry.bytes) ||
+    entry.bytes < 0 ||
+    !Array.isArray(entry.dirs) ||
+    !entry.files ||
+    typeof entry.files !== "object" ||
+    Array.isArray(entry.files)
+  ) {
+    return false;
+  }
+  if (!entry.dirs.every((dir) => typeof dir === "string" && isSafeRelativeInventoryPath(dir))) {
+    return false;
+  }
+  for (const [rel, fileEntry] of Object.entries(entry.files as Record<string, unknown>)) {
+    if (!isSafeRelativeInventoryPath(rel) || !isPendingManifestFileEntry(fileEntry)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 async function readPendingManifest(
   pendingRoot: string,
-): Promise<{ status: "ok"; manifest: PendingCleanupManifest; exists: boolean } | { status: "symlink" | "invalid"; path: string }> {
+): Promise<
+  | { status: "ok"; manifest: PendingCleanupManifest; exists: boolean }
+  | { status: "symlink"; path: string }
+  | { status: "invalid"; path: string }
+> {
   const manifestPath = join(pendingRoot, PENDING_MANIFEST_FILE);
   let st;
   try {
     st = await lstat(manifestPath);
   } catch (error) {
     if (hasCode(error, "ENOENT")) {
-      return { status: "ok", manifest: { version: 1, entries: {} }, exists: false };
+      return { status: "ok", manifest: { version: 2, entries: {} }, exists: false };
     }
     throw error;
   }
@@ -129,7 +188,7 @@ async function readPendingManifest(
 
   const contents = await readOptionalFile(manifestPath);
   if (contents === undefined) {
-    return { status: "ok", manifest: { version: 1, entries: {} }, exists: false };
+    return { status: "ok", manifest: { version: 2, entries: {} }, exists: false };
   }
   let parsed: unknown;
   try {
@@ -141,7 +200,7 @@ async function readPendingManifest(
     return { status: "invalid", path: manifestPath };
   }
   const record = parsed as Record<string, unknown>;
-  if (record.version !== 1 || !record.entries || typeof record.entries !== "object" || Array.isArray(record.entries)) {
+  if (record.version !== 2 || !record.entries || typeof record.entries !== "object" || Array.isArray(record.entries)) {
     return { status: "invalid", path: manifestPath };
   }
   const entries: Record<string, PendingCleanupManifestEntry> = {};
@@ -151,7 +210,7 @@ async function readPendingManifest(
     }
     entries[id] = entry;
   }
-  return { status: "ok", manifest: { version: 1, entries }, exists: true };
+  return { status: "ok", manifest: { version: 2, entries }, exists: true };
 }
 
 async function updatePendingManifest(
@@ -177,6 +236,166 @@ async function updatePendingManifest(
     },
     false,
   );
+}
+
+/**
+ * Walks a newly staged run directory strictly (never following symlinks) to capture the
+ * complete relative directory & regular-file SHA-256 inventory before deleting any file.
+ */
+async function inventoryStagedRunDirectory(
+  rootDir: string,
+): Promise<
+  | { status: "ok"; dirs: string[]; files: Record<string, PendingManifestFileEntry>; bytes: number }
+  | { status: "unsafe"; reason: "symlink_boundary" | "ownership_uncertain"; path: string }
+> {
+  const dirs: string[] = [];
+  const files: Record<string, PendingManifestFileEntry> = {};
+  let bytes = 0;
+
+  const walk = async (
+    dir: string,
+    relPrefix: string,
+  ): Promise<{ reason: "symlink_boundary" | "ownership_uncertain"; path: string } | null> => {
+    const entries = await readdir(dir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const full = join(dir, entry.name);
+      const st = await lstat(full);
+      if (st.isSymbolicLink()) {
+        return { reason: "symlink_boundary", path: full };
+      }
+      if (st.isDirectory()) {
+        dirs.push(rel);
+        const nested = await walk(full, rel);
+        if (nested) return nested;
+      } else if (st.isFile()) {
+        const content = await readOptionalFile(full);
+        if (content === undefined) {
+          return { reason: "ownership_uncertain", path: full };
+        }
+        const sha256 = createHash("sha256").update(content).digest("hex");
+        files[rel] = { kind: "file", sha256, size: content.length };
+        bytes += content.length;
+      } else {
+        return { reason: "ownership_uncertain", path: full };
+      }
+    }
+    return null;
+  };
+
+  const violation = await walk(rootDir, "");
+  if (violation) return { status: "unsafe", ...violation };
+  return { status: "ok", dirs, files, bytes };
+}
+
+type PendingEntryVerification =
+  | {
+      status: "ok";
+      presentFiles: string[];
+      presentDirs: string[];
+      bytes: number;
+    }
+  | {
+      status: "violations";
+      violations: Array<{
+        path: string;
+        reason: "pending_dir_replaced" | "symlink_boundary" | "modified_pending_artifact" | "unexpected_pending_entry";
+      }>;
+    };
+
+/**
+ * Strictly verifies a staged `.cleanup-pending/<id>` directory against its lock-protected
+ * manifest entry BEFORE deleting any file or subdirectory:
+ * - Directory object `(dev, ino)` MUST match `(manifest.dirDev, manifest.dirIno)`.
+ * - Missing inventoried files/subdirs (already deleted in an earlier partial attempt) are allowed.
+ * - ANY unexpected entry, symlink, changed file kind, or SHA-256 mismatch aborts deletion
+ *   and reports every offending path and reason so modified/swapped artifacts are preserved.
+ */
+async function verifyPendingRunDirectory(
+  pendingRecord: string,
+  manifestEntry: PendingCleanupManifestEntry,
+): Promise<PendingEntryVerification> {
+  const rootStat = await lstat(pendingRecord, { bigint: true });
+  if (rootStat.isSymbolicLink()) {
+    return { status: "violations", violations: [{ path: pendingRecord, reason: "symlink_boundary" }] };
+  }
+  if (!rootStat.isDirectory() ||
+      rootStat.dev.toString() !== manifestEntry.dirDev ||
+      rootStat.ino.toString() !== manifestEntry.dirIno) {
+    return { status: "violations", violations: [{ path: pendingRecord, reason: "pending_dir_replaced" }] };
+  }
+
+  const allowedDirs = new Set(manifestEntry.dirs);
+  const allowedFiles = manifestEntry.files;
+  const presentFiles: string[] = [];
+  const presentDirs: string[] = [];
+  const violations: Array<{
+    path: string;
+    reason: "pending_dir_replaced" | "symlink_boundary" | "modified_pending_artifact" | "unexpected_pending_entry";
+  }> = [];
+  let bytes = 0;
+
+  const inspectDir = async (dir: string, relPrefix: string): Promise<void> => {
+    const entries = await readdir(dir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const full = join(dir, entry.name);
+      let st;
+      try {
+        st = await lstat(full);
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) continue;
+        throw error;
+      }
+      if (st.isSymbolicLink()) {
+        violations.push({
+          path: full,
+          reason: Object.hasOwn(allowedFiles, rel) ? "modified_pending_artifact" : "symlink_boundary",
+        });
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (Object.hasOwn(allowedFiles, rel)) {
+          violations.push({ path: full, reason: "modified_pending_artifact" });
+          continue;
+        }
+        if (!allowedDirs.has(rel)) {
+          violations.push({ path: full, reason: "unexpected_pending_entry" });
+          continue;
+        }
+        presentDirs.push(rel);
+        await inspectDir(full, rel);
+      } else if (st.isFile()) {
+        if (!Object.hasOwn(allowedFiles, rel)) {
+          violations.push({ path: full, reason: "unexpected_pending_entry" });
+          continue;
+        }
+        const expected = allowedFiles[rel];
+        const content = await readOptionalFile(full);
+        if (content === undefined) continue;
+        if (content.length !== expected.size ||
+            createHash("sha256").update(content).digest("hex") !== expected.sha256) {
+          violations.push({ path: full, reason: "modified_pending_artifact" });
+          continue;
+        }
+        presentFiles.push(rel);
+        bytes += content.length;
+      } else {
+        violations.push({
+          path: full,
+          reason: Object.hasOwn(allowedFiles, rel) ? "modified_pending_artifact" : "unexpected_pending_entry",
+        });
+      }
+    }
+  };
+
+  await inspectDir(pendingRecord, "");
+  if (violations.length > 0) {
+    return { status: "violations", violations };
+  }
+  return { status: "ok", presentFiles, presentDirs, bytes };
 }
 
 function fileStamp(file: BigIntStats): string {
@@ -405,278 +624,199 @@ export class RunStore {
     }, false);
   }
 
-  private async removeTreeEntries(directory: string, skipTopLevelRunJson: boolean): Promise<void> {
-    const entries = await readdir(directory, { withFileTypes: true });
-    for (const entry of entries) {
-      if (skipTopLevelRunJson && entry.name === "run.json") continue;
-      const full = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        await this.removeTreeEntries(full, false);
-        await rmdir(full);
-      } else {
+  /**
+   * Deletes ONLY verified unmodified inventoried files (keeping `run.json` last among files),
+   * removes empty verified subdirectories deepest-first, re-checks the staged directory's
+   * `(dev, ino)` identity, and removes the empty staged directory.
+   */
+  private async removeVerifiedPendingRunDirectory(
+    pendingRecord: string,
+    manifestEntry: PendingCleanupManifestEntry,
+    presentFiles: readonly string[],
+    presentDirs: readonly string[],
+  ): Promise<void> {
+    const orderedFiles = [
+      ...presentFiles.filter((rel) => rel !== "run.json"),
+      ...presentFiles.filter((rel) => rel === "run.json"),
+    ];
+    for (const rel of orderedFiles) {
+      const full = join(pendingRecord, rel);
+      try {
         await rm(full, { force: false });
+      } catch (error) {
+        if (!hasCode(error, "ENOENT")) throw error;
       }
     }
-  }
-
-  /**
-   * Removes all files inside a detached pending run directory while keeping `run.json`
-   * until every other file and subdirectory has been deleted, so any mid-deletion error
-   * preserves the run's identity for accurate retry reporting and complete removal later.
-   */
-  private async removePendingRunDirectory(pendingRecord: string): Promise<void> {
-    await this.removeTreeEntries(pendingRecord, true);
-    try {
-      await rm(join(pendingRecord, "run.json"), { force: false });
-    } catch (error) {
-      if (!hasCode(error, "ENOENT")) throw error;
+    const orderedDirs = [...presentDirs].sort(
+      (a, b) => b.split("/").length - a.split("/").length || b.localeCompare(a),
+    );
+    for (const rel of orderedDirs) {
+      const full = join(pendingRecord, rel);
+      try {
+        await rmdir(full);
+      } catch (error) {
+        if (!hasCode(error, "ENOENT")) throw error;
+      }
+    }
+    const finalStat = await lstat(pendingRecord, { bigint: true });
+    if (finalStat.isSymbolicLink() || !finalStat.isDirectory() ||
+        finalStat.dev.toString() !== manifestEntry.dirDev ||
+        finalStat.ino.toString() !== manifestEntry.dirIno) {
+      throw new Error(`Pending run directory ${pendingRecord} changed identity before removal.`);
     }
     await rmdir(pendingRecord);
   }
 
-  /**
-   * Deletes completed inspection runs (with screenshots & comments) and app-verified
-   * `.cleanup-pending/<id>` leftovers from prior failed cleanups, while strictly preserving
-   * in-progress runs, invalid/unverified records, symlink boundaries, foreign files/folders,
-   * and any unrelated files under the data or runs directories.
-   */
-  async cleanupCompletedRuns(): Promise<RunCleanupResult> {
-    const removed: RunCleanupRemoved[] = [];
-    const skipped: RunCleanupSkipped[] = [];
-    const failed: RunCleanupFailed[] = [];
-    const pendingRoot = join(this.runs, ".cleanup-pending");
-
-    for (const dir of [this.home, this.runs]) {
-      try {
-        const st = await lstat(dir);
-        if (st.isSymbolicLink()) {
-          skipped.push({ id: "*", path: dir, reason: "symlink_boundary" });
-          return { removed, skipped, failed, alreadyAbsent: false };
-        }
-        if (!st.isDirectory()) {
-          skipped.push({ id: "*", path: dir, reason: "ownership_uncertain" });
-          return { removed, skipped, failed, alreadyAbsent: false };
-        }
-      } catch (error) {
-        if (hasCode(error, "ENOENT")) {
-          return { removed, skipped, failed, alreadyAbsent: true };
-        }
-        const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
-        failed.push({
-          id: "*",
-          path: dir,
-          code: isPerm ? "permission_denied" : "failed",
-          error: (error as Error).message,
-        });
-        return { removed, skipped, failed, alreadyAbsent: false };
-      }
-    }
-
-    let entries: Dirent[];
-    try {
-      entries = await readdir(this.runs, { withFileTypes: true });
-    } catch (error) {
-      if (hasCode(error, "ENOENT")) {
-        return { removed, skipped, failed, alreadyAbsent: true };
-      }
-      const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
-      failed.push({
-        id: "*",
-        path: this.runs,
-        code: isPerm ? "permission_denied" : "failed",
-        error: (error as Error).message,
-      });
-      return { removed, skipped, failed, alreadyAbsent: false };
-    }
-
-    const blockedPendingIds = new Set<string>();
-
-    // Phase 1: Finish previously staged completed runs recorded in `.cleanup-pending/manifest.json`.
+  private async sweepPendingRuns(
+    pendingRoot: string,
+    removed: RunCleanupRemoved[],
+    skipped: RunCleanupSkipped[],
+    failed: RunCleanupFailed[],
+    pendingLeftovers: PendingCleanupLeftover[],
+    blockedPendingIds: Set<string>,
+  ): Promise<boolean> {
     let pendingRootExists = false;
     try {
       const pendingStat = await lstat(pendingRoot);
       if (pendingStat.isSymbolicLink()) {
         skipped.push({ id: "*", path: pendingRoot, reason: "symlink_boundary" });
-      } else if (!pendingStat.isDirectory()) {
+        return false;
+      }
+      if (!pendingStat.isDirectory()) {
         skipped.push({ id: "*", path: pendingRoot, reason: "ownership_uncertain" });
-      } else {
-        pendingRootExists = true;
-        const manifestRead = await readPendingManifest(pendingRoot);
-        if (manifestRead.status === "symlink") {
-          skipped.push({ id: "*", path: manifestRead.path, reason: "symlink_boundary" });
-        } else if (manifestRead.status === "invalid") {
-          skipped.push({ id: "*", path: manifestRead.path, reason: "ownership_uncertain" });
-        } else if (manifestRead.status === "ok") {
-          const manifest = manifestRead.manifest;
-          const pendingEntries = (await readdir(pendingRoot, { withFileTypes: true }))
-            .filter((item) =>
-              item.name !== PENDING_MANIFEST_FILE &&
-              item.name !== PENDING_MANIFEST_LOCK &&
-              !PENDING_MANIFEST_TMP_PATTERN.test(item.name),
-            )
-            .sort((a, b) => a.name.localeCompare(b.name));
+        return false;
+      }
+      pendingRootExists = true;
+      const manifestRead = await readPendingManifest(pendingRoot);
+      if (manifestRead.status === "symlink") {
+        skipped.push({ id: "*", path: manifestRead.path, reason: "symlink_boundary" });
+        return true;
+      }
+      if (manifestRead.status === "invalid") {
+        skipped.push({ id: "*", path: manifestRead.path, reason: "ownership_uncertain" });
+        return true;
+      }
 
-          const presentPendingNames = new Set(pendingEntries.map((item) => item.name));
+      const manifest = manifestRead.manifest;
+      const pendingEntries = (await readdir(pendingRoot, { withFileTypes: true }))
+        .filter((item) =>
+          item.name !== PENDING_MANIFEST_FILE &&
+          item.name !== PENDING_MANIFEST_LOCK &&
+          !PENDING_MANIFEST_TMP_PATTERN.test(item.name),
+        )
+        .sort((a, b) => a.name.localeCompare(b.name));
 
-          for (const item of pendingEntries) {
-            const name = item.name;
-            const pendingRecord = join(pendingRoot, name);
+      const presentPendingNames = new Set(pendingEntries.map((item) => item.name));
 
-            if (item.isSymbolicLink()) {
-              skipped.push({ id: name, path: pendingRecord, reason: "symlink_boundary" });
-              blockedPendingIds.add(name);
-              continue;
-            }
+      for (const item of pendingEntries) {
+        const name = item.name;
+        const pendingRecord = join(pendingRoot, name);
 
-            const manifestEntry = Object.hasOwn(manifest.entries, name) ? manifest.entries[name] : undefined;
-            if (!manifestEntry || !item.isDirectory() || name.length !== 36 || !runId.test(name)) {
-              // Unrecorded or foreign entry inside `.cleanup-pending/`: NEVER auto-delete.
-              skipped.push({ id: name, path: pendingRecord, reason: "ownership_uncertain" });
-              blockedPendingIds.add(name);
-              continue;
-            }
+        if (item.isSymbolicLink()) {
+          skipped.push({ id: name, path: pendingRecord, reason: "symlink_boundary" });
+          blockedPendingIds.add(name);
+          continue;
+        }
 
-            let title = manifestEntry.title;
-            let bytes = manifestEntry.bytes;
-            const runJsonPath = join(pendingRecord, "run.json");
-            let runJsonBytes: Buffer | undefined;
-            try {
-              runJsonBytes = await readOptionalFile(runJsonPath);
-            } catch (error) {
-              if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) {
-                failed.push({
-                  id: name,
-                  title,
-                  path: pendingRecord,
-                  code: "permission_denied",
-                  error: (error as Error).message,
-                });
-              } else {
-                skipped.push({ id: name, title, path: pendingRecord, reason: "ownership_uncertain" });
-              }
-              blockedPendingIds.add(name);
-              continue;
-            }
+        const manifestEntry = Object.hasOwn(manifest.entries, name) ? manifest.entries[name] : undefined;
+        if (!manifestEntry || name.length !== 36 || !runId.test(name)) {
+          // Unrecorded or foreign entry inside `.cleanup-pending/`: NEVER auto-delete.
+          skipped.push({ id: name, path: pendingRecord, reason: "ownership_uncertain" });
+          blockedPendingIds.add(name);
+          continue;
+        }
 
-            if (runJsonBytes !== undefined) {
-              const actualSha = createHash("sha256").update(runJsonBytes).digest("hex");
-              if (actualSha !== manifestEntry.runJsonSha256) {
-                skipped.push({ id: name, title, path: pendingRecord, reason: "ownership_uncertain" });
-                blockedPendingIds.add(name);
-                continue;
-              }
-              try {
-                const staged = await this.read(pendingRecord, name);
-                if (staged.run.verdict === undefined) {
-                  skipped.push({ id: name, title: staged.run.title, path: pendingRecord, reason: "in_progress" });
-                  blockedPendingIds.add(name);
-                  continue;
-                }
-                title = staged.run.title;
-                bytes = await directoryBytes(pendingRecord);
-              } catch (error) {
-                if (hasCode(error, "ENOENT")) continue;
-                if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) {
-                  failed.push({
-                    id: name,
-                    title,
-                    path: pendingRecord,
-                    code: "permission_denied",
-                    error: (error as Error).message,
-                  });
-                } else {
-                  skipped.push({ id: name, title, path: pendingRecord, reason: "invalid_run" });
-                }
-                blockedPendingIds.add(name);
-                continue;
-              }
-            } else {
-              // `run.json` was already removed in a prior attempt before final `rmdir` failed.
-              // Verify the folder is now empty so foreign files dropped inside are never deleted.
-              let remaining: Dirent[];
-              try {
-                remaining = await readdir(pendingRecord, { withFileTypes: true });
-              } catch (error) {
-                if (hasCode(error, "ENOENT")) {
-                  await updatePendingManifest(pendingRoot, (current) => {
-                    if (!Object.hasOwn(current.entries, name)) return false;
-                    delete current.entries[name];
-                    return true;
-                  }).catch(() => {});
-                  continue;
-                }
-                const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
-                failed.push({
-                  id: name,
-                  title,
-                  path: pendingRecord,
-                  code: isPerm ? "permission_denied" : "failed",
-                  error: (error as Error).message,
-                });
-                blockedPendingIds.add(name);
-                continue;
-              }
-              if (remaining.length > 0) {
-                skipped.push({ id: name, title, path: pendingRecord, reason: "ownership_uncertain" });
-                blockedPendingIds.add(name);
-                continue;
-              }
-              bytes = 0;
-            }
-
-            try {
-              if (runJsonBytes !== undefined) {
-                await this.removePendingRunDirectory(pendingRecord);
-              } else {
-                await rmdir(pendingRecord);
-              }
-              this.runCache.delete(name);
-              this.commentCache.delete(name);
-              // Prune manifest entry ONLY AFTER the staged directory itself is completely removed.
-              await updatePendingManifest(pendingRoot, (current) => {
-                if (!Object.hasOwn(current.entries, name)) return false;
-                delete current.entries[name];
-                return true;
-              });
-              removed.push({ id: name, title, path: pendingRecord, bytes });
-            } catch (error) {
-              if (hasCode(error, "ENOENT")) {
-                await updatePendingManifest(pendingRoot, (current) => {
-                  if (!Object.hasOwn(current.entries, name)) return false;
-                  delete current.entries[name];
-                  return true;
-                }).catch(() => {});
-                continue;
-              }
-              const message = (error as Error).message;
-              const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
-              failed.push({
-                id: name,
-                title,
-                path: pendingRecord,
-                code: isPerm ? "permission_denied" : "failed",
-                error: message,
-              });
-              blockedPendingIds.add(name);
-            }
+        let verification: PendingEntryVerification;
+        try {
+          verification = await verifyPendingRunDirectory(pendingRecord, manifestEntry);
+        } catch (error) {
+          if (hasCode(error, "ENOENT")) {
+            await updatePendingManifest(pendingRoot, (current) => {
+              if (!Object.hasOwn(current.entries, name)) return false;
+              delete current.entries[name];
+              return true;
+            }).catch(() => {});
+            continue;
           }
+          const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+          failed.push({
+            id: name,
+            title: manifestEntry.title,
+            path: pendingRecord,
+            code: isPerm ? "permission_denied" : "failed",
+            error: (error as Error).message,
+          });
+          pendingLeftovers.push({ id: name, title: manifestEntry.title, path: pendingRecord });
+          blockedPendingIds.add(name);
+          continue;
+        }
 
-          // Prune stale manifest entries whose staged directory is already absent.
-          if (manifestRead.exists) {
-            const staleIds = Object.keys(manifest.entries).filter((id) => !presentPendingNames.has(id));
-            if (staleIds.length > 0) {
-              await updatePendingManifest(pendingRoot, (current) => {
-                let changed = false;
-                for (const id of staleIds) {
-                  if (Object.hasOwn(current.entries, id)) {
-                    delete current.entries[id];
-                    changed = true;
-                  }
-                }
-                return changed;
-              }).catch(() => {});
-            }
+        if (verification.status === "violations") {
+          for (const violation of verification.violations) {
+            skipped.push({
+              id: name,
+              title: manifestEntry.title,
+              path: violation.path,
+              reason: violation.reason,
+            });
           }
+          blockedPendingIds.add(name);
+          continue;
+        }
+
+        try {
+          await this.removeVerifiedPendingRunDirectory(
+            pendingRecord,
+            manifestEntry,
+            verification.presentFiles,
+            verification.presentDirs,
+          );
+          this.runCache.delete(name);
+          this.commentCache.delete(name);
+          // Prune manifest entry ONLY AFTER the staged directory itself is completely removed.
+          await updatePendingManifest(pendingRoot, (current) => {
+            if (!Object.hasOwn(current.entries, name)) return false;
+            delete current.entries[name];
+            return true;
+          });
+          removed.push({ id: name, title: manifestEntry.title, path: pendingRecord, bytes: verification.bytes });
+        } catch (error) {
+          if (hasCode(error, "ENOENT")) {
+            await updatePendingManifest(pendingRoot, (current) => {
+              if (!Object.hasOwn(current.entries, name)) return false;
+              delete current.entries[name];
+              return true;
+            }).catch(() => {});
+            continue;
+          }
+          const message = (error as Error).message;
+          const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+          failed.push({
+            id: name,
+            title: manifestEntry.title,
+            path: pendingRecord,
+            code: isPerm ? "permission_denied" : "failed",
+            error: message,
+          });
+          pendingLeftovers.push({ id: name, title: manifestEntry.title, path: pendingRecord });
+          blockedPendingIds.add(name);
+        }
+      }
+
+      // Prune stale manifest entries whose staged directory is already absent.
+      if (manifestRead.exists) {
+        const staleIds = Object.keys(manifest.entries).filter((id) => !presentPendingNames.has(id));
+        if (staleIds.length > 0) {
+          await updatePendingManifest(pendingRoot, (current) => {
+            let changed = false;
+            for (const id of staleIds) {
+              if (Object.hasOwn(current.entries, id)) {
+                delete current.entries[id];
+                changed = true;
+              }
+            }
+            return changed;
+          }).catch(() => {});
         }
       }
     } catch (error) {
@@ -690,6 +830,135 @@ export class RunStore {
         });
       }
     }
+    return pendingRootExists;
+  }
+
+  /**
+   * Deletes ONLY app-verified `.cleanup-pending/<id>` leftovers from an earlier failed cleanup.
+   * Never inspects or modifies live runs, skills, CLI links, or shared presets.
+   */
+  async cleanupPendingRuns(): Promise<RunCleanupResult> {
+    const removed: RunCleanupRemoved[] = [];
+    const skipped: RunCleanupSkipped[] = [];
+    const failed: RunCleanupFailed[] = [];
+    const pendingLeftovers: PendingCleanupLeftover[] = [];
+    const pendingRoot = join(this.runs, ".cleanup-pending");
+
+    for (const dir of [this.home, this.runs]) {
+      try {
+        const st = await lstat(dir);
+        if (st.isSymbolicLink()) {
+          skipped.push({ id: "*", path: dir, reason: "symlink_boundary" });
+          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+        }
+        if (!st.isDirectory()) {
+          skipped.push({ id: "*", path: dir, reason: "ownership_uncertain" });
+          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+        }
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) {
+          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: true };
+        }
+        const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+        failed.push({
+          id: "*",
+          path: dir,
+          code: isPerm ? "permission_denied" : "failed",
+          error: (error as Error).message,
+        });
+        return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+      }
+    }
+
+    const blockedPendingIds = new Set<string>();
+    const pendingRootExists = await this.sweepPendingRuns(
+      pendingRoot,
+      removed,
+      skipped,
+      failed,
+      pendingLeftovers,
+      blockedPendingIds,
+    );
+    if (pendingRootExists) {
+      await rmdir(pendingRoot).catch(() => {});
+    }
+
+    return {
+      removed,
+      skipped,
+      failed,
+      pendingLeftovers,
+      alreadyAbsent: removed.length === 0 && skipped.length === 0 && failed.length === 0,
+    };
+  }
+
+  /**
+   * Deletes completed inspection runs (with screenshots & comments) and app-verified
+   * `.cleanup-pending/<id>` leftovers from prior failed cleanups, while strictly preserving
+   * in-progress runs, invalid/unverified records, symlink boundaries, foreign files/folders,
+   * and any unrelated files under the data or runs directories.
+   */
+  async cleanupCompletedRuns(): Promise<RunCleanupResult> {
+    const removed: RunCleanupRemoved[] = [];
+    const skipped: RunCleanupSkipped[] = [];
+    const failed: RunCleanupFailed[] = [];
+    const pendingLeftovers: PendingCleanupLeftover[] = [];
+    const pendingRoot = join(this.runs, ".cleanup-pending");
+
+    for (const dir of [this.home, this.runs]) {
+      try {
+        const st = await lstat(dir);
+        if (st.isSymbolicLink()) {
+          skipped.push({ id: "*", path: dir, reason: "symlink_boundary" });
+          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+        }
+        if (!st.isDirectory()) {
+          skipped.push({ id: "*", path: dir, reason: "ownership_uncertain" });
+          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+        }
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) {
+          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: true };
+        }
+        const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+        failed.push({
+          id: "*",
+          path: dir,
+          code: isPerm ? "permission_denied" : "failed",
+          error: (error as Error).message,
+        });
+        return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+      }
+    }
+
+    let entries: Dirent[];
+    try {
+      entries = await readdir(this.runs, { withFileTypes: true });
+    } catch (error) {
+      if (hasCode(error, "ENOENT")) {
+        return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: true };
+      }
+      const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+      failed.push({
+        id: "*",
+        path: this.runs,
+        code: isPerm ? "permission_denied" : "failed",
+        error: (error as Error).message,
+      });
+      return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+    }
+
+    const blockedPendingIds = new Set<string>();
+
+    // Phase 1: Finish previously staged completed runs recorded in `.cleanup-pending/manifest.json`.
+    let pendingRootExists = await this.sweepPendingRuns(
+      pendingRoot,
+      removed,
+      skipped,
+      failed,
+      pendingLeftovers,
+      blockedPendingIds,
+    );
 
     // Phase 2: Inspect live runs in `this.runs`.
     const candidates = entries
@@ -725,6 +994,7 @@ export class RunStore {
       }
 
       let detachedPendingPath: string | null = null;
+      let manifestRecorded = false;
       let detachedTitle = stored.run.title;
       try {
         const deleted = await this.withRunLock(directory, id, async (markLockMoved) => {
@@ -734,58 +1004,91 @@ export class RunStore {
           if (latest.run.verdict === undefined) {
             return { status: "in_progress" as const, title: latest.run.title };
           }
-          const rawRunJson = await readOptionalFile(join(verifiedDir, "run.json"));
-          if (rawRunJson === undefined) return null;
-          const runJsonSha256 = createHash("sha256").update(rawRunJson).digest("hex");
 
           detachedTitle = latest.run.title;
-          const bytes = await directoryBytes(verifiedDir);
           await ensureDirectory(pendingRoot);
           pendingRootExists = true;
           const pendingRecord = join(pendingRoot, id);
 
-          // Record staging entry in lock-protected manifest BEFORE detaching/deleting any files.
-          await updatePendingManifest(pendingRoot, (current) => {
-            current.entries[id] = {
-              id,
-              title: latest.run.title,
-              runJsonSha256,
-              stagedAt: new Date().toISOString(),
-              bytes,
-            };
-            return true;
-          });
+          // Atomically detach the locked run into `.cleanup-pending/<id>` first,
+          // then capture its exact `(dev, ino)` directory identity and full file inventory.
+          await rename(verifiedDir, pendingRecord);
+          markLockMoved();
+          await rmdir(join(pendingRecord, ".lock")).catch(() => {});
 
+          let stagedStat: BigIntStats;
+          let inventory: Awaited<ReturnType<typeof inventoryStagedRunDirectory>>;
           try {
-            await rename(verifiedDir, pendingRecord);
-            markLockMoved();
-          } catch (renameError) {
+            stagedStat = await lstat(pendingRecord, { bigint: true });
+            if (stagedStat.isSymbolicLink() || !stagedStat.isDirectory()) {
+              throw new Error(`Expected staged directory at ${pendingRecord}.`);
+            }
+            inventory = await inventoryStagedRunDirectory(pendingRecord);
+          } catch (inventoryError) {
+            // Restore the untouched run directory back to `runs/<id>` if inventory capture fails.
+            await rename(pendingRecord, directory).catch(() => {});
+            throw inventoryError;
+          }
+
+          if (inventory.status === "unsafe") {
+            await rename(pendingRecord, directory).catch(() => {});
+            return {
+              status: "unsafe" as const,
+              title: latest.run.title,
+              reason: inventory.reason,
+              path: inventory.path.replace(pendingRecord, directory),
+            };
+          }
+
+          const manifestEntry: PendingCleanupManifestEntry = {
+            id,
+            title: latest.run.title,
+            dirDev: stagedStat.dev.toString(),
+            dirIno: stagedStat.ino.toString(),
+            stagedAt: new Date().toISOString(),
+            bytes: inventory.bytes,
+            dirs: inventory.dirs,
+            files: inventory.files,
+          };
+
+          // Persist `(dirDev, dirIno)` + full file inventory in lock-protected manifest BEFORE unlinking any file.
+          try {
             await updatePendingManifest(pendingRoot, (current) => {
-              if (!Object.hasOwn(current.entries, id)) return false;
-              delete current.entries[id];
+              current.entries[id] = manifestEntry;
               return true;
-            }).catch(() => {});
-            throw renameError;
+            });
+          } catch (manifestError) {
+            await rename(pendingRecord, directory).catch(() => {});
+            throw manifestError;
           }
 
           detachedPendingPath = pendingRecord;
+          manifestRecorded = true;
           this.runCache.delete(id);
           this.commentCache.delete(id);
 
-          // Delete non-run.json files first, then run.json, then rmdir(pendingRecord).
-          // Only prune the manifest entry AFTER the directory itself is completely gone.
-          await this.removePendingRunDirectory(pendingRecord);
+          // Delete ONLY verified inventoried files (keeping run.json last), then empty subdirs & pendingRecord.
+          // Prune the manifest entry ONLY AFTER the staged directory itself is completely removed.
+          await this.removeVerifiedPendingRunDirectory(
+            pendingRecord,
+            manifestEntry,
+            Object.keys(inventory.files),
+            inventory.dirs,
+          );
           await updatePendingManifest(pendingRoot, (current) => {
             if (!Object.hasOwn(current.entries, id)) return false;
             delete current.entries[id];
             return true;
           });
-          return { status: "removed" as const, id, title: latest.run.title, bytes };
+          manifestRecorded = false;
+          return { status: "removed" as const, id, title: latest.run.title, bytes: inventory.bytes };
         }, false);
 
         if (!deleted) continue;
         if (deleted.status === "in_progress") {
           skipped.push({ id, title: deleted.title, path: directory, reason: "in_progress" });
+        } else if (deleted.status === "unsafe") {
+          skipped.push({ id, title: deleted.title, path: deleted.path, reason: deleted.reason });
         } else {
           removed.push({ id: deleted.id, title: deleted.title, path: directory, bytes: deleted.bytes });
         }
@@ -801,6 +1104,9 @@ export class RunStore {
           code: isPerm ? "permission_denied" : isLocked ? "locked" : "failed",
           error: message,
         });
+        if (manifestRecorded && detachedPendingPath) {
+          pendingLeftovers.push({ id, title: detachedTitle, path: detachedPendingPath });
+        }
       }
     }
 
@@ -813,6 +1119,7 @@ export class RunStore {
       removed,
       skipped,
       failed,
+      pendingLeftovers,
       alreadyAbsent: removed.length === 0 && skipped.length === 0 && failed.length === 0,
     };
   }
