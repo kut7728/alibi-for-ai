@@ -824,12 +824,20 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   await waitFor(`window.AlibaiDesktopUI && window.AlibaiDesktopUI.isActive()`);
   await evaluate(`localStorage.setItem("alibai-theme", "Dark");`);
 
-  // Open Settings -> CLI tab shows ONLY the 2 permanent cleanup buttons (never a 3rd permanent button).
+  // Open Settings -> CLI tab shows ONLY the 2 permanent cleanup buttons (never a 3rd permanent button)
+  // and MUST NOT leak literal "null" or "undefined" text below the cleanup section before any cleanup runs.
   await evaluate(`window.AlibaiDesktopUI.openSettings("cli")`);
   await waitFor(`Boolean(document.querySelector('button[data-cleanup-trigger="cli_and_skills"]'))`);
   assert.equal(await evaluate(`document.querySelectorAll('button[data-cleanup-trigger]').length`), 2);
   assert.match(await evaluate(`document.querySelector('button[data-cleanup-trigger="cli_and_skills"]').textContent`), /CLI 및 스킬 제거/);
   assert.match(await evaluate(`document.querySelector('button[data-cleanup-trigger="all"]').textContent`), /CLI·스킬 및 데이터 삭제/);
+  const assertNoNullLeak = async (stage) => {
+    const bodyText = await evaluate(`document.querySelector('.al-settings-pane-body')?.textContent ?? ""`);
+    assert.doesNotMatch(bodyText, /\b(?:null|undefined)\b/, `Found literal null/undefined in Settings CLI pane (${stage}): ${bodyText}`);
+    const directTextNodes = await evaluate(`[...(document.querySelector('.al-settings-pane-body')?.childNodes ?? [])].filter((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim().length > 0).map((n) => n.textContent.trim())`);
+    assert.deepEqual(directTextNodes, [], `Unexpected stray text nodes in Settings CLI pane (${stage})`);
+  };
+  await assertNoNullLeak("initial");
 
   // 1. Pre-write confirmation Cancel (click Cancel) -> 0 writes, focus restored!
   // Also verify keyboard Enter/Space opens confirmation and Tab cycles inside the dialog.
@@ -899,7 +907,8 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   assert.equal(existsSync(join(dataDir, "runs", completedId)), true);
   assert.equal(existsSync(presetsPath), true);
 
-  // Skipped section displays separate npm CLI AND custom cursor skill with exact paths!
+  // Skipped section displays separate npm CLI AND custom cursor skill with exact paths, with zero null/undefined text!
+  await assertNoNullLeak("after-completed-cleanup");
   const skippedText = await evaluate(`document.querySelector('[data-cleanup-section="skipped"]').textContent`);
   assert.match(skippedText, /\/opt\/homebrew\/bin\/alibai/);
   assert.match(skippedText, /npm/);
@@ -924,6 +933,10 @@ test("Chromium E2E: Settings cleanup confirmations, cancel/Escape 0-writes, Acti
   assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-reconfirm="true"]'))`), false);
   assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-retry="true"]'))`), false);
   assert.equal(await evaluate(`Boolean(document.querySelector('button[data-cleanup-dismiss="true"]'))`), true);
+  await assertNoNullLeak("after-failed-cleanup");
+  await evaluate(`document.querySelector('button[data-cleanup-dismiss="true"]').click()`);
+  await waitFor(`!document.querySelector('[data-cleanup-result="true"]')`);
+  await assertNoNullLeak("after-dismiss-failed-cleanup");
 
   // 5b. Response loss with no verified pending runs ALSO shows ONLY Close/Dismiss!
   await evaluate(`window.__mockState.failSidecarOnce = true;`);

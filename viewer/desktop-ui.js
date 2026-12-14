@@ -4220,8 +4220,11 @@
             ),
           ),
           cleanupSection,
-          renderCleanupResultPanel(),
         );
+        const cleanupResultPanel = renderCleanupResultPanel();
+        if (cleanupResultPanel) {
+          paneBody.append(cleanupResultPanel);
+        }
       }
 
       // ── Tab: Agents ──
