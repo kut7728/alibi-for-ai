@@ -204,6 +204,16 @@
         svgEl("path", { d: "M4.5 2.5L8 6L4.5 9.5" }),
       );
     }
+    if (name === "back") {
+      return svgEl("svg", { ...base, width: 14, height: 14, viewBox: "0 0 16 16", "stroke-width": 1.7 },
+        svgEl("path", { d: "M10 3L5 8l5 5" }),
+      );
+    }
+    if (name === "chevrons") {
+      return svgEl("svg", { ...base, width: 10, height: 10, viewBox: "0 0 10 10", "stroke-width": 1.4 },
+        svgEl("path", { d: "M2.5 4L5 1.5 7.5 4M2.5 6L5 8.5 7.5 6" }),
+      );
+    }
     if (name === "folder") {
       return svgEl("svg", { ...base, width: 14, height: 14, viewBox: "0 0 16 16", "stroke-width": 1.5 },
         svgEl("path", { d: "M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z" }),
@@ -260,6 +270,7 @@
     let devicesLoadSeq = 0;
     let cleanupActionSeq = 0;
     let lastFocusBeforeSettings = null;
+    let savedAppScroll = null;
     let pendingLanguageFocus = null;
 
     const state = {
@@ -272,6 +283,8 @@
       obFinishing: false,
       obFinishError: null,
       settingsTab: "general", // 'general' | 'cli' | 'agents' | 'devices' | 'updates'
+      settingsMenuOpen: false,
+      stOpenPop: null, // null | 'lang' | 'theme'
 
       // CLI state
       cliStatus: null,
@@ -1488,22 +1501,49 @@
       await host.refreshRuns();
     }
 
+    function setBackgroundAppHidden(hidden) {
+      const appEl = document.getElementById("app");
+      const headerEl = document.querySelector("header.appbar");
+      if (hidden) {
+        if (appEl) appEl.setAttribute("aria-hidden", "true");
+        if (headerEl) headerEl.setAttribute("aria-hidden", "true");
+      } else {
+        if (appEl) appEl.removeAttribute("aria-hidden");
+        if (headerEl) headerEl.removeAttribute("aria-hidden");
+      }
+    }
+
     function focusSettingsTabButton(tabId, preferNarrow = false) {
       if (!overlayEl) return;
-      const narrowBtn = overlayEl.querySelector(`.al-settings-tabs button[data-settings-tab-narrow="${tabId}"]`);
+      const pageTrigger = overlayEl.querySelector('button[data-settings-page-trigger="true"]');
       const sidebarBtn = overlayEl.querySelector(`.al-settings-nav button[data-settings-tab="${tabId}"]`);
-      const closeBtn = overlayEl.querySelector('button[data-settings-close="true"]');
+      const backBtn = overlayEl.querySelector('button[data-settings-back="true"]');
+      const compactBackBtn = overlayEl.querySelector('button[data-settings-back-compact="true"]');
       const candidates = preferNarrow
-        ? [narrowBtn, sidebarBtn, closeBtn]
-        : [sidebarBtn, narrowBtn, closeBtn];
+        ? [pageTrigger, sidebarBtn, compactBackBtn, backBtn]
+        : [sidebarBtn, pageTrigger, backBtn, compactBackBtn];
       for (const el of candidates) {
         if (el && !el.disabled && typeof el.focus === "function" && el.offsetParent !== null) {
           el.focus({ preventScroll: true });
           return;
         }
       }
-      if (closeBtn && !closeBtn.disabled && typeof closeBtn.focus === "function") {
-        closeBtn.focus({ preventScroll: true });
+      if (backBtn && !backBtn.disabled && typeof backBtn.focus === "function") {
+        backBtn.focus({ preventScroll: true });
+      }
+    }
+
+    function cancelDevicesEditor() {
+      const returnName = state.stEditingOriginalName;
+      state.stOverwriteConflictName = null;
+      state.devicesError = null;
+      state.stDevicesMode = "list";
+      render();
+      if (returnName) {
+        const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
+        overlayEl?.querySelector(`button[data-focus-key="st-preset-edit:${esc(returnName)}"]`)?.focus?.({ preventScroll: true });
+      } else {
+        overlayEl?.querySelector('button[data-focus-key="st-devices-new"]')?.focus?.({ preventScroll: true });
       }
     }
 
@@ -1513,10 +1553,16 @@
 
     async function selectDesktopLanguage(code) {
       if (isLanguageBusy()) return;
+      const wasLangPopOpen = state.mode === "settings" && state.stOpenPop === "lang";
       if (host?.isLocaleSynced ? host.isLocaleSynced(code) : code === host.getLocale()) {
-        if (state.languageError) {
-          state.languageError = null;
+        const changed = Boolean(state.languageError || wasLangPopOpen);
+        state.languageError = null;
+        if (wasLangPopOpen) state.stOpenPop = null;
+        if (changed) {
           render();
+          if (wasLangPopOpen) {
+            overlayEl?.querySelector('button[data-st-lang-trigger="true"]')?.focus?.({ preventScroll: true });
+          }
         }
         return;
       }
@@ -1524,18 +1570,21 @@
       const interactedSelector = state.mode === "onboarding"
         ? `button[data-ob-lang="${code}"]`
         : state.mode === "settings"
-          ? `button[data-st-lang="${code}"]`
+          ? 'button[data-st-lang-trigger="true"]'
           : null;
       if (interactedSelector && (
         !activeEl ||
         activeEl === document.body ||
-        activeEl.matches?.("button[data-st-lang], button[data-ob-lang]")
+        activeEl.matches?.("button[data-st-lang], button[data-st-lang-trigger], button[data-ob-lang]")
       )) {
         pendingLanguageFocus = {
-          targetSelector: captureFocusSelector(activeEl) || interactedSelector,
+          targetSelector: state.mode === "settings"
+            ? 'button[data-st-lang-trigger="true"]'
+            : (captureFocusSelector(activeEl) || interactedSelector),
           fallbackSelector: null,
         };
       }
+      if (wasLangPopOpen) state.stOpenPop = null;
       state.languageBusy = true;
       state.languageError = null;
       render();
@@ -1624,12 +1673,15 @@
         lastFocusBeforeSettings = ae && ae !== document.body && (!overlayEl || !overlayEl.contains(ae))
           ? ae
           : document.getElementById("settings-toggle");
+        savedAppScroll = { x: window.scrollX || 0, y: window.scrollY || 0 };
         state.obSessionSeq++;
         state.obNavToken++;
         resetSkillsSessionTransient();
         resetOnboardingTransientState();
         state.mode = "settings";
         state.settingsTab = normalizedTab;
+        state.settingsMenuOpen = false;
+        state.stOpenPop = null;
         state.skillsLastResult = null;
         state.skillsManualPick = false;
         state.skillsShowAddDrawer = false;
@@ -1651,6 +1703,8 @@
           state.skillsForceOverwriteTargets.clear();
           state.skillsConflictTarget = null;
           state.settingsTab = normalizedTab;
+          state.settingsMenuOpen = false;
+          state.stOpenPop = null;
           state.skillsShowAddDrawer = false;
           render();
           focusSettingsTabButton(state.settingsTab);
@@ -1673,12 +1727,16 @@
       if (state.mode === "settings") {
         if (state.cleanupBusy) return;
         const restoreEl = lastFocusBeforeSettings;
+        const restoreScroll = savedAppScroll;
         lastFocusBeforeSettings = null;
+        savedAppScroll = null;
         pendingLanguageFocus = null;
         state.obSessionSeq++;
         state.obNavToken++;
         resetSkillsSessionTransient();
         resetOnboardingTransientState();
+        state.settingsMenuOpen = false;
+        state.stOpenPop = null;
         state.cleanupConfirmScope = null;
         state.cleanupLastTriggerScope = null;
         state.cleanupActiveScope = null;
@@ -1688,6 +1746,9 @@
         state.languageError = null;
         state.mode = null;
         render();
+        if (restoreScroll) {
+          window.scrollTo(restoreScroll.x, restoreScroll.y);
+        }
         const target = restoreEl && restoreEl.isConnected
           ? restoreEl
           : document.getElementById("settings-toggle");
@@ -2224,7 +2285,7 @@
               t("stCleanupPreserveAppPrefsItem"),
             ];
 
-      const cancelBtn = node("button", "al-btn al-btn--outline", t("stCleanupCancelCta"));
+      const cancelBtn = node("button", "al-btn", t("stCleanupCancelCta"));
       cancelBtn.type = "button";
       cancelBtn.disabled = state.cleanupBusy;
       cancelBtn.dataset.cleanupCancel = "true";
@@ -2232,7 +2293,7 @@
 
       const confirmBtn = node(
         "button",
-        `al-btn ${isAll || isPending ? "al-btn--danger-solid" : "al-btn--danger"}`,
+        "al-btn al-btn--danger-solid",
         state.cleanupBusy
           ? t("stCleanupRunningCta")
           : isPending
@@ -2255,26 +2316,27 @@
       );
       titleEl.id = titleId;
 
-      const bodyDesc = node("div", "al-cleanup-dialog__section",
-        node("h3", "al-cleanup-dialog__heading", t("stCleanupWillRemoveHeading")),
-        node("ul", "al-cleanup-dialog__list", ...removeItems.map((item) => node("li", "", item))),
-      );
-      bodyDesc.id = descId;
+      const leadDesc = node("p", "al-cleanup-dialog__desc");
+      if (isPending) {
+        leadDesc.append(node("strong", "", t("stCleanupIrreversibleTitle")), " — ", t("stCleanupPendingIrreversibleDesc"));
+      } else if (isAll) {
+        leadDesc.append(node("strong", "", t("stCleanupIrreversibleTitle")), " — ", t("stCleanupIrreversibleDesc"));
+      } else {
+        leadDesc.textContent = t("stCleanupCliSkillsSub");
+      }
 
-      const preserveSec = node("div", "al-cleanup-dialog__section",
-        node("h3", "al-cleanup-dialog__heading", t("stCleanupWillPreserveHeading")),
-        node("ul", "al-cleanup-dialog__list", ...preserveItems.map((item) => node("li", "", item))),
+      const scopeSummary = node("dl", "al-cleanup-sheet__dl",
+        node("dt", "", t("stCleanupWillRemoveHeading")),
+        node("dd", "", node("ul", "al-cleanup-dialog__list", ...removeItems.map((item) => node("li", "", item)))),
+        node("dt", "", t("stCleanupWillPreserveHeading")),
+        node("dd", "", node("ul", "al-cleanup-dialog__list", ...preserveItems.map((item) => node("li", "", item)))),
       );
+      scopeSummary.id = descId;
 
       const dialog = node("div", "al-cleanup-dialog",
         titleEl,
-        isPending
-          ? buildBanner("fail", "alert", t("stCleanupIrreversibleTitle"), t("stCleanupPendingIrreversibleDesc"))
-          : isAll
-            ? buildBanner("fail", "alert", t("stCleanupIrreversibleTitle"), t("stCleanupIrreversibleDesc"))
-            : null,
-        bodyDesc,
-        preserveSec,
+        leadDesc,
+        scopeSummary,
         node("div", "al-cleanup-dialog__actions", cancelBtn, confirmBtn),
       );
       dialog.setAttribute("role", "alertdialog");
@@ -2316,14 +2378,14 @@
       const descId = "al-preset-delete-dialog-desc";
       const defLabel = state.deviceData ? defaultBadgeLabel(state.deviceData, name) : "";
 
-      const cancelBtn = node("button", "al-btn al-btn--outline", t("stDevicesCancel"));
+      const cancelBtn = node("button", "al-btn", t("stDevicesCancel"));
       cancelBtn.type = "button";
       cancelBtn.disabled = state.devicesBusy;
       cancelBtn.dataset.presetDeleteCancel = "true";
       cancelBtn.dataset.focusKey = "st-preset-delete-cancel";
       cancelBtn.addEventListener("click", () => dismissPresetDeleteConfirm());
 
-      const confirmBtn = node("button", "al-btn al-btn--danger",
+      const confirmBtn = node("button", "al-btn al-btn--danger-solid",
         state.devicesBusy ? t("stDevicesDeletingCta") : t("stDevicesDeleteConfirmCta"),
       );
       confirmBtn.type = "button";
@@ -4511,9 +4573,10 @@
     }
 
     function buildSettingsSection(title, contentEl, opts = {}) {
+      const auxNodes = Array.isArray(opts.aux) ? opts.aux.filter(Boolean) : (opts.aux ? [opts.aux] : []);
       const head = node("div", "al-st-sec__head",
         node("h2", "al-st-sec__title", title),
-        opts.aux ? node("div", "al-st-sec__aux", opts.aux) : null,
+        auxNodes.length > 0 ? node("div", "al-st-sec__aux", ...auxNodes) : null,
       );
       const sec = node("section", `al-st-sec${opts.danger ? " al-st-sec--danger" : ""}`, head, contentEl);
       if (opts.dataset) {
@@ -4572,13 +4635,21 @@
       const agentAlert = outdatedCount > 0 || failedSkillsCount > 0;
       const updateAlert = state.updaterStatus?.phase === "available" || outdatedCount > 0;
 
-      const navItems = [
-        { id: "general", label: t("stNavGeneral"), icon: "general", alert: false, alertLabel: "" },
-        { id: "cli", label: t("stNavCli"), icon: "terminal", alert: cliAlert, alertLabel: t("stBadgeRepair") },
-        { id: "agents", label: t("stNavAgents"), icon: "sparkles", alert: agentAlert, alertLabel: `${outdatedCount || failedSkillsCount}+` },
-        { id: "devices", label: t("stNavDevices"), icon: "devices", alert: false, alertLabel: "" },
-        { id: "updates", label: t("stNavUpdates"), icon: "update", alert: updateAlert, alertLabel: t("stBadgeNewVersion") },
+      const navById = {
+        general: { id: "general", label: t("stNavGeneral"), desc: t("stDescGeneral"), icon: "general", alert: false, alertLabel: "" },
+        updates: { id: "updates", label: t("stNavUpdates"), desc: t("stDescUpdates"), icon: "update", alert: updateAlert, alertLabel: t("stBadgeNewVersion") },
+        cli: { id: "cli", label: t("stNavCli"), desc: t("stDescCli"), icon: "terminal", alert: cliAlert, alertLabel: t("stBadgeRepair") },
+        agents: { id: "agents", label: t("stNavAgents"), desc: t("stDescAgents"), icon: "sparkles", alert: agentAlert, alertLabel: `${outdatedCount || failedSkillsCount}+` },
+        devices: { id: "devices", label: t("stNavDevices"), desc: t("stDescDevices"), icon: "devices", alert: false, alertLabel: "" },
+      };
+
+      const navGroups = [
+        { id: "app", label: t("stNavGroupApp"), items: [navById.general, navById.updates] },
+        { id: "conn", label: t("stNavGroupConn"), items: [navById.cli, navById.agents] },
+        { id: "check", label: t("stNavGroupCheck"), items: [navById.devices] },
       ];
+
+      const currentNavItem = navById[state.settingsTab] || navById.general;
 
       const switchSettingsTab = (tabId, preferNarrow = false) => {
         if (state.cleanupBusy || state.cleanupConfirmScope || state.stPresetDeleteConfirmName) return;
@@ -4587,81 +4658,313 @@
           state.skillsConflictTarget = null;
         }
         state.settingsTab = tabId;
+        state.settingsMenuOpen = false;
+        state.stOpenPop = null;
         state.skillsShowAddDrawer = false;
         render();
         focusSettingsTabButton(tabId, preferNarrow);
       };
 
+      const backBtn = node("button", "al-settings-back",
+        createIcon("back"),
+        node("span", "al-settings-back__label", t("stBackToApp")),
+        node("kbd", "al-settings-kbd", "esc"),
+      );
+      backBtn.type = "button";
+      backBtn.disabled = state.cleanupBusy;
+      backBtn.dataset.settingsBack = "true";
+      backBtn.dataset.settingsClose = "true";
+      backBtn.setAttribute("aria-label", t("stBackToApp"));
+      backBtn.addEventListener("click", closeOverlay);
+
       const nav = node("nav", "al-settings-nav");
       nav.setAttribute("aria-label", t("desktopSettingsTitle"));
-      const narrowTabs = node("nav", "al-settings-tabs");
-      narrowTabs.setAttribute("aria-label", t("desktopSettingsTitle"));
+      nav.addEventListener("keydown", (ev) => {
+        if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp" && ev.key !== "Home" && ev.key !== "End") return;
+        const buttons = [...nav.querySelectorAll("button[data-settings-tab]:not(:disabled)")];
+        if (buttons.length === 0) return;
+        const idx = buttons.indexOf(document.activeElement);
+        if (idx === -1) return;
+        ev.preventDefault();
+        let nextIdx = idx;
+        if (ev.key === "ArrowDown") nextIdx = (idx + 1) % buttons.length;
+        else if (ev.key === "ArrowUp") nextIdx = (idx - 1 + buttons.length) % buttons.length;
+        else if (ev.key === "Home") nextIdx = 0;
+        else if (ev.key === "End") nextIdx = buttons.length - 1;
+        buttons[nextIdx].focus({ preventScroll: true });
+      });
 
-      for (const item of navItems) {
-        const alertDot = item.alert ? node("span", "al-settings-nav__dot") : null;
-        if (alertDot) {
-          alertDot.setAttribute("aria-hidden", "true");
-          alertDot.dataset.alertDot = item.id;
+      const pageMenu = node("div", "al-settings-page-menu");
+      pageMenu.id = "al-settings-page-menu";
+      pageMenu.setAttribute("role", "menu");
+      pageMenu.setAttribute("aria-labelledby", "al-settings-page-trigger");
+      pageMenu.dataset.settingsPageMenu = "true";
+      pageMenu.hidden = !state.settingsMenuOpen;
+      pageMenu.addEventListener("keydown", (ev) => {
+        const items = [...pageMenu.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+        if (items.length === 0) return;
+        const idx = items.indexOf(document.activeElement);
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          items[(idx + 1 + items.length) % items.length].focus({ preventScroll: true });
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          items[(idx - 1 + items.length) % items.length].focus({ preventScroll: true });
+        } else if (ev.key === "Home") {
+          ev.preventDefault();
+          items[0].focus({ preventScroll: true });
+        } else if (ev.key === "End") {
+          ev.preventDefault();
+          items[items.length - 1].focus({ preventScroll: true });
         }
-        const alertSr = item.alert && item.alertLabel ? node("span", "al-sr-only", ` (${item.alertLabel})`) : null;
+      });
 
-        const btn = node("button", "al-settings-nav__item",
-          createIcon(item.icon),
-          node("span", "al-settings-nav__label", item.label),
-          alertSr,
-          alertDot,
-        );
-        btn.type = "button";
-        btn.disabled = state.cleanupBusy;
-        btn.dataset.settingsTab = item.id;
-        if (state.settingsTab === item.id) btn.setAttribute("aria-current", "page");
-        btn.addEventListener("click", () => switchSettingsTab(item.id, false));
-        nav.append(btn);
+      for (const group of navGroups) {
+        const grpLabel = node("div", "al-settings-nav__group", group.label);
+        grpLabel.dataset.settingsNavGroup = group.id;
+        nav.append(grpLabel);
 
-        const narrowDot = item.alert ? node("span", "al-settings-tabs__dot") : null;
-        if (narrowDot) narrowDot.setAttribute("aria-hidden", "true");
-        const narrowBtn = node("button", "al-settings-tabs__item",
-          createIcon(item.icon),
-          node("span", "", item.label),
-          narrowDot,
-        );
-        narrowBtn.type = "button";
-        narrowBtn.disabled = state.cleanupBusy;
-        narrowBtn.dataset.settingsTabNarrow = item.id;
-        if (state.settingsTab === item.id) narrowBtn.setAttribute("aria-current", "page");
-        narrowBtn.addEventListener("click", () => switchSettingsTab(item.id, true));
-        narrowTabs.append(narrowBtn);
+        const menuGrpLabel = node("div", "al-settings-nav__group", group.label);
+        menuGrpLabel.setAttribute("role", "presentation");
+        pageMenu.append(menuGrpLabel);
+
+        for (const item of group.items) {
+          const alertDot = item.alert ? node("span", "al-settings-nav__dot") : null;
+          if (alertDot) {
+            alertDot.setAttribute("aria-hidden", "true");
+            alertDot.dataset.alertDot = item.id;
+          }
+          const alertSr = item.alert && item.alertLabel ? node("span", "al-sr-only", ` (${item.alertLabel})`) : null;
+
+          const btn = node("button", "al-settings-nav__item",
+            createIcon(item.icon),
+            node("span", "al-settings-nav__label", item.label),
+            alertSr,
+            alertDot,
+          );
+          btn.type = "button";
+          btn.disabled = state.cleanupBusy;
+          btn.dataset.settingsTab = item.id;
+          if (state.settingsTab === item.id) btn.setAttribute("aria-current", "page");
+          btn.addEventListener("click", () => switchSettingsTab(item.id, false));
+          nav.append(btn);
+
+          const menuDot = item.alert ? node("span", "al-settings-nav__dot") : null;
+          if (menuDot) menuDot.setAttribute("aria-hidden", "true");
+          const menuBtn = node("button", "al-settings-nav__item al-settings-page-menu__item",
+            createIcon(item.icon),
+            node("span", "al-settings-nav__label", item.label),
+            item.alert && item.alertLabel ? node("span", "al-sr-only", ` (${item.alertLabel})`) : null,
+            menuDot,
+          );
+          menuBtn.type = "button";
+          menuBtn.setAttribute("role", "menuitem");
+          menuBtn.disabled = state.cleanupBusy;
+          menuBtn.dataset.settingsTabMenu = item.id;
+          if (state.settingsTab === item.id) menuBtn.setAttribute("aria-current", "page");
+          menuBtn.addEventListener("click", () => switchSettingsTab(item.id, true));
+          pageMenu.append(menuBtn);
+        }
       }
 
       const sidebar = node("aside", "al-settings-sidebar",
+        backBtn,
         nav,
         node("div", "al-settings-sidebar__ver", `Alibai ${formatVersion(state.appVersion)}`),
       );
 
-      let paneTitle = "";
-      const headerActions = [];
+      const compactBackBtn = node("button", "al-settings-back al-settings-back--compact",
+        createIcon("back"),
+        node("span", "", t("stBackShort")),
+      );
+      compactBackBtn.type = "button";
+      compactBackBtn.disabled = state.cleanupBusy;
+      compactBackBtn.dataset.settingsBackCompact = "true";
+      compactBackBtn.setAttribute("aria-label", t("stBackToApp"));
+      compactBackBtn.addEventListener("click", closeOverlay);
+
+      const pageTriggerDot = currentNavItem.alert ? node("span", "al-settings-nav__dot") : null;
+      if (pageTriggerDot) pageTriggerDot.setAttribute("aria-hidden", "true");
+      const pageTrigger = node("button", "al-st-pop al-settings-page-trigger",
+        createIcon(currentNavItem.icon),
+        node("span", "al-settings-page-trigger__label", currentNavItem.label),
+        pageTriggerDot,
+        createIcon("chevrons"),
+      );
+      pageTrigger.id = "al-settings-page-trigger";
+      pageTrigger.type = "button";
+      pageTrigger.disabled = state.cleanupBusy;
+      pageTrigger.dataset.settingsPageTrigger = "true";
+      pageTrigger.setAttribute("aria-haspopup", "menu");
+      pageTrigger.setAttribute("aria-expanded", String(state.settingsMenuOpen));
+      pageTrigger.setAttribute("aria-controls", "al-settings-page-menu");
+      pageTrigger.setAttribute("aria-label", `${t("stPageSelectorLabel")}: ${currentNavItem.label}`);
+      const openPageMenuAndFocus = () => {
+        if (state.cleanupBusy) return;
+        state.stOpenPop = null;
+        state.settingsMenuOpen = true;
+        render();
+        const activeItem = overlayEl?.querySelector(`#al-settings-page-menu button[data-settings-tab-menu="${state.settingsTab}"]`)
+          || overlayEl?.querySelector('#al-settings-page-menu [role="menuitem"]');
+        activeItem?.focus?.({ preventScroll: true });
+      };
+      pageTrigger.addEventListener("click", () => {
+        if (state.cleanupBusy) return;
+        if (state.settingsMenuOpen) {
+          state.settingsMenuOpen = false;
+          render();
+          overlayEl?.querySelector('button[data-settings-page-trigger="true"]')?.focus?.({ preventScroll: true });
+        } else {
+          openPageMenuAndFocus();
+        }
+      });
+      pageTrigger.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+          ev.preventDefault();
+          openPageMenuAndFocus();
+        }
+      });
+
+      const topbar = node("div", "al-settings-topbar", compactBackBtn, pageTrigger);
+
+      const paneTitle = currentNavItem.label;
+      const paneDesc = currentNavItem.desc;
+      const pageHead = node("header", "al-settings-page-head",
+        node("h1", "al-settings-pane-title", paneTitle),
+        node("p", "al-settings-page-desc", paneDesc),
+      );
       const paneBody = node("div", "al-settings-pane-body");
+      const paneCol = node("div", "al-settings-col", pageHead);
+      paneBody.append(paneCol);
       let paneFooter = null;
+
+      // Helper for compact macOS popup controls on General tab (Language / Theme)
+      const buildSettingsPopup = ({
+        popKey,
+        triggerId,
+        menuId,
+        triggerDatasetKey,
+        menuDatasetKey,
+        optionDatasetKey,
+        ariaLabel,
+        currentLabel,
+        options,
+        disabled = false,
+        busy = false,
+        onSelect,
+      }) => {
+        const isOpen = state.stOpenPop === popKey;
+        const wrap = node("div", "al-st-pop-wrap");
+        const trigger = node("button", "al-st-pop",
+          node("span", "al-st-pop__label", currentLabel),
+          createIcon("chevrons"),
+        );
+        trigger.id = triggerId;
+        trigger.type = "button";
+        trigger.disabled = disabled;
+        if (busy) trigger.setAttribute("aria-busy", "true");
+        trigger.dataset[triggerDatasetKey] = "true";
+        trigger.setAttribute("aria-haspopup", "menu");
+        trigger.setAttribute("aria-expanded", String(isOpen));
+        trigger.setAttribute("aria-controls", menuId);
+        trigger.setAttribute("aria-label", `${ariaLabel}: ${currentLabel}`);
+
+        const openPopAndFocus = () => {
+          if (disabled) return;
+          state.settingsMenuOpen = false;
+          state.stOpenPop = popKey;
+          render();
+          const checkedEl = overlayEl?.querySelector(`#${menuId} [aria-checked="true"]`)
+            || overlayEl?.querySelector(`#${menuId} [role="menuitemradio"]`);
+          checkedEl?.focus?.({ preventScroll: true });
+        };
+        trigger.addEventListener("click", () => {
+          if (disabled) return;
+          if (isOpen) {
+            state.stOpenPop = null;
+            render();
+            overlayEl?.querySelector(`#${triggerId}`)?.focus?.({ preventScroll: true });
+          } else {
+            openPopAndFocus();
+          }
+        });
+        trigger.addEventListener("keydown", (ev) => {
+          if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+            ev.preventDefault();
+            openPopAndFocus();
+          }
+        });
+
+        const menu = node("div", "al-st-pop-menu");
+        menu.id = menuId;
+        menu.setAttribute("role", "menu");
+        menu.setAttribute("aria-labelledby", triggerId);
+        menu.dataset[menuDatasetKey] = "true";
+        if (busy) menu.setAttribute("aria-busy", "true");
+        menu.hidden = !isOpen;
+        menu.addEventListener("keydown", (ev) => {
+          const items = [...menu.querySelectorAll('[role="menuitemradio"]:not(:disabled)')];
+          if (items.length === 0) return;
+          const idx = items.indexOf(document.activeElement);
+          if (ev.key === "ArrowDown") {
+            ev.preventDefault();
+            items[(idx + 1 + items.length) % items.length].focus({ preventScroll: true });
+          } else if (ev.key === "ArrowUp") {
+            ev.preventDefault();
+            items[(idx - 1 + items.length) % items.length].focus({ preventScroll: true });
+          } else if (ev.key === "Home") {
+            ev.preventDefault();
+            items[0].focus({ preventScroll: true });
+          } else if (ev.key === "End") {
+            ev.preventDefault();
+            items[items.length - 1].focus({ preventScroll: true });
+          }
+        });
+
+        for (const opt of options) {
+          const btn = node("button", "al-st-pop-menu__item",
+            node("span", "al-st-pop-menu__check", opt.selected ? createIcon("check") : null),
+            node("span", "", opt.label),
+          );
+          btn.type = "button";
+          btn.setAttribute("role", "menuitemradio");
+          btn.setAttribute("aria-checked", String(Boolean(opt.selected)));
+          btn.setAttribute("aria-pressed", String(Boolean(opt.selected)));
+          btn.dataset[optionDatasetKey] = opt.value;
+          btn.disabled = disabled;
+          if (busy) btn.setAttribute("aria-busy", "true");
+          if (opt.lang) btn.lang = opt.lang;
+          btn.addEventListener("click", () => onSelect(opt.value));
+          menu.append(btn);
+        }
+
+        wrap.append(trigger, menu);
+        return wrap;
+      };
 
       // ── Tab: General ──
       if (state.settingsTab === "general") {
-        paneTitle = t("stNavGeneral");
-
         const langBusy = isLanguageBusy();
-        const langSeg = node("div", "al-seg");
-        langSeg.setAttribute("role", "group");
-        langSeg.setAttribute("aria-label", t("languageLabel"));
-        if (langBusy) langSeg.setAttribute("aria-busy", "true");
-        for (const [code, label] of [["en", "EN"], ["ko", "한"], ["ja", "日"]]) {
-          const b = node("button", "", label);
-          b.type = "button";
-          b.dataset.stLang = code;
-          b.disabled = langBusy;
-          if (langBusy) b.setAttribute("aria-busy", "true");
-          b.setAttribute("aria-pressed", String(host.getLocale() === code));
-          b.addEventListener("click", () => { void selectDesktopLanguage(code); });
-          langSeg.append(b);
-        }
+        const langLabels = { en: "English", ko: "한국어", ja: "日本語" };
+        const currentLangCode = host.getLocale();
+        const langPop = buildSettingsPopup({
+          popKey: "lang",
+          triggerId: "al-st-lang-trigger",
+          menuId: "al-st-lang-menu",
+          triggerDatasetKey: "stLangTrigger",
+          menuDatasetKey: "stLangMenu",
+          optionDatasetKey: "stLang",
+          ariaLabel: t("languageLabel"),
+          currentLabel: langLabels[currentLangCode] || "English",
+          options: [
+            { value: "en", label: "English", lang: "en", selected: currentLangCode === "en" },
+            { value: "ko", label: "한국어", lang: "ko", selected: currentLangCode === "ko" },
+            { value: "ja", label: "日本語", lang: "ja", selected: currentLangCode === "ja" },
+          ],
+          disabled: langBusy,
+          busy: langBusy,
+          onSelect: (code) => { void selectDesktopLanguage(code); },
+        });
 
         let langErr = null;
         if (state.languageError) {
@@ -4670,17 +4973,36 @@
           langErr.dataset.stLangError = "true";
         }
 
-        const themeSeg = node("div", "al-seg");
-        themeSeg.setAttribute("role", "group");
-        themeSeg.setAttribute("aria-label", t("theme"));
-        for (const [val, key] of [["Light", "light"], ["Dark", "dark"], ["System", "system"]]) {
-          const b = node("button", "", t(key));
-          b.type = "button";
-          b.dataset.stTheme = val;
-          b.setAttribute("aria-pressed", String(host.getTheme() === val));
-          b.addEventListener("click", () => { host.setTheme(val); render(); });
-          themeSeg.append(b);
-        }
+        const currentTheme = host.getTheme();
+        const themeLabels = {
+          Light: t("light"),
+          Dark: t("dark"),
+          System: t("stThemeSystemOption"),
+        };
+        const themePop = buildSettingsPopup({
+          popKey: "theme",
+          triggerId: "al-st-theme-trigger",
+          menuId: "al-st-theme-menu",
+          triggerDatasetKey: "stThemeTrigger",
+          menuDatasetKey: "stThemeMenu",
+          optionDatasetKey: "stTheme",
+          ariaLabel: t("theme"),
+          currentLabel: themeLabels[currentTheme] || t("stThemeSystemOption"),
+          options: [
+            { value: "Light", label: t("light"), selected: currentTheme === "Light" },
+            { value: "Dark", label: t("dark"), selected: currentTheme === "Dark" },
+            { value: "System", label: t("stThemeSystemOption"), selected: currentTheme === "System" },
+          ],
+          onSelect: (val) => {
+            const wasThemePopOpen = state.stOpenPop === "theme";
+            state.stOpenPop = null;
+            host.setTheme(val);
+            render();
+            if (wasThemePopOpen) {
+              overlayEl?.querySelector('button[data-st-theme-trigger="true"]')?.focus?.({ preventScroll: true });
+            }
+          },
+        });
 
         const autostartSwitch = node("button", "al-switch");
         autostartSwitch.type = "button";
@@ -4693,22 +5015,15 @@
           render();
         });
 
-        const generalRows = node("div", "al-st-rows",
+        const appearanceRows = node("div", "al-st-rows",
           node("div", "al-st-row al-st-row--keep",
             node("div", "al-st-row__main", node("div", "al-st-row__title", t("languageLabel"))),
-            node("div", "al-st-row__ctl", langSeg),
+            node("div", "al-st-row__ctl", langPop),
             langErr,
           ),
-          node("div", "al-st-row",
-            node("div", "al-st-row__main", node("div", "al-st-row__title", t("theme"))),
-            node("div", "al-st-row__ctl", themeSeg),
-          ),
           node("div", "al-st-row al-st-row--keep",
-            node("div", "al-st-row__main",
-              node("div", "al-st-row__title", t("launchAtLogin")),
-              node("div", "al-st-row__sub", t("stGeneralLoginSub")),
-            ),
-            node("div", "al-st-row__ctl", autostartSwitch),
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("theme"))),
+            node("div", "al-st-row__ctl", themePop),
           ),
         );
 
@@ -4718,8 +5033,15 @@
         onboardingBtn.disabled = state.cleanupBusy;
         onboardingBtn.addEventListener("click", () => void openOnboarding());
 
-        const onboardingRows = node("div", "al-st-rows",
-          node("div", "al-st-row",
+        const startupRows = node("div", "al-st-rows",
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("launchAtLogin")),
+              node("div", "al-st-row__sub", t("stGeneralLoginSub")),
+            ),
+            node("div", "al-st-row__ctl", autostartSwitch),
+          ),
+          node("div", "al-st-row al-st-row--keep",
             node("div", "al-st-row__main",
               node("div", "al-st-row__title", t("stGeneralOnboardingTitle")),
               node("div", "al-st-row__sub", t("stGeneralOnboardingSub")),
@@ -4728,15 +5050,14 @@
           ),
         );
 
-        paneBody.append(
-          buildSettingsSection(t("stNavGeneral"), generalRows),
-          buildSettingsSection(t("stGeneralOnboardingTitle"), onboardingRows),
+        paneCol.append(
+          buildSettingsSection(t("stGeneralAppearanceGroup"), appearanceRows),
+          buildSettingsSection(t("stGeneralStartupGroup"), startupRows),
         );
       }
 
       // ── Tab: CLI ──
       else if (state.settingsTab === "cli") {
-        paneTitle = t("stNavCli");
         const status = cli?.status ?? "not_installed";
         const needsPriv = cliNeedsPrivilege(cli);
         const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
@@ -4985,20 +5306,19 @@
           dataset: { cleanupSectionRoot: "true" },
         });
 
-        paneBody.append(
+        paneCol.append(
           buildSettingsSection(t("stCliStateGroup"), cliStateRows),
           buildSettingsSection(t("stCliManageGroup"), manageRows),
           cleanupSection,
         );
         const cleanupResultPanel = renderCleanupResultPanel();
         if (cleanupResultPanel) {
-          paneBody.append(cleanupResultPanel);
+          paneCol.append(cleanupResultPanel);
         }
       }
 
       // ── Tab: Agents ──
       else if (state.settingsTab === "agents") {
-        paneTitle = t("stNavAgents");
         const agents = state.skillsSnapshot?.agents ?? [];
         const shared = state.skillsSnapshot?.shared ?? null;
         const bundledVer = state.skillsSnapshot?.bundledVersion || "0.10.0";
@@ -5015,7 +5335,6 @@
           const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
           showToast(t("obAgentsToastRedetected", { count }));
         });
-        headerActions.push(redetectBtn);
 
         if (state.skillsLastBackups.length > 0) {
           for (const bk of state.skillsLastBackups) {
@@ -5026,7 +5345,7 @@
             notice.setAttribute("role", "status");
             notice.dataset.obBackupNotice = bk.agent;
             notice.dataset.backupPath = bk.backupPath;
-            paneBody.append(notice);
+            paneCol.append(notice);
           }
         }
 
@@ -5044,7 +5363,7 @@
             node("div", "al-st-row__ctl", retryBtn),
           );
           failRow.setAttribute("role", "alert");
-          paneBody.append(failRow);
+          paneCol.append(failRow);
         }
 
         // Section 1: Shared skill path
@@ -5095,7 +5414,7 @@
         );
         sharedRowEl.dataset.sharedSkillRow = "true";
 
-        paneBody.append(
+        paneCol.append(
           buildSettingsSection(t("stAgentsSharedGroupTitle"), node("div", "al-st-rows", sharedRowEl)),
         );
 
@@ -5180,11 +5499,11 @@
         });
 
         if (activeAgents.length > 0) {
-          paneBody.append(
+          paneCol.append(
             buildSettingsSection(
               t("stAgentsGroupTitle", { count: activeAgents.length, version: bundledVer }),
               node("div", "al-st-rows", ...activeAgents.map(renderSettingsAgentRow)),
-              { aux: toggleAllBtn },
+              { aux: [toggleAllBtn, redetectBtn] },
             ),
           );
         }
@@ -5209,11 +5528,19 @@
           morePanel.id = panelId;
           morePanel.hidden = !expanded;
 
-          paneBody.append(
+          paneCol.append(
             buildSettingsSection(
               t("obAgentsUndetectedGroup"),
               node("div", "al-st-rows", moreBtn, morePanel),
-              { aux: activeAgents.length === 0 ? toggleAllBtn : null },
+              { aux: activeAgents.length === 0 ? [toggleAllBtn, redetectBtn] : null },
+            ),
+          );
+        } else if (activeAgents.length === 0) {
+          paneCol.append(
+            buildSettingsSection(
+              t("stAgentsGroupTitle", { count: 0, version: bundledVer }),
+              node("div", "al-st-rows"),
+              { aux: [redetectBtn] },
             ),
           );
         }
@@ -5245,7 +5572,7 @@
             }
             render();
           });
-          paneBody.append(
+          paneCol.append(
             node("div", "al-st-sec",
               node("div", "al-st-rows",
                 node("label", "al-st-row al-st-row--lead al-st-row--interactive",
@@ -5290,7 +5617,6 @@
 
       // ── Tab: Test Devices ──
       else if (state.settingsTab === "devices") {
-        paneTitle = t("stNavDevices");
         const names = presetNamesFromData();
         const mobiles = mobileTargetsFromData();
 
@@ -5302,7 +5628,6 @@
           await loadDevices(false);
           showToast(t("stDevicesRescanToast"));
         });
-        headerActions.push(rescanBtn);
 
         const openEditor = (existingName) => {
           state.stDevicesMode = "edit";
@@ -5340,18 +5665,15 @@
           overlayEl?.querySelector("#al-st-preset-name")?.focus?.({ preventScroll: true });
         };
 
-        if (state.stDevicesMode !== "edit") {
-          const newBtn = node("button", "al-btn", createIcon("plus"), t("stDevicesNewPreset"));
-          newBtn.type = "button";
-          newBtn.dataset.focusKey = "st-devices-new";
-          newBtn.addEventListener("click", () => openEditor(null));
-          headerActions.push(newBtn);
-        }
+        const newBtn = node("button", "al-btn", createIcon("plus"), t("stDevicesNewPreset"));
+        newBtn.type = "button";
+        newBtn.dataset.focusKey = "st-devices-new";
+        newBtn.addEventListener("click", () => openEditor(null));
 
         if (state.devicesError) {
           const errLine = node("div", "al-st-row__err", createIcon("alert"), node("span", "", state.devicesError));
           errLine.setAttribute("role", "alert");
-          paneBody.append(node("div", "al-st-sec", errLine));
+          paneCol.append(node("div", "al-st-sec", errLine));
         }
 
         if (state.stDevicesMode === "edit") {
@@ -5489,9 +5811,10 @@
             ),
           );
 
-          paneBody.append(buildSettingsSection(
+          paneCol.append(buildSettingsSection(
             state.stEditingOriginalName ? t("stDevicesEdit") : t("stDevicesNewPreset"),
             editRows,
+            { aux: [rescanBtn] },
           ));
 
           const discoveredByKey = new Map(mobiles.map((d) => [targetKey(d), d]));
@@ -5540,7 +5863,7 @@
               });
               mChips.append(chip);
             }
-            paneBody.append(buildSettingsSection(t("obDevicesMobileGroup"), node("div", "al-st-rows", mChips)));
+            paneCol.append(buildSettingsSection(t("obDevicesMobileGroup"), node("div", "al-st-rows", mChips)));
           }
 
           const allWidths = [...new Set([...STANDARD_WIDTHS, ...state.stEditWebWidths])].sort((a, b) => a - b);
@@ -5585,7 +5908,7 @@
             render();
           });
 
-          paneBody.append(
+          paneCol.append(
             buildSettingsSection(
               t("obDevicesWebWidthsGroup"),
               node("div", "al-st-rows",
@@ -5597,19 +5920,7 @@
           const cancelBtn = node("button", "al-btn", t("stDevicesCancel"));
           cancelBtn.type = "button";
           cancelBtn.dataset.focusKey = "st-edit-cancel";
-          cancelBtn.addEventListener("click", () => {
-            const returnName = state.stEditingOriginalName;
-            state.stOverwriteConflictName = null;
-            state.devicesError = null;
-            state.stDevicesMode = "list";
-            render();
-            if (returnName) {
-              const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
-              overlayEl?.querySelector(`button[data-focus-key="st-preset-edit:${esc(returnName)}"]`)?.focus?.({ preventScroll: true });
-            } else {
-              overlayEl?.querySelector('button[data-focus-key="st-devices-new"]')?.focus?.({ preventScroll: true });
-            }
-          });
+          cancelBtn.addEventListener("click", () => cancelDevicesEditor());
 
           const totalEditTargets = state.stEditSelectedTargetKeys.length + state.stEditWebWidths.length;
           const saveBtn = node("button", "al-btn al-btn--prominent", t("stDevicesSaveChanges"));
@@ -5618,17 +5929,18 @@
           saveBtn.disabled = state.devicesBusy || totalEditTargets === 0;
           saveBtn.addEventListener("click", () => void saveSettingsPreset(false));
 
-          paneBody.append(
+          paneCol.append(
             node("div", "al-actions-end al-st-edit-actions", cancelBtn, saveBtn),
             buildSettingsSharedPresetFootnote(),
           );
         } else if (state.devicesBusy && !state.deviceData) {
-          paneBody.append(
+          paneCol.append(
             buildSettingsSection(
               t("stNavDevices"),
               node("div", "al-st-rows",
                 node("div", "al-st-row", node("div", "al-st-row__main", node("div", "al-st-row__title", t("loading")))),
               ),
+              { aux: [rescanBtn, newBtn] },
             ),
             buildSettingsSharedPresetFootnote(),
           );
@@ -5637,12 +5949,16 @@
           createFirstBtn.type = "button";
           createFirstBtn.dataset.focusKey = "st-devices-create-first";
           createFirstBtn.addEventListener("click", () => openEditor(null));
-          paneBody.append(
-            node("div", "al-st-empty",
-              node("div", "al-st-empty__icon", createIcon("devices")),
-              node("h2", "al-st-empty__title", t("stDevicesEmptyTitle")),
-              node("p", "al-st-empty__desc", t("stDevicesEmptyDesc")),
-              createFirstBtn,
+          paneCol.append(
+            buildSettingsSection(
+              t("obDevicesReuseListLabel"),
+              node("div", "al-st-empty",
+                node("div", "al-st-empty__icon", createIcon("devices")),
+                node("h2", "al-st-empty__title", t("stDevicesEmptyTitle")),
+                node("p", "al-st-empty__desc", t("stDevicesEmptyDesc")),
+                createFirstBtn,
+              ),
+              { aux: [rescanBtn, newBtn] },
             ),
             buildSettingsSharedPresetFootnote(),
           );
@@ -5712,8 +6028,8 @@
             listRows.append(row);
           }
 
-          paneBody.append(
-            buildSettingsSection(t("stDevicesListTitle", { count: names.length }), listRows),
+          paneCol.append(
+            buildSettingsSection(t("stDevicesListTitle", { count: names.length }), listRows, { aux: [rescanBtn, newBtn] }),
             buildSettingsSharedPresetFootnote(),
           );
         }
@@ -5721,7 +6037,6 @@
 
       // ── Tab: Updates ──
       else if (state.settingsTab === "updates") {
-        paneTitle = t("stNavUpdates");
         const up = state.updaterStatus ?? {
           phase: "idle",
           currentVersion: state.appVersion,
@@ -5903,33 +6218,19 @@
           );
         }
 
-        paneBody.append(
+        paneCol.append(
           buildSettingsSection("Alibai", appRows),
           buildSettingsSection(t("stUpdatesSyncedGroup"), syncedRows),
         );
 
         if (phase === "unconfigured") {
-          paneBody.append(buildSettingsFootnote(`${t("stUpdatesUnconfiguredTitle")} — ${t("stUpdatesUnconfiguredDesc")}`));
+          paneCol.append(buildSettingsFootnote(`${t("stUpdatesUnconfiguredTitle")} — ${t("stUpdatesUnconfiguredDesc")}`));
         }
       }
 
-      const closeBtn = node("button", "al-btn al-btn--quiet", t("closeSettings"));
-      closeBtn.type = "button";
-      closeBtn.dataset.settingsClose = "true";
-      closeBtn.disabled = state.cleanupBusy;
-      closeBtn.setAttribute("aria-label", t("closeSettings"));
-      closeBtn.addEventListener("click", closeOverlay);
-      headerActions.push(closeBtn);
-
-      const paneHeader = node("div", "al-settings-pane-header",
-        node("h1", "al-settings-pane-title", paneTitle),
-        node("div", "al-settings-pane-actions", ...headerActions),
-      );
-
-      const main = node("div", "al-settings-main", paneHeader, narrowTabs, paneBody, paneFooter);
-      const win = node("section", "al-mac-window al-mac-window--settings", sidebar, main);
-      win.setAttribute("role", "dialog");
-      win.setAttribute("aria-modal", "true");
+      const main = node("div", "al-settings-main", topbar, pageMenu, paneBody, paneFooter);
+      const win = node("section", "al-mac-window al-mac-window--settings al-settings-page", sidebar, main);
+      win.setAttribute("role", "region");
       win.setAttribute("aria-label", t("desktopSettingsTitle"));
       win.addEventListener("keydown", (ev) => {
         if (ev.key !== "Tab" || state.cleanupConfirmScope || state.stPresetDeleteConfirmName) return;
@@ -5948,11 +6249,7 @@
       });
 
       const shell = node("div", "al-settings-shell", win);
-      const backdrop = node("div", "al-desktop-overlay al-desktop-overlay--modal", shell, renderCleanupConfirmDialog(), renderPresetDeleteConfirmDialog());
-      backdrop.addEventListener("click", (ev) => {
-        if ((ev.target === backdrop || ev.target === shell) && !state.cleanupConfirmScope && !state.stPresetDeleteConfirmName && !state.cleanupBusy) closeOverlay();
-      });
-      return backdrop;
+      return node("div", "al-desktop-overlay al-desktop-overlay--settings-page", shell, renderCleanupConfirmDialog(), renderPresetDeleteConfirmDialog());
     }
 
     function captureFocusSelector(el) {
@@ -6005,8 +6302,13 @@
       if (d.presetDeleteConfirm) return `button[data-preset-delete-confirm="${esc(d.presetDeleteConfirm)}"]`;
       if (d.presetDeleteTrigger) return `button[data-preset-delete-trigger="${esc(d.presetDeleteTrigger)}"]`;
       if (d.settingsTab) return `button[data-settings-tab="${esc(d.settingsTab)}"]`;
-      if (d.settingsTabNarrow) return `button[data-settings-tab-narrow="${esc(d.settingsTabNarrow)}"]`;
+      if (d.settingsTabMenu) return `button[data-settings-tab-menu="${esc(d.settingsTabMenu)}"]`;
+      if (d.settingsPageTrigger) return `button[data-settings-page-trigger="true"]`;
+      if (d.settingsBack) return `button[data-settings-back="true"]`;
+      if (d.settingsBackCompact) return `button[data-settings-back-compact="true"]`;
       if (d.settingsClose) return `button[data-settings-close="true"]`;
+      if (d.stLangTrigger) return `button[data-st-lang-trigger="true"]`;
+      if (d.stThemeTrigger) return `button[data-st-theme-trigger="true"]`;
       if (d.stLang) return `button[data-st-lang="${esc(d.stLang)}"]`;
       if (d.stTheme) return `button[data-st-theme="${esc(d.stTheme)}"]`;
       if (d.stAutostart) return `button[data-st-autostart="true"]`;
@@ -6022,6 +6324,7 @@
 
     function render() {
       if (!active) return;
+      setBackgroundAppHidden(state.mode === "settings");
       if (toastEl) {
         toastEl.classList.toggle("al-toast--onboarding", state.mode === "onboarding");
       }
@@ -6184,7 +6487,7 @@
         desktopSection.append(openBtn);
       }
 
-      // Keyboard shortcut: Cmd+, (macOS) / Ctrl+, opens Settings; Escape dismisses agent tooltip first, then closes Settings.
+      // Keyboard shortcuts: Cmd+, / Ctrl+, toggles Settings; Cmd+[ returns to app; layered Escape peels one layer at a time.
       document.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape" && agentTooltipEl && !agentTooltipEl.hidden) {
           ev.preventDefault();
@@ -6192,32 +6495,102 @@
           hideAgentTooltip(true);
           return;
         }
-        if ((ev.metaKey || ev.ctrlKey) && ev.key === ",") {
+        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key === ",") {
           ev.preventDefault();
           if (state.mode === "settings") closeOverlay();
           else void openSettings("general");
-        } else if (ev.key === "Escape" && state.mode === "settings" && state.cleanupBusy) {
+          return;
+        }
+        if (ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.key === "[" && state.mode === "settings") {
+          if (state.cleanupBusy || state.cleanupConfirmScope || state.stPresetDeleteConfirmName) return;
+          ev.preventDefault();
+          closeOverlay();
+          return;
+        }
+        if (ev.key !== "Escape" || state.mode !== "settings") return;
+
+        // Guard: in-flight cleanup blocks Escape completely.
+        if (state.cleanupBusy) {
           ev.preventDefault();
           ev.stopPropagation();
-        } else if (ev.key === "Escape" && state.mode === "settings" && state.cleanupConfirmScope) {
+          return;
+        }
+        // Layer 1: Confirmation sheets (cleanup or preset delete).
+        if (state.cleanupConfirmScope) {
           ev.preventDefault();
           ev.stopPropagation();
           dismissCleanupConfirm();
-        } else if (ev.key === "Escape" && state.mode === "settings" && state.stPresetDeleteConfirmName) {
+          return;
+        }
+        if (state.stPresetDeleteConfirmName) {
           ev.preventDefault();
           ev.stopPropagation();
           dismissPresetDeleteConfirm();
-        } else if (ev.key === "Escape" && state.mode === "settings") {
-          ev.preventDefault();
-          closeOverlay();
+          return;
         }
+        // Layer 2a: Narrow top page-selector menu.
+        if (state.settingsMenuOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          state.settingsMenuOpen = false;
+          render();
+          overlayEl?.querySelector('button[data-settings-page-trigger="true"]')?.focus?.({ preventScroll: true });
+          return;
+        }
+        // Layer 2b: Open General tab popup menu (Language / Theme).
+        if (state.stOpenPop) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const closedPop = state.stOpenPop;
+          state.stOpenPop = null;
+          render();
+          const triggerSel = closedPop === "lang"
+            ? 'button[data-st-lang-trigger="true"]'
+            : 'button[data-st-theme-trigger="true"]';
+          overlayEl?.querySelector(triggerSel)?.focus?.({ preventScroll: true });
+          return;
+        }
+        // Layer 2c: Active text/number input or textarea inside Settings.
+        const ae = document.activeElement;
+        if (ae && overlayEl?.contains(ae) && ae.matches?.("input:not([type='checkbox']):not([type='radio']), textarea")) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          ae.blur();
+          return;
+        }
+        // Layer 2d: Nested Devices preset editor.
+        if (state.settingsTab === "devices" && state.stDevicesMode === "edit") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          cancelDevicesEditor();
+          return;
+        }
+        // Layer 3: Top-level Settings page -> return to main app.
+        ev.preventDefault();
+        closeOverlay();
       });
 
       document.addEventListener("pointerdown", (ev) => {
-        if (!agentTooltipEl || agentTooltipEl.hidden) return;
-        if (agentTooltipEl.contains(ev.target)) return;
-        if (agentTooltipTrigger && agentTooltipTrigger.contains(ev.target)) return;
-        hideAgentTooltip(true);
+        if (agentTooltipEl && !agentTooltipEl.hidden) {
+          const inTip = agentTooltipEl.contains(ev.target);
+          const inTrig = agentTooltipTrigger && agentTooltipTrigger.contains(ev.target);
+          if (!inTip && !inTrig) hideAgentTooltip(true);
+        }
+        if (state.mode === "settings" && state.settingsMenuOpen) {
+          const menuEl = overlayEl?.querySelector('[data-settings-page-menu="true"]');
+          const triggerEl = overlayEl?.querySelector('button[data-settings-page-trigger="true"]');
+          if (!menuEl?.contains(ev.target) && !triggerEl?.contains(ev.target)) {
+            state.settingsMenuOpen = false;
+            render();
+          }
+        }
+        if (state.mode === "settings" && state.stOpenPop) {
+          const popWrap = ev.target?.closest?.(".al-st-pop-wrap");
+          if (!popWrap) {
+            state.stOpenPop = null;
+            render();
+          }
+        }
       });
 
       window.addEventListener("resize", () => {
@@ -6261,9 +6634,11 @@
       const nextBusy = Boolean(busy);
       if (nextBusy && !state.languageBusy && !pendingLanguageFocus) {
         const activeEl = document.activeElement;
-        if (activeEl?.matches?.("button[data-st-lang], button[data-ob-lang]")) {
+        if (activeEl?.matches?.("button[data-st-lang], button[data-st-lang-trigger], button[data-ob-lang]")) {
           pendingLanguageFocus = {
-            targetSelector: captureFocusSelector(activeEl),
+            targetSelector: activeEl.matches("button[data-ob-lang]")
+              ? captureFocusSelector(activeEl)
+              : 'button[data-st-lang-trigger="true"]',
             fallbackSelector: null,
           };
         }
