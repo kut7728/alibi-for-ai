@@ -10,7 +10,7 @@ mod tray;
 mod updater;
 mod watcher;
 
-use cli_install::{CliActionResult, CliStatus};
+use cli_install::{CliActionResult, CliStatus, CliUninstallResult};
 use deeplink::DeepLinkState;
 use desktop_prefs::{load_desktop_prefs, update_desktop_prefs};
 use export::ExportState;
@@ -61,6 +61,22 @@ pub struct OpenSettingsPayload {
 
 #[derive(Default)]
 pub(crate) struct PendingSettingsIntent(pub Mutex<Option<OpenSettingsPayload>>);
+
+fn initial_settings_intent_from(raw: Option<&str>) -> Option<OpenSettingsPayload> {
+    let tab = raw?.trim();
+    match tab {
+        "cli" | "agents" | "devices" | "updates" => Some(OpenSettingsPayload {
+            tab: tab.to_owned(),
+            check_updates: false,
+        }),
+        _ => None,
+    }
+}
+
+fn initial_settings_intent_from_env() -> PendingSettingsIntent {
+    let raw = std::env::var("ALIBAI_DESKTOP_INITIAL_SETTINGS_TAB").ok();
+    PendingSettingsIntent(Mutex::new(initial_settings_intent_from(raw.as_deref())))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -290,6 +306,174 @@ fn install_cli_command(
 fn repair_cli_command(window: WebviewWindow, app: AppHandle) -> Result<CliActionResult, String> {
     require_local_viewer_origin(&window, &app)?;
     let result = cli_install::install_current_cli(false, true);
+    let _ = tray::refresh_recent_cases(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+fn uninstall_cli_command(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<CliUninstallResult, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let result = cli_install::uninstall_current_cli();
+    let _ = tray::refresh_recent_cases(&app);
+    Ok(result)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopCleanupCommandRequest {
+    scope: String,
+}
+
+fn build_sidecar_cleanup_payload(value: &serde_json::Value) -> Result<String, String> {
+    let parsed: DesktopCleanupCommandRequest = serde_json::from_value(value.clone())
+        .map_err(|_| {
+            "Desktop cleanup accepts strictly { scope: \"skills\" | \"skills_and_data\" | \"pending_runs\" }."
+                .to_owned()
+        })?;
+    match parsed.scope.as_str() {
+        "skills" | "skills_and_data" | "pending_runs" => {
+            Ok(format!(r#"{{"scope":"{}"}}"#, parsed.scope))
+        }
+        _ => Err("Invalid desktop cleanup scope.".to_owned()),
+    }
+}
+
+fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let Some(rel_crlf) = raw[cursor..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("Malformed chunked HTTP response from sidecar.".to_owned());
+        };
+        let size_line = std::str::from_utf8(&raw[cursor..cursor + rel_crlf])
+            .map_err(|_| "Invalid UTF-8 in chunk size.".to_owned())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_size = usize::from_str_radix(size_line, 16)
+            .map_err(|_| format!("Invalid chunk size '{size_line}'."))?;
+        cursor += rel_crlf + 2;
+        if chunk_size == 0 {
+            break;
+        }
+        if cursor + chunk_size + 2 > raw.len() {
+            return Err("Truncated chunked HTTP response from sidecar.".to_owned());
+        }
+        out.extend_from_slice(&raw[cursor..cursor + chunk_size]);
+        cursor += chunk_size + 2;
+    }
+    Ok(out)
+}
+
+fn post_sidecar_desktop_cleanup(
+    sidecar_url: &Url,
+    session_token: &str,
+    payload_json: &str,
+) -> Result<serde_json::Value, String> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    if sidecar_url.scheme() != "http" || sidecar_url.host_str() != Some("127.0.0.1") {
+        return Err("Refusing to send desktop cleanup to non-loopback sidecar URL.".to_owned());
+    }
+    let port = sidecar_url
+        .port()
+        .ok_or_else(|| "Sidecar URL is missing a loopback port.".to_owned())?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|err| format!("Could not connect to local Alibai sidecar: {err}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let host_header = format!("127.0.0.1:{port}");
+    let request = format!(
+        "POST /api/desktop/cleanup HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Origin: http://{host_header}\r\n\
+         Sec-Fetch-Site: same-origin\r\n\
+         X-Alibai-Desktop-Token: {session_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {payload_json}",
+        payload_json.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| format!("Failed to send cleanup request to sidecar: {err}"))?;
+
+    let mut raw_response = Vec::new();
+    stream
+        .read_to_end(&mut raw_response)
+        .map_err(|err| format!("Failed to read cleanup response from sidecar: {err}"))?;
+
+    let Some(header_end) = raw_response.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("Invalid HTTP response from local Alibai sidecar.".to_owned());
+    };
+    let header_text = String::from_utf8_lossy(&raw_response[..header_end]);
+    let mut lines = header_text.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let is_chunked = lines.any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let raw_body = &raw_response[header_end + 4..];
+    let body_bytes = if is_chunked {
+        decode_http_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+
+    if status_code != 200 {
+        let msg = String::from_utf8_lossy(&body_bytes).trim().to_owned();
+        return Err(if msg.is_empty() {
+            format!("HTTP {status_code}")
+        } else {
+            msg
+        });
+    }
+
+    serde_json::from_slice(&body_bytes)
+        .map_err(|err| format!("Invalid JSON response from cleanup sidecar: {err}"))
+}
+
+#[tauri::command]
+async fn run_desktop_cleanup_command(
+    window: WebviewWindow,
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<serde_json::Value, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let tauri::ipc::InvokeBody::Json(raw_body) = request.body() else {
+        return Err("Desktop cleanup requires a JSON request body.".to_owned());
+    };
+    let payload_json = build_sidecar_cleanup_payload(raw_body)?;
+    let sidecar_url = app
+        .state::<SidecarUrlState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .ok_or_else(|| "Local Alibai sidecar is not ready.".to_owned())?;
+    let session_token = app.state::<DesktopSessionToken>().0.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        post_sidecar_desktop_cleanup(&sidecar_url, &session_token, &payload_json)
+    })
+    .await
+    .map_err(|err| format!("Cleanup task failed: {err}"))??;
+
     let _ = tray::refresh_recent_cases(&app);
     Ok(result)
 }
@@ -628,7 +812,7 @@ pub fn run() {
         .manage(SidecarState::default())
         .manage(SidecarUrlState(Mutex::new(None)))
         .manage(DesktopSessionToken(generate_desktop_session_token()))
-        .manage(PendingSettingsIntent::default())
+        .manage(initial_settings_intent_from_env())
         .manage(StartupCoordinator::new())
         .manage(AppLifecycle::new())
         .manage(TrayMenuState::default())
@@ -645,6 +829,8 @@ pub fn run() {
             get_cli_status,
             install_cli_command,
             repair_cli_command,
+            uninstall_cli_command,
+            run_desktop_cleanup_command,
             get_updater_status,
             check_for_updates,
             install_available_update,
@@ -795,6 +981,51 @@ pub fn run() {
 #[cfg(test)]
 mod origin_tests {
     use super::*;
+
+    #[test]
+    fn parses_valid_initial_settings_tab_env_and_ignores_invalid_values() {
+        assert_eq!(
+            initial_settings_intent_from(Some("cli")),
+            Some(OpenSettingsPayload {
+                tab: "cli".to_owned(),
+                check_updates: false,
+            })
+        );
+        assert_eq!(
+            initial_settings_intent_from(Some(" updates ")),
+            Some(OpenSettingsPayload {
+                tab: "updates".to_owned(),
+                check_updates: false,
+            })
+        );
+        assert_eq!(initial_settings_intent_from(Some("invalid")), None);
+        assert_eq!(initial_settings_intent_from(Some("")), None);
+        assert_eq!(initial_settings_intent_from(None), None);
+    }
+
+    #[test]
+    fn validates_sidecar_cleanup_payload_strictly_without_allowing_paths() {
+        assert_eq!(
+            build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "skills" })).unwrap(),
+            r#"{"scope":"skills"}"#
+        );
+        assert_eq!(
+            build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "skills_and_data" }))
+                .unwrap(),
+            r#"{"scope":"skills_and_data"}"#
+        );
+        assert_eq!(
+            build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "pending_runs" }))
+                .unwrap(),
+            r#"{"scope":"pending_runs"}"#
+        );
+        let retry_token = "a".repeat(32);
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({ "retryId": retry_token })).is_err());
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "skills", "retryId": retry_token })).is_err());
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "skills", "path": "/etc/passwd" })).is_err());
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({ "scope": "../etc" })).is_err());
+        assert!(build_sidecar_cleanup_payload(&serde_json::json!({})).is_err());
+    }
 
     #[test]
     fn restricts_desktop_commands_to_exact_sidecar_loopback_origin() {

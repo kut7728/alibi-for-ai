@@ -8,6 +8,8 @@ fn main() {
             "get_cli_status",
             "install_cli_command",
             "repair_cli_command",
+            "uninstall_cli_command",
+            "run_desktop_cleanup_command",
             "get_updater_status",
             "check_for_updates",
             "install_available_update",

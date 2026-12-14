@@ -396,6 +396,29 @@ function recordSkillManifestEntries(
   }
 }
 
+function removeSkillManifestEntries(removedPaths: readonly string[]): void {
+  if (!removedPaths.length) return;
+  const path = skillManifestPath();
+  if (!path || !existsSync(path)) return;
+  try {
+    const dir = sharedConfigDir();
+    const manifest = readSkillManifest();
+    let changed = false;
+    for (const removed of removedPaths) {
+      if (Object.hasOwn(manifest.entries, removed)) {
+        delete manifest.entries[removed];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    const tmp = join(dir, `.${SKILL_MANIFEST_FILE}.tmp.${process.pid}.${Date.now()}`);
+    writeFileSync(tmp, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch {
+    // Best-effort manifest pruning; never fail a completed skill removal.
+  }
+}
+
 function identical(source: string, target: string): boolean {
   const entries = readdirSync(source);
   if (entries.length !== readdirSync(target).length) return false;
@@ -893,5 +916,280 @@ export function installSkillsForAgents(targets: SkillInstallTarget[], force = fa
     failed: result.failed,
     warnings: result.warnings,
     snapshot: inspectSkills(),
+  };
+}
+
+export type SkillCleanupSkipReason =
+  | "custom_modified"
+  | "ownership_uncertain"
+  | "symlink_boundary";
+
+export type SkillCleanupRemoved = {
+  target: SkillInstallTarget;
+  name: string;
+  path: string;
+  displayPath: string;
+};
+
+export type SkillCleanupSkipped = {
+  target: SkillInstallTarget;
+  name: string;
+  path: string;
+  displayPath: string;
+  reason: SkillCleanupSkipReason;
+};
+
+export type SkillCleanupFailed = {
+  target: SkillInstallTarget;
+  name: string;
+  path: string;
+  displayPath: string;
+  code: "permission_denied" | "failed";
+  error: string;
+};
+
+export type SkillCleanupResult = {
+  removed: SkillCleanupRemoved[];
+  skipped: SkillCleanupSkipped[];
+  failed: SkillCleanupFailed[];
+  alreadyAbsent: boolean;
+};
+
+function isPermissionErrno(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EACCES" || code === "EPERM";
+}
+
+function directoryContainsSymlink(dir: string): boolean {
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    const stat = lstatSync(full);
+    if (stat.isSymbolicLink()) return true;
+    if (stat.isDirectory() && directoryContainsSymlink(full)) return true;
+  }
+  return false;
+}
+
+function inspectAncestorSegments(
+  root: string,
+  segments: readonly string[],
+): { state: "ok"; parentDir: string } | { state: "absent" } | { state: "symlink_boundary" } {
+  let current = root;
+  for (const segment of segments) {
+    current = join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return { state: "absent" };
+      throw error;
+    }
+    if (stat.isSymbolicLink()) return { state: "symlink_boundary" };
+    if (!stat.isDirectory()) return { state: "absent" };
+  }
+  return { state: "ok", parentDir: current };
+}
+
+/**
+ * Removes ONLY verified official Alibai skills from the canonical global shared path
+ * (`~/.agents/skills/alibai`) and the 16 supported agents' known global skill paths.
+ * Never scans arbitrary folders, never deletes sibling skills, and preserves user-modified
+ * (`custom`), symlinked, or ownership-uncertain targets with explicit skipped reporting.
+ */
+export function uninstallVerifiedOfficialSkills(): SkillCleanupResult {
+  const bundled = resolveBundledSkillDir();
+  const home = resolve(homedir());
+  const manifest = readSkillManifest();
+
+  const targets: Array<{
+    target: SkillInstallTarget;
+    name: string;
+    configSegments: readonly string[];
+    path: string;
+    displayPath: string;
+  }> = [];
+  const seen = new Set<string>();
+
+  const addCandidate = (
+    target: SkillInstallTarget,
+    name: string,
+    configSegments: readonly string[],
+  ) => {
+    const segments = [...configSegments, "skills", "alibai"];
+    const fullPath = join(home, ...segments);
+    if (seen.has(fullPath)) return;
+    seen.add(fullPath);
+    targets.push({
+      target,
+      name,
+      configSegments,
+      path: fullPath,
+      displayPath: `~/${segments.join("/")}`,
+    });
+  };
+
+  addCandidate(SHARED_SKILL_TARGET_ID, "Shared (~/.agents/skills)", [".agents"]);
+  for (const agent of skillAgents) {
+    addCandidate(agent, agentDisplayNames[agent], userSegments[agent]);
+  }
+
+  const removed: SkillCleanupRemoved[] = [];
+  const skipped: SkillCleanupSkipped[] = [];
+  const failed: SkillCleanupFailed[] = [];
+  const removedPaths: string[] = [];
+
+  for (const item of targets) {
+    try {
+      const ancestor = inspectAncestorSegments(home, [...item.configSegments, "skills"]);
+      if (ancestor.state === "absent") continue;
+      if (ancestor.state === "symlink_boundary") {
+        skipped.push({
+          target: item.target,
+          name: item.name,
+          path: item.path,
+          displayPath: item.displayPath,
+          reason: "symlink_boundary",
+        });
+        continue;
+      }
+
+      const parentDir = ancestor.parentDir;
+      let existing;
+      try {
+        existing = lstatSync(item.path);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") continue;
+        throw error;
+      }
+
+      if (existing.isSymbolicLink()) {
+        skipped.push({
+          target: item.target,
+          name: item.name,
+          path: item.path,
+          displayPath: item.displayPath,
+          reason: "symlink_boundary",
+        });
+        continue;
+      }
+
+      if (!existing.isDirectory() || directoryContainsSymlink(item.path)) {
+        skipped.push({
+          target: item.target,
+          name: item.name,
+          path: item.path,
+          displayPath: item.displayPath,
+          reason: "ownership_uncertain",
+        });
+        continue;
+      }
+
+      const matchesBundled = identical(bundled, item.path);
+      const isOfficial = matchesBundled || isVerifiedOfficialSkill(item.path, manifest, item.path).verified;
+      if (!isOfficial) {
+        const frontmatter = readSkillFrontmatter(item.path);
+        const reason: SkillCleanupSkipReason = frontmatter?.name === "alibai"
+          ? "custom_modified"
+          : "ownership_uncertain";
+        skipped.push({
+          target: item.target,
+          name: item.name,
+          path: item.path,
+          displayPath: item.displayPath,
+          reason,
+        });
+        continue;
+      }
+
+      // Concurrency-safe atomic detach + frozen re-verification before permanent removal.
+      const expectedDigest = snapshotTargetDigest(item.path);
+      const staging = mkdtempSync(join(parentDir, ".alibai-uninstall-"));
+      const staged = join(staging, "target");
+      let detached = false;
+      try {
+        const current = entry(item.path);
+        if (!current) {
+          continue;
+        }
+        if (current.dev !== existing.dev || current.ino !== existing.ino || !current.isDirectory()) {
+          skipped.push({
+            target: item.target,
+            name: item.name,
+            path: item.path,
+            displayPath: item.displayPath,
+            reason: "ownership_uncertain",
+          });
+          continue;
+        }
+        renameSync(item.path, staged);
+        detached = true;
+
+        const frozenDigest = snapshotTargetDigest(staged);
+        const stillSafe = !directoryContainsSymlink(staged) &&
+          Boolean(expectedDigest) &&
+          frozenDigest === expectedDigest &&
+          (identical(bundled, staged) || isVerifiedOfficialSkill(staged, manifest, item.path).verified);
+
+        if (!stillSafe) {
+          renameSync(staged, item.path);
+          detached = false;
+          skipped.push({
+            target: item.target,
+            name: item.name,
+            path: item.path,
+            displayPath: item.displayPath,
+            reason: "custom_modified",
+          });
+          continue;
+        }
+
+        rmSync(staged, { recursive: true, force: false });
+        detached = false;
+        removed.push({
+          target: item.target,
+          name: item.name,
+          path: item.path,
+          displayPath: item.displayPath,
+        });
+        removedPaths.push(item.path);
+      } catch (error) {
+        if (detached && entry(staged) && !entry(item.path)) {
+          try {
+            renameSync(staged, item.path);
+          } catch {
+            // Keep error reporting accurate if restore also failed.
+          }
+        }
+        throw error;
+      } finally {
+        try {
+          if (!entry(staged)) {
+            rmSync(staging, { recursive: true, force: true });
+          }
+        } catch {
+          // Best-effort staging cleanup.
+        }
+      }
+    } catch (error) {
+      failed.push({
+        target: item.target,
+        name: item.name,
+        path: item.path,
+        displayPath: item.displayPath,
+        code: isPermissionErrno(error) ? "permission_denied" : "failed",
+        error: (error as Error).message,
+      });
+    }
+  }
+
+  removeSkillManifestEntries(removedPaths);
+
+  return {
+    removed,
+    skipped,
+    failed,
+    alreadyAbsent: removed.length === 0 && skipped.length === 0 && failed.length === 0,
   };
 }

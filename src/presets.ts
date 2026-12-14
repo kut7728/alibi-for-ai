@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -8,7 +8,7 @@ import {
   applyPresetChange, compatibleAndroidTarget, defaultForScreen, deviceState, isConfig, isPresetChange,
   type Config, type Preset, type PresetChange, type Resolution, type TargetScreen,
 } from "./device-state";
-import { readOptionalFile, saveJson, withDirectoryLock } from "./files";
+import { hasCode, readOptionalFile, saveJson, withDirectoryLock } from "./files";
 import { parseJson } from "./report";
 
 const sharedFileName = "config.json";
@@ -501,4 +501,162 @@ export function selectPreset(state: ReturnType<typeof deviceState>, name?: strin
     };
   }
   return { source: "booted", preset: null, targets };
+}
+
+export type PresetsCleanupSkipReason = "ownership_uncertain" | "symlink_boundary";
+
+export type PresetsCleanupResult = {
+  path: string;
+  removedPresets: string[];
+  defaultsCleared: boolean;
+  alreadyAbsent: boolean;
+  skipped: Array<{ path: string; reason: PresetsCleanupSkipReason }>;
+  failed: Array<{ path: string; code: "permission_denied" | "locked" | "failed"; error: string }>;
+};
+
+/**
+ * Clears Alibai-managed test device presets and App/Web default assignments stored in
+ * `<sharedConfigDir>/config.json`, while preserving `legacyState` (so migrated legacy
+ * project presets in `alibai.config.json` never reappear) and any other non-preset fields.
+ * Never touches `desktop.json`, unrelated sibling files, or project `alibai.config.json`.
+ */
+export async function clearSharedPresets(): Promise<PresetsCleanupResult> {
+  const directory = sharedConfigDir();
+  const path = sharedConfigPath();
+  const empty = (alreadyAbsent: boolean): PresetsCleanupResult => ({
+    path,
+    removedPresets: [],
+    defaultsCleared: false,
+    alreadyAbsent,
+    skipped: [],
+    failed: [],
+  });
+
+  try {
+    const dirStat = await lstat(directory);
+    if (dirStat.isSymbolicLink()) {
+      return { ...empty(false), skipped: [{ path, reason: "symlink_boundary" }] };
+    }
+    if (!dirStat.isDirectory()) {
+      return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+    }
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return empty(true);
+    const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+    return {
+      ...empty(false),
+      failed: [{ path, code: isPerm ? "permission_denied" : "failed", error: (error as Error).message }],
+    };
+  }
+
+  try {
+    const fileStat = await lstat(path);
+    if (fileStat.isSymbolicLink()) {
+      return { ...empty(false), skipped: [{ path, reason: "symlink_boundary" }] };
+    }
+    if (!fileStat.isFile()) {
+      return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+    }
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return empty(true);
+    const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+    return {
+      ...empty(false),
+      failed: [{ path, code: isPerm ? "permission_denied" : "failed", error: (error as Error).message }],
+    };
+  }
+
+  try {
+    return await withDirectoryLock(join(directory, `.${sharedFileName}.lock`), sharedFileName, "these presets", async () => {
+      let currentStat;
+      try {
+        currentStat = await lstat(path);
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) return empty(true);
+        throw error;
+      }
+      if (currentStat.isSymbolicLink()) {
+        return { ...empty(false), skipped: [{ path, reason: "symlink_boundary" }] };
+      }
+      if (!currentStat.isFile()) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+      }
+
+      const rawContents = await readOptionalFile(path);
+      if (rawContents === undefined) return empty(true);
+
+      let rawValue: unknown;
+      try {
+        rawValue = parseJson(rawContents.toString("utf8"), path);
+      } catch (error) {
+        if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) throw error;
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+      }
+
+      if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+      }
+
+      const record = rawValue as Record<string, unknown>;
+      if (!Object.hasOwn(record, "presets") || !record.presets || typeof record.presets !== "object" || Array.isArray(record.presets)) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+      }
+
+      const presetSubset: Record<string, unknown> = { presets: record.presets };
+      if (Object.hasOwn(record, "defaultPreset")) presetSubset.defaultPreset = record.defaultPreset;
+      if (Object.hasOwn(record, "defaultPresets")) presetSubset.defaultPresets = record.defaultPresets;
+      if (!isConfig(presetSubset)) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+      }
+      if (Object.hasOwn(record, "legacyState") && !isLegacyState(record.legacyState)) {
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
+      }
+
+      const removedPresets = Object.keys(presetSubset.presets);
+      const defaultsCleared = Boolean(
+        presetSubset.defaultPreset !== undefined ||
+        presetSubset.defaultPresets?.app !== undefined ||
+        presetSubset.defaultPresets?.web !== undefined ||
+        Object.hasOwn(record, "defaultAppPreset") ||
+        Object.hasOwn(record, "defaultWebPreset"),
+      );
+      if (removedPresets.length === 0 && !defaultsCleared) {
+        return empty(true);
+      }
+
+      // Preserve legacyState and any other non-preset fields atomically.
+      const preserved: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(record)) {
+        if (key === "presets" || key === "defaultPreset" || key === "defaultPresets" ||
+            key === "defaultAppPreset" || key === "defaultWebPreset") {
+          continue;
+        }
+        preserved[key] = value;
+      }
+
+      if (Object.keys(preserved).length > 0) {
+        await saveJson(directory, sharedFileName, { presets: {}, ...preserved });
+      } else {
+        await rm(path);
+      }
+
+      return {
+        path,
+        removedPresets,
+        defaultsCleared,
+        alreadyAbsent: false,
+        skipped: [],
+        failed: [],
+      };
+    });
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return empty(true);
+    const message = (error as Error).message;
+    const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+    const isLocked = /locked|another process|busy/i.test(message);
+    return {
+      ...empty(false),
+      failed: [{ path, code: isPerm ? "permission_denied" : isLocked ? "locked" : "failed", error: message }],
+    };
+  }
 }
