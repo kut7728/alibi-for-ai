@@ -66,8 +66,8 @@
     return el;
   }
 
-  function createAppIcon(size = 84) {
-    const uid = `al-proof-${size}-${Math.random().toString(36).slice(2, 7)}`;
+  function createAppIcon(size = 84, scope = "mark") {
+    const uid = `al-proof-${size}-${scope}`;
     const defs = svgEl("defs", {},
       svgEl("linearGradient", { id: `${uid}-bg`, x1: 512, y1: 100, x2: 512, y2: 924, gradientUnits: "userSpaceOnUse" },
         svgEl("stop", { offset: "0%", "stop-color": "#FFFFFF" }),
@@ -255,6 +255,7 @@
     let initPending = false;
     let overlayEl = null;
     let lastRenderedViewKey = "";
+    let lastRenderedTheme = "";
     let toastEl = null;
     let toastTimer = null;
     let agentTooltipEl = null;
@@ -269,10 +270,12 @@
     let skillsInFlightCount = 0;
     let devicesLoadSeq = 0;
     let cleanupActionSeq = 0;
-    let lastFocusBeforeSettings = null;
-    let lastFocusDescriptorBeforeSettings = null;
-    let savedAppScroll = null;
+    let appReturnSnapshot = null;
+    let savedDevicesListScroll = null;
     let pendingLanguageFocus = null;
+    let pendingManualUpdateCheck = null;
+    let manualUpdateCheckSeq = 0;
+    let updaterNonCheckingEventSeq = 0;
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
@@ -366,6 +369,7 @@
 
       // Updater state
       updaterStatus: null,
+      updaterManualErrorSeq: 0,
 
       // Settings Cleanup & Reset state
       cleanupConfirmScope: null, // null | 'cli_and_skills' | 'all' | 'pending_runs'
@@ -587,7 +591,7 @@
       const navToken = state.obNavToken;
       const startMode = state.mode;
       state.cliBusy = true;
-      render();
+      renderForSettingsTabs(["cli"]);
       try {
         const nextStatus = await host.desktopInvoke("get_cli_status");
         if (seq !== cliLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
@@ -609,7 +613,7 @@
       } finally {
         if (seq === cliLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
           state.cliBusy = false;
-          render();
+          renderForSettingsTabs(["cli"]);
         }
       }
     }
@@ -628,7 +632,7 @@
       state.cliBusy = true;
       state.cliActionError = null;
       if (!isElevated) state.cliPermissionManualCmd = null;
-      render();
+      renderForSettingsTabs(["cli"]);
       try {
         const invokeArgs = { replaceExisting: replacing };
         if (isElevated) invokeArgs.elevate = true;
@@ -675,7 +679,7 @@
       } finally {
         if (seq === cliActionSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
           state.cliBusy = false;
-          render();
+          renderForSettingsTabs(["cli"]);
         }
       }
     }
@@ -689,7 +693,7 @@
       state.cliBusy = true;
       state.cliActionError = null;
       if (!isElevated) state.cliPermissionManualCmd = null;
-      render();
+      renderForSettingsTabs(["cli"]);
       try {
         const res = isElevated
           ? await host.desktopInvoke("repair_cli_command", { elevate: true })
@@ -718,7 +722,7 @@
       } finally {
         if (seq === cliActionSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
           state.cliBusy = false;
-          render();
+          renderForSettingsTabs(["cli"]);
         }
       }
     }
@@ -759,7 +763,7 @@
       state.skillsLoading = true;
       state.skillsVerified = false;
       state.skillsBusy = true;
-      render();
+      renderForSettingsTabs(["agents", "updates"]);
       try {
         const res = await fetch("./api/skills", { cache: "no-store", headers: skillHeaders() });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -817,7 +821,7 @@
         ) {
           state.skillsLoading = false;
           state.skillsBusy = false;
-          render();
+          renderForSettingsTabs(["agents", "updates"]);
         }
       }
     }
@@ -969,7 +973,7 @@
       if (forcedIds.length) batches.push({ targets: forcedIds, force: true });
 
       state.skillsBusy = true;
-      render();
+      renderForSettingsTabs(["agents", "updates"]);
       const allInstalled = [];
       const allFailed = [];
       let latestSnapshot = null;
@@ -1008,7 +1012,7 @@
             state.skillsBusy = false;
           }
           if (isSameStep() || (startMode === "onboarding" && state.obStep === 3)) {
-            render();
+            renderForSettingsTabs(["agents", "updates"]);
           }
         }
       }
@@ -1235,7 +1239,7 @@
       const startMode = state.mode;
       state.devicesBusy = true;
       state.devicesError = null;
-      render();
+      renderForSettingsTabs(["devices"]);
       try {
         const res = await fetch("./api/devices", { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1253,7 +1257,7 @@
       } finally {
         if (seq === devicesLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
           state.devicesBusy = false;
-          render();
+          renderForSettingsTabs(["devices"]);
         }
       }
     }
@@ -1349,21 +1353,87 @@
       } catch {
         // Updater command unavailable in partial mock.
       }
-      render();
+      renderForSettingsTabs(["updates"]);
     }
 
-    async function triggerUpdateCheck() {
+    function settleManualUpdateCheck(nextStatus) {
+      const phase = nextStatus?.phase || "idle";
+      if (phase === "checking" || phase === "downloading" || phase === "installing") {
+        renderForSettingsTabs(["updates"]);
+        return;
+      }
+      const pending = pendingManualUpdateCheck;
+      if (pending) pending.settled = true;
+      pendingManualUpdateCheck = null;
+      if (pending && phase === "error") {
+        state.updaterManualErrorSeq++;
+      }
+      renderForSettingsTabs(["updates"]);
+      if (pending?.sourceFocusKey && state.mode === "settings" && state.settingsTab === "updates" && overlayEl) {
+        if (typeof pending.scrollTop === "number" && pending.scrollTop > 0) {
+          const paneBodyEl = overlayEl.querySelector(".al-settings-pane-body");
+          if (paneBodyEl) {
+            const maxScroll = Math.max(0, paneBodyEl.scrollHeight - paneBodyEl.clientHeight);
+            paneBodyEl.scrollTop = Math.min(pending.scrollTop, maxScroll);
+          }
+        }
+        const ae = document.activeElement;
+        const canRestore =
+          !ae ||
+          ae === document.body ||
+          ae === document.documentElement ||
+          !overlayEl.contains(ae) ||
+          Boolean(ae.matches?.(
+            '[data-focus-key="st-updates-check"], [data-focus-key="st-updates-retry"], [data-settings-tab="updates"], [data-settings-page-trigger="true"], .al-settings-pane-body',
+          ));
+        if (canRestore) {
+          const target =
+            overlayEl.querySelector(`button[data-focus-key="${pending.sourceFocusKey}"]:not([disabled])`) ||
+            overlayEl.querySelector('button[data-focus-key="st-updates-check"]:not([disabled])');
+          if (target && typeof target.focus === "function") {
+            target.focus({ preventScroll: true });
+          }
+        }
+      }
+    }
+
+    async function triggerUpdateCheck(sourceFocusKey = null) {
+      const shouldRestoreFocus = Boolean(
+        sourceFocusKey && state.mode === "settings" && state.settingsTab === "updates",
+      );
+      const scrollBeforeCheck = shouldRestoreFocus
+        ? (overlayEl?.querySelector(".al-settings-pane-body")?.scrollTop ?? null)
+        : null;
+      const checkSeq = ++manualUpdateCheckSeq;
+      const nonCheckingSeqAtStart = updaterNonCheckingEventSeq;
+      const checkReq = {
+        sourceFocusKey: shouldRestoreFocus ? sourceFocusKey : null,
+        scrollTop: scrollBeforeCheck,
+        settled: false,
+      };
+      pendingManualUpdateCheck = checkReq;
+      let nextStatus = null;
       try {
-        state.updaterStatus = await host.desktopInvoke("check_for_updates");
+        nextStatus = await host.desktopInvoke("check_for_updates");
       } catch (err) {
-        state.updaterStatus = {
+        nextStatus = {
           ...(state.updaterStatus ?? {}),
           phase: "error",
           currentVersion: state.appVersion,
           error: String(err?.message ?? err),
         };
       }
-      render();
+      if (checkSeq !== manualUpdateCheckSeq) {
+        return;
+      }
+      if (
+        nextStatus?.phase === "checking" &&
+        (checkReq.settled || updaterNonCheckingEventSeq !== nonCheckingSeqAtStart)
+      ) {
+        return;
+      }
+      state.updaterStatus = nextStatus;
+      settleManualUpdateCheck(state.updaterStatus);
     }
 
     async function triggerUpdateInstall() {
@@ -1377,7 +1447,10 @@
           error: String(err?.message ?? err),
         };
       }
-      render();
+      if (state.updaterStatus?.phase === "error") {
+        state.updaterManualErrorSeq++;
+      }
+      renderForSettingsTabs(["updates"]);
     }
 
     async function toggleAutoCheckUpdates() {
@@ -1387,7 +1460,7 @@
       } catch {
         // Ignore error and keep previous state.
       }
-      render();
+      renderForSettingsTabs(["updates"]);
     }
 
     function resetOnboardingTransientState() {
@@ -1488,19 +1561,14 @@
         return;
       }
       if (state.mode !== "onboarding" || state.obNavToken !== navToken) return;
-      state.obSessionSeq++;
-      state.obNavToken++;
-      state.skillsLastResult = null;
-      state.skillsSelected = new Set();
-      state.skillsManualPick = false;
-      state.skillsUndetectedExpanded = false;
-      state.obBlockedDeletedPresetNames = new Set();
-      state.obExternalDeleteNoticeName = null;
-      resetSkillsSessionTransient();
-      resetOnboardingTransientState();
-      state.mode = null;
-      render();
+      const snapshot = closeActiveOverlay();
       await host.refreshRuns();
+      if (state.mode === null && snapshot) {
+        const ae = document.activeElement;
+        if (!ae || ae === document.body || ae === document.documentElement || !ae.isConnected) {
+          restoreAppReturnSnapshot(snapshot, { restoreScrollAndDetails: false });
+        }
+      }
     }
 
     function setBackgroundAppHidden(hidden) {
@@ -1634,9 +1702,115 @@
       }
     }
 
+    function captureAppReturnSnapshot() {
+      // Only capture when transitioning from the main app (state.mode === null) into an overlay.
+      // Internal Settings <-> Onboarding transitions must preserve the original return point.
+      if (state.mode !== null) return;
+      const ae = document.activeElement;
+      const focusEl =
+        ae &&
+        ae !== document.body &&
+        ae !== document.documentElement &&
+        (!overlayEl || !overlayEl.contains(ae))
+          ? ae
+          : document.getElementById("settings-toggle");
+      const focusDescriptor = focusEl
+        ? (host?.captureAppFocus?.(focusEl) ?? null)
+        : null;
+      const caseDetailsEls = document.querySelectorAll("#app .case-detail .summary details");
+      const caseDetails = caseDetailsEls.length > 0
+        ? { hash: location.hash, open: [...caseDetailsEls].map((details) => Boolean(details.open)) }
+        : null;
+      appReturnSnapshot = {
+        focusEl,
+        focusDescriptor,
+        scroll: { x: window.scrollX || 0, y: window.scrollY || 0 },
+        caseDetails,
+      };
+    }
+
+    function restoreAppReturnSnapshot(snapshot, { restoreScrollAndDetails = true } = {}) {
+      if (restoreScrollAndDetails && snapshot?.caseDetails && location.hash === snapshot.caseDetails.hash) {
+        const detailsEls = document.querySelectorAll("#app .case-detail .summary details");
+        detailsEls.forEach((details, index) => {
+          if (index < snapshot.caseDetails.open.length) {
+            details.open = Boolean(snapshot.caseDetails.open[index]);
+          }
+        });
+      }
+      if (restoreScrollAndDetails && snapshot?.scroll) {
+        window.scrollTo(snapshot.scroll.x, snapshot.scroll.y);
+      }
+      const isFocusable = (el) => Boolean(
+        el &&
+        el.isConnected &&
+        !el.disabled &&
+        !el.hidden &&
+        !el.closest?.("[hidden], [aria-hidden='true']") &&
+        typeof el.focus === "function"
+      );
+      let target = null;
+      if (isFocusable(snapshot?.focusEl)) {
+        target = snapshot.focusEl;
+      } else if (snapshot?.focusDescriptor) {
+        const resolved = host?.resolveAppFocus?.(snapshot.focusDescriptor);
+        if (isFocusable(resolved)) target = resolved;
+      }
+      if (!target) {
+        const settingsToggle = document.getElementById("settings-toggle");
+        if (isFocusable(settingsToggle)) target = settingsToggle;
+      }
+      if (!target) {
+        const fallback = document.querySelector(
+          '#app a, #app button:not([disabled]), header.appbar a, header.appbar button:not([disabled])',
+        );
+        if (isFocusable(fallback)) target = fallback;
+      }
+      if (target) {
+        target.focus({ preventScroll: true });
+      }
+    }
+
+    function closeActiveOverlay() {
+      if (!state.mode) return null;
+      if (state.mode === "settings" && state.cleanupBusy) return null;
+      const prevMode = state.mode;
+      const snapshot = appReturnSnapshot;
+      appReturnSnapshot = null;
+      pendingLanguageFocus = null;
+      pendingManualUpdateCheck = null;
+      state.obSessionSeq++;
+      state.obNavToken++;
+      if (prevMode === "onboarding") {
+        state.skillsLastResult = null;
+        state.skillsSelected = new Set();
+        state.skillsManualPick = false;
+        state.skillsUndetectedExpanded = false;
+        state.obBlockedDeletedPresetNames = new Set();
+        state.obExternalDeleteNoticeName = null;
+      }
+      resetSkillsSessionTransient();
+      resetOnboardingTransientState();
+      state.settingsMenuOpen = false;
+      state.stOpenPop = null;
+      state.cleanupConfirmScope = null;
+      state.cleanupLastTriggerScope = null;
+      state.cleanupActiveScope = null;
+      state.cleanupResult = null;
+      state.stPresetDeleteConfirmName = null;
+      state.stPresetDeleteLastTriggerName = null;
+      state.languageError = null;
+      state.mode = null;
+      // Render first so al-overlay-open and aria-hidden are removed before restoring scroll and focus.
+      render();
+      restoreAppReturnSnapshot(snapshot);
+      return snapshot;
+    }
+
     async function openOnboarding() {
       if (state.cleanupBusy) return;
       closeLegacySettingsPopover();
+      captureAppReturnSnapshot();
       pendingLanguageFocus = null;
       state.obSessionSeq++;
       state.obNavToken++;
@@ -1692,14 +1866,7 @@
 
       if (!wasOpen) {
         closeLegacySettingsPopover();
-        const ae = document.activeElement;
-        lastFocusBeforeSettings = ae && ae !== document.body && (!overlayEl || !overlayEl.contains(ae))
-          ? ae
-          : document.getElementById("settings-toggle");
-        lastFocusDescriptorBeforeSettings = lastFocusBeforeSettings
-          ? (host?.captureAppFocus?.(lastFocusBeforeSettings) ?? null)
-          : null;
-        savedAppScroll = { x: window.scrollX || 0, y: window.scrollY || 0 };
+        captureAppReturnSnapshot();
         state.obSessionSeq++;
         state.obNavToken++;
         resetSkillsSessionTransient();
@@ -1751,38 +1918,7 @@
 
     function closeOverlay() {
       if (state.mode === "settings") {
-        if (state.cleanupBusy) return;
-        const restoreEl = lastFocusBeforeSettings;
-        const restoreDescriptor = lastFocusDescriptorBeforeSettings;
-        const restoreScroll = savedAppScroll;
-        lastFocusBeforeSettings = null;
-        lastFocusDescriptorBeforeSettings = null;
-        savedAppScroll = null;
-        pendingLanguageFocus = null;
-        state.obSessionSeq++;
-        state.obNavToken++;
-        resetSkillsSessionTransient();
-        resetOnboardingTransientState();
-        state.settingsMenuOpen = false;
-        state.stOpenPop = null;
-        state.cleanupConfirmScope = null;
-        state.cleanupLastTriggerScope = null;
-        state.cleanupActiveScope = null;
-        state.cleanupResult = null;
-        state.stPresetDeleteConfirmName = null;
-        state.stPresetDeleteLastTriggerName = null;
-        state.languageError = null;
-        state.mode = null;
-        render();
-        if (restoreScroll) {
-          window.scrollTo(restoreScroll.x, restoreScroll.y);
-        }
-        const target = (restoreEl && restoreEl.isConnected)
-          ? restoreEl
-          : (restoreDescriptor ? host?.resolveAppFocus?.(restoreDescriptor) : null) || document.getElementById("settings-toggle");
-        if (target && typeof target.focus === "function") {
-          target.focus({ preventScroll: true });
-        }
+        closeActiveOverlay();
       }
     }
 
@@ -1982,6 +2118,7 @@
       if (normalizedScope === "all") {
         state.devicesError = null;
         state.stDevicesMode = "list";
+        savedDevicesListScroll = null;
         state.stSelectedPresetName = "";
         state.stOverwriteConflictName = null;
         if (sidecarResult?.snapshots?.devices) {
@@ -4654,21 +4791,153 @@
       return wrap;
     }
 
-    function renderSettings() {
-      const cli = state.cliStatus;
-      const cliAlert = cli?.status === "broken_symlink";
+    function computeSettingsAlerts() {
+      const cliAlert = state.cliStatus?.status === "broken_symlink";
       const outdatedAgents = (state.skillsSnapshot?.agents ?? []).filter((a) => a.status === "outdated");
       const outdatedCount = state.skillsSnapshot?.outdatedCount ?? outdatedAgents.length;
       const failedSkillsCount = state.skillsLastResult?.failed?.length ?? 0;
       const agentAlert = outdatedCount > 0 || failedSkillsCount > 0;
       const updateAlert = state.updaterStatus?.phase === "available" || outdatedCount > 0;
+      return {
+        outdatedAgents,
+        outdatedCount,
+        failedSkillsCount,
+        byId: {
+          general: { alert: false, alertLabel: "" },
+          updates: { alert: updateAlert, alertLabel: t("stBadgeNewVersion") },
+          cli: { alert: cliAlert, alertLabel: t("stBadgeRepair") },
+          agents: { alert: agentAlert, alertLabel: `${outdatedCount || failedSkillsCount}+` },
+          devices: { alert: false, alertLabel: "" },
+        },
+      };
+    }
+
+    function syncSettingsNavBadges() {
+      if (!overlayEl || state.mode !== "settings") return;
+      const { byId } = computeSettingsAlerts();
+      const syncBtnBadge = (btn, id, info, setDataAttr) => {
+        if (!btn) return;
+        const existingDot = btn.querySelector(".al-settings-nav__dot");
+        const existingSr = btn.querySelector(".al-sr-only");
+        if (info.alert) {
+          const expectedSr = info.alertLabel ? ` (${info.alertLabel})` : "";
+          if (expectedSr) {
+            if (existingSr) {
+              if (existingSr.textContent !== expectedSr) existingSr.textContent = expectedSr;
+            } else {
+              const sr = node("span", "al-sr-only", expectedSr);
+              if (existingDot) btn.insertBefore(sr, existingDot);
+              else btn.append(sr);
+            }
+          } else if (existingSr) {
+            existingSr.remove();
+          }
+          if (!existingDot) {
+            const dot = node("span", "al-settings-nav__dot");
+            dot.setAttribute("aria-hidden", "true");
+            if (setDataAttr) dot.dataset.alertDot = id;
+            btn.append(dot);
+          }
+        } else {
+          if (existingDot) existingDot.remove();
+          if (existingSr) existingSr.remove();
+        }
+      };
+      for (const [id, info] of Object.entries(byId)) {
+        syncBtnBadge(overlayEl.querySelector(`.al-settings-nav button[data-settings-tab="${id}"]`), id, info, true);
+        syncBtnBadge(overlayEl.querySelector(`#al-settings-page-menu button[data-settings-tab-menu="${id}"]`), id, info, false);
+      }
+    }
+
+    function renderForSettingsTabs(relevantTabs) {
+      if (!active) return;
+      if (state.mode === "settings" && overlayEl && !relevantTabs.includes(state.settingsTab)) {
+        syncSettingsNavBadges();
+        return;
+      }
+      render();
+    }
+
+    function isDomTreeEquivalent(a, b) {
+      if (!a || !b || !a.isEqualNode(b)) return false;
+      const aInputs = a.querySelectorAll("input, textarea, select");
+      const bInputs = b.querySelectorAll("input, textarea, select");
+      if (aInputs.length !== bInputs.length) return false;
+      for (let i = 0; i < aInputs.length; i++) {
+        if (aInputs[i].value !== bInputs[i].value || aInputs[i].checked !== bInputs[i].checked) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function handleSettingsScrollKey(ev) {
+      if (ev.defaultPrevented || ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return false;
+      if (
+        !overlayEl ||
+        state.cleanupConfirmScope ||
+        state.stPresetDeleteConfirmName ||
+        state.settingsMenuOpen ||
+        state.stOpenPop
+      ) {
+        return false;
+      }
+      const key = ev.key;
+      const isPageKey = key === "PageDown" || key === "PageUp";
+      const isSpaceKey = key === " ";
+      const isArrowKey = key === "ArrowDown" || key === "ArrowUp";
+      if (!isPageKey && !isSpaceKey && !isArrowKey) return false;
+      if ((isPageKey || isArrowKey) && ev.shiftKey) return false;
+
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && ae !== document.documentElement) {
+        if (
+          ae.isContentEditable ||
+          ae.matches?.("input:not([type='checkbox']):not([type='radio']):not([type='button']):not([type='submit']):not([type='reset']), textarea, select")
+        ) {
+          return false;
+        }
+        if (isSpaceKey || isArrowKey) {
+          if (
+            ae.matches?.("button, a[href], input, textarea, select, summary, [role='button'], [role='switch'], [role='checkbox'], [role='radio'], [role='menuitem'], [role='menuitemradio'], [role='tab'], [role='option'], [role='slider'], [role='spinbutton']") ||
+            ae.closest?.(".al-settings-nav, .al-settings-page-menu, .al-st-pop-menu, [role='menu'], [role='listbox'], [role='radiogroup'], [role='tablist']")
+          ) {
+            return false;
+          }
+        }
+        if (isPageKey && ae.closest?.(".al-settings-page-menu, .al-st-pop-menu, [role='menu'], [role='listbox']")) {
+          return false;
+        }
+      }
+
+      const paneBody = overlayEl.querySelector(".al-settings-pane-body");
+      if (!paneBody || paneBody.scrollHeight <= paneBody.clientHeight) return false;
+
+      const pageStep = Math.max(40, Math.round(paneBody.clientHeight * 0.85));
+      let delta = 0;
+      if (key === "PageDown") delta = pageStep;
+      else if (key === "PageUp") delta = -pageStep;
+      else if (key === " ") delta = ev.shiftKey ? -pageStep : pageStep;
+      else if (key === "ArrowDown") delta = 56;
+      else if (key === "ArrowUp") delta = -56;
+      if (!delta) return false;
+
+      ev.preventDefault();
+      const maxScroll = Math.max(0, paneBody.scrollHeight - paneBody.clientHeight);
+      paneBody.scrollTop = Math.max(0, Math.min(maxScroll, paneBody.scrollTop + delta));
+      return true;
+    }
+
+    function renderSettings() {
+      const cli = state.cliStatus;
+      const { outdatedAgents, outdatedCount, byId: alertById } = computeSettingsAlerts();
 
       const navById = {
-        general: { id: "general", label: t("stNavGeneral"), desc: t("stDescGeneral"), icon: "general", alert: false, alertLabel: "" },
-        updates: { id: "updates", label: t("stNavUpdates"), desc: t("stDescUpdates"), icon: "update", alert: updateAlert, alertLabel: t("stBadgeNewVersion") },
-        cli: { id: "cli", label: t("stNavCli"), desc: t("stDescCli"), icon: "terminal", alert: cliAlert, alertLabel: t("stBadgeRepair") },
-        agents: { id: "agents", label: t("stNavAgents"), desc: t("stDescAgents"), icon: "sparkles", alert: agentAlert, alertLabel: `${outdatedCount || failedSkillsCount}+` },
-        devices: { id: "devices", label: t("stNavDevices"), desc: t("stDescDevices"), icon: "devices", alert: false, alertLabel: "" },
+        general: { id: "general", label: t("stNavGeneral"), desc: t("stDescGeneral"), icon: "general", ...alertById.general },
+        updates: { id: "updates", label: t("stNavUpdates"), desc: t("stDescUpdates"), icon: "update", ...alertById.updates },
+        cli: { id: "cli", label: t("stNavCli"), desc: t("stDescCli"), icon: "terminal", ...alertById.cli },
+        agents: { id: "agents", label: t("stNavAgents"), desc: t("stDescAgents"), icon: "sparkles", ...alertById.agents },
+        devices: { id: "devices", label: t("stNavDevices"), desc: t("stDescDevices"), icon: "devices", ...alertById.devices },
       };
 
       const navGroups = [
@@ -4866,6 +5135,7 @@
         node("p", "al-settings-page-desc", paneDesc),
       );
       const paneBody = node("div", "al-settings-pane-body");
+      paneBody.tabIndex = -1;
       const paneCol = node("div", "al-settings-col", pageHead);
       paneBody.append(paneCol);
       let paneFooter = null;
@@ -5666,6 +5936,10 @@
         });
 
         const openEditor = (existingName, openerKey = null) => {
+          if (state.stDevicesMode !== "edit") {
+            const currentPane = overlayEl?.querySelector(".al-settings-pane-body");
+            savedDevicesListScroll = currentPane ? Math.max(0, currentPane.scrollTop) : 0;
+          }
           state.stDevicesMode = "edit";
           state.stEditorOpenerKey = openerKey;
           state.devicesError = null;
@@ -5685,13 +5959,15 @@
             state.stEditInitialAppDefault = state.stEditAppDefault;
             state.stEditInitialWebDefault = state.stEditWebDefault;
           } else {
-            const initialMobiles = mobiles.filter((d) => d.booted).slice(0, 2).map(sanitizePresetTarget);
+            const currentMobiles = mobileTargetsFromData();
+            const currentNames = presetNamesFromData();
+            const initialMobiles = currentMobiles.filter((d) => d.booted).slice(0, 2).map(sanitizePresetTarget);
             state.stEditingOriginalName = null;
             state.stEditName = "";
             state.stEditTargetCatalog = new Map(initialMobiles.map((target) => [targetKey(target), target]));
             state.stEditSelectedTargetKeys = [...state.stEditTargetCatalog.keys()];
             state.stEditWebWidths = [375, 1440];
-            const autoDef = names.length === 0;
+            const autoDef = currentNames.length === 0;
             state.stEditAppDefault = autoDef;
             state.stEditWebDefault = autoDef;
             state.stEditInitialAppDefault = false;
@@ -6094,7 +6370,7 @@
         checkBtn.type = "button";
         checkBtn.dataset.focusKey = "st-updates-check";
         checkBtn.disabled = phase === "checking" || phase === "downloading" || phase === "installing";
-        checkBtn.addEventListener("click", () => void triggerUpdateCheck());
+        checkBtn.addEventListener("click", () => void triggerUpdateCheck("st-updates-check"));
 
         const autoSwitch = node("button", "al-switch");
         autoSwitch.type = "button";
@@ -6124,12 +6400,14 @@
           retryBtn.type = "button";
           retryBtn.dataset.stUpdatesRetry = "true";
           retryBtn.dataset.focusKey = "st-updates-retry";
-          retryBtn.addEventListener("click", () => void triggerUpdateCheck());
+          retryBtn.addEventListener("click", () => void triggerUpdateCheck("st-updates-retry"));
           appErr = node("div", "al-st-row__extra",
             node("div", "al-st-row__err", createIcon("alert"), node("span", "", up.error || t("stUpdatesErrorDesc"))),
             node("div", "al-inline-actions", retryBtn),
           );
           appErr.setAttribute("role", "alert");
+          appErr.dataset.updaterAlert = "true";
+          appErr.dataset.updaterErrorSeq = String(state.updaterManualErrorSeq);
         }
 
         const appRows = node("div", "al-st-rows",
@@ -6356,6 +6634,7 @@
       if (d.stSelectAllAgents) return `button[data-st-select-all-agents="true"]`;
       if (d.stCliRepair) return `button[data-st-cli-repair="true"]`;
       if (d.stCliRecheck) return `button[data-st-cli-recheck="true"]`;
+      if (el.classList?.contains("al-settings-pane-body")) return ".al-settings-pane-body";
       if (el.id) return `#${esc(el.id)}`;
       return null;
     }
@@ -6363,6 +6642,7 @@
     function render() {
       if (!active) return;
       setBackgroundAppHidden(state.mode === "settings");
+      document.documentElement.classList.toggle("al-overlay-open", Boolean(state.mode));
       if (toastEl) {
         toastEl.classList.toggle("al-toast--onboarding", state.mode === "onboarding");
       }
@@ -6372,19 +6652,29 @@
           overlayEl = null;
         }
         lastRenderedViewKey = "";
+        lastRenderedTheme = "";
+        savedDevicesListScroll = null;
         if (!isLanguageBusy()) pendingLanguageFocus = null;
         return;
       }
+      const prevViewKey = lastRenderedViewKey;
       const nextViewKey = state.mode === "onboarding"
         ? (state.obStep === 4 ? `ob:4:${state.obStep4Mode || "init"}` : `ob:${state.obStep}`)
         : state.mode === "settings"
-          ? `st:${state.settingsTab}`
+          ? (state.settingsTab === "devices" ? `st:devices:${state.stDevicesMode || "list"}` : `st:${state.settingsTab}`)
           : "";
-      const sameView = Boolean(overlayEl && nextViewKey && nextViewKey === lastRenderedViewKey);
+      if (!nextViewKey.startsWith("st:devices:")) {
+        savedDevicesListScroll = null;
+      }
+      const sameView = Boolean(overlayEl && nextViewKey && nextViewKey === prevViewKey);
+      const prevSettingsSidebarScroll = state.mode === "settings" && overlayEl?.classList?.contains("al-desktop-overlay--settings-page")
+        ? (overlayEl.querySelector(".al-settings-sidebar")?.scrollTop ?? null)
+        : null;
       const savedScrolls = sameView
         ? [
             [".ob-stage", overlayEl.querySelector(".ob-stage")?.scrollTop ?? null],
             [".al-settings-pane-body", overlayEl.querySelector(".al-settings-pane-body")?.scrollTop ?? null],
+            [".al-settings-sidebar", prevSettingsSidebarScroll],
           ]
         : [];
       const prevOverlayHadFocus = Boolean(overlayEl && overlayEl.contains(document.activeElement));
@@ -6393,8 +6683,55 @@
       const selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
       const selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
 
-      hideAgentTooltip(true);
+      const nextTheme = document.documentElement.dataset.theme || "";
       const next = state.mode === "onboarding" ? renderOnboarding() : renderSettings();
+      if (
+        sameView &&
+        state.mode === "settings" &&
+        nextTheme === lastRenderedTheme
+      ) {
+        if (isDomTreeEquivalent(overlayEl, next)) {
+          if (!isLanguageBusy() && pendingLanguageFocus) {
+            pendingLanguageFocus = null;
+          }
+          return;
+        }
+        if (state.settingsTab === "updates") {
+          const prevAlert = overlayEl.querySelector('[data-updater-alert="true"]');
+          const nextAlert = next.querySelector('[data-updater-alert="true"]');
+          if (
+            prevAlert &&
+            nextAlert &&
+            prevAlert.dataset.updaterErrorSeq !== nextAlert.dataset.updaterErrorSeq
+          ) {
+            const nextSeq = nextAlert.dataset.updaterErrorSeq;
+            nextAlert.dataset.updaterErrorSeq = prevAlert.dataset.updaterErrorSeq;
+            const onlyAlertSeqChanged = isDomTreeEquivalent(overlayEl, next);
+            nextAlert.dataset.updaterErrorSeq = nextSeq;
+            if (onlyAlertSeqChanged) {
+              const alertHadFocus = prevAlert.contains(document.activeElement);
+              prevAlert.replaceWith(nextAlert);
+              if (alertHadFocus && focusSelector) {
+                const focusTarget = nextAlert.querySelector(focusSelector) || overlayEl.querySelector(focusSelector);
+                if (focusTarget && !focusTarget.disabled && typeof focusTarget.focus === "function") {
+                  focusTarget.focus({ preventScroll: true });
+                }
+              }
+              for (const [sel, top] of savedScrolls) {
+                if (typeof top === "number" && top > 0) {
+                  const target = overlayEl.querySelector(sel);
+                  if (target) target.scrollTop = top;
+                }
+              }
+              if (!isLanguageBusy() && pendingLanguageFocus) {
+                pendingLanguageFocus = null;
+              }
+              return;
+            }
+          }
+        }
+      }
+      hideAgentTooltip(true);
       if (overlayEl) {
         overlayEl.replaceWith(next);
       } else {
@@ -6402,6 +6739,7 @@
       }
       overlayEl = next;
       lastRenderedViewKey = nextViewKey;
+      lastRenderedTheme = nextTheme;
 
       if (sameView) {
         for (const [sel, top] of savedScrolls) {
@@ -6424,6 +6762,23 @@
             const target = overlayEl.querySelector(sel);
             if (target) target.scrollTop = top;
           }
+        }
+      } else if (state.mode === "settings") {
+        if (typeof prevSettingsSidebarScroll === "number" && prevSettingsSidebarScroll > 0) {
+          const sidebarEl = overlayEl.querySelector(".al-settings-sidebar");
+          if (sidebarEl) sidebarEl.scrollTop = prevSettingsSidebarScroll;
+        }
+        if (
+          prevViewKey === "st:devices:edit" &&
+          nextViewKey === "st:devices:list" &&
+          typeof savedDevicesListScroll === "number"
+        ) {
+          const paneBodyEl = overlayEl.querySelector(".al-settings-pane-body");
+          if (paneBodyEl) {
+            const maxScroll = Math.max(0, paneBodyEl.scrollHeight - paneBodyEl.clientHeight);
+            paneBodyEl.scrollTop = Math.min(savedDevicesListScroll, maxScroll);
+          }
+          savedDevicesListScroll = null;
         }
       }
 
@@ -6557,6 +6912,9 @@
             }
           }
         }
+        if (state.mode === "settings" && handleSettingsScrollKey(ev)) {
+          return;
+        }
         if (ev.key !== "Escape" || state.mode !== "settings") return;
 
         // Guard: in-flight cleanup blocks Escape completely.
@@ -6675,8 +7033,15 @@
 
         host.desktopListen("alibai://updater-status", (event) => {
           if (event?.payload && typeof event.payload === "object") {
+            if (event.payload.phase !== "checking") {
+              updaterNonCheckingEventSeq++;
+            }
             state.updaterStatus = event.payload;
-            render();
+            if (pendingManualUpdateCheck) {
+              settleManualUpdateCheck(event.payload);
+            } else {
+              renderForSettingsTabs(["updates"]);
+            }
           }
         }).catch(() => {});
       }

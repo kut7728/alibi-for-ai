@@ -3,6 +3,13 @@
    Uses design tokens v0.3 from tokens.css exclusively (zero legacy tokens).
    ========================================================================== */
 
+html.al-overlay-open,
+html.al-overlay-open body {
+  overflow: hidden;
+  height: 100%;
+  overscroll-behavior: none;
+}
+
 .al-desktop-overlay {
   position: fixed;
   inset: 0;
@@ -19,6 +26,7 @@
   justify-content: center;
   align-items: center;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 44px clamp(16px, 4vw, 38px);
 }
 
@@ -31,6 +39,7 @@
   align-items: stretch;
   justify-content: stretch;
   background: var(--al-bg);
+  overscroll-behavior: none;
 }
 
 @media (prefers-reduced-transparency: reduce) {
@@ -2260,6 +2269,7 @@ label.ob-agent-row__name {
   box-shadow: none;
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   color: var(--al-label);
   font-size: 13px;
   line-height: 1.4;
@@ -2278,6 +2288,7 @@ label.ob-agent-row__name {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .al-settings-back {
@@ -2438,6 +2449,7 @@ label.ob-agent-row__name {
   border-bottom: 1px solid var(--al-separator);
   flex: none;
   background: var(--al-bg);
+  overscroll-behavior: none;
 }
 
 .al-settings-page-menu {
@@ -2494,6 +2506,7 @@ label.ob-agent-row__name {
   padding: 10px 40px;
   border-top: 1px solid var(--al-separator);
   background: var(--al-bg);
+  overscroll-behavior: none;
 }
 
 .al-settings-pane-footer__sel {
@@ -3157,6 +3170,7 @@ label.ob-agent-row__name {
     width: 204px;
     max-height: calc(100% - 52px);
     overflow-y: auto;
+    overscroll-behavior: contain;
     background: var(--al-surface);
     border: 1px solid var(--al-separator);
     border-radius: 9px;
@@ -3250,6 +3264,7 @@ label.ob-agent-row__name {
       width: 204px;
       max-height: calc(100% - 52px);
       overflow-y: auto;
+      overscroll-behavior: contain;
       background: var(--al-surface);
       border: 1px solid var(--al-separator);
       border-radius: 9px;
@@ -3555,6 +3570,11 @@ label.ob-agent-row__name {
   outline-offset: 2px;
 }
 
+.al-mac-window--settings .al-settings-pane-body:focus,
+.al-mac-window--settings .al-settings-pane-body:focus-visible {
+  outline: none;
+}
+
 .al-cleanup-modal-backdrop {
   position: fixed;
   inset: 0;
@@ -3563,6 +3583,7 @@ label.ob-agent-row__name {
   place-items: start center;
   padding: 72px 16px 24px;
   background: rgba(0, 0, 0, 0.28);
+  overscroll-behavior: contain;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -3587,6 +3608,7 @@ label.ob-agent-row__name {
   width: min(440px, 100%);
   max-height: calc(100vh - 96px);
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--al-surface);
   border: 1px solid var(--al-separator);
   border-radius: 12px;
