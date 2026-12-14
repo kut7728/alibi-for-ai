@@ -253,6 +253,47 @@ function runsPlatformIcon(platform) {
   return node;
 }
 
+function emptyStateMascot() {
+  const ns = "http://www.w3.org/2000/svg";
+  const node = (tag, attrs) => {
+    const elNode = document.createElementNS(ns, tag);
+    for (const [key, val] of Object.entries(attrs)) elNode.setAttribute(key, String(val));
+    return elNode;
+  };
+  const svg = node("svg", {
+    viewBox: "0 0 160 160",
+    width: "160",
+    height: "160",
+    "aria-hidden": "true",
+    focusable: "false",
+  });
+  const eyes = node("g", { class: "al-mascot-eyes" });
+  eyes.append(
+    node("ellipse", { cx: 68, cy: 80, rx: 4.2, ry: 5.6, class: "al-mascot-ink" }),
+    node("ellipse", { cx: 92, cy: 80, rx: 4.2, ry: 5.6, class: "al-mascot-ink" }),
+    node("circle", { cx: 69.6, cy: 78, r: 1.5, fill: "#fff" }),
+    node("circle", { cx: 93.6, cy: 78, r: 1.5, fill: "#fff" }),
+  );
+  svg.append(
+    node("ellipse", { cx: 80, cy: 148, rx: 40, ry: 5, class: "al-mascot-shadow" }),
+    node("ellipse", { cx: 66, cy: 141, rx: 10, ry: 6.5, class: "al-mascot-body" }),
+    node("ellipse", { cx: 94, cy: 141, rx: 10, ry: 6.5, class: "al-mascot-body" }),
+    node("ellipse", { cx: 80, cy: 88, rx: 46, ry: 49, class: "al-mascot-body" }),
+    node("ellipse", { cx: 60, cy: 62, rx: 13, ry: 7, transform: "rotate(-28 60 62)", fill: "#fff", opacity: ".24" }),
+    node("polyline", { points: "69,30 77,38 92,22", fill: "none", class: "al-mascot-body-stroke", "stroke-width": 6, "stroke-linecap": "round", "stroke-linejoin": "round" }),
+    eyes,
+    node("ellipse", { cx: 57, cy: 92, rx: 6.5, ry: 3.8, class: "al-mascot-cheek", opacity: ".55" }),
+    node("ellipse", { cx: 103, cy: 92, rx: 6.5, ry: 3.8, class: "al-mascot-cheek", opacity: ".55" }),
+    node("path", { d: "M75.5 90.5q4.5 4.5 9 0", fill: "none", class: "al-mascot-ink-stroke", "stroke-width": 2.4, "stroke-linecap": "round" }),
+    node("path", { d: "M50 104a5 5 0 0 1 5-5h14l4 4h32a5 5 0 0 1 5 5v30H50z", class: "al-mascot-paper-back" }),
+    node("rect", { x: 46, y: 108, width: 68, height: 34, rx: 5, class: "al-mascot-paper" }),
+    node("rect", { x: 56, y: 118, width: 22, height: 3.4, rx: 1.7, class: "al-mascot-paper-line" }),
+    node("circle", { cx: 47, cy: 123, r: 6.5, class: "al-mascot-body" }),
+    node("circle", { cx: 113, cy: 123, r: 6.5, class: "al-mascot-body" }),
+  );
+  return el("div", "empty-mascot", svg);
+}
+
 function gitBranchIcon() {
   const namespace = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(namespace, "svg");
@@ -1402,6 +1443,7 @@ function showList() {
   const warningList = el("ul", "");
   const warning = el("details", "warning", warningTitle, warningList);
   const empty = el("section", "empty-state",
+    emptyStateMascot(),
     el("h2", "", t("noCases")),
     el("p", "", t("startCase")),
     el("pre", "", el("code", "", 'alibai run start --title "..."')),
@@ -1452,10 +1494,12 @@ function showList() {
       const count = scopedRuns.filter((run) => key === "all" || run.verdict === key).length;
       button.textContent = t("filterCount", { label: t(label), count: formats.count.format(count) });
     }
-    controls.hidden = !(scopedRuns.length);
-    empty.hidden = !controls.hidden;
+    const hasNoRuns = files.runs.length === 0;
+    controls.hidden = scopedRuns.length === 0;
+    empty.hidden = !hasNoRuns;
+    app.classList.toggle("is-empty-list", hasNoRuns);
     updateRows();
-    if (controls.hidden) status.hidden = true;
+    if (hasNoRuns) status.hidden = true;
     applyColumnWidths();
   };
   refreshView();
@@ -2466,6 +2510,7 @@ function render(moveFocus = false) {
   activeComments = undefined;
   refreshView = undefined;
   copyStatus.textContent = "";
+  app.classList.remove("is-empty-list");
   clearGroupedLayout();
   const targets = onTargets();
   caseFilesTab.toggleAttribute("aria-current", !targets);

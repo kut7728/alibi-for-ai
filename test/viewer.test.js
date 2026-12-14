@@ -6065,3 +6065,173 @@ test("Item #583: runs table final design renders App/Web outline icons, bottom l
   assert.match(detailCheck.startedText, /UTC/);
   assert.equal(detailCheck.startedTitle, currentIso);
 });
+
+test("Item #585: truly empty case list centers static mascot (128px wide / 96px narrow) with theme tokens and keeps filter/search 0-match distinct", {
+  skip: !chromium,
+  timeout: 30000,
+}, async (t) => {
+  const baseDir = await mkdtemp(join(tmpdir(), "alibai-empty-mascot-"));
+  const dataDir = join(baseDir, "data");
+  const configDir = join(baseDir, "config");
+  const runsDir = join(dataDir, "runs");
+  const prevData = process.env.ALIBAI_DATA_DIR;
+  const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = prevData;
+    if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+    return rm(baseDir, { recursive: true, force: true });
+  });
+  await mkdir(runsDir, { recursive: true });
+
+  const { server, url } = await startViewer(baseDir);
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+
+  const { send, evaluate, waitFor } = await connectChromium(t, baseDir);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await waitFor('document.querySelector(".empty-state") && !document.querySelector(".empty-state").hidden');
+
+  const wide = await evaluate(`(() => {
+    const app = document.querySelector("#app");
+    const header = document.querySelector(".case-list-heading").getBoundingClientRect();
+    const empty = document.querySelector(".empty-state");
+    const emptyRect = empty.getBoundingClientRect();
+    const mascot = empty.querySelector(".empty-mascot");
+    const mascotRect = mascot.getBoundingClientRect();
+    const svg = mascot.querySelector("svg");
+    return {
+      isEmptyList: app.classList.contains("is-empty-list"),
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      mascotW: Math.round(mascotRect.width),
+      mascotH: Math.round(mascotRect.height),
+      svgViewBox: svg.getAttribute("viewBox"),
+      svgAriaHidden: svg.getAttribute("aria-hidden"),
+      animations: svg.getAnimations({ subtree: true }).length,
+      centeredX: Math.abs((emptyRect.left + emptyRect.width / 2) - window.innerWidth / 2) <= 2,
+      belowHeading: emptyRect.top > header.bottom + 20,
+      headingText: empty.querySelector("h2").textContent,
+      cmdText: empty.querySelector("pre code").textContent,
+      controlsHidden: document.querySelector(".filters").hidden,
+      legendHidden: document.querySelector(".platform-legend").hidden,
+      statusHidden: document.querySelector("p.empty").hidden,
+    };
+  })()`);
+  assert.deepEqual(wide, {
+    isEmptyList: true,
+    overflowX: false,
+    mascotW: 128,
+    mascotH: 128,
+    svgViewBox: "0 0 160 160",
+    svgAriaHidden: "true",
+    animations: 0,
+    centeredX: true,
+    belowHeading: true,
+    headingText: "기록된 사건 없음",
+    cmdText: 'alibai run start --title "..."',
+    controlsHidden: true,
+    legendHidden: true,
+    statusHidden: true,
+  });
+
+  // Check Light & Dark theme mascot tokens, CSP-safe computed SVG fills, & WCAG AA contrast
+  for (const [theme, expectedPaper, expectedBodyFill, expectedPaperFill] of [
+    ["light", "#FFF0D6", "rgb(224, 88, 46)", "rgb(255, 240, 214)"],
+    ["dark", "#F1E2C8", "rgb(242, 117, 75)", "rgb(241, 226, 200)"],
+  ]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}";`);
+    const themeCheck = await evaluate(`(() => {
+      const parseRgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number);
+      const lum = ([r, g, b]) => [r, g, b].map((c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const ratio = (fg, bg) => {
+        const l1 = lum(parseRgb(fg));
+        const l2 = lum(parseRgb(bg));
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const empty = document.querySelector(".empty-state");
+      const bg = getComputedStyle(empty).backgroundColor;
+      return {
+        paper: getComputedStyle(document.documentElement).getPropertyValue("--al-mascot-paper").trim().toUpperCase(),
+        bodyFill: getComputedStyle(empty.querySelector(".al-mascot-body")).fill,
+        paperFill: getComputedStyle(empty.querySelector(".al-mascot-paper")).fill,
+        linkContrast: ratio(getComputedStyle(empty.querySelector("a")).color, bg),
+        bodyContrast: ratio(getComputedStyle(empty.querySelector("p")).color, bg),
+      };
+    })()`);
+    assert.equal(themeCheck.paper, expectedPaper);
+    assert.equal(themeCheck.bodyFill, expectedBodyFill, `${theme} mascot body fill must render under CSP`);
+    assert.equal(themeCheck.paperFill, expectedPaperFill, `${theme} mascot folder fill must render under CSP`);
+    assert.ok(themeCheck.linkContrast >= 4.5, `${theme} empty link contrast ${themeCheck.linkContrast}`);
+    assert.ok(themeCheck.bodyContrast >= 4.5, `${theme} empty body contrast ${themeCheck.bodyContrast}`);
+  }
+
+  // Narrow viewport (390x700): 96px mascot, centered, zero overflow
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
+  const narrow = await evaluate(`(() => {
+    const emptyRect = document.querySelector(".empty-state").getBoundingClientRect();
+    const mascotRect = document.querySelector(".empty-mascot").getBoundingClientRect();
+    return {
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      mascotW: Math.round(mascotRect.width),
+      mascotH: Math.round(mascotRect.height),
+      centeredX: Math.abs((emptyRect.left + emptyRect.width / 2) - window.innerWidth / 2) <= 2,
+    };
+  })()`);
+  assert.deepEqual(narrow, { overflowX: false, mascotW: 96, mascotH: 96, centeredX: true });
+
+  // Navigating to Targets clears is-empty-list
+  await evaluate('location.hash = "#targets/app"');
+  await waitFor('!document.querySelector("#app").classList.contains("is-empty-list")');
+
+  // Add a passing run -> now search 0-match & verdict filter 0-match show p.empty ("noMatchingCases") and NEVER show .empty-state mascot!
+  const passRunId = "60000000-0000-4000-8000-000000000585";
+  await mkdir(join(runsDir, passRunId), { recursive: true });
+  await saveJson(join(runsDir, passRunId), "run.json", {
+    ...structuredClone(sample),
+    id: passRunId,
+    verdict: "pass",
+    checks: sample.checks.slice(0, 1).map((c) => ({ ...c, result: "pass" })),
+    steps: sample.steps.slice(0, 1).map((s) => ({ ...s, result: "pass" })),
+  });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await waitFor(`Boolean(document.querySelector('tbody tr[data-run-id="${passRunId}"]'))`);
+  assert.equal(await evaluate('document.querySelector(".empty-state").hidden'), true);
+
+  // Search 0-match
+  await evaluate('(() => { const s = document.querySelector(".search"); s.value = "no-such-case-585"; s.dispatchEvent(new Event("input")); })()');
+  await waitFor('!document.querySelector("p.empty").hidden');
+  assert.deepEqual(await evaluate(`({
+    emptyHidden: document.querySelector(".empty-state").hidden,
+    isEmptyList: document.querySelector("#app").classList.contains("is-empty-list"),
+    statusText: document.querySelector("p.empty").textContent,
+    legendHidden: document.querySelector(".platform-legend").hidden,
+  })`), {
+    emptyHidden: true,
+    isEmptyList: false,
+    statusText: "조건에 맞는 사건이 없습니다.",
+    legendHidden: true,
+  });
+
+  // Verdict filter 0-match (Failed = 0)
+  await evaluate('(() => { const s = document.querySelector(".search"); s.value = ""; s.dispatchEvent(new Event("input")); document.querySelectorAll(".filters .chip")[1].click(); })()');
+  await waitFor('!document.querySelector("p.empty").hidden');
+  assert.deepEqual(await evaluate(`({
+    emptyHidden: document.querySelector(".empty-state").hidden,
+    isEmptyList: document.querySelector("#app").classList.contains("is-empty-list"),
+    statusText: document.querySelector("p.empty").textContent,
+  })`), {
+    emptyHidden: true,
+    isEmptyList: false,
+    statusText: "조건에 맞는 사건이 없습니다.",
+  });
+});
