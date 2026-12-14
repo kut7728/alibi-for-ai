@@ -270,6 +270,7 @@
     let devicesLoadSeq = 0;
     let cleanupActionSeq = 0;
     let lastFocusBeforeSettings = null;
+    let lastFocusDescriptorBeforeSettings = null;
     let savedAppScroll = null;
     let pendingLanguageFocus = null;
 
@@ -339,6 +340,7 @@
       obCustomWidth: "",
       stDevicesMode: "list", // 'list' | 'edit'
       stEditingOriginalName: null, // null when creating new
+      stEditorOpenerKey: null,
       stEditName: "",
       stOverwriteConflictName: null,
       stEditTargetCatalog: new Map(),
@@ -1535,16 +1537,25 @@
 
     function cancelDevicesEditor() {
       const returnName = state.stEditingOriginalName;
+      const openerKey = state.stEditorOpenerKey;
+      state.stEditorOpenerKey = null;
       state.stOverwriteConflictName = null;
       state.devicesError = null;
       state.stDevicesMode = "list";
       render();
-      if (returnName) {
-        const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
-        overlayEl?.querySelector(`button[data-focus-key="st-preset-edit:${esc(returnName)}"]`)?.focus?.({ preventScroll: true });
-      } else {
-        overlayEl?.querySelector('button[data-focus-key="st-devices-new"]')?.focus?.({ preventScroll: true });
+      const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
+      const candidates = [];
+      if (openerKey) candidates.push(`button[data-focus-key="${esc(openerKey)}"]`);
+      if (returnName) candidates.push(`button[data-focus-key="st-preset-edit:${esc(returnName)}"]`);
+      candidates.push('button[data-focus-key="st-devices-new"]', 'button[data-focus-key="st-devices-create-first"]');
+      for (const sel of candidates) {
+        const el = overlayEl?.querySelector(sel);
+        if (el && !el.disabled && typeof el.focus === "function") {
+          el.focus({ preventScroll: true });
+          return;
+        }
       }
+      focusSettingsTabButton("devices");
     }
 
     function isLanguageBusy() {
@@ -1609,10 +1620,23 @@
       }
     }
 
+    function closeLegacySettingsPopover() {
+      const legacyPopover = document.getElementById("settings");
+      if (typeof hidePopoverSafely === "function") {
+        hidePopoverSafely(legacyPopover);
+        return;
+      }
+      if (!legacyPopover || typeof legacyPopover.matches !== "function" || typeof legacyPopover.hidePopover !== "function") return;
+      try {
+        if (legacyPopover.matches(":popover-open")) legacyPopover.hidePopover();
+      } catch {
+        // Ignore on engines without Popover API support.
+      }
+    }
+
     async function openOnboarding() {
       if (state.cleanupBusy) return;
-      const legacyPopover = document.getElementById("settings");
-      if (legacyPopover?.matches?.(":popover-open")) legacyPopover.hidePopover();
+      closeLegacySettingsPopover();
       pendingLanguageFocus = null;
       state.obSessionSeq++;
       state.obNavToken++;
@@ -1667,12 +1691,14 @@
       }
 
       if (!wasOpen) {
-        const legacyPopover = document.getElementById("settings");
-        if (legacyPopover?.matches?.(":popover-open")) legacyPopover.hidePopover();
+        closeLegacySettingsPopover();
         const ae = document.activeElement;
         lastFocusBeforeSettings = ae && ae !== document.body && (!overlayEl || !overlayEl.contains(ae))
           ? ae
           : document.getElementById("settings-toggle");
+        lastFocusDescriptorBeforeSettings = lastFocusBeforeSettings
+          ? (host?.captureAppFocus?.(lastFocusBeforeSettings) ?? null)
+          : null;
         savedAppScroll = { x: window.scrollX || 0, y: window.scrollY || 0 };
         state.obSessionSeq++;
         state.obNavToken++;
@@ -1727,8 +1753,10 @@
       if (state.mode === "settings") {
         if (state.cleanupBusy) return;
         const restoreEl = lastFocusBeforeSettings;
+        const restoreDescriptor = lastFocusDescriptorBeforeSettings;
         const restoreScroll = savedAppScroll;
         lastFocusBeforeSettings = null;
+        lastFocusDescriptorBeforeSettings = null;
         savedAppScroll = null;
         pendingLanguageFocus = null;
         state.obSessionSeq++;
@@ -1749,9 +1777,9 @@
         if (restoreScroll) {
           window.scrollTo(restoreScroll.x, restoreScroll.y);
         }
-        const target = restoreEl && restoreEl.isConnected
+        const target = (restoreEl && restoreEl.isConnected)
           ? restoreEl
-          : document.getElementById("settings-toggle");
+          : (restoreDescriptor ? host?.resolveAppFocus?.(restoreDescriptor) : null) || document.getElementById("settings-toggle");
         if (target && typeof target.focus === "function") {
           target.focus({ preventScroll: true });
         }
@@ -4700,6 +4728,9 @@
       pageMenu.setAttribute("aria-labelledby", "al-settings-page-trigger");
       pageMenu.dataset.settingsPageMenu = "true";
       pageMenu.hidden = !state.settingsMenuOpen;
+      pageMenu.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+      });
       pageMenu.addEventListener("keydown", (ev) => {
         const items = [...pageMenu.querySelectorAll('[role="menuitem"]:not(:disabled)')];
         if (items.length === 0) return;
@@ -4808,7 +4839,8 @@
           || overlayEl?.querySelector('#al-settings-page-menu [role="menuitem"]');
         activeItem?.focus?.({ preventScroll: true });
       };
-      pageTrigger.addEventListener("click", () => {
+      pageTrigger.addEventListener("click", (ev) => {
+        ev.stopPropagation();
         if (state.cleanupBusy) return;
         if (state.settingsMenuOpen) {
           state.settingsMenuOpen = false;
@@ -4878,7 +4910,8 @@
             || overlayEl?.querySelector(`#${menuId} [role="menuitemradio"]`);
           checkedEl?.focus?.({ preventScroll: true });
         };
-        trigger.addEventListener("click", () => {
+        trigger.addEventListener("click", (ev) => {
+          ev.stopPropagation();
           if (disabled) return;
           if (isOpen) {
             state.stOpenPop = null;
@@ -4902,6 +4935,9 @@
         menu.dataset[menuDatasetKey] = "true";
         if (busy) menu.setAttribute("aria-busy", "true");
         menu.hidden = !isOpen;
+        menu.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+        });
         menu.addEventListener("keydown", (ev) => {
           const items = [...menu.querySelectorAll('[role="menuitemradio"]:not(:disabled)')];
           if (items.length === 0) return;
@@ -5629,8 +5665,9 @@
           showToast(t("stDevicesRescanToast"));
         });
 
-        const openEditor = (existingName) => {
+        const openEditor = (existingName, openerKey = null) => {
           state.stDevicesMode = "edit";
+          state.stEditorOpenerKey = openerKey;
           state.devicesError = null;
           state.stOverwriteConflictName = null;
           if (existingName && state.deviceData?.presets?.[existingName]) {
@@ -5668,7 +5705,7 @@
         const newBtn = node("button", "al-btn", createIcon("plus"), t("stDevicesNewPreset"));
         newBtn.type = "button";
         newBtn.dataset.focusKey = "st-devices-new";
-        newBtn.addEventListener("click", () => openEditor(null));
+        newBtn.addEventListener("click", () => openEditor(null, "st-devices-new"));
 
         if (state.devicesError) {
           const errLine = node("div", "al-st-row__err", createIcon("alert"), node("span", "", state.devicesError));
@@ -5948,7 +5985,7 @@
           const createFirstBtn = node("button", "al-btn al-btn--prominent al-st-empty__cta", createIcon("plus"), t("stDevicesCreateFirst"));
           createFirstBtn.type = "button";
           createFirstBtn.dataset.focusKey = "st-devices-create-first";
-          createFirstBtn.addEventListener("click", () => openEditor(null));
+          createFirstBtn.addEventListener("click", () => openEditor(null, "st-devices-create-first"));
           paneCol.append(
             buildSettingsSection(
               t("obDevicesReuseListLabel"),
@@ -6005,7 +6042,7 @@
             const editBtn = node("button", "al-btn", t("stDevicesEdit"));
             editBtn.type = "button";
             editBtn.dataset.focusKey = `st-preset-edit:${name}`;
-            editBtn.addEventListener("click", (ev) => { ev.stopPropagation(); openEditor(name); });
+            editBtn.addEventListener("click", (ev) => { ev.stopPropagation(); openEditor(name, `st-preset-edit:${name}`); });
             end.append(editBtn);
 
             const delBtn = node("button", "al-btn al-btn--danger", t("stDevicesDelete"));
@@ -6230,6 +6267,7 @@
 
       const main = node("div", "al-settings-main", topbar, pageMenu, paneBody, paneFooter);
       const win = node("section", "al-mac-window al-mac-window--settings al-settings-page", sidebar, main);
+      win.tabIndex = -1;
       win.setAttribute("role", "region");
       win.setAttribute("aria-label", t("desktopSettingsTitle"));
       win.addEventListener("keydown", (ev) => {
@@ -6239,10 +6277,10 @@
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
-        if (ev.shiftKey && (document.activeElement === first || !win.contains(document.activeElement))) {
+        if (ev.shiftKey && (document.activeElement === first || document.activeElement === win || !win.contains(document.activeElement))) {
           ev.preventDefault();
           last.focus();
-        } else if (!ev.shiftKey && document.activeElement === last) {
+        } else if (!ev.shiftKey && (document.activeElement === last || !win.contains(document.activeElement))) {
           ev.preventDefault();
           first.focus();
         }
@@ -6481,7 +6519,7 @@
         openBtn.id = "settings-open-desktop";
         openBtn.type = "button";
         openBtn.addEventListener("click", () => {
-          document.getElementById("settings")?.hidePopover?.();
+          closeLegacySettingsPopover();
           void openSettings("general");
         });
         desktopSection.append(openBtn);
@@ -6506,6 +6544,18 @@
           ev.preventDefault();
           closeOverlay();
           return;
+        }
+        if (ev.key === "Tab" && state.mode === "settings" && !state.cleanupConfirmScope && !state.stPresetDeleteConfirmName && overlayEl) {
+          const winEl = overlayEl.querySelector(".al-settings-page");
+          if (winEl && !winEl.contains(document.activeElement)) {
+            const focusables = [...winEl.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+              .filter((el) => el.offsetParent !== null);
+            if (focusables.length > 0) {
+              ev.preventDefault();
+              (ev.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus({ preventScroll: true });
+              return;
+            }
+          }
         }
         if (ev.key !== "Escape" || state.mode !== "settings") return;
 
@@ -6555,7 +6605,14 @@
         if (ae && overlayEl?.contains(ae) && ae.matches?.("input:not([type='checkbox']):not([type='radio']), textarea")) {
           ev.preventDefault();
           ev.stopPropagation();
-          ae.blur();
+          const escapeTarget =
+            overlayEl.querySelector('button[data-focus-key="st-edit-cancel"]:not([disabled])') ||
+            overlayEl.querySelector(".al-settings-page");
+          if (escapeTarget && typeof escapeTarget.focus === "function") {
+            escapeTarget.focus({ preventScroll: true });
+          } else {
+            ae.blur();
+          }
           return;
         }
         // Layer 2d: Nested Devices preset editor.
@@ -6576,21 +6633,28 @@
           const inTrig = agentTooltipTrigger && agentTooltipTrigger.contains(ev.target);
           if (!inTip && !inTrig) hideAgentTooltip(true);
         }
-        if (state.mode === "settings" && state.settingsMenuOpen) {
+      });
+
+      document.addEventListener("click", (ev) => {
+        if (state.mode !== "settings") return;
+        let changed = false;
+        if (state.settingsMenuOpen) {
           const menuEl = overlayEl?.querySelector('[data-settings-page-menu="true"]');
           const triggerEl = overlayEl?.querySelector('button[data-settings-page-trigger="true"]');
           if (!menuEl?.contains(ev.target) && !triggerEl?.contains(ev.target)) {
             state.settingsMenuOpen = false;
-            render();
+            changed = true;
           }
         }
-        if (state.mode === "settings" && state.stOpenPop) {
-          const popWrap = ev.target?.closest?.(".al-st-pop-wrap");
-          if (!popWrap) {
+        if (state.stOpenPop) {
+          const activeMenuId = state.stOpenPop === "lang" ? "al-st-lang-menu" : "al-st-theme-menu";
+          const activeWrap = overlayEl?.querySelector(`#${activeMenuId}`)?.closest?.(".al-st-pop-wrap");
+          if (!activeWrap || !activeWrap.contains(ev.target)) {
             state.stOpenPop = null;
-            render();
+            changed = true;
           }
         }
+        if (changed) render();
       });
 
       window.addEventListener("resize", () => {

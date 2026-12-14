@@ -2265,6 +2265,10 @@ label.ob-agent-row__name {
   line-height: 1.4;
 }
 
+.al-settings-page:focus {
+  outline: none;
+}
+
 .al-settings-sidebar {
   background: var(--al-bg);
   border-right: 1px solid var(--al-separator);

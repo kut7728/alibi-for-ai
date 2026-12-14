@@ -1,5 +1,26 @@
 "use strict";
 
+function isPopoverOpen(el) {
+  if (!el || typeof el.matches !== "function") return false;
+  if (typeof HTMLElement !== "undefined" && !("popover" in HTMLElement.prototype)) return false;
+  if (typeof el.showPopover !== "function" && typeof el.hidePopover !== "function") return false;
+  try {
+    return Boolean(el.matches(":popover-open"));
+  } catch {
+    return false;
+  }
+}
+
+function hidePopoverSafely(el) {
+  if (!isPopoverOpen(el) || typeof el.hidePopover !== "function") return false;
+  try {
+    el.hidePopover();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const demoCommentChanges = new Map();
 let pendingCommentSaves = 0;
 let commentRevision = 0;
