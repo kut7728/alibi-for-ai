@@ -8365,3 +8365,621 @@ test("Devices preset name input 1st Escape keeps draft and focuses inside Settin
 
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
+
+test("Settings scroll isolation: root document stays locked on wheel/PageDown across tabs/chrome/sheets, keyboard scrolls pane without hijacking controls, and exit restores exact app scroll & focus", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const presets = {};
+  for (let i = 1; i <= 14; i++) {
+    const label = `Preset ${String(i).padStart(2, "0")}`;
+    presets[label] = { targets: [], web: { widths: [375, 768, 1280, 1440] } };
+  }
+  const { root, dataDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude", "codex", "cursor", "antigravity"],
+    seedPresets: { presets, defaultPresets: { web: "Preset 01" } },
+  });
+
+  // Seed 30 synthetic runs so the main runs table overflows vertically behind Settings.
+  const store = new RunStore(dataDir);
+  const runIds = [];
+  for (let i = 1; i <= 30; i++) {
+    const id = randomUUID();
+    runIds.push(id);
+    await store.start({
+      formatVersion: 2,
+      id,
+      title: `Synthetic QA Run ${String(i).padStart(2, "0")}`,
+      platform: "web",
+      createdAt: new Date(Date.now() - i * 60_000).toISOString(),
+      endedAt: new Date(Date.now() - i * 60_000 + 5_000).toISOString(),
+      verdict: "pass",
+      summary: `Summary for synthetic run ${i}`,
+      git: { baseSha: "a".repeat(40), branch: `feat/run-${i}`, headSha: "b".repeat(40), dirty: false },
+      project: { name: "qa-repo", commonDir: join(root, "qa/.git"), worktree: join(root, "qa") },
+      steps: [],
+      checks: [],
+    });
+  }
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      let autoCheck = true;
+      window.__TAURI__ = {
+        event: { listen: async () => () => {} },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: autoCheck,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: autoCheck,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            if (cmd === "set_auto_check_updates") {
+              autoCheck = Boolean(args?.enabled);
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: autoCheck,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const dispatchWheel = async (x, y, deltaY = 300) => {
+    await send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY });
+    await new Promise((r) => setTimeout(r, 80));
+  };
+
+  const pressKey = async (key, code, windowsVirtualKeyCode, modifiers = 0, text = undefined) => {
+    const down = { type: "keyDown", key, code, windowsVirtualKeyCode, modifiers };
+    if (text !== undefined) down.text = text;
+    await send("Input.dispatchKeyEvent", down);
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode, modifiers });
+    await new Promise((r) => setTimeout(r, 40));
+  };
+
+  const realClickAt = async (x, y) => {
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+  };
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('window.AlibaiDesktopUI?.isActive?.()');
+  await waitFor('document.querySelectorAll("tr[data-run-id]").length >= 30');
+
+  // Scroll the main runs list down and focus a specific run link before opening Settings.
+  const preOpen = await evaluate(`(() => {
+    window.scrollTo(0, 420);
+    const rows = [...document.querySelectorAll("tr[data-run-id]")];
+    const targetRow = rows[12];
+    const link = targetRow?.querySelector(".case-title a");
+    link?.focus({ preventScroll: true });
+    return {
+      scrollY: Math.round(window.scrollY),
+      docOverflows: document.scrollingElement.scrollHeight > document.scrollingElement.clientHeight,
+      runId: targetRow?.dataset?.runId ?? null,
+    };
+  })()`);
+  assert.equal(preOpen.docOverflows, true, "main runs list must overflow vertically");
+  assert.ok(preOpen.scrollY >= 350, `expected scrolled main app, got scrollY=${preOpen.scrollY}`);
+  assert.ok(preOpen.runId, "expected target runId");
+
+  // Open Settings -> General (short non-overflowing tab)
+  await evaluate('void window.AlibaiDesktopUI.openSettings("general")');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+
+  const lockState = await evaluate(`({
+    hasClass: document.documentElement.classList.contains("al-overlay-open"),
+    docOverflows: document.scrollingElement.scrollHeight > document.scrollingElement.clientHeight,
+    scrollY: Math.round(window.scrollY),
+  })`);
+  assert.equal(lockState.hasClass, true, "html must have al-overlay-open while Settings is visible");
+  assert.equal(lockState.docOverflows, false, "root document must not overflow while Settings is open");
+  assert.equal(lockState.scrollY, 0, "root scrollY must stay locked at 0 while Settings is open");
+
+  // Wheel over General center & left sidebar -> root scrollY must stay 0.
+  await dispatchWheel(640, 320, 400);
+  assert.equal(await evaluate("Math.round(window.scrollY)"), 0, "wheel on General must not scroll hidden root");
+  await dispatchWheel(100, 320, 400);
+  assert.equal(await evaluate("Math.round(window.scrollY)"), 0, "wheel on sidebar must not scroll hidden root");
+
+  // Wheel over Updates (short tab) -> root scrollY must stay 0.
+  await evaluate('document.querySelector(\'button[data-settings-tab="updates"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "업데이트"');
+  await dispatchWheel(640, 320, 400);
+  assert.equal(await evaluate("Math.round(window.scrollY)"), 0, "wheel on Updates must not scroll hidden root");
+
+  // Agents expanded: wheel over sticky bottom footer -> root scrollY must stay 0.
+  await evaluate('document.querySelector(\'button[data-settings-tab="agents"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-st-undetected-toggle="true"]\'))');
+  await evaluate('document.querySelector(\'button[data-st-undetected-toggle="true"]\').click()');
+  const footerPt = await evaluate(`(() => {
+    const r = document.querySelector(".al-settings-pane-footer").getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await dispatchWheel(footerPt.x, footerPt.y, 400);
+  assert.equal(await evaluate("Math.round(window.scrollY)"), 0, "wheel on sticky footer must not scroll hidden root");
+
+  // CLI tab: open confirmation sheet -> wheel over backdrop & dialog -> root scrollY must stay 0.
+  await evaluate('document.querySelector(\'button[data-settings-tab="cli"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-cleanup-trigger="cli_and_skills"]\'))');
+  await evaluate('document.querySelector(\'button[data-cleanup-trigger="cli_and_skills"]\').click()');
+  await waitFor('Boolean(document.querySelector("[data-cleanup-dialog=\'true\']"))');
+  await dispatchWheel(80, 320, 400);
+  await dispatchWheel(540, 260, 400);
+  assert.equal(await evaluate("Math.round(window.scrollY)"), 0, "wheel on confirm backdrop/dialog must not scroll hidden root");
+  await pressKey("Escape", "Escape", 27);
+  await waitFor('!document.querySelector("[data-cleanup-dialog=\'true\']")');
+
+  // Narrow 640x480: wheel over topbar & General pane -> root scrollY must stay 0.
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+  await evaluate('void window.AlibaiDesktopUI.openSettings("general")');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+  await dispatchWheel(320, 22, 400);
+  await dispatchWheel(320, 240, 400);
+  assert.equal(await evaluate("Math.round(window.scrollY)"), 0, "wheel on narrow topbar/pane must not scroll hidden root");
+
+  // Keyboard scrolling on long Devices pane (1080x640)
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+  await evaluate('void window.AlibaiDesktopUI.openSettings("devices")');
+  await waitFor('document.querySelectorAll("[data-preset-row]").length === 14');
+
+  // Focus starts on sidebar Devices button -> PageDown must scroll .al-settings-pane-body, NOT hidden root!
+  assert.equal(await evaluate('document.activeElement?.dataset?.settingsTab'), "devices");
+  await pressKey("PageDown", "PageDown", 34);
+  const afterPageDown = await evaluate(`({
+    paneScroll: Math.round(document.querySelector(".al-settings-pane-body").scrollTop),
+    rootScroll: Math.round(window.scrollY),
+  })`);
+  assert.ok(afterPageDown.paneScroll > 200, `PageDown must scroll long pane (got ${afterPageDown.paneScroll})`);
+  assert.equal(afterPageDown.rootScroll, 0, "PageDown must never scroll hidden root");
+
+  await pressKey("PageUp", "PageUp", 33);
+  assert.equal(await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)'), 0, "PageUp must scroll back to top");
+
+  // Click inert heading inside pane -> paneBody gets focus -> ArrowDown / ArrowUp / Space / Shift+Space scroll pane.
+  const headingPt = await evaluate(`(() => {
+    const r = document.querySelector(".al-settings-pane-title").getBoundingClientRect();
+    return { x: r.left + 10, y: r.top + r.height / 2 };
+  })()`);
+  await realClickAt(headingPt.x, headingPt.y);
+  assert.equal(await evaluate('document.activeElement?.classList?.contains("al-settings-pane-body")'), true, "clicking pane inert area focuses pane body");
+  await pressKey("ArrowDown", "ArrowDown", 40);
+  const afterArrowDown = await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)');
+  assert.ok(afterArrowDown > 0, `ArrowDown on focused pane must scroll down (got ${afterArrowDown})`);
+  await pressKey("ArrowUp", "ArrowUp", 38);
+  const afterArrowUp = await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)');
+  assert.ok(afterArrowUp < afterArrowDown, `ArrowUp on focused pane must scroll up (${afterArrowUp} < ${afterArrowDown})`);
+  await pressKey(" ", "Space", 32, 0, " ");
+  const afterSpace = await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)');
+  assert.ok(afterSpace > 200, `Space on focused pane must scroll down (got ${afterSpace})`);
+  await pressKey(" ", "Space", 32, 8, " ");
+  assert.ok(await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)') < afterSpace, "Shift+Space must scroll back up");
+
+  // Native control keyboard behavior must NOT be hijacked:
+  // 1) Text input in Devices editor: Space types a space without scrolling pane.
+  await evaluate('document.querySelector(\'button[data-focus-key="st-preset-edit:Preset 01"]\').click()');
+  await waitFor('document.activeElement?.id === "al-st-preset-name"');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-st-preset-name");
+    inp.focus();
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+  })()`);
+  await pressKey(" ", "Space", 32, 0, " ");
+  assert.equal(await evaluate('document.getElementById("al-st-preset-name").value'), "Preset 01 ", "Space inside text input must type a space");
+  assert.equal(await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)'), 0, "Space inside text input must not scroll pane");
+  await evaluate('document.querySelector(\'button[data-focus-key="st-edit-cancel"]\').click()');
+  await waitFor('!document.getElementById("al-st-preset-name")');
+
+  // 2) Switch on Updates tab: Space toggles role="switch".
+  await evaluate('document.querySelector(\'button[data-settings-tab="updates"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-st-auto-check-updates="true"]\'))');
+  await evaluate('document.querySelector(\'button[data-st-auto-check-updates="true"]\').focus()');
+  await pressKey(" ", "Space", 32, 0, " ");
+  await waitFor('document.querySelector(\'button[data-st-auto-check-updates="true"]\')?.getAttribute("aria-checked") === "false"');
+
+  // 3) Checkbox on Agents tab: Space toggles checkbox without Space-scrolling pane.
+  await evaluate('document.querySelector(\'button[data-settings-tab="agents"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'input[data-agent-id="claude"]\'))');
+  await evaluate('document.querySelector(\'button[data-st-undetected-toggle="true"]\').click()');
+  const beforeCb = await evaluate(`(() => {
+    const cb = document.querySelector('input[data-agent-id="claude"]');
+    cb.focus({ preventScroll: true });
+    return { checked: cb.checked, scrollTop: Math.round(document.querySelector(".al-settings-pane-body").scrollTop) };
+  })()`);
+  await pressKey(" ", "Space", 32, 0, " ");
+  await waitFor(`document.querySelector('input[data-agent-id="claude"]')?.checked === ${!beforeCb.checked}`);
+  assert.equal(await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)'), beforeCb.scrollTop, "Space on checkbox must not scroll pane");
+
+  // 4) Exit Settings via Back button -> unlocks root scroll and restores exact scrollY & semantic focus.
+  await evaluate('document.querySelector(\'button[data-settings-back="true"]\').click()');
+  await waitFor('!document.querySelector(".al-settings-page")');
+  const postClose = await evaluate(`({
+    hasClass: document.documentElement.classList.contains("al-overlay-open"),
+    scrollY: Math.round(window.scrollY),
+    docOverflows: document.scrollingElement.scrollHeight > document.scrollingElement.clientHeight,
+    focusedRunId: document.activeElement?.closest?.("tr[data-run-id]")?.dataset?.runId ?? null,
+    focusedTag: document.activeElement?.tagName ?? null,
+  })`);
+  assert.equal(postClose.hasClass, false, "exiting Settings must remove al-overlay-open");
+  assert.equal(postClose.docOverflows, true, "exiting Settings must unlock root document scroll");
+  assert.equal(postClose.scrollY, preOpen.scrollY, `exiting Settings must restore exact scrollY (${preOpen.scrollY})`);
+  assert.equal(postClose.focusedRunId, preOpen.runId, "exiting Settings must restore semantic focus on the previously focused run");
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
+
+test("Test Devices list <-> Preset Editor scroll handling: editor always starts at 0 with heading visible, Cancel/Escape/Save restore prior list scrollTop, and tab leave resets cache", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const presets = {};
+  for (let i = 1; i <= 14; i++) {
+    const label = `Preset ${String(i).padStart(2, "0")}`;
+    presets[label] = { targets: [], web: { widths: [375, 768, 1280, 1440] } };
+  }
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+    seedPresets: { presets, defaultPresets: { web: "Preset 01" } },
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__TAURI__ = {
+        event: { listen: async () => () => {} },
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const pressKey = async (key, code, windowsVirtualKeyCode) => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
+  };
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('window.AlibaiDesktopUI?.isActive?.()');
+
+  await evaluate('void window.AlibaiDesktopUI.openSettings("devices")');
+  await waitFor('document.querySelectorAll("[data-preset-row]").length === 14');
+
+  // Scroll preset list all the way to the bottom.
+  const listBottom = await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    pane.scrollTop = pane.scrollHeight;
+    return Math.round(pane.scrollTop);
+  })()`);
+  assert.ok(listBottom > 250, `expected scrolled Devices list, got ${listBottom}`);
+
+  // 1) Click Edit on bottom preset -> editor MUST start at scrollTop === 0 with heading visible.
+  await evaluate('document.querySelector(\'button[data-focus-key="st-preset-edit:Preset 14"]\').click()');
+  await waitFor('document.activeElement?.id === "al-st-preset-name"');
+  const editorInitial = await evaluate(`({
+    scrollTop: Math.round(document.querySelector(".al-settings-pane-body").scrollTop),
+    headingTop: Math.round(document.querySelector(".al-settings-pane-title").getBoundingClientRect().top),
+    headingText: document.querySelector(".al-settings-pane-title").textContent,
+  })`);
+  assert.equal(editorInitial.scrollTop, 0, "Preset Editor must open at scrollTop === 0");
+  assert.ok(editorInitial.headingTop >= 0, `heading must be cleanly visible at top (got top=${editorInitial.headingTop})`);
+  assert.equal(editorInitial.headingText, "테스트 기기");
+
+  // Scroll editor down, then click Cancel -> must restore listBottom (NOT editor's scrollTop!).
+  await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    pane.scrollTop = 120;
+  })()`);
+  await evaluate('document.querySelector(\'button[data-focus-key="st-edit-cancel"]\').click()');
+  await waitFor('!document.getElementById("al-st-preset-name")');
+  const afterCancel = await evaluate(`({
+    scrollTop: Math.round(document.querySelector(".al-settings-pane-body").scrollTop),
+    activeFocusKey: document.activeElement?.dataset?.focusKey ?? null,
+  })`);
+  assert.equal(afterCancel.scrollTop, listBottom, `Cancel must restore prior list scrollTop (${listBottom}), got ${afterCancel.scrollTop}`);
+  assert.equal(afterCancel.activeFocusKey, "st-preset-edit:Preset 14");
+
+  // 2) Re-enter Edit -> scrollTop === 0 -> scroll editor -> 2x Escape restores listBottom.
+  await evaluate('document.querySelector(\'button[data-focus-key="st-preset-edit:Preset 14"]\').click()');
+  await waitFor('document.activeElement?.id === "al-st-preset-name"');
+  assert.equal(await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)'), 0);
+  await evaluate('document.querySelector(".al-settings-pane-body").scrollTop = 95');
+  await pressKey("Escape", "Escape", 27);
+  await pressKey("Escape", "Escape", 27);
+  await waitFor('!document.getElementById("al-st-preset-name")');
+  assert.equal(await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)'), listBottom, "Escape from editor must restore prior list scrollTop");
+
+  // 3) Re-enter Edit -> scrollTop === 0 -> scroll editor -> Save restores listBottom.
+  await evaluate('document.querySelector(\'button[data-focus-key="st-preset-edit:Preset 14"]\').click()');
+  await waitFor('document.activeElement?.id === "al-st-preset-name"');
+  assert.equal(await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)'), 0);
+  await evaluate('document.querySelector(".al-settings-pane-body").scrollTop = 110');
+  await evaluate('document.querySelector(\'button[data-focus-key="st-edit-save"]\').click()');
+  await waitFor('!document.getElementById("al-st-preset-name")');
+  assert.equal(await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)'), listBottom, "Save from editor must restore prior list scrollTop");
+
+  // 4) Leaving Devices tab resets cached list scroll cleanly.
+  await evaluate('document.querySelector(\'button[data-settings-tab="general"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+  await evaluate('document.querySelector(\'button[data-settings-tab="devices"]\').click()');
+  await waitFor('document.querySelectorAll("[data-preset-row]").length === 14');
+  assert.equal(await evaluate('Math.round(document.querySelector(".al-settings-pane-body").scrollTop)'), 0, "re-entering Devices tab must start at scrollTop 0");
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
+
+test("Background async loaders & unchanged updates preserve live .al-settings-pane-body DOM identity, while same-tab re-renders preserve both pane and sidebar scrollTop", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const presets = {};
+  for (let i = 1; i <= 14; i++) {
+    const label = `Preset ${String(i).padStart(2, "0")}`;
+    presets[label] = { targets: [], web: { widths: [375, 768, 1280, 1440] } };
+  }
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+    seedPresets: { presets, defaultPresets: { web: "Preset 01" } },
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__eventHandlers = {};
+      window.__deferredCli = null;
+      window.__deferredUpdater = null;
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            window.__eventHandlers[name] = cb;
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return new Promise((resolve) => { window.__deferredCli = resolve; });
+            }
+            if (cmd === "get_updater_status") {
+              return new Promise((resolve) => { window.__deferredUpdater = resolve; });
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('window.AlibaiDesktopUI?.isActive?.()');
+
+  // Open Devices tab; CLI & Updater loaders stay pending in the background.
+  await evaluate('void window.AlibaiDesktopUI.openSettings("devices")');
+  await waitFor('document.querySelectorAll("[data-preset-row]").length === 14 && typeof window.__deferredCli === "function" && typeof window.__deferredUpdater === "function"');
+
+  // Scroll Devices pane and capture exact live DOM node identity.
+  await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    pane.scrollTop = 240;
+    window.__devicesPaneRef = pane;
+  })()`);
+
+  // Complete background loaders for NON-ACTIVE tabs (CLI broken_symlink + Updater available -> both add sidebar alert dots!)
+  await evaluate(`(() => {
+    window.__deferredCli({
+      status: "broken_symlink",
+      linkPath: "/usr/local/bin/alibai",
+      targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+      bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+      bundledVersion: "0.10.0",
+      canReplaceDirectly: true,
+      requiresPrivilege: false,
+      isAdminUser: true,
+    });
+    window.__deferredUpdater({
+      phase: "available",
+      currentVersion: "0.2.1",
+      availableVersion: "0.3.0",
+      autoCheckEnabled: true,
+      configured: true,
+      lastCheckedAt: null,
+      downloadedBytes: 0,
+      totalBytes: null,
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'[data-alert-dot="cli"]\')) && Boolean(document.querySelector(\'[data-alert-dot="updates"]\'))');
+
+  const afterBgLoaders = await evaluate(`({
+    samePaneNode: document.querySelector(".al-settings-pane-body") === window.__devicesPaneRef,
+    scrollTop: Math.round(document.querySelector(".al-settings-pane-body").scrollTop),
+  })`);
+  assert.equal(afterBgLoaders.samePaneNode, true, "background loaders for non-active tabs must NOT replace .al-settings-pane-body DOM node");
+  assert.equal(afterBgLoaders.scrollTop, 240, "scrollTop must remain untouched while background loaders finish");
+
+  // Also verify unchanged active-tab event (alibai://updater-status with identical payload) skips DOM replacement.
+  await evaluate('document.querySelector(\'button[data-settings-tab="updates"]\').click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "업데이트"');
+  await evaluate('window.__updatesPaneRef = document.querySelector(".al-settings-pane-body")');
+  await evaluate(`window.__eventHandlers["alibai://updater-status"]({
+    payload: {
+      phase: "available",
+      currentVersion: "0.2.1",
+      availableVersion: "0.3.0",
+      autoCheckEnabled: true,
+      configured: true,
+      lastCheckedAt: null,
+      downloadedBytes: 0,
+      totalBytes: null,
+    },
+  })`);
+  assert.equal(
+    await evaluate('document.querySelector(".al-settings-pane-body") === window.__updatesPaneRef'),
+    true,
+    "unchanged active-tab updater-status event must NOT replace .al-settings-pane-body DOM node",
+  );
+
+  // Short window where BOTH .al-settings-sidebar and .al-settings-pane-body overflow:
+  // a necessary same-tab re-render must preserve BOTH scroll positions!
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 260, deviceScaleFactor: 2, mobile: false });
+  await evaluate('document.querySelector(\'button[data-settings-tab="devices"]\').click()');
+  await waitFor('document.querySelectorAll("[data-preset-row]").length === 14');
+
+  const beforeRerender = await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    const sidebar = document.querySelector(".al-settings-sidebar");
+    pane.scrollTop = 180;
+    sidebar.scrollTop = 60;
+    return {
+      paneScroll: Math.round(pane.scrollTop),
+      sidebarScroll: Math.round(sidebar.scrollTop),
+      sidebarOverflows: sidebar.scrollHeight > sidebar.clientHeight,
+    };
+  })()`);
+  assert.equal(beforeRerender.sidebarOverflows, true, "sidebar must overflow at 1080x260");
+  assert.ok(beforeRerender.sidebarScroll > 0, `sidebar must be scrolled (got ${beforeRerender.sidebarScroll})`);
+  assert.equal(beforeRerender.paneScroll, 180);
+
+  // Trigger a necessary same-tab re-render (selecting a different preset row changes .al-st-row--selected).
+  await evaluate('document.querySelector(\'[data-preset-row="Preset 05"]\').click()');
+  await waitFor('document.querySelector(\'[data-preset-row="Preset 05"]\')?.classList?.contains("al-st-row--selected")');
+
+  const afterRerender = await evaluate(`({
+    paneScroll: Math.round(document.querySelector(".al-settings-pane-body").scrollTop),
+    sidebarScroll: Math.round(document.querySelector(".al-settings-sidebar").scrollTop),
+  })`);
+  assert.equal(afterRerender.paneScroll, beforeRerender.paneScroll, "same-tab re-render must preserve .al-settings-pane-body scrollTop");
+  assert.equal(afterRerender.sidebarScroll, beforeRerender.sidebarScroll, "same-tab re-render must preserve .al-settings-sidebar scrollTop");
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
