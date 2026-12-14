@@ -68,12 +68,53 @@ const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informati
 const t = (key, values) => translate(locale, key, values);
 const sameData = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+const RUNS_TABLE_NARROW_MAX_WIDTH = 820;
+const RUNS_COL_STORAGE_KEY = "alibai-runs-columns";
+const RUNS_COL_MIN_TITLE = 170;
+const RUNS_COL_MIN_BRANCH = 136;
+const RUNS_COL_SELECT_W = 48;
+const RUNS_COL_EXHIBITS_W = 176;
+const RUNS_COL_STARTED_W = 192;
+const RUNS_COL_VERDICT_W = 116;
+const RUNS_COL_DEFAULT_TITLE_RATIO = 0.58;
+
+let savedRunsColumns = parseRunsColumns(readPreference(RUNS_COL_STORAGE_KEY));
+let applyRunsColumnsNow = null;
+
 function readPreference(key) {
   try { return localStorage.getItem(key); } catch { return null; }
 }
 
 function savePreference(key, value) {
   try { localStorage.setItem(key, value); } catch { /* The current page still works. */ }
+}
+
+function removePreference(key) {
+  try { localStorage.removeItem(key); } catch { /* The current page still works. */ }
+}
+
+function parseRunsColumns(raw) {
+  let obj = raw;
+  if (typeof raw === "string") {
+    try { obj = JSON.parse(raw); } catch { return null; }
+  }
+  if (!obj || typeof obj !== "object") return null;
+  const title = Number(obj.title);
+  const branch = Number(obj.branch);
+  if (!Number.isFinite(title) || !Number.isFinite(branch)) return null;
+  const roundedTitle = Math.round(title);
+  const roundedBranch = Math.round(branch);
+  if (roundedTitle < 100 || roundedTitle > 2400 || roundedBranch < 100 || roundedBranch > 2400) return null;
+  return { title: roundedTitle, branch: roundedBranch };
+}
+
+function persistRunsColumns(nextCols, { syncDesktop = true } = {}) {
+  savedRunsColumns = nextCols ? parseRunsColumns(nextCols) : null;
+  if (savedRunsColumns) savePreference(RUNS_COL_STORAGE_KEY, JSON.stringify(savedRunsColumns));
+  else removePreference(RUNS_COL_STORAGE_KEY);
+  if (syncDesktop && desktopInvoke) {
+    desktopInvoke("set_runs_table_columns", { columns: savedRunsColumns }).catch(() => {});
+  }
 }
 
 function el(tag, className, ...children) {
@@ -391,14 +432,24 @@ function localizeDemoFiles(data) {
   return { ...data, runs };
 }
 
-for (const button of languageButtons) {
-  button.addEventListener("click", () => {
-    locale = button.dataset.lang;
-    savePreference("alibai-lang", locale);
+function setViewerLocale(next, { updateUrl = false, persistDesktop = true } = {}) {
+  if (!Object.hasOwn(messages, next)) return;
+  locale = next;
+  savePreference("alibai-lang", locale);
+  if (updateUrl) {
     const current = new URL(location.href);
     current.searchParams.set("lang", locale);
     history.replaceState(history.state, "", current);
-    applyLocale();
+  }
+  if (persistDesktop && desktopInvoke) {
+    desktopInvoke("set_desktop_language", { language: locale }).catch(() => {});
+  }
+  applyLocale();
+}
+
+for (const button of languageButtons) {
+  button.addEventListener("click", () => {
+    setViewerLocale(button.dataset.lang, { updateUrl: true, persistDesktop: true });
   });
 }
 applyTheme();
@@ -620,19 +671,54 @@ function showList() {
   search.value = query;
   search.placeholder = t("search");
   search.setAttribute("aria-label", search.placeholder);
-  const table = el("table", "");
+  const table = el("table", "runs-table");
   table.setAttribute("aria-label", t("caseFiles"));
   table.setAttribute("role", "table");
+  const selectCol = el("col", "col-select");
+  const titleCol = el("col", "col-title");
+  const branchCol = el("col", "col-branch");
+  const exhibitsCol = el("col", "col-exhibits");
+  const startedCol = el("col", "col-started");
+  const verdictCol = el("col", "col-verdict");
+  const colgroup = el("colgroup", "", titleCol, branchCol, exhibitsCol, startedCol, verdictCol);
   const header = el("tr", "");
   header.setAttribute("role", "row");
+  let titleHeader;
   let branchHeader;
+  let branchHeaderLabel;
   for (const key of ["title", "branch", "exhibits", "started", "verdict"]) {
-    const cell = el("th", "", t(key));
+    const cell = el("th", `col-header-${key}`);
     cell.scope = "col";
     cell.setAttribute("role", "columnheader");
-    if (key === "branch") branchHeader = cell;
+    if (key === "title") {
+      titleHeader = cell;
+      cell.append(el("span", "col-header-label", t(key)));
+    } else if (key === "branch") {
+      branchHeader = cell;
+      branchHeaderLabel = el("span", "col-header-label", t(key));
+      cell.append(branchHeaderLabel);
+    } else {
+      cell.textContent = t(key);
+    }
     header.append(cell);
   }
+  const colResizer = el("div", "col-resizer");
+  colResizer.setAttribute("role", "separator");
+  colResizer.tabIndex = 0;
+  colResizer.setAttribute("aria-orientation", "vertical");
+  colResizer.setAttribute("aria-label", t("resizeTitleBranchColumns"));
+  colResizer.title = t("resizeColumnsHint");
+  colResizer.dataset.colResize = "title-branch";
+  titleHeader.append(colResizer);
+
+  const resetColsBtn = el("button", "col-reset-btn", icon("M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5"));
+  resetColsBtn.type = "button";
+  resetColsBtn.setAttribute("aria-label", t("resetColumnWidths"));
+  resetColsBtn.title = t("resetColumnWidths");
+  resetColsBtn.dataset.colReset = "true";
+  resetColsBtn.hidden = !savedRunsColumns;
+  branchHeader.append(resetColsBtn);
+
   const selectVisible = el("input", "run-select");
   selectVisible.type = "checkbox";
   selectVisible.setAttribute("aria-label", t("selectVisibleRuns"));
@@ -643,8 +729,145 @@ function showList() {
   thead.setAttribute("role", "rowgroup");
   const rows = el("tbody", "");
   rows.setAttribute("role", "rowgroup");
-  table.append(thead, rows);
+  table.append(colgroup, thead, rows);
   const tableBox = el("div", "table-box", table);
+
+  function computeColumnMetrics(overrideTitle = null) {
+    const narrow = window.innerWidth <= RUNS_TABLE_NARROW_MAX_WIDTH;
+    const containerWidth = Math.round(tableBox.getBoundingClientRect().width || tableBox.clientWidth || 0);
+    if (narrow || containerWidth <= 0) return { narrow: true };
+    const selectW = cleaning ? RUNS_COL_SELECT_W : 0;
+    const fixedRightW = RUNS_COL_EXHIBITS_W + RUNS_COL_STARTED_W + RUNS_COL_VERDICT_W;
+    const flexWidth = Math.max(200, containerWidth - selectW - fixedRightW);
+    const minTitle = Math.min(RUNS_COL_MIN_TITLE, Math.floor(flexWidth * 0.45));
+    const minBranch = Math.min(RUNS_COL_MIN_BRANCH, Math.floor(flexWidth * 0.45));
+    const maxTitle = Math.max(minTitle, flexWidth - minBranch);
+    let titleW;
+    if (typeof overrideTitle === "number" && Number.isFinite(overrideTitle)) {
+      titleW = Math.round(overrideTitle);
+    } else if (savedRunsColumns) {
+      const savedTotal = savedRunsColumns.title + savedRunsColumns.branch;
+      titleW = savedTotal === flexWidth
+        ? savedRunsColumns.title
+        : Math.round(flexWidth * (savedRunsColumns.title / savedTotal));
+    } else {
+      titleW = Math.round(flexWidth * RUNS_COL_DEFAULT_TITLE_RATIO);
+    }
+    titleW = Math.min(maxTitle, Math.max(minTitle, titleW));
+    const branchW = Math.max(minBranch, flexWidth - titleW);
+    return { narrow: false, flexWidth, minTitle, maxTitle, titleW, branchW };
+  }
+
+  function applyColumnWidths(overrideTitle = null) {
+    resetColsBtn.hidden = !savedRunsColumns;
+    const metrics = computeColumnMetrics(overrideTitle);
+    if (metrics.narrow) {
+      selectCol.style.width = "";
+      titleCol.style.width = "";
+      branchCol.style.width = "";
+      exhibitsCol.style.width = "";
+      startedCol.style.width = "";
+      verdictCol.style.width = "";
+      return metrics;
+    }
+    selectCol.style.width = `${RUNS_COL_SELECT_W}px`;
+    titleCol.style.width = `${metrics.titleW}px`;
+    branchCol.style.width = `${metrics.branchW}px`;
+    exhibitsCol.style.width = `${RUNS_COL_EXHIBITS_W}px`;
+    startedCol.style.width = `${RUNS_COL_STARTED_W}px`;
+    verdictCol.style.width = `${RUNS_COL_VERDICT_W}px`;
+    colResizer.setAttribute("aria-valuemin", String(metrics.minTitle));
+    colResizer.setAttribute("aria-valuemax", String(metrics.maxTitle));
+    colResizer.setAttribute("aria-valuenow", String(metrics.titleW));
+    return metrics;
+  }
+
+  function commitColumnWidths(nextTitle) {
+    const metrics = applyColumnWidths(nextTitle);
+    if (metrics.narrow) return;
+    persistRunsColumns({ title: metrics.titleW, branch: metrics.branchW });
+    resetColsBtn.hidden = false;
+  }
+
+  function resetColumnWidths() {
+    persistRunsColumns(null);
+    applyColumnWidths();
+  }
+
+  let dragState = null;
+  colResizer.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    const metrics = computeColumnMetrics();
+    if (metrics.narrow) return;
+    ev.preventDefault();
+    dragState = { pointerId: ev.pointerId, startX: ev.clientX, startTitle: metrics.titleW, lastTitle: metrics.titleW };
+    table.classList.add("is-resizing-cols");
+    colResizer.classList.add("is-active");
+    try { colResizer.setPointerCapture(ev.pointerId); } catch { /* ignore in synthetic events */ }
+  });
+  colResizer.addEventListener("pointermove", (ev) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    const dx = ev.clientX - dragState.startX;
+    const metrics = applyColumnWidths(dragState.startTitle + dx);
+    if (!metrics.narrow) dragState.lastTitle = metrics.titleW;
+  });
+  const finishDrag = (ev, commit) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    const finalTitle = dragState.lastTitle;
+    dragState = null;
+    table.classList.remove("is-resizing-cols");
+    colResizer.classList.remove("is-active");
+    try { colResizer.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+    if (commit) commitColumnWidths(finalTitle);
+    else applyColumnWidths();
+  };
+  colResizer.addEventListener("pointerup", (ev) => finishDrag(ev, true));
+  colResizer.addEventListener("pointercancel", (ev) => finishDrag(ev, false));
+  colResizer.addEventListener("dblclick", (ev) => {
+    ev.preventDefault();
+    resetColumnWidths();
+  });
+  colResizer.addEventListener("keydown", (ev) => {
+    const metrics = computeColumnMetrics();
+    if (metrics.narrow) return;
+    const step = ev.shiftKey ? 48 : 16;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      commitColumnWidths(metrics.titleW - step);
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      commitColumnWidths(metrics.titleW + step);
+    } else if (ev.key === "Home") {
+      ev.preventDefault();
+      resetColumnWidths();
+    }
+  });
+  resetColsBtn.addEventListener("click", () => {
+    resetColumnWidths();
+    colResizer.focus({ preventScroll: true });
+  });
+
+  applyRunsColumnsNow = () => {
+    if (table.isConnected) applyColumnWidths();
+  };
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(() => {
+      if (!table.isConnected) {
+        observer.disconnect();
+        return;
+      }
+      if (!dragState) applyColumnWidths();
+    });
+    observer.observe(tableBox);
+  }
+  const onWindowResize = () => {
+    if (!table.isConnected) {
+      window.removeEventListener("resize", onWindowResize);
+      return;
+    }
+    if (!dragState) applyColumnWidths();
+  };
+  window.addEventListener("resize", onWindowResize);
   const selection = new Map();
   const cachedRows = new Map();
   let cleaning = false;
@@ -753,9 +976,11 @@ function showList() {
     cleanup.hidden = !active;
     manage.hidden = active;
     if (active) {
+      colgroup.prepend(selectCol);
       header.prepend(selectionHeader);
       receipt.textContent = "";
     } else {
+      selectCol.remove();
       selectionHeader.remove();
       selection.clear();
       failedSelection.clear();
@@ -832,6 +1057,7 @@ function showList() {
       const caseLink = link(run.title, `#case/${run.id}`);
       const titleId = `run-title-${run.id}`;
       const caseName = cleaning ? el(result ? "label" : "strong", "", run.title) : caseLink;
+      caseName.title = run.title;
       if (result && cleaning) caseName.htmlFor = titleId;
       const web = run.platform === "web";
       const targetCount = web ? caseTargetLabels(run.platform, exhibits).length : new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
@@ -851,8 +1077,9 @@ function showList() {
         }
         branchStack.append(meta);
       }
+      const titleLine = el("div", "case-title-line", platformBadge(run.platform), caseName);
       const row = el("tr", "",
-        el("td", "case-title", platformBadge(run.platform), caseName),
+        el("td", "case-title", titleLine),
         el("td", "branch-cell", branchStack),
         el("td", "exhibit-cell", marks, el("span", "mono", formats.count.format(exhibits.length)),
           ...(targetMetric ? [el("span", "case-target-count muted", targetMetric)] : [])),
@@ -936,7 +1163,7 @@ function showList() {
         chevron,
       );
     }
-    branchHeader.textContent = scopedRuns.some((run) => run.project?.worktree) ? t("branchWorktree") : t("branch");
+    branchHeaderLabel.textContent = scopedRuns.some((run) => run.project?.worktree) ? t("branchWorktree") : t("branch");
     const byId = new Map(files.runs.map((run) => [run.id, run]));
     for (const id of cachedRows.keys()) if (!byId.has(id)) cachedRows.delete(id);
     for (const id of selection.keys()) {
@@ -959,8 +1186,10 @@ function showList() {
     empty.hidden = !controls.hidden;
     updateRows();
     if (controls.hidden) status.hidden = true;
+    applyColumnWidths();
   };
   refreshView();
+  requestAnimationFrame(() => applyRunsColumnsNow?.());
   return title;
 }
 
@@ -2229,11 +2458,19 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
     t,
     getLocale: () => locale,
     setLocale: (next) => {
-      if (!Object.hasOwn(messages, next)) return;
-      locale = next;
-      savePreference("alibai-lang", locale);
-      applyLocale();
-      if (!onTargets()) render();
+      setViewerLocale(next, { updateUrl: false, persistDesktop: true });
+    },
+    hydrateDesktopPrefs: ({ language, runsTableColumns } = {}) => {
+      const parsedCols = parseRunsColumns(runsTableColumns);
+      if (parsedCols) {
+        savedRunsColumns = parsedCols;
+        savePreference(RUNS_COL_STORAGE_KEY, JSON.stringify(parsedCols));
+        applyRunsColumnsNow?.();
+      }
+      const explicitUrlLang = url.searchParams.get("lang");
+      if (!explicitUrlLang && language && Object.hasOwn(messages, language) && language !== locale) {
+        setViewerLocale(language, { updateUrl: false, persistDesktop: false });
+      }
     },
     getTheme: () => theme,
     setTheme: (next) => {

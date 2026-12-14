@@ -239,6 +239,12 @@
   line-height: 1.5;
 }
 
+.al-banner--neutral {
+  background: var(--al-surface-2);
+  border-color: var(--al-separator);
+  color: var(--al-label);
+}
+
 .al-banner--info {
   background: var(--al-accent-soft);
   border-color: var(--al-accent);
@@ -263,6 +269,7 @@
   display: inline-flex;
 }
 
+.al-banner__icon--neutral { color: var(--al-label-2); }
 .al-banner__icon--info { color: var(--al-accent-text); }
 .al-banner__icon--pass { color: var(--al-pass); }
 .al-banner__icon--fail { color: var(--al-fail); }
@@ -749,14 +756,16 @@ main.ob-stage,
 }
 
 .ob-card[data-step="3"] .ob-stage {
-  padding: 0 8px 10px 2px;
+  padding: 0 8px 0 2px;
   scrollbar-gutter: stable;
+  scroll-padding-bottom: 24px;
 }
 
 .ob-card[data-step="3"] .ob-step-content {
   margin: 0;
   max-width: none;
   gap: 0;
+  padding-bottom: 24px;
 }
 
 .ob-step-heading.ob-step-heading--fixed {
@@ -916,25 +925,35 @@ label.ob-agent-row__name {
   height: 18px;
   padding: 0;
   border-radius: 50%;
-  border: 1px solid var(--al-control-border);
+  border: 0;
   background: transparent;
   color: var(--al-label-2);
-  font-family: var(--al-font-sans);
-  font-size: 11px;
-  font-weight: 600;
-  font-style: normal;
-  line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: color var(--al-dur) var(--al-ease), border-color var(--al-dur) var(--al-ease), background var(--al-dur) var(--al-ease);
+  transition: color var(--al-dur) var(--al-ease), background var(--al-dur) var(--al-ease);
+}
+
+.ob-agent-info-btn__glyph {
+  width: 10px;
+  height: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  pointer-events: none;
+}
+
+.ob-agent-info-btn__glyph svg {
+  width: 10px;
+  height: 10px;
+  display: block;
 }
 
 .ob-agent-info-btn:hover,
 .ob-agent-info-btn[aria-expanded="true"] {
   color: var(--al-label);
-  border-color: var(--al-label-2);
   background: var(--al-surface-2);
 }
 
@@ -942,7 +961,6 @@ label.ob-agent-row__name {
   outline: 2px solid var(--al-accent-text);
   outline-offset: 2px;
   color: var(--al-label);
-  border-color: var(--al-accent-text);
   background: var(--al-surface-2);
 }
 
@@ -1255,6 +1273,48 @@ label.ob-agent-row__name {
   height: 72px;
   margin: 0 auto 14px;
   filter: drop-shadow(0 3px 10px rgba(0, 0, 0, 0.09));
+}
+
+.ob-welcome-lang {
+  align-self: center;
+  margin-top: 6px;
+}
+
+.ob-welcome-lang button {
+  padding: 0 14px;
+  min-width: 72px;
+}
+
+.ob-cli-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ob-cli-manual-toggle {
+  min-height: 36px;
+  margin-top: 0;
+  padding: 0 4px;
+  border-top: 0;
+  border-radius: var(--al-radius-sm);
+  color: var(--al-label-2);
+}
+
+.ob-cli-manual-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ob-cli-manual-panel[hidden] {
+  display: none;
+}
+
+.ob-cli-manual-panel__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 /* Hairline row list inside onboarding steps 2-4 */
@@ -2771,8 +2831,12 @@ label.ob-agent-row__name {
     margin-top: 4px;
   }
   .ob-card[data-step="3"] .ob-stage {
-    padding-top: 4px;
-    padding-bottom: 10px;
+    padding-top: 0;
+    padding-bottom: 0;
+    scroll-padding-bottom: 24px;
+  }
+  .ob-card[data-step="3"] .ob-step-content {
+    padding-bottom: 24px;
   }
   .ob-card[data-step="4"] .ob-stage {
     padding-top: 0;

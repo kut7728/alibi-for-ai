@@ -269,8 +269,9 @@
       cliBusy: false,
       cliActionError: null,
       cliPermissionManualCmd: null,
+      cliManualExpanded: false,
       cliConfirmSwitch: false,
-      cliPendingAction: null, // null | { kind: 'install' | 'repair' | 'switch' }
+      cliPendingAction: null, // null | { kind: 'install' | 'repair' | 'switch' | 'user', elevate?: boolean }
 
       // Agents / Skills state
       skillsSnapshot: null,
@@ -463,7 +464,16 @@
     function createAgentInfoButton(agent) {
       const helpText = getStep3AgentHelpText(agent);
       if (!helpText) return null;
-      const btn = node("button", "ob-agent-info-btn", "i");
+      const glyphSvg = svgEl(
+        "svg",
+        { viewBox: "0 0 12 12", width: "10", height: "10", fill: "none", "aria-hidden": "true" },
+        svgEl("circle", { cx: "6", cy: "6", r: "5.2", stroke: "currentColor", "stroke-width": "1.2" }),
+        svgEl("circle", { cx: "6", cy: "3.55", r: "0.75", fill: "currentColor" }),
+        svgEl("line", { x1: "6", y1: "5.45", x2: "6", y2: "8.75", stroke: "currentColor", "stroke-width": "1.25", "stroke-linecap": "round" }),
+      );
+      const glyph = node("span", "ob-agent-info-btn__glyph", glyphSvg);
+      glyph.setAttribute("aria-hidden", "true");
+      const btn = node("button", "ob-agent-info-btn", glyph);
       btn.type = "button";
       btn.dataset.agentInfo = agent.id;
       btn.setAttribute("aria-label", t("obAgentsInfoAriaLabel", { name: agent.name }));
@@ -521,6 +531,25 @@
       document.documentElement.dataset.reduceTransparency = enabled ? "true" : "false";
     }
 
+    function cliNeedsPrivilege(cli) {
+      if (state.cliPermissionManualCmd) return true;
+      if (!cli?.requiresAdmin) return false;
+      const status = cli.status ?? "not_installed";
+      if (status === "not_installed" || status === "broken_symlink") return true;
+      if ((status === "existing_npm" || status === "existing_other") && state.cliConfirmSwitch && !cli.pathConflict && cli.canReplaceDirectly) {
+        return true;
+      }
+      return false;
+    }
+
+    function cliIsAdminUser(cli) {
+      return cli?.isAdminUser !== false;
+    }
+
+    function cliManualCommand(cli) {
+      return state.cliPermissionManualCmd || cli?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
+    }
+
     async function loadCliStatus() {
       const seq = ++cliLoadSeq;
       const navToken = state.obNavToken;
@@ -537,6 +566,9 @@
         state.cliPermissionManualCmd = null;
         state.cliConfirmSwitch = false;
         state.cliPendingAction = null;
+        if (nextStatus?.status === "installed_bundled") {
+          state.cliManualExpanded = false;
+        }
       } catch (err) {
         if (seq !== cliLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
           return;
@@ -550,18 +582,26 @@
       }
     }
 
-    async function runCliInstall(replaceExisting) {
+    async function runCliInstall(replaceExisting, { elevate = false, scope = null } = {}) {
       const seq = ++cliActionSeq;
       const navToken = state.obNavToken;
       const startMode = state.mode;
       const replacing = Boolean(replaceExisting);
-      state.cliPendingAction = { kind: replacing ? "switch" : "install" };
+      const isUserScope = scope === "user";
+      const isElevated = Boolean(elevate) && !isUserScope;
+      state.cliPendingAction = {
+        kind: isUserScope ? "user" : (replacing ? "switch" : "install"),
+        elevate: isElevated,
+      };
       state.cliBusy = true;
       state.cliActionError = null;
-      state.cliPermissionManualCmd = null;
+      if (!isElevated) state.cliPermissionManualCmd = null;
       render();
       try {
-        const res = await host.desktopInvoke("install_cli_command", { replaceExisting: replacing });
+        const invokeArgs = { replaceExisting: replacing };
+        if (isElevated) invokeArgs.elevate = true;
+        if (isUserScope) invokeArgs.scope = "user";
+        const res = await host.desktopInvoke("install_cli_command", invokeArgs);
         if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
           return;
         }
@@ -569,15 +609,24 @@
         if (res?.outcome === "installed" || res?.outcome === "already_installed") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
+          state.cliPermissionManualCmd = null;
+          state.cliManualExpanded = false;
           showToast(t("obCliToastInstalled", { path: res.status?.linkPath || "/usr/local/bin/alibai" }));
         } else if (res?.outcome === "switched") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
+          state.cliPermissionManualCmd = null;
+          state.cliManualExpanded = false;
           showToast(t("obCliToastSwitched"));
         } else if (res?.outcome === "repaired") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
+          state.cliPermissionManualCmd = null;
+          state.cliManualExpanded = false;
           showToast(t("obCliToastRepaired"));
+        } else if (res?.outcome === "auth_canceled") {
+          // User canceled native macOS authorization: return cleanly to normal neutral state without error.
+          state.cliActionError = null;
         } else if (res?.outcome === "permission_denied") {
           state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
         } else if (res?.outcome === "path_conflict") {
@@ -599,24 +648,31 @@
       }
     }
 
-    async function runCliRepair() {
+    async function runCliRepair({ elevate = false } = {}) {
       const seq = ++cliActionSeq;
       const navToken = state.obNavToken;
       const startMode = state.mode;
-      state.cliPendingAction = { kind: "repair" };
+      const isElevated = Boolean(elevate);
+      state.cliPendingAction = { kind: "repair", elevate: isElevated };
       state.cliBusy = true;
       state.cliActionError = null;
-      state.cliPermissionManualCmd = null;
+      if (!isElevated) state.cliPermissionManualCmd = null;
       render();
       try {
-        const res = await host.desktopInvoke("repair_cli_command");
+        const res = isElevated
+          ? await host.desktopInvoke("repair_cli_command", { elevate: true })
+          : await host.desktopInvoke("repair_cli_command");
         if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
           return;
         }
         if (res?.status) state.cliStatus = res.status;
         if (res?.outcome === "repaired" || res?.outcome === "installed") {
           state.cliPendingAction = null;
+          state.cliPermissionManualCmd = null;
+          state.cliManualExpanded = false;
           showToast(t("obCliToastRepaired"));
+        } else if (res?.outcome === "auth_canceled") {
+          state.cliActionError = null;
         } else if (res?.outcome === "permission_denied") {
           state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
         } else if (res?.outcome === "failed" || res?.outcome === "sidecar_missing") {
@@ -635,14 +691,31 @@
       }
     }
 
+    async function runCliElevatedAction() {
+      const pending = state.cliPendingAction;
+      const status = state.cliStatus?.status ?? "not_installed";
+      if (pending?.kind === "repair" || status === "broken_symlink") {
+        await runCliRepair({ elevate: true });
+      } else if (
+        pending?.kind === "switch" ||
+        ((status === "existing_npm" || status === "existing_other") && state.cliConfirmSwitch)
+      ) {
+        await runCliInstall(true, { elevate: true });
+      } else {
+        await runCliInstall(false, { elevate: true });
+      }
+    }
+
     async function retryPendingCliAction() {
       const pending = state.cliPendingAction;
       if (pending?.kind === "repair") {
-        await runCliRepair();
+        await runCliRepair({ elevate: Boolean(pending.elevate) });
       } else if (pending?.kind === "switch") {
-        await runCliInstall(true);
+        await runCliInstall(true, { elevate: Boolean(pending.elevate) });
+      } else if (pending?.kind === "user") {
+        await runCliInstall(false, { scope: "user" });
       } else {
-        await runCliInstall(false);
+        await runCliInstall(false, { elevate: Boolean(pending?.elevate) });
       }
     }
 
@@ -1287,6 +1360,7 @@
 
     function resetOnboardingTransientState() {
       state.cliBusy = false;
+      state.cliManualExpanded = false;
       state.skillsBusy = false;
       state.devicesBusy = false;
       state.obFinishing = false;
@@ -2063,14 +2137,94 @@
       return node("span", `al-badge al-badge--${tone}`, iconName ? createIcon(iconName) : null, label);
     }
 
-    function cliStatusBadge(cli, hasPermError, hasActionError) {
-      if (hasPermError) return buildBadge("fail", "alert", t("obCliStatusPermDenied"));
+    function cliStatusBadge(cli, needsPriv, hasActionError) {
       if (hasActionError || cli?.status === "sidecar_missing") return buildBadge("fail", "alert", t("obCliStatusFailed"));
+      if (needsPriv) return buildBadge("skip", null, t("obCliStatusPermDenied"));
       if (!cli || cli.status === "not_installed") return buildBadge("skip", null, t("obCliStatusNotInstalled"));
       if (cli.status === "installed_bundled") return buildBadge("pass", "check", state.mode === "settings" ? t("obCliStatusConnected") : t("obCliStatusInstalled"));
       if (cli.status === "broken_symlink") return buildBadge("fail", "alert", t("obCliStatusBroken"));
       if (cli.status === "existing_npm") return buildBadge("accent", null, state.mode === "settings" ? t("obCliStatusNpmUsing") : t("obCliStatusNpm"));
       return buildBadge("accent", null, t("obCliStatusOther"));
+    }
+
+    function buildManualTerminalDisclosure(cli, panelId) {
+      const expanded = Boolean(state.cliManualExpanded);
+      const toggleBtn = node("button", "ob-disclosure ob-cli-manual-toggle",
+        node("span", "ob-disclosure__chevron", createIcon("chevron")),
+        node("span", "", t("obCliManualDisclosure")),
+      );
+      toggleBtn.type = "button";
+      toggleBtn.dataset.cliManualToggle = "true";
+      toggleBtn.setAttribute("aria-expanded", String(expanded));
+      toggleBtn.setAttribute("aria-controls", panelId);
+      toggleBtn.addEventListener("click", () => {
+        state.cliManualExpanded = !state.cliManualExpanded;
+        render();
+      });
+
+      const checkBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("refresh"), t("obCliCheckConnection"));
+      checkBtn.type = "button";
+      checkBtn.disabled = state.cliBusy;
+      checkBtn.dataset.cliCheckConnection = "true";
+      checkBtn.addEventListener("click", () => void loadCliStatus());
+
+      const panel = node("div", "ob-cli-manual-panel",
+        buildCodeCard(cliManualCommand(cli)),
+        node("div", "ob-cli-manual-panel__actions", checkBtn),
+      );
+      panel.id = panelId;
+      panel.dataset.cliManualPanel = "true";
+      panel.hidden = !expanded;
+
+      return node("div", "ob-cli-manual", toggleBtn, panel);
+    }
+
+    function buildCliPrivilegeNotice(cli, inSettings) {
+      const linkPath = cli?.linkPath || "/usr/local/bin/alibai";
+      const isAdmin = cliIsAdminUser(cli);
+      const userScopeReady = Boolean(cli?.userScopeAvailable && cli?.userScopeLinkPath) && (cli?.status ?? "not_installed") === "not_installed";
+      const actions = [];
+      let title;
+      let desc;
+
+      if (isAdmin) {
+        const adminBtn = node("button", "al-btn al-btn--prominent al-btn--sm", t("obCliInstallAdminCta"));
+        adminBtn.type = "button";
+        adminBtn.disabled = state.cliBusy;
+        adminBtn.dataset.obCliAction = "elevate-install";
+        adminBtn.addEventListener("click", () => void runCliElevatedAction());
+        actions.push(adminBtn);
+
+        if (userScopeReady) {
+          const userBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("obCliUserScopeCta"));
+          userBtn.type = "button";
+          userBtn.disabled = state.cliBusy;
+          userBtn.dataset.obCliAction = "user-install";
+          userBtn.addEventListener("click", () => void runCliInstall(false, { scope: "user" }));
+          actions.push(userBtn);
+        }
+
+        title = t("obCliPermTitle");
+        desc = t("obCliPermDesc", { path: linkPath });
+      } else {
+        title = t("obCliNonAdminTitle");
+        if (userScopeReady) {
+          const userBtn = node("button", "al-btn al-btn--prominent al-btn--sm", t("obCliUserScopeCta"));
+          userBtn.type = "button";
+          userBtn.disabled = state.cliBusy;
+          userBtn.dataset.obCliAction = "user-install";
+          userBtn.addEventListener("click", () => void runCliInstall(false, { scope: "user" }));
+          actions.push(userBtn);
+          desc = t("obCliNonAdminUserScopeDesc", { path: linkPath, userPath: cli.userScopeLinkPath });
+        } else {
+          desc = t("obCliNonAdminDesc", { path: linkPath });
+        }
+      }
+
+      const notice = buildBanner("neutral", "info", title, desc, actions);
+      notice.dataset.cliPrivilegeNotice = "true";
+      const disclosure = buildManualTerminalDisclosure(cli, inSettings ? "al-st-cli-manual-panel" : "al-ob-cli-manual-panel");
+      return [notice, disclosure];
     }
 
     function buildLegacyImportBanner() {
@@ -2084,44 +2238,31 @@
     function renderCliSection(inSettings) {
       const cli = state.cliStatus;
       const status = cli?.status ?? "not_installed";
-      const hasPerm = Boolean(state.cliPermissionManualCmd);
+      const needsPriv = cliNeedsPrivilege(cli);
       const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
-      const badge = cliStatusBadge(cli, hasPerm, hasFail);
+      const badge = cliStatusBadge(cli, needsPriv, hasFail);
       const parts = [];
 
-      if (hasPerm) {
-        const permActions = [];
-        if (inSettings) {
-          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
-          retryBtn.type = "button";
-          retryBtn.disabled = state.cliBusy;
-          retryBtn.addEventListener("click", () => void retryPendingCliAction());
-          permActions.push(retryBtn);
-        }
-        parts.push(buildBanner(
-          "fail",
-          "alert",
-          t("obCliPermTitle"),
-          t("obCliPermDesc", { path: cli?.linkPath || "/usr/local/bin/alibai" }),
-          permActions,
-        ));
-        parts.push(buildCodeCard(state.cliPermissionManualCmd));
-      } else if (hasFail) {
+      if (hasFail) {
         const failActions = [];
-        if (inSettings) {
-          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
-          retryBtn.type = "button";
-          retryBtn.disabled = state.cliBusy;
-          retryBtn.addEventListener("click", () => void retryPendingCliAction());
-          failActions.push(retryBtn);
-        }
+        const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
+        retryBtn.type = "button";
+        retryBtn.disabled = state.cliBusy;
+        retryBtn.dataset.obCliAction = "retry";
+        retryBtn.addEventListener("click", () => void retryPendingCliAction());
+        failActions.push(retryBtn);
         parts.push(buildBanner(
           "fail",
           "alert",
           t("obCliFailTitle"),
-          t("obCliFailDesc"),
+          state.cliActionError || cli?.error || t("obCliFailDesc"),
           failActions,
         ));
+        if (needsPriv) {
+          parts.push(buildManualTerminalDisclosure(cli, inSettings ? "al-st-cli-manual-panel" : "al-ob-cli-manual-panel"));
+        }
+      } else if (needsPriv) {
+        parts.push(...buildCliPrivilegeNotice(cli, inSettings));
       } else if (status === "installed_bundled") {
         if (!inSettings) {
           parts.push(buildBanner("pass", "check", t("obCliInstalledTitle"), t("obCliInstalledDesc")));
@@ -2327,27 +2468,15 @@
     function renderOnboardingCliBanners() {
       const cli = state.cliStatus;
       const status = cli?.status ?? "not_installed";
-      const hasPerm = Boolean(state.cliPermissionManualCmd);
+      const needsPriv = cliNeedsPrivilege(cli);
       const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
       const parts = [];
 
-      if (hasPerm) {
+      if (hasFail) {
         const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
         retryBtn.type = "button";
         retryBtn.disabled = state.cliBusy;
-        retryBtn.addEventListener("click", () => void retryPendingCliAction());
-        parts.push(buildBanner(
-          "fail",
-          "alert",
-          t("obCliPermTitle"),
-          t("obCliPermDesc", { path: cli?.linkPath || "/usr/local/bin/alibai" }),
-          [retryBtn],
-        ));
-        parts.push(buildCodeCard(state.cliPermissionManualCmd));
-      } else if (hasFail) {
-        const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
-        retryBtn.type = "button";
-        retryBtn.disabled = state.cliBusy;
+        retryBtn.dataset.obCliAction = "retry";
         retryBtn.addEventListener("click", () => void retryPendingCliAction());
         parts.push(buildBanner(
           "fail",
@@ -2356,6 +2485,11 @@
           state.cliActionError || cli?.error || t("obCliFailDesc"),
           [retryBtn],
         ));
+        if (needsPriv) {
+          parts.push(buildManualTerminalDisclosure(cli, "al-ob-cli-manual-panel"));
+        }
+      } else if (needsPriv) {
+        parts.push(...buildCliPrivilegeNotice(cli, false));
       } else if (status === "installed_bundled") {
         if (cli?.shadowedPath) {
           parts.push(buildBanner("info", "info", null, t("obCliShadowedNote", { path: cli.shadowedPath })));
@@ -2490,16 +2624,32 @@
         return btn;
       };
 
-      // ── Step 1: Welcome (centered card, Proof app icon, restored welcome copy, NO progress bar) ──
+      // ── Step 1: Welcome (centered card, Proof app icon, restored welcome copy, language switcher, NO progress bar) ──
       if (state.obStep === 1) {
         const mark = createAppIcon(69);
         mark.setAttribute("class", "ob-welcome-mark");
+        const langSeg = node("div", "al-seg ob-welcome-lang");
+        langSeg.setAttribute("role", "group");
+        langSeg.setAttribute("aria-label", t("languageLabel"));
+        for (const [code, label] of [["en", "English"], ["ko", "한국어"], ["ja", "日本語"]]) {
+          const btn = node("button", "", label);
+          btn.type = "button";
+          btn.lang = code;
+          btn.dataset.obLang = code;
+          btn.setAttribute("aria-pressed", String(host.getLocale() === code));
+          btn.addEventListener("click", () => {
+            host.setLocale(code);
+            render();
+          });
+          langSeg.append(btn);
+        }
         content.append(
           node("div", "ob-step-heading",
             mark,
             node("h1", "", t("obWelcomeTitle")),
             node("p", "", t("obWelcomeSub")),
           ),
+          langSeg,
         );
 
         if (state.obFinishError) {
@@ -2524,7 +2674,7 @@
       else if (state.obStep === 2) {
         const cli = state.cliStatus;
         const status = cli?.status ?? "not_installed";
-        const hasPerm = Boolean(state.cliPermissionManualCmd);
+        const needsPriv = cliNeedsPrivilege(cli);
         const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
 
         const descParts = t("obCliDesc").split("alibai");
@@ -2542,52 +2692,54 @@
         );
 
         let statusText;
-        if (hasPerm) statusText = t("obCliStatusPermDenied");
-        else if (hasFail) statusText = t("obCliStatusFailed");
+        if (hasFail) statusText = t("obCliStatusFailed");
+        else if (needsPriv) statusText = t("obCliStatusPermDenied");
         else if (status === "installed_bundled") statusText = t("obCliStatusConnected");
         else if (status === "broken_symlink") statusText = t("obCliStatusBroken");
         else if (status === "existing_npm") statusText = t("obCliStatusNpm");
         else if (status === "existing_other") statusText = t("obCliStatusOther");
         else statusText = t("obCliStatusNotInstalled");
 
-        let cliActionBtn = null;
-        if (hasPerm || hasFail) {
-          cliActionBtn = node("button", "ob-btn", createIcon("refresh"), t("obRetry"));
-          cliActionBtn.type = "button";
-          cliActionBtn.disabled = state.cliBusy;
-          cliActionBtn.dataset.obCliAction = "retry";
-          cliActionBtn.addEventListener("click", () => void retryPendingCliAction());
+        let cliRowEnd = null;
+        if (hasFail || needsPriv) {
+          // Single-button discipline: the notice/error banner below owns the single primary CTA or Retry button.
+          cliRowEnd = cliStatusBadge(cli, needsPriv, hasFail);
         } else if (status === "installed_bundled") {
-          cliActionBtn = node("button", "ob-btn", t("obCliInstalledCta"));
-          cliActionBtn.type = "button";
-          cliActionBtn.disabled = true;
-          cliActionBtn.dataset.obCliAction = "installed";
+          const btn = node("button", "ob-btn", t("obCliInstalledCta"));
+          btn.type = "button";
+          btn.disabled = true;
+          btn.dataset.obCliAction = "installed";
+          cliRowEnd = btn;
         } else if (status === "broken_symlink") {
-          cliActionBtn = node("button", "ob-btn", createIcon("link"), t("obCliRepairCta"));
-          cliActionBtn.type = "button";
-          cliActionBtn.disabled = state.cliBusy;
-          cliActionBtn.dataset.obCliAction = "repair";
-          cliActionBtn.addEventListener("click", () => void runCliRepair());
+          const btn = node("button", "ob-btn", createIcon("link"), t("obCliRepairCta"));
+          btn.type = "button";
+          btn.disabled = state.cliBusy;
+          btn.dataset.obCliAction = "repair";
+          btn.addEventListener("click", () => void runCliRepair());
+          cliRowEnd = btn;
         } else if (status === "existing_npm" || status === "existing_other") {
           if (cli.pathConflict || !cli.canReplaceDirectly) {
-            cliActionBtn = node("button", "ob-btn", createIcon("refresh"), t("obRecheck"));
-            cliActionBtn.type = "button";
-            cliActionBtn.disabled = state.cliBusy;
-            cliActionBtn.dataset.obCliAction = "recheck";
-            cliActionBtn.addEventListener("click", () => void loadCliStatus());
+            const btn = node("button", "ob-btn", createIcon("refresh"), t("obRecheck"));
+            btn.type = "button";
+            btn.disabled = state.cliBusy;
+            btn.dataset.obCliAction = "recheck";
+            btn.addEventListener("click", () => void loadCliStatus());
+            cliRowEnd = btn;
           } else if (!state.cliConfirmSwitch) {
-            cliActionBtn = node("button", "ob-btn", t("obCliSwitchCta"));
-            cliActionBtn.type = "button";
-            cliActionBtn.disabled = state.cliBusy;
-            cliActionBtn.dataset.obCliAction = "switch";
-            cliActionBtn.addEventListener("click", () => { state.cliConfirmSwitch = true; render(); });
+            const btn = node("button", "ob-btn", t("obCliSwitchCta"));
+            btn.type = "button";
+            btn.disabled = state.cliBusy;
+            btn.dataset.obCliAction = "switch";
+            btn.addEventListener("click", () => { state.cliConfirmSwitch = true; render(); });
+            cliRowEnd = btn;
           }
         } else {
-          cliActionBtn = node("button", "ob-btn", t("obCliInstallCta"));
-          cliActionBtn.type = "button";
-          cliActionBtn.disabled = state.cliBusy;
-          cliActionBtn.dataset.obCliAction = "install";
-          cliActionBtn.addEventListener("click", () => void runCliInstall(false));
+          const btn = node("button", "ob-btn", t("obCliInstallCta"));
+          btn.type = "button";
+          btn.disabled = state.cliBusy;
+          btn.dataset.obCliAction = "install";
+          btn.addEventListener("click", () => void runCliInstall(false));
+          cliRowEnd = btn;
         }
 
         const linkPathDisplay = cli?.existingPath || cli?.linkPath || "/usr/local/bin/alibai";
@@ -2598,10 +2750,19 @@
               node("span", "ob-row__name", "Alibai CLI"),
               node("span", "ob-row__sub", `${statusText} · ${linkPathDisplay} (${versionTag})`),
             ),
-            cliActionBtn ? node("div", "ob-row__end", cliActionBtn) : null,
+            cliRowEnd ? node("div", "ob-row__end", cliRowEnd) : null,
           ),
         );
         content.append(cliRows, ...renderOnboardingCliBanners());
+
+        if (status !== "installed_bundled") {
+          const laterBtn = node("button", "ob-btn ob-btn--quiet", t("obCliLaterCta"));
+          laterBtn.type = "button";
+          laterBtn.disabled = state.cliBusy;
+          laterBtn.dataset.obCliLater = "true";
+          laterBtn.addEventListener("click", () => void goObStep(3));
+          footer.append(laterBtn);
+        }
 
         footerRight.append(makeBackBtn(1));
         const nextBtn = makePrimaryNextBtn(t("obNext"), () => void goObStep(3), state.cliBusy);
@@ -4040,7 +4201,7 @@
 
     function renderSettings() {
       const cli = state.cliStatus;
-      const cliAlert = cli?.status === "broken_symlink" || Boolean(state.cliPermissionManualCmd);
+      const cliAlert = cli?.status === "broken_symlink";
       const outdatedAgents = (state.skillsSnapshot?.agents ?? []).filter((a) => a.status === "outdated");
       const outdatedCount = state.skillsSnapshot?.outdatedCount ?? outdatedAgents.length;
       const failedSkillsCount = state.skillsLastResult?.failed?.length ?? 0;
@@ -4141,25 +4302,28 @@
         checkBtn.addEventListener("click", () => void loadCliStatus());
 
         const status = cli?.status ?? "not_installed";
-        const hasPermOrFail = Boolean(state.cliPermissionManualCmd) || Boolean(state.cliActionError) || status === "sidecar_missing";
+        const needsPriv = cliNeedsPrivilege(cli);
+        const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
         const primaryLabel = status === "broken_symlink"
           ? t("obCliRepairCta")
           : status === "not_installed"
             ? t("obCliInstallCta")
             : t("stCliReinstallCta");
-        const primaryAction = node("button", `al-btn${status === "not_installed" && !hasPermOrFail ? " al-btn--prominent" : ""}`, primaryLabel);
-        primaryAction.type = "button";
-        primaryAction.disabled = state.cliBusy;
-        primaryAction.addEventListener("click", () => {
-          if (hasPermOrFail && state.cliPendingAction) void retryPendingCliAction();
-          else if (status === "broken_symlink") void runCliRepair();
-          else if (status === "not_installed") void runCliInstall(false);
-          else if (status === "installed_bundled") void runCliInstall(true);
-          else {
-            state.cliConfirmSwitch = true;
-            render();
-          }
-        });
+        let primaryAction = null;
+        if (!needsPriv && !hasFail) {
+          primaryAction = node("button", `al-btn${status === "not_installed" ? " al-btn--prominent" : ""}`, primaryLabel);
+          primaryAction.type = "button";
+          primaryAction.disabled = state.cliBusy;
+          primaryAction.addEventListener("click", () => {
+            if (status === "broken_symlink") void runCliRepair();
+            else if (status === "not_installed") void runCliInstall(false);
+            else if (status === "installed_bundled") void runCliInstall(true);
+            else {
+              state.cliConfirmSwitch = true;
+              render();
+            }
+          });
+        }
 
         const onboardingBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stCliRunOnboardingCta"));
         onboardingBtn.type = "button";
@@ -5087,6 +5251,11 @@
       const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
       const d = el.dataset || {};
       if (d.focusKey) return `[data-focus-key="${esc(d.focusKey)}"]`;
+      if (d.obLang) return `button[data-ob-lang="${esc(d.obLang)}"]`;
+      if (d.cliManualToggle) return `button[data-cli-manual-toggle="true"]`;
+      if (d.cliCheckConnection) return `button[data-cli-check-connection="true"]`;
+      if (d.obCliAction) return `button[data-ob-cli-action="${esc(d.obCliAction)}"]`;
+      if (d.obCliLater) return `button[data-ob-cli-later="true"]`;
       if (d.agentId) return `input[data-agent-id="${esc(d.agentId)}"]`;
       if (d.agentInfo) return `button[data-agent-info="${esc(d.agentInfo)}"]`;
       if (d.obSelectAllAgents) return `input[data-ob-select-all-agents="true"]`;
@@ -5209,6 +5378,12 @@
       state.appVersion = desktopState.appVersion || "0.1.0";
       state.desktopSessionToken = typeof desktopState.desktopSessionToken === "string" ? desktopState.desktopSessionToken : "";
       applyReduceTransparency(Boolean(desktopState.reduceTransparency));
+      host.hydrateDesktopPrefs?.({
+        language: typeof desktopState.language === "string" ? desktopState.language : null,
+        runsTableColumns: desktopState.runsTableColumns && typeof desktopState.runsTableColumns === "object"
+          ? desktopState.runsTableColumns
+          : null,
+      });
 
       // Intercept gear button in desktop mode to open the 2-column Settings window directly.
       const gearBtn = document.getElementById("settings-toggle");
