@@ -8983,3 +8983,506 @@ test("Background async loaders & unchanged updates preserve live .al-settings-pa
 
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
+
+test("Overlay return snapshot: preserves app scroll, semantic focus, and detail <details> across Settings <-> Onboarding transitions, tray entry, and first-run Onboarding", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, dataDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude", "codex"],
+  });
+
+  // Seed 30 synthetic runs so the main runs list overflows vertically.
+  const store = new RunStore(dataDir);
+  const runIds = [];
+  for (let i = 1; i <= 30; i++) {
+    const id = randomUUID();
+    runIds.push(id);
+    await store.start({
+      formatVersion: 2,
+      id,
+      title: `Return Snapshot Run ${String(i).padStart(2, "0")}`,
+      platform: "web",
+      createdAt: new Date(Date.now() - i * 60_000).toISOString(),
+      endedAt: new Date(Date.now() - i * 60_000 + 5_000).toISOString(),
+      verdict: "pass",
+      summary: `Summary for return snapshot run ${i}`,
+      git: { baseSha: "a".repeat(40), branch: `feat/return-${i}`, headSha: "b".repeat(40), dirty: false },
+      project: { name: "qa-repo", commonDir: join(root, "qa/.git"), worktree: join(root, "qa") },
+      steps: [],
+      checks: [],
+    });
+  }
+
+  const createSession = async ({ shouldShowOnboarding }) => {
+    const loadWaiters = [];
+    const consoleErrors = [];
+    const client = await connectChromium(t, root, (method, params) => {
+      if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+      if (method === "Runtime.exceptionThrown") {
+        consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+      }
+    });
+    await client.send("Page.enable");
+    await client.send("Runtime.enable");
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+    await client.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__eventHandlers = {};
+        window.__onboardingSaves = [];
+        window.__TAURI__ = {
+          event: {
+            listen: async (name, cb) => {
+              window.__eventHandlers[name] = cb;
+              return () => {};
+            },
+          },
+          core: {
+            invoke: async (cmd, args) => {
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.2.1",
+                  onboardingCompleted: ${!shouldShowOnboarding},
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: ${Boolean(shouldShowOnboarding)},
+                  autoCheckUpdates: true,
+                  language: "ko",
+                  runsTableColumns: null,
+                  reduceTransparency: false,
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "set_onboarding_state") {
+                window.__onboardingSaves.push(args ?? {});
+                return { ok: true };
+              }
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_cli_status") {
+                return {
+                  status: "installed_bundled",
+                  linkPath: "/usr/local/bin/alibai",
+                  targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                  bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                  bundledVersion: "0.10.0",
+                  canReplaceDirectly: true,
+                  requiresPrivilege: false,
+                  isAdminUser: true,
+                };
+              }
+              if (cmd === "get_updater_status") {
+                return {
+                  phase: "up_to_date",
+                  currentVersion: "0.2.1",
+                  autoCheckEnabled: true,
+                  configured: true,
+                  lastCheckedAt: null,
+                  downloadedBytes: 0,
+                  totalBytes: null,
+                };
+              }
+              return null;
+            },
+          },
+        };
+      })()`,
+    });
+    const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+    await client.send("Page.navigate", { url });
+    await loaded;
+    await client.waitFor('window.AlibaiDesktopUI?.isActive?.()');
+    return { ...client, consoleErrors };
+  };
+
+  // Session 1: Main app -> Settings <-> Onboarding transitions, plain Settings, tray entry, case detail <details>.
+  const s1 = await createSession({ shouldShowOnboarding: false });
+  await s1.waitFor('document.querySelectorAll("tr[data-run-id]").length >= 30');
+
+  const scrollAndFocusRun = async (y = 420) => s1.evaluate(`(() => {
+    window.scrollTo(0, ${y});
+    const rows = [...document.querySelectorAll("tr[data-run-id]")];
+    const row = rows[12];
+    const link = row?.querySelector(".case-title a");
+    link?.focus({ preventScroll: true });
+    return {
+      scrollY: Math.round(window.scrollY),
+      runId: row?.dataset?.runId ?? null,
+    };
+  })()`);
+
+  // 1) Bug A: Scroll to 420px -> Settings -> "초기 설정 다시 열기..." (Onboarding) -> "나중에 하기" (Later)
+  const preA = await scrollAndFocusRun(420);
+  assert.equal(preA.scrollY, 420);
+  assert.ok(preA.runId);
+  await s1.evaluate('void window.AlibaiDesktopUI.openSettings("general")');
+  await s1.waitFor('Boolean(document.querySelector(\'button[data-st-reopen-onboarding="true"]\'))');
+  await s1.evaluate('document.querySelector(\'button[data-st-reopen-onboarding="true"]\').click()');
+  await s1.waitFor('Boolean(document.querySelector(".ob-card[data-step=\\"1\\"]"))');
+  assert.equal(await s1.evaluate('document.documentElement.classList.contains("al-overlay-open")'), true);
+  assert.equal(await s1.evaluate('Math.round(window.scrollY)'), 0, "root scroll stays locked while Onboarding is open");
+  await s1.evaluate('document.querySelector(\'button[data-ob-nav="skip"]\').click()');
+  await s1.waitFor('!document.querySelector(".al-desktop-overlay")');
+
+  const postA = await s1.evaluate(`({
+    hasOverlayClass: document.documentElement.classList.contains("al-overlay-open"),
+    scrollY: Math.round(window.scrollY),
+    activeTag: document.activeElement?.tagName ?? null,
+    isBody: document.activeElement === document.body,
+    focusedRunId: document.activeElement?.closest?.("tr[data-run-id]")?.dataset?.runId ?? null,
+  })`);
+  assert.equal(postA.hasOverlayClass, false, "Later must remove al-overlay-open before restoring scroll");
+  assert.equal(postA.scrollY, 420, `Settings -> Onboarding -> Later must restore 420px scroll (got ${postA.scrollY})`);
+  assert.equal(postA.isBody, false, "Settings -> Onboarding -> Later must not leave focus on document.body");
+  assert.equal(postA.focusedRunId, preA.runId, "Settings -> Onboarding -> Later must restore focus to original run link");
+
+  // 2) Bug B: Scroll to 420px -> Settings -> Onboarding -> re-open Settings (Cmd+, / tray) -> Close Settings
+  const preB = await scrollAndFocusRun(420);
+  assert.equal(preB.scrollY, 420);
+  await s1.evaluate('void window.AlibaiDesktopUI.openSettings("general")');
+  await s1.waitFor('Boolean(document.querySelector(\'button[data-st-reopen-onboarding="true"]\'))');
+  await s1.evaluate('document.querySelector(\'button[data-st-reopen-onboarding="true"]\').click()');
+  await s1.waitFor('Boolean(document.querySelector(".ob-card[data-step=\\"1\\"]"))');
+  await s1.evaluate('window.__eventHandlers["alibai://open-settings"]({ payload: { tab: "general" } })');
+  await s1.waitFor('Boolean(document.querySelector(\'button[data-settings-back="true"]\'))');
+  await s1.evaluate('document.querySelector(\'button[data-settings-back="true"]\').click()');
+  await s1.waitFor('!document.querySelector(".al-desktop-overlay")');
+
+  const postB = await s1.evaluate(`({
+    hasOverlayClass: document.documentElement.classList.contains("al-overlay-open"),
+    scrollY: Math.round(window.scrollY),
+    isBody: document.activeElement === document.body,
+    focusedRunId: document.activeElement?.closest?.("tr[data-run-id]")?.dataset?.runId ?? null,
+  })`);
+  assert.equal(postB.hasOverlayClass, false);
+  assert.equal(postB.scrollY, 420, `Settings -> Onboarding -> Settings -> Close must restore 420px scroll (got ${postB.scrollY})`);
+  assert.equal(postB.isBody, false, "Settings -> Onboarding -> Settings -> Close must not leave focus on document.body");
+  assert.equal(postB.focusedRunId, preB.runId, "Settings -> Onboarding -> Settings -> Close must preserve original return focus");
+
+  // 3) Plain Settings open/close via gear button & Escape
+  await s1.evaluate(`(() => {
+    window.scrollTo(0, 420);
+    const gear = document.getElementById("settings-toggle");
+    gear.focus({ preventScroll: true });
+    gear.click();
+  })()`);
+  await s1.waitFor('Boolean(document.querySelector(".al-settings-page"))');
+  await s1.evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+  await s1.waitFor('!document.querySelector(".al-desktop-overlay")');
+  const postPlain = await s1.evaluate(`({
+    scrollY: Math.round(window.scrollY),
+    activeId: document.activeElement?.id ?? null,
+  })`);
+  assert.equal(postPlain.scrollY, 420, "plain Settings close must restore 420px scroll");
+  assert.equal(postPlain.activeId, "settings-toggle", "plain Settings close must restore focus to #settings-toggle");
+
+  // 4) Tray entry while scrolled with focus on body -> close restores scroll & valid focus (#settings-toggle)
+  await s1.evaluate(`(() => {
+    window.scrollTo(0, 420);
+    document.activeElement?.blur?.();
+    window.__eventHandlers["alibai://open-settings"]({ payload: { tab: "general" } });
+  })()`);
+  await s1.waitFor('Boolean(document.querySelector(\'button[data-settings-back="true"]\'))');
+  await s1.evaluate('document.querySelector(\'button[data-settings-back="true"]\').click()');
+  await s1.waitFor('!document.querySelector(".al-desktop-overlay")');
+  const postTray = await s1.evaluate(`({
+    scrollY: Math.round(window.scrollY),
+    activeId: document.activeElement?.id ?? null,
+    isBody: document.activeElement === document.body,
+  })`);
+  assert.equal(postTray.scrollY, 420, "tray Settings close must restore 420px scroll");
+  assert.equal(postTray.isBody, false, "tray Settings close must not leave focus on document.body");
+  assert.equal(postTray.activeId, "settings-toggle");
+
+  // 5) Case detail <details> open state & summary focus preserved across Settings -> Onboarding -> Later
+  await s1.evaluate(`location.hash = ${JSON.stringify(`#case/${runIds[0]}`)}`);
+  await s1.waitFor('Boolean(document.querySelector("#app .case-detail details.case-metadata > summary"))');
+  await s1.evaluate(`(() => {
+    const det = document.querySelector("#app .case-detail details.case-metadata");
+    det.open = true;
+    det.querySelector("summary").focus({ preventScroll: true });
+  })()`);
+  await s1.evaluate('void window.AlibaiDesktopUI.openSettings("general")');
+  await s1.waitFor('Boolean(document.querySelector(\'button[data-st-reopen-onboarding="true"]\'))');
+  await s1.evaluate('document.querySelector(\'button[data-st-reopen-onboarding="true"]\').click()');
+  await s1.waitFor('Boolean(document.querySelector(".ob-card[data-step=\\"1\\"]"))');
+  await s1.evaluate('document.querySelector(\'button[data-ob-nav="skip"]\').click()');
+  await s1.waitFor('!document.querySelector(".al-desktop-overlay")');
+  const postDetail = await s1.evaluate(`({
+    detailsOpen: Boolean(document.querySelector("#app .case-detail details.case-metadata")?.open),
+    activeTag: document.activeElement?.tagName ?? null,
+    isBody: document.activeElement === document.body,
+  })`);
+  assert.equal(postDetail.detailsOpen, true, "case detail <details> open state must be preserved across Settings -> Onboarding -> Later");
+  assert.equal(postDetail.isBody, false);
+  assert.equal(postDetail.activeTag, "SUMMARY");
+  assert.deepEqual(s1.consoleErrors, [], `unexpected runtime errors (s1): ${s1.consoleErrors.join("; ")}`);
+
+  // Session 2: First-run Onboarding entry -> Later restores unlocked root scroll and valid focus (not body)
+  const s2 = await createSession({ shouldShowOnboarding: true });
+  await s2.waitFor('Boolean(document.querySelector(".ob-card[data-step=\\"1\\"]"))');
+  assert.equal(await s2.evaluate('document.documentElement.classList.contains("al-overlay-open")'), true);
+  await s2.evaluate('document.querySelector(\'button[data-ob-nav="skip"]\').click()');
+  await s2.waitFor('!document.querySelector(".al-desktop-overlay")');
+  const postFirstRun = await s2.evaluate(`({
+    hasOverlayClass: document.documentElement.classList.contains("al-overlay-open"),
+    scrollY: Math.round(window.scrollY),
+    activeId: document.activeElement?.id ?? null,
+    isBody: document.activeElement === document.body,
+  })`);
+  assert.equal(postFirstRun.hasOverlayClass, false);
+  assert.equal(postFirstRun.scrollY, 0);
+  assert.equal(postFirstRun.isBody, false, "first-run Onboarding Later must not leave focus on document.body");
+  assert.equal(postFirstRun.activeId, "settings-toggle");
+  assert.deepEqual(s2.consoleErrors, [], `unexpected runtime errors (s2): ${s2.consoleErrors.join("; ")}`);
+});
+
+test("Updates tab repeated identical manual check failure re-announces fresh role=alert DOM update while preserving focus, scrollTop, and background stability", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  // Short viewport so the Updates pane overflows vertically and scrollTop can be verified.
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 280, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__eventHandlers = {};
+      window.__checkCalls = 0;
+      window.__emitCheckingBeforeError = false;
+      const identicalErrorStatus = {
+        phase: "error",
+        currentVersion: "0.2.1",
+        autoCheckEnabled: true,
+        configured: true,
+        lastCheckedAt: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        error: "Network unreachable: updates.alibai.dev",
+      };
+      window.__identicalErrorStatus = identicalErrorStatus;
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            window.__eventHandlers[name] = cb;
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            if (cmd === "check_for_updates") {
+              window.__checkCalls++;
+              if (window.__emitCheckingBeforeError) {
+                const checkingStatus = {
+                  phase: "checking",
+                  currentVersion: "0.2.1",
+                  autoCheckEnabled: true,
+                  configured: true,
+                  lastCheckedAt: null,
+                  downloadedBytes: 0,
+                  totalBytes: null,
+                  error: null,
+                };
+                setTimeout(() => {
+                  window.__eventHandlers["alibai://updater-status"]?.({
+                    payload: { ...identicalErrorStatus },
+                  });
+                }, 25);
+                return checkingStatus;
+              }
+              return { ...identicalErrorStatus };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('window.AlibaiDesktopUI?.isActive?.()');
+
+  await evaluate('void window.AlibaiDesktopUI.openSettings("updates")');
+  await waitFor('Boolean(document.querySelector(\'button[data-focus-key="st-updates-check"]\'))');
+
+  // Scroll the Updates pane and trigger Failure #1 via the Check button.
+  const initialScroll = await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    pane.scrollTop = 72;
+    const btn = document.querySelector('button[data-focus-key="st-updates-check"]');
+    btn.focus({ preventScroll: true });
+    btn.click();
+    return Math.round(pane.scrollTop);
+  })()`);
+  assert.ok(initialScroll > 0, `expected scrolled Updates pane at 1080x280 (got ${initialScroll})`);
+  await waitFor('document.querySelector(\'[data-updater-alert="true"][role="alert"]\')?.dataset?.updaterErrorSeq === "1"');
+
+  const afterFirst = await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    const alert = document.querySelector('[data-updater-alert="true"][role="alert"]');
+    window.__paneRef = pane;
+    window.__alertRef1 = alert;
+    window.__alertMutations = [];
+    const obs = new MutationObserver((records) => {
+      for (const rec of records) {
+        for (const added of rec.addedNodes) {
+          if (added instanceof Element && (added.matches('[role="alert"]') || added.querySelector('[role="alert"]'))) {
+            window.__alertMutations.push({
+              seq: added.dataset?.updaterErrorSeq ?? added.querySelector('[role="alert"]')?.dataset?.updaterErrorSeq ?? null,
+              text: added.textContent?.trim() ?? "",
+            });
+          }
+        }
+      }
+    });
+    obs.observe(pane, { childList: true, subtree: true });
+    window.__obs = obs;
+    return {
+      text: alert?.textContent ?? "",
+      focusKey: document.activeElement?.dataset?.focusKey ?? null,
+      scrollTop: Math.round(pane.scrollTop),
+    };
+  })()`);
+  assert.ok(afterFirst.text.includes("Network unreachable: updates.alibai.dev"));
+  assert.equal(afterFirst.focusKey, "st-updates-check");
+  assert.equal(afterFirst.scrollTop, initialScroll);
+
+  // Trigger Failure #2 via Check button with the EXACT SAME error payload.
+  await evaluate(`(() => {
+    const btn = document.querySelector('button[data-focus-key="st-updates-check"]');
+    btn.focus({ preventScroll: true });
+    btn.click();
+  })()`);
+  await waitFor('document.querySelector(\'[data-updater-alert="true"][role="alert"]\')?.dataset?.updaterErrorSeq === "2"');
+
+  const afterSecond = await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    const alert = document.querySelector('[data-updater-alert="true"][role="alert"]');
+    window.__alertRef2 = alert;
+    return {
+      samePaneNode: pane === window.__paneRef,
+      freshAlertNode: alert !== window.__alertRef1,
+      mutations: window.__alertMutations.slice(),
+      focusKey: document.activeElement?.dataset?.focusKey ?? null,
+      scrollTop: Math.round(pane.scrollTop),
+    };
+  })()`);
+  assert.equal(afterSecond.freshAlertNode, true, "second identical manual failure must insert a fresh role=alert DOM node");
+  assert.equal(afterSecond.mutations.length, 1, "MutationObserver on pane must observe the fresh alert node insertion");
+  assert.equal(afterSecond.mutations[0].seq, "2");
+  assert.equal(afterSecond.focusKey, "st-updates-check", "Check button must keep focus across repeated manual failure");
+  assert.equal(afterSecond.scrollTop, initialScroll, "Updates pane scrollTop must stay preserved across repeated manual failure");
+  assert.equal(afterSecond.samePaneNode, true, "live .al-settings-pane-body DOM node must remain preserved");
+
+  // Trigger Failure #3 via Retry button (inside role="alert") with the EXACT SAME error payload.
+  await evaluate(`(() => {
+    window.__alertMutations = [];
+    const retry = document.querySelector('button[data-focus-key="st-updates-retry"]');
+    retry.focus({ preventScroll: true });
+    retry.click();
+  })()`);
+  await waitFor('document.querySelector(\'[data-updater-alert="true"][role="alert"]\')?.dataset?.updaterErrorSeq === "3"');
+
+  const afterThird = await evaluate(`(() => {
+    const pane = document.querySelector(".al-settings-pane-body");
+    const alert = document.querySelector('[data-updater-alert="true"][role="alert"]');
+    window.__alertRef3 = alert;
+    return {
+      samePaneNode: pane === window.__paneRef,
+      freshAlertNode: alert !== window.__alertRef2,
+      mutations: window.__alertMutations.slice(),
+      focusKey: document.activeElement?.dataset?.focusKey ?? null,
+      scrollTop: Math.round(pane.scrollTop),
+    };
+  })()`);
+  assert.equal(afterThird.freshAlertNode, true, "Retry button identical manual failure must insert a fresh role=alert DOM node");
+  assert.equal(afterThird.mutations.length, 1, "MutationObserver must observe the fresh alert node on Retry");
+  assert.equal(afterThird.mutations[0].seq, "3");
+  assert.equal(afterThird.focusKey, "st-updates-retry", "Retry button focus must be preserved after in-place alert replacement");
+  assert.equal(afterThird.scrollTop, initialScroll, "Updates pane scrollTop must stay preserved on Retry");
+  assert.equal(afterThird.samePaneNode, true, "live .al-settings-pane-body DOM node must remain preserved on Retry");
+
+  // Unchanged background alibai://updater-status event with identical error payload must NOT mutate DOM or re-announce.
+  await evaluate(`(() => {
+    window.__alertMutations = [];
+    window.__eventHandlers["alibai://updater-status"]({ payload: { ...window.__identicalErrorStatus } });
+  })()`);
+  const afterBg = await evaluate(`({
+    samePaneNode: document.querySelector(".al-settings-pane-body") === window.__paneRef,
+    sameAlertNode: document.querySelector('[data-updater-alert="true"][role="alert"]') === window.__alertRef3,
+    seq: document.querySelector('[data-updater-alert="true"][role="alert"]')?.dataset?.updaterErrorSeq ?? null,
+    mutationCount: window.__alertMutations.length,
+    scrollTop: Math.round(document.querySelector(".al-settings-pane-body").scrollTop),
+  })`);
+  assert.equal(afterBg.samePaneNode, true, "unchanged background updater-status must NOT replace pane");
+  assert.equal(afterBg.sameAlertNode, true, "unchanged background updater-status must NOT re-trigger alert");
+  assert.equal(afterBg.seq, "3");
+  assert.equal(afterBg.mutationCount, 0);
+  assert.equal(afterBg.scrollTop, initialScroll);
+
+  // Failure #4 with intermediate "checking" event (mirrors real Rust updater IPC):
+  // Retry button focus and pane scrollTop must STILL be restored cleanly once error settles!
+  await evaluate(`(() => {
+    window.__emitCheckingBeforeError = true;
+    const retry = document.querySelector('button[data-focus-key="st-updates-retry"]');
+    retry.focus({ preventScroll: true });
+    retry.click();
+  })()`);
+  await waitFor('document.querySelector(\'[data-updater-alert="true"][role="alert"]\')?.dataset?.updaterErrorSeq === "4"');
+  const afterCheckingFlow = await evaluate(`({
+    focusKey: document.activeElement?.dataset?.focusKey ?? null,
+    scrollTop: Math.round(document.querySelector(".al-settings-pane-body").scrollTop),
+  })`);
+  assert.equal(afterCheckingFlow.focusKey, "st-updates-retry", "Retry button focus must be restored after checking -> error cycle");
+  assert.equal(afterCheckingFlow.scrollTop, initialScroll, "Updates pane scrollTop must be restored after checking -> error cycle");
+
+  await evaluate('window.__obs?.disconnect?.()');
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
