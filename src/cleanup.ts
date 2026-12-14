@@ -21,6 +21,7 @@ export type DesktopCleanupResult = {
   scope: CleanupScope;
   isRetry: boolean;
   retryId: string | null;
+  requiresReconfirm: boolean;
   skills: SkillCleanupResult;
   runs: RunCleanupResult | null;
   presets: PresetsCleanupResult | null;
@@ -33,10 +34,8 @@ export type DesktopCleanupResult = {
 type CleanupRetrySession = {
   retryId: string;
   scope: CleanupScope;
-  failedSkillTargets: SkillInstallTarget[];
-  failedRunIds: string[];
-  retryRunsDir: boolean;
-  retryPresets: boolean;
+  failedSkillDigests: Map<SkillInstallTarget, string>;
+  failedRunDigests: Map<string, string>;
   presetConfigRevision: string | null;
 };
 
@@ -80,7 +79,7 @@ function emptyPresetsResult(): PresetsCleanupResult {
     alreadyAbsent: true,
     skipped: [],
     failed: [],
-    revision: null,
+    retryableRevision: null,
   };
 }
 
@@ -92,15 +91,50 @@ export class DesktopCleanupManager {
     skills: SkillCleanupResult,
     runs: RunCleanupResult | null,
     presets: PresetsCleanupResult | null,
-  ): string | null {
-    const failedSkillTargets = [...new Set(skills.failed.map((item) => item.target))];
-    const failedRunIds = [...new Set((runs?.failed ?? []).map((item) => item.id).filter((id) => id !== "*"))];
-    const retryRunsDir = Boolean(runs?.failed.some((item) => item.id === "*"));
-    const retryPresets = Boolean(presets && presets.failed.length > 0);
-    const presetConfigRevision = presets?.revision ?? null;
+  ): { retryId: string | null; requiresReconfirm: boolean } {
+    const failedSkillDigests = new Map<SkillInstallTarget, string>();
+    let hasUnprovenFailure = false;
+    for (const item of skills.failed) {
+      if (item.digest) {
+        failedSkillDigests.set(item.target, item.digest);
+      } else {
+        hasUnprovenFailure = true;
+      }
+    }
 
-    if (failedSkillTargets.length === 0 && failedRunIds.length === 0 && !retryRunsDir && !retryPresets) {
-      return null;
+    const failedRunDigests = new Map<string, string>();
+    for (const item of runs?.failed ?? []) {
+      if (item.id !== "*" && item.digest) {
+        failedRunDigests.set(item.id, item.digest);
+      } else {
+        hasUnprovenFailure = true;
+      }
+    }
+
+    let presetConfigRevision: string | null = null;
+    if (presets && presets.failed.length > 0) {
+      if (presets.retryableRevision) {
+        presetConfigRevision = presets.retryableRevision;
+      } else {
+        hasUnprovenFailure = true;
+      }
+    }
+
+    const hasModifiedSinceInitial =
+      skills.skipped.some((item) => item.reason === "modified_since_initial") ||
+      (runs?.skipped.some((item) => item.reason === "modified_since_initial") ?? false) ||
+      (presets?.skipped.some((item) => item.reason === "modified_since_initial") ?? false);
+
+    // Whenever any failed target lacks a proven immutable digest/revision (e.g. unreadable runs
+    // root, locked/unreadable config.json, unreadable skill/run) or a previously failed item was
+    // replaced/edited after initial confirmation, NEVER mint a direct retry token: require explicit
+    // fresh confirmation ("Review & Confirm Again" / "다시 확인") with zero writes before confirm.
+    if (hasUnprovenFailure || hasModifiedSinceInitial) {
+      return { retryId: null, requiresReconfirm: true };
+    }
+
+    if (failedSkillDigests.size === 0 && failedRunDigests.size === 0 && presetConfigRevision === null) {
+      return { retryId: null, requiresReconfirm: false };
     }
 
     const retryId = randomBytes(16).toString("hex");
@@ -111,13 +145,11 @@ export class DesktopCleanupManager {
     this.retrySessions.set(retryId, {
       retryId,
       scope,
-      failedSkillTargets,
-      failedRunIds,
-      retryRunsDir,
-      retryPresets,
+      failedSkillDigests,
+      failedRunDigests,
       presetConfigRevision,
     });
-    return retryId;
+    return { retryId, requiresReconfirm: false };
   }
 
   async execute(
@@ -139,11 +171,12 @@ export class DesktopCleanupManager {
     const skills = uninstallVerifiedOfficialSkills();
 
     if (scope === "skills") {
-      const retryId = this.recordRetrySession(scope, skills, null, null);
+      const { retryId, requiresReconfirm } = this.recordRetrySession(scope, skills, null, null);
       return {
         scope,
         isRetry: false,
         retryId,
+        requiresReconfirm,
         skills,
         runs: null,
         presets: null,
@@ -156,13 +189,14 @@ export class DesktopCleanupManager {
 
     const runs = await store.cleanupCompletedRuns();
     const presets = await clearSharedPresets();
-    const retryId = this.recordRetrySession(scope, skills, runs, presets);
+    const { retryId, requiresReconfirm } = this.recordRetrySession(scope, skills, runs, presets);
     const devicesSnapshot = await loadDeviceState(root).catch(() => null);
 
     return {
       scope,
       isRetry: false,
       retryId,
+      requiresReconfirm,
       skills,
       runs,
       presets,
@@ -184,16 +218,17 @@ export class DesktopCleanupManager {
     }
     this.retrySessions.delete(retryId);
 
-    const skills = session.failedSkillTargets.length > 0
-      ? uninstallVerifiedOfficialSkills(session.failedSkillTargets)
+    const skills = session.failedSkillDigests.size > 0
+      ? uninstallVerifiedOfficialSkills({ expectedTargetDigests: session.failedSkillDigests })
       : emptySkillResult();
 
     if (session.scope === "skills") {
-      const nextRetryId = this.recordRetrySession(session.scope, skills, null, null);
+      const { retryId: nextRetryId, requiresReconfirm } = this.recordRetrySession(session.scope, skills, null, null);
       return {
         scope: session.scope,
         isRetry: true,
         retryId: nextRetryId,
+        requiresReconfirm,
         skills,
         runs: null,
         presets: null,
@@ -204,26 +239,22 @@ export class DesktopCleanupManager {
       };
     }
 
-    let runs: RunCleanupResult;
-    if (session.failedRunIds.length > 0) {
-      runs = await store.cleanupCompletedRuns({ onlyRunIds: session.failedRunIds });
-    } else if (session.retryRunsDir) {
-      runs = await store.cleanupCompletedRuns();
-    } else {
-      runs = emptyRunResult();
-    }
+    const runs = session.failedRunDigests.size > 0
+      ? await store.cleanupCompletedRuns({ expectedRunDigests: session.failedRunDigests })
+      : emptyRunResult();
 
-    const presets = session.retryPresets
+    const presets = session.presetConfigRevision !== null
       ? await clearSharedPresets({ expectedRevision: session.presetConfigRevision })
       : emptyPresetsResult();
 
-    const nextRetryId = this.recordRetrySession(session.scope, skills, runs, presets);
+    const { retryId: nextRetryId, requiresReconfirm } = this.recordRetrySession(session.scope, skills, runs, presets);
     const devicesSnapshot = await loadDeviceState(root).catch(() => null);
 
     return {
       scope: session.scope,
       isRetry: true,
       retryId: nextRetryId,
+      requiresReconfirm,
       skills,
       runs,
       presets,

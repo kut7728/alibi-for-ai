@@ -511,8 +511,13 @@ export type PresetsCleanupResult = {
   defaultsCleared: boolean;
   alreadyAbsent: boolean;
   skipped: Array<{ path: string; reason: PresetsCleanupSkipReason }>;
-  failed: Array<{ path: string; code: "permission_denied" | "failed"; error: string }>;
-  revision?: string | null;
+  failed: Array<{ path: string; code: "permission_denied" | "locked" | "failed"; error: string }>;
+  /**
+   * Exact readable revision hash of `config.json` captured inside the config lock right before
+   * a failed mutation. Always `null` when locking or reading `config.json` failed, so an
+   * unreadable or locked config NEVER creates or refreshes a direct retry baseline.
+   */
+  retryableRevision: string | null;
 };
 
 /**
@@ -526,7 +531,7 @@ export async function clearSharedPresets(
 ): Promise<PresetsCleanupResult> {
   const directory = sharedConfigDir();
   const path = sharedConfigPath();
-  let observedRevision: string | null = null;
+  let verifiedRetryableRevision: string | null = null;
   const empty = (alreadyAbsent: boolean): PresetsCleanupResult => ({
     path,
     removedPresets: [],
@@ -534,7 +539,7 @@ export async function clearSharedPresets(
     alreadyAbsent,
     skipped: [],
     failed: [],
-    revision: observedRevision,
+    retryableRevision: null,
   });
 
   try {
@@ -571,16 +576,6 @@ export async function clearSharedPresets(
     };
   }
 
-  // Capture current revision before locking so retry sessions can detect concurrent preset edits
-  // even when lock acquisition fails due to EACCES/EPERM.
-  try {
-    const preContents = await readOptionalFile(path);
-    if (preContents === undefined) return empty(true);
-    observedRevision = revisionHash(preContents);
-  } catch {
-    observedRevision = null;
-  }
-
   try {
     return await withDirectoryLock(join(directory, `.${sharedFileName}.lock`), sharedFileName, "these presets", async () => {
       let currentStat;
@@ -600,15 +595,14 @@ export async function clearSharedPresets(
       const rawContents = await readOptionalFile(path);
       if (rawContents === undefined) return empty(true);
       const currentRevision = revisionHash(rawContents);
-      observedRevision = currentRevision;
 
-      if (options.expectedRevision !== undefined && options.expectedRevision !== null &&
-          currentRevision !== options.expectedRevision) {
-        return {
-          ...empty(false),
-          skipped: [{ path, reason: "modified_since_initial" }],
-          revision: currentRevision,
-        };
+      if (options.expectedRevision !== undefined) {
+        if (options.expectedRevision === null || currentRevision !== options.expectedRevision) {
+          return {
+            ...empty(false),
+            skipped: [{ path, reason: "modified_since_initial" }],
+          };
+        }
       }
 
       let rawValue: unknown;
@@ -616,26 +610,26 @@ export async function clearSharedPresets(
         rawValue = parseJson(rawContents.toString("utf8"), path);
       } catch (error) {
         if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) throw error;
-        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
       }
 
       if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) {
-        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
       }
 
       const record = rawValue as Record<string, unknown>;
       if (!Object.hasOwn(record, "presets") || !record.presets || typeof record.presets !== "object" || Array.isArray(record.presets)) {
-        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
       }
 
       const presetSubset: Record<string, unknown> = { presets: record.presets };
       if (Object.hasOwn(record, "defaultPreset")) presetSubset.defaultPreset = record.defaultPreset;
       if (Object.hasOwn(record, "defaultPresets")) presetSubset.defaultPresets = record.defaultPresets;
       if (!isConfig(presetSubset)) {
-        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
       }
       if (Object.hasOwn(record, "legacyState") && !isLegacyState(record.legacyState)) {
-        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }], revision: currentRevision };
+        return { ...empty(false), skipped: [{ path, reason: "ownership_uncertain" }] };
       }
 
       const removedPresets = Object.keys(presetSubset.presets);
@@ -647,7 +641,7 @@ export async function clearSharedPresets(
         Object.hasOwn(record, "defaultWebPreset"),
       );
       if (removedPresets.length === 0 && !defaultsCleared) {
-        return { ...empty(true), revision: currentRevision };
+        return empty(true);
       }
 
       // Preserve legacyState and any other non-preset fields atomically.
@@ -660,12 +654,12 @@ export async function clearSharedPresets(
         preserved[key] = value;
       }
 
-      let nextRevision: string | null = null;
+      // Only record a retryable revision AFTER holding the lock and verifying the exact readable config.
+      verifiedRetryableRevision = currentRevision;
       if (Object.keys(preserved).length > 0) {
-        nextRevision = revisionHash(await saveJson(directory, sharedFileName, { presets: {}, ...preserved }));
+        await saveJson(directory, sharedFileName, { presets: {}, ...preserved });
       } else {
         await rm(path);
-        nextRevision = revisionHash("");
       }
 
       return {
@@ -675,15 +669,18 @@ export async function clearSharedPresets(
         alreadyAbsent: false,
         skipped: [],
         failed: [],
-        revision: nextRevision,
+        retryableRevision: null,
       };
     });
   } catch (error) {
     if (hasCode(error, "ENOENT")) return empty(true);
+    const message = (error as Error).message;
     const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+    const isLocked = /locked|another process|busy/i.test(message);
     return {
       ...empty(false),
-      failed: [{ path, code: isPerm ? "permission_denied" : "failed", error: (error as Error).message }],
+      failed: [{ path, code: isPerm ? "permission_denied" : isLocked ? "locked" : "failed", error: message }],
+      retryableRevision: verifiedRetryableRevision,
     };
   }
 }

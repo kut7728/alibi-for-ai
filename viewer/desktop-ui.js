@@ -1494,6 +1494,11 @@
       const restoreScope = state.cleanupLastTriggerScope || state.cleanupConfirmScope;
       state.cleanupConfirmScope = null;
       render();
+      const reconfirmBtn = overlayEl?.querySelector('button[data-cleanup-reconfirm="true"]');
+      if (reconfirmBtn && typeof reconfirmBtn.focus === "function") {
+        reconfirmBtn.focus({ preventScroll: true });
+        return;
+      }
       if (restoreScope) {
         const trigger = overlayEl?.querySelector(`button[data-cleanup-trigger="${restoreScope}"]`);
         if (trigger && typeof trigger.focus === "function") {
@@ -1502,12 +1507,11 @@
       }
     }
 
-    async function executeCleanup(scope, retryPlan = null) {
+    async function executeCleanup(scope, retryId = null) {
       if (state.cleanupBusy) return;
       const normalizedScope = scope === "all" ? "all" : "cli_and_skills";
-      const isRetry = Boolean(retryPlan);
-      const shouldRunCli = !isRetry || Boolean(retryPlan.retryCli);
-      const shouldRunSidecar = !isRetry || Boolean(retryPlan.retryId) || Boolean(retryPlan.retrySidecarFreshScope);
+      const isRetry = Boolean(retryId);
+      const shouldRunCli = !isRetry;
       const seq = ++cleanupActionSeq;
       state.cleanupBusy = true;
       render();
@@ -1534,31 +1538,40 @@
 
       let sidecarResult = null;
       let sidecarError = null;
-      if (shouldRunSidecar) {
-        const ipcPayload = isRetry && retryPlan.retryId
-          ? { scope: null, retryId: retryPlan.retryId }
-          : { scope: normalizedScope === "all" ? "skills_and_data" : "skills", retryId: null };
-        try {
-          sidecarResult = await host.desktopInvoke("run_desktop_cleanup_command", ipcPayload);
-        } catch (err) {
-          sidecarError = String(err?.message ?? err);
-        }
+      const ipcPayload = isRetry
+        ? { scope: null, retryId }
+        : { scope: normalizedScope === "all" ? "skills_and_data" : "skills", retryId: null };
+      try {
+        sidecarResult = await host.desktopInvoke("run_desktop_cleanup_command", ipcPayload);
+      } catch (err) {
+        sidecarError = String(err?.message ?? err);
       }
 
       if (seq !== cleanupActionSeq) return;
 
-      const nextRetryCli = (cliResult?.failed?.length ?? 0) > 0;
-      const nextRetryId = sidecarResult?.retryId ?? (sidecarError && isRetry ? retryPlan.retryId ?? null : null);
-      const nextRetrySidecarFreshScope = Boolean(sidecarError && !nextRetryId);
+      const cliFailed = (cliResult?.failed?.length ?? 0) > 0;
+      const sidecarFailed =
+        (sidecarResult?.skills?.failed?.length ?? 0) > 0 ||
+        (sidecarResult?.runs?.failed?.length ?? 0) > 0 ||
+        (sidecarResult?.presets?.failed?.length ?? 0) > 0 ||
+        Boolean(sidecarError);
+      const hasFailure = cliFailed || sidecarFailed;
+      // Route to explicit "Review & Confirm Again" whenever CLI failed, IPC/response failed,
+      // the server flagged unproven/modified targets, or a failure has no proven retryId.
+      const requiresReconfirm =
+        cliFailed ||
+        Boolean(sidecarError) ||
+        Boolean(sidecarResult?.requiresReconfirm) ||
+        (sidecarFailed && !sidecarResult?.retryId);
+      const nextRetryId = requiresReconfirm ? null : (sidecarResult?.retryId ?? null);
 
       state.cleanupConfirmScope = null;
       state.cleanupBusy = false;
       state.cleanupResult = {
         scope: normalizedScope,
         isRetry,
-        retryCli: nextRetryCli,
         retryId: nextRetryId,
-        retrySidecarFreshScope: nextRetrySidecarFreshScope,
+        requiresReconfirm,
         cli: cliResult,
         skills: sidecarResult?.skills ?? null,
         runs: sidecarResult?.runs ?? null,
@@ -1580,41 +1593,33 @@
         }
       }
 
-      if (shouldRunSidecar) {
-        state.skillsLastResult = null;
-        state.skillsLastBackups = [];
-        state.skillsConflictTarget = null;
-        state.skillsForceOverwriteTargets.clear();
-        state.skillsSelected = new Set();
-        if (sidecarResult?.snapshots?.skills) {
-          state.skillsSnapshot = sidecarResult.snapshots.skills;
-          state.skillsVerified = true;
-        } else {
-          void loadSkills(false);
-        }
-
-        if (normalizedScope === "all") {
-          state.devicesError = null;
-          state.stDevicesMode = "list";
-          state.stSelectedPresetName = "";
-          state.stOverwriteConflictName = null;
-          if (sidecarResult?.snapshots?.devices) {
-            state.deviceData = sidecarResult.snapshots.devices;
-            await host.refreshTargets?.(sidecarResult.snapshots.devices);
-          } else {
-            void loadDevices(false);
-            await host.refreshTargets?.();
-          }
-          await host.refreshRuns?.();
-        }
+      state.skillsLastResult = null;
+      state.skillsLastBackups = [];
+      state.skillsConflictTarget = null;
+      state.skillsForceOverwriteTargets.clear();
+      state.skillsSelected = new Set();
+      if (sidecarResult?.snapshots?.skills) {
+        state.skillsSnapshot = sidecarResult.snapshots.skills;
+        state.skillsVerified = true;
+      } else {
+        void loadSkills(false);
       }
 
-      const hasFailure =
-        nextRetryCli ||
-        (sidecarResult?.skills?.failed?.length ?? 0) > 0 ||
-        (sidecarResult?.runs?.failed?.length ?? 0) > 0 ||
-        (sidecarResult?.presets?.failed?.length ?? 0) > 0 ||
-        Boolean(sidecarError);
+      if (normalizedScope === "all") {
+        state.devicesError = null;
+        state.stDevicesMode = "list";
+        state.stSelectedPresetName = "";
+        state.stOverwriteConflictName = null;
+        if (sidecarResult?.snapshots?.devices) {
+          state.deviceData = sidecarResult.snapshots.devices;
+          await host.refreshTargets?.(sidecarResult.snapshots.devices);
+        } else {
+          void loadDevices(false);
+          await host.refreshTargets?.();
+        }
+        await host.refreshRuns?.();
+      }
+
       showToast(t(hasFailure ? "stCleanupToastPartial" : "stCleanupToastDone"), hasFailure ? "fail" : "pass");
       render();
       const resultPanel = overlayEl?.querySelector('[data-cleanup-result="true"]');
@@ -1769,16 +1774,20 @@
             : t("stCleanupResultDoneTitle");
 
       const headerActions = [];
-      if (hasFailures) {
+      if (result.requiresReconfirm) {
+        const reconfirmBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("stCleanupReconfirmCta"));
+        reconfirmBtn.type = "button";
+        reconfirmBtn.disabled = state.cleanupBusy;
+        reconfirmBtn.dataset.cleanupReconfirm = "true";
+        // Opens explicit fresh confirmation dialog with zero writes until newly confirmed.
+        reconfirmBtn.addEventListener("click", () => openCleanupConfirm(result.scope));
+        headerActions.push(reconfirmBtn);
+      } else if (hasFailures && result.retryId) {
         const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("stCleanupRetryCta"));
         retryBtn.type = "button";
         retryBtn.disabled = state.cleanupBusy;
         retryBtn.dataset.cleanupRetry = "true";
-        retryBtn.addEventListener("click", () => void executeCleanup(result.scope, {
-          retryCli: Boolean(result.retryCli),
-          retryId: result.retryId || null,
-          retrySidecarFreshScope: Boolean(result.retrySidecarFreshScope),
-        }));
+        retryBtn.addEventListener("click", () => void executeCleanup(result.scope, result.retryId));
         headerActions.push(retryBtn);
       }
       const dismissBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("stCleanupDismissCta"));
@@ -1817,6 +1826,8 @@
 
       if (alreadyClean) {
         panel.append(node("p", "al-cleanup-result__sub", t("stCleanupResultAlreadyCleanDesc")));
+      } else if (result.requiresReconfirm) {
+        panel.append(node("p", "al-cleanup-result__sub", t("stCleanupReconfirmHint")));
       }
 
       if (hasFailures) {
@@ -5088,6 +5099,7 @@
       if (d.cleanupCancel) return `button[data-cleanup-cancel="true"]`;
       if (d.cleanupConfirm) return `button[data-cleanup-confirm="${esc(d.cleanupConfirm)}"]`;
       if (d.cleanupRetry) return `button[data-cleanup-retry="true"]`;
+      if (d.cleanupReconfirm) return `button[data-cleanup-reconfirm="true"]`;
       if (d.cleanupDismiss) return `button[data-cleanup-dismiss="true"]`;
       if (el.id) return `#${esc(el.id)}`;
       return null;

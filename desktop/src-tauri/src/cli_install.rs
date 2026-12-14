@@ -1158,24 +1158,24 @@ pub fn uninstall_cli_with_receipt(
         .ok()
         .map(|(canonical, _)| canonical);
 
-    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
-    candidates.push((target_link.to_path_buf(), true));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(target_link.to_path_buf());
     for dir in collect_search_dirs_with_extra(path_dirs, extra_dirs) {
         let candidate = dir.join("alibai");
         if candidates
             .iter()
-            .any(|(existing, _)| paths_refer_to_same_slot(existing, &candidate))
+            .any(|existing| paths_refer_to_same_slot(existing, &candidate))
         {
             continue;
         }
-        candidates.push((candidate, false));
+        candidates.push(candidate);
     }
 
     let mut removed = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
 
-    for (candidate, is_primary_target) in candidates {
+    for candidate in candidates {
         let meta = match fs::symlink_metadata(&candidate) {
             Ok(meta) => meta,
             Err(err)
@@ -1184,25 +1184,21 @@ pub fn uninstall_cli_with_receipt(
                 continue;
             }
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                if is_primary_target {
-                    failed.push(CliCleanupFailedItem {
-                        path: candidate.display().to_string(),
-                        code: "permission_denied".to_owned(),
-                        error: format!("Permission denied accessing {}: {err}", candidate.display()),
-                        manual_command: Some(format_manual_uninstall_command(&candidate)),
-                    });
-                }
+                failed.push(CliCleanupFailedItem {
+                    path: candidate.display().to_string(),
+                    code: "permission_denied".to_owned(),
+                    error: format!("Permission denied accessing {}: {err}", candidate.display()),
+                    manual_command: Some(format_manual_uninstall_command(&candidate)),
+                });
                 continue;
             }
             Err(err) => {
-                if is_primary_target {
-                    failed.push(CliCleanupFailedItem {
-                        path: candidate.display().to_string(),
-                        code: "failed".to_owned(),
-                        error: format!("Failed to inspect {}: {err}", candidate.display()),
-                        manual_command: None,
-                    });
-                }
+                failed.push(CliCleanupFailedItem {
+                    path: candidate.display().to_string(),
+                    code: "failed".to_owned(),
+                    error: format!("Failed to inspect {}: {err}", candidate.display()),
+                    manual_command: None,
+                });
                 continue;
             }
         };
@@ -2167,6 +2163,51 @@ mod tests {
         assert_eq!(uncertain.skipped.len(), 1);
         assert_eq!(uncertain.skipped[0].reason, CliCleanupItemReason::OwnershipUncertain);
         assert!(fs::symlink_metadata(&target_link).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_unreadable_auxiliary_cli_search_paths_with_exact_path_and_reason() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("uninstall-aux-unreadable");
+        let sidecar = create_fake_binary(
+            &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let primary_bin = root.join("primary-bin");
+        let aux_bin = root.join("aux-extra-bin");
+        fs::create_dir_all(&primary_bin).unwrap();
+        fs::create_dir_all(&aux_bin).unwrap();
+
+        let primary_link = primary_bin.join("alibai");
+        std::os::unix::fs::symlink(&sidecar, &primary_link).unwrap();
+        let aux_link = aux_bin.join("alibai");
+        std::os::unix::fs::symlink(&sidecar, &aux_link).unwrap();
+
+        // Make auxiliary extra dir unreadable (000) -> MUST be reported in failed (NOT silently swallowed)!
+        fs::set_permissions(&aux_bin, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let res = uninstall_cli_with_receipt(
+            &primary_link,
+            Some(&sidecar),
+            std::slice::from_ref(&primary_bin),
+            std::slice::from_ref(&aux_bin),
+            None,
+            true,
+        );
+        fs::set_permissions(&aux_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(res.removed.len(), 1);
+        assert_eq!(res.removed[0].path, primary_link.display().to_string());
+        assert_eq!(res.failed.len(), 1);
+        assert_eq!(res.failed[0].path, aux_link.display().to_string());
+        assert_eq!(res.failed[0].code, "permission_denied");
+        assert!(res.failed[0].manual_command.as_deref().unwrap().contains("sudo rm -f"));
+        assert!(!res.already_absent);
+        assert!(fs::symlink_metadata(&aux_link).is_ok(), "unreadable auxiliary link remains until reconfirmed");
 
         let _ = fs::remove_dir_all(&root);
     }

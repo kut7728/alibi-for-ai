@@ -919,7 +919,11 @@ export function installSkillsForAgents(targets: SkillInstallTarget[], force = fa
   };
 }
 
-export type SkillCleanupSkipReason = "custom_modified" | "ownership_uncertain" | "symlink_boundary";
+export type SkillCleanupSkipReason =
+  | "custom_modified"
+  | "ownership_uncertain"
+  | "symlink_boundary"
+  | "modified_since_initial";
 
 export type SkillCleanupRemoved = {
   target: SkillInstallTarget;
@@ -943,6 +947,7 @@ export type SkillCleanupFailed = {
   displayPath: string;
   code: "permission_denied" | "failed";
   error: string;
+  digest: string | null;
 };
 
 export type SkillCleanupResult = {
@@ -995,12 +1000,12 @@ function inspectAncestorSegments(
  * (`custom`), symlinked, or ownership-uncertain targets with explicit skipped reporting.
  */
 export function uninstallVerifiedOfficialSkills(
-  onlyTargets?: readonly SkillInstallTarget[],
+  options: { expectedTargetDigests?: ReadonlyMap<SkillInstallTarget, string> } = {},
 ): SkillCleanupResult {
   const bundled = resolveBundledSkillDir();
   const home = resolve(homedir());
   const manifest = readSkillManifest();
-  const allowedTargets = onlyTargets ? new Set<SkillInstallTarget>(onlyTargets) : null;
+  const expectedTargetDigests = options.expectedTargetDigests ?? null;
 
   const targets: Array<{
     target: SkillInstallTarget;
@@ -1016,7 +1021,7 @@ export function uninstallVerifiedOfficialSkills(
     name: string,
     configSegments: readonly string[],
   ) => {
-    if (allowedTargets && !allowedTargets.has(target)) return;
+    if (expectedTargetDigests && !expectedTargetDigests.has(target)) return;
     const segments = [...configSegments, "skills", "alibai"];
     const fullPath = join(home, ...segments);
     if (seen.has(fullPath)) return;
@@ -1041,6 +1046,7 @@ export function uninstallVerifiedOfficialSkills(
   const removedPaths: string[] = [];
 
   for (const item of targets) {
+    let verifiedDigest: string | null = null;
     try {
       const ancestor = inspectAncestorSegments(home, [...item.configSegments, "skills"]);
       if (ancestor.state === "absent") continue;
@@ -1087,6 +1093,19 @@ export function uninstallVerifiedOfficialSkills(
         continue;
       }
 
+      const currentDigest = snapshotTargetDigest(item.path);
+      const requiredDigest = expectedTargetDigests?.get(item.target);
+      if (requiredDigest !== undefined && currentDigest !== requiredDigest) {
+        skipped.push({
+          target: item.target,
+          name: item.name,
+          path: item.path,
+          displayPath: item.displayPath,
+          reason: "modified_since_initial",
+        });
+        continue;
+      }
+
       const matchesBundled = identical(bundled, item.path);
       const isOfficial = matchesBundled || isVerifiedOfficialSkill(item.path, manifest, item.path).verified;
       if (!isOfficial) {
@@ -1105,7 +1124,8 @@ export function uninstallVerifiedOfficialSkills(
       }
 
       // Concurrency-safe atomic detach + frozen re-verification before permanent removal.
-      const expectedDigest = snapshotTargetDigest(item.path);
+      const expectedDigest = currentDigest;
+      verifiedDigest = expectedDigest;
       const staging = mkdtempSync(join(parentDir, ".alibai-uninstall-"));
       const staged = join(staging, "target");
       let detached = false;
@@ -1120,16 +1140,18 @@ export function uninstallVerifiedOfficialSkills(
             name: item.name,
             path: item.path,
             displayPath: item.displayPath,
-            reason: "ownership_uncertain",
+            reason: expectedTargetDigests ? "modified_since_initial" : "ownership_uncertain",
           });
           continue;
         }
         renameSync(item.path, staged);
         detached = true;
 
+        const frozenDigest = snapshotTargetDigest(staged);
         const stillSafe = !directoryContainsSymlink(staged) &&
           Boolean(expectedDigest) &&
-          snapshotTargetDigest(staged) === expectedDigest &&
+          frozenDigest === expectedDigest &&
+          (requiredDigest === undefined || frozenDigest === requiredDigest) &&
           (identical(bundled, staged) || isVerifiedOfficialSkill(staged, manifest, item.path).verified);
 
         if (!stillSafe) {
@@ -1140,7 +1162,7 @@ export function uninstallVerifiedOfficialSkills(
             name: item.name,
             path: item.path,
             displayPath: item.displayPath,
-            reason: "custom_modified",
+            reason: expectedTargetDigests ? "modified_since_initial" : "custom_modified",
           });
           continue;
         }
@@ -1180,6 +1202,7 @@ export function uninstallVerifiedOfficialSkills(
         displayPath: item.displayPath,
         code: isPermissionErrno(error) ? "permission_denied" : "failed",
         error: (error as Error).message,
+        digest: verifiedDigest,
       });
     }
   }
