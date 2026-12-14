@@ -1712,3 +1712,96 @@ test("atomic rename with preset content and defaultScopes preserves original pre
   assert.deepEqual(afterOk.presets.beta, { targets: [], web: { widths: [375, 768, 1440] } });
   assert.deepEqual(afterOk.defaultPresets, { app: "beta" });
 });
+
+test("editing or renaming shared preset alpha with defaultScopes.web=false preserves unrelated legacy web default beta", async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "alibai-legacy-web-default-"));
+  const configDir = mkdtempSync(join(tmpdir(), "alibai-legacy-web-default-cfg-"));
+  const prevConfigDir = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (prevConfigDir === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfigDir;
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(configDir, { recursive: true, force: true });
+  });
+
+  const legacyPath = join(repo, "alibai.config.json");
+  const legacyContent = JSON.stringify({
+    presets: {
+      beta: { targets: [], web: { widths: [768] } },
+    },
+    defaultPresets: { web: "beta" },
+  }, null, 2) + "\n";
+  write(legacyPath, legacyContent);
+
+  const configPath = join(configDir, "config.json");
+  write(configPath, JSON.stringify({
+    presets: {
+      alpha: { targets: [], web: { widths: [390, 1280] } },
+    },
+  }, null, 2));
+
+  const viewer = await startViewer(repo);
+  t.after(() => new Promise((resolve) => viewer.server.close(resolve)));
+  const put = async (payload, revision) => fetch(viewer.url + "api/devices", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": `"${revision}"` },
+    body: JSON.stringify(payload),
+  });
+
+  const initial = await (await fetch(viewer.url + "api/devices")).json();
+  assert.deepEqual(initial.defaultPresets, { web: "beta" });
+
+  // 1. Failed rename+edit (collision with legacy beta) preserves original alpha and legacy web default beta.
+  const collisionRes = await put({
+    action: "rename",
+    name: "alpha",
+    newName: "beta",
+    preset: { targets: [], web: { widths: [375, 1440] } },
+    defaultScopes: { app: true, web: false },
+  }, initial.revision);
+  assert.equal(collisionRes.status, 409);
+  const afterCollision = await (await fetch(viewer.url + "api/devices")).json();
+  assert.deepEqual(afterCollision.presets.alpha, { targets: [], web: { widths: [390, 1280] } });
+  assert.deepEqual(afterCollision.defaultPresets, { web: "beta" });
+
+  // 2. Atomic rename+edit of alpha with defaultScopes.web=false MUST preserve unrelated legacy web default beta.
+  const renameRes = await put({
+    action: "rename",
+    name: "alpha",
+    newName: "alpha-v2",
+    preset: { targets: [], web: { widths: [375, 1440] } },
+    defaultScopes: { app: true, web: false },
+  }, afterCollision.revision);
+  assert.equal(renameRes.status, 200);
+  const afterRename = await renameRes.json();
+  assert.equal(Object.hasOwn(afterRename.presets, "alpha"), false);
+  assert.deepEqual(afterRename.presets["alpha-v2"], { targets: [], web: { widths: [375, 1440] } });
+  assert.deepEqual(afterRename.defaultPresets, { app: "alpha-v2", web: "beta" });
+  const reloadedAfterRename = await (await fetch(viewer.url + "api/devices")).json();
+  assert.deepEqual(reloadedAfterRename.defaultPresets, { app: "alpha-v2", web: "beta" });
+
+  // 3. Saving alpha-v2 in-place with defaultScopes.web=false also preserves unrelated legacy web default beta.
+  const saveAlphaRes = await put({
+    action: "save",
+    name: "alpha-v2",
+    preset: { targets: [], web: { widths: [375, 1280] } },
+    defaultScopes: { web: false },
+  }, afterRename.revision);
+  assert.equal(saveAlphaRes.status, 200);
+  const afterSaveAlpha = await saveAlphaRes.json();
+  assert.deepEqual(afterSaveAlpha.defaultPresets, { app: "alpha-v2", web: "beta" });
+
+  // 4. Editing beta itself (the actual owner of web default) with defaultScopes.web=false unsets web default while keeping app default.
+  const unsetBetaRes = await put({
+    action: "save",
+    name: "beta",
+    preset: { targets: [], web: { widths: [768, 1024] } },
+    defaultScopes: { web: false },
+  }, afterSaveAlpha.revision);
+  assert.equal(unsetBetaRes.status, 200);
+  const afterUnset = await unsetBetaRes.json();
+  assert.deepEqual(afterUnset.presets.beta, { targets: [], web: { widths: [768, 1024] } });
+  assert.deepEqual(afterUnset.defaultPresets, { app: "alpha-v2" });
+  assert.equal(readFileSync(legacyPath, "utf8"), legacyContent);
+});

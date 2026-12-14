@@ -7706,3 +7706,662 @@ test("Settings v2 in-app page: neutral grouped sidebar, Back restores run select
   assert.equal(Object.hasOwn(JSON.parse(await readFile(join(configDir, "config.json"), "utf8")).presets, "mobile"), true);
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
+
+test("Popover API compatibility: unsupported :popover-open SyntaxError and missing hidePopover never break Settings, tray CLI/Updates, or Onboarding", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      // Simulate an older WebView where :popover-open throws DOMException('SyntaxError') and hidePopover is unavailable.
+      const origMatches = Element.prototype.matches;
+      Element.prototype.matches = function(selector) {
+        if (String(selector).includes(":popover-open")) {
+          throw new DOMException("Failed to execute 'matches' on 'Element': ':popover-open' is not a valid selector.", "SyntaxError");
+        }
+        return origMatches.call(this, selector);
+      };
+      Object.defineProperty(HTMLElement.prototype, "hidePopover", {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+
+      const listeners = new Map();
+      window.__emitTauri = (name, payload) => {
+        for (const fn of listeners.get(name) ?? []) fn({ payload });
+      };
+      window.__popCompat = { checkUpdatesCalls: 0 };
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            const list = listeners.get(name) ?? [];
+            list.push(cb);
+            listeners.set(name, list);
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            if (cmd === "check_for_updates") {
+              window.__popCompat.checkUpdatesCalls++;
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: new Date().toISOString(),
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('window.AlibaiDesktopUI?.isActive?.() && document.querySelectorAll("tbody tr").length >= 1');
+
+  // 1. Gear button opens Settings cleanly
+  await evaluate('document.getElementById("settings-toggle").click()');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+
+  // 2. Return to main app, then open Settings -> CLI via tray event
+  await evaluate('document.querySelector(\'button[data-settings-back="true"]\').click()');
+  await waitFor('!document.querySelector(".al-settings-page")');
+  await evaluate('window.__emitTauri("alibai://open-settings", { tab: "cli" })');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "CLI"');
+
+  // 3. Return to main app, then open Settings -> Updates with checkUpdates via tray event
+  await evaluate('document.querySelector(\'button[data-settings-back="true"]\').click()');
+  await waitFor('!document.querySelector(".al-settings-page")');
+  await evaluate('window.__emitTauri("alibai://open-settings", { tab: "updates", checkUpdates: true })');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "업데이트" && window.__popCompat.checkUpdatesCalls === 1');
+
+  // 4. Open Onboarding from Settings General cleanly
+  await evaluate('document.querySelector(\'button[data-settings-tab="general"]\').click()');
+  await waitFor('Boolean(document.querySelector(\'button[data-st-reopen-onboarding="true"]\'))');
+  await evaluate('document.querySelector(\'button[data-st-reopen-onboarding="true"]\').click()');
+  await waitFor('document.querySelector(".ob-card")?.dataset.step === "1"');
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors under legacy Popover API fallback: ${consoleErrors.join("; ")}`);
+});
+
+test("Settings language save re-render restores runs-list focus/scroll/selection AND detail metadata details open + summary focus on return", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, dataDir, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const store = new RunStore(dataDir);
+  const seededIds = [];
+  for (let i = 0; i < 24; i++) {
+    const id = randomUUID();
+    seededIds.push(id);
+    const createdAt = new Date(Date.now() - (i + 1) * 60_000).toISOString();
+    await store.start({
+      formatVersion: 2,
+      id,
+      title: `Restore target #${String(i + 1).padStart(2, "0")}`,
+      summary: "Seeded for post-language-save restoration check",
+      platform: "web",
+      createdAt,
+      endedAt: createdAt,
+      verdict: "pass",
+      git: { branch: "feat/restore-focus", baseSha: "a".repeat(40), headSha: "b".repeat(40), dirty: false },
+      project: { name: "existing-repo", commonDir: join(root, "existing/.git"), worktree: join(root, "existing") },
+      steps: [],
+      checks: [],
+    });
+  }
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__langState = { saved: [], current: "ko" };
+      window.__TAURI__ = {
+        event: { listen: async () => () => {} },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: window.__langState.current,
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "set_desktop_language") {
+              window.__langState.current = args.language;
+              window.__langState.saved.push(args.language);
+              return args.language;
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('window.AlibaiDesktopUI?.isActive?.() && document.querySelectorAll("tbody tr").length >= 20');
+
+  // Part A: Runs list selection + checkbox focus + scroll offset -> Settings -> Language save (ko -> en) -> Return via Back
+  const targetRunId = seededIds[6];
+  await evaluate('document.querySelector(".run-cleanup-toggle").click()');
+  await waitFor(`Boolean(document.querySelector('tbody tr[data-run-id="${targetRunId}"] input.run-select'))`);
+  await evaluate(`(() => {
+    const cb = document.querySelector('tbody tr[data-run-id="${targetRunId}"] input.run-select');
+    cb.click();
+    window.scrollTo(0, 260);
+    cb.focus({ preventScroll: true });
+    window.__prevCheckboxNode = cb;
+  })()`);
+  await waitFor('window.scrollY >= 200');
+  const listScrollBefore = await evaluate('window.scrollY');
+
+  // Open Settings via Cmd+, while focus is on the runs-list checkbox
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }))');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+
+  // Change & save language ko -> en inside Settings (triggers viewer.js render() replacing #app DOM!)
+  await evaluate('document.querySelector(\'button[data-st-lang-trigger="true"]\').click()');
+  await waitFor('document.querySelector(\'button[data-st-lang="en"]\') !== null');
+  await evaluate('document.querySelector(\'button[data-st-lang="en"]\').click()');
+  await waitFor('document.documentElement.lang === "en" && document.querySelector(".al-settings-pane-title")?.textContent === "General"');
+
+  // Return via Back button
+  await evaluate('document.querySelector(\'button[data-settings-back="true"]\').click()');
+  await waitFor('!document.querySelector(".al-settings-page")');
+
+  const restoredList = await evaluate(`({
+    hash: location.hash,
+    scrollY: window.scrollY,
+    prevDetached: !window.__prevCheckboxNode.isConnected,
+    checkboxChecked: Boolean(document.querySelector('tbody tr[data-run-id="${targetRunId}"] input.run-select')?.checked),
+    activeIsTargetCheckbox: document.activeElement === document.querySelector('tbody tr[data-run-id="${targetRunId}"] input.run-select'),
+    activeId: document.activeElement?.id ?? null,
+    activeTag: document.activeElement?.tagName ?? null,
+  })`);
+  assert.equal(restoredList.prevDetached, true, "Language save must have re-rendered #app DOM");
+  assert.equal(restoredList.hash, "");
+  assert.equal(restoredList.scrollY, listScrollBefore, "Runs list scroll position must be restored after language save");
+  assert.equal(restoredList.checkboxChecked, true, "Runs list selection must survive language save re-render");
+  assert.equal(restoredList.activeIsTargetCheckbox, true, `Runs list semantic focus must be restored after DOM replacement (got ${restoredList.activeTag}#${restoredList.activeId})`);
+
+  // Also exit cleanup mode, focus a row link, change language en -> ja, and return via top-level Escape
+  await evaluate('document.querySelector(".run-cleanup-cancel").click()');
+  await waitFor(`Boolean(document.querySelector('tbody tr[data-run-id="${targetRunId}"] .case-title a'))`);
+  await evaluate(`(() => {
+    const linkEl = document.querySelector('tbody tr[data-run-id="${targetRunId}"] .case-title a');
+    window.scrollTo(0, 240);
+    linkEl.focus({ preventScroll: true });
+  })()`);
+  const linkScrollBefore = await evaluate('window.scrollY');
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }))');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "General"');
+  await evaluate('document.querySelector(\'button[data-st-lang-trigger="true"]\').click()');
+  await waitFor('document.querySelector(\'button[data-st-lang="ja"]\') !== null');
+  await evaluate('document.querySelector(\'button[data-st-lang="ja"]\').click()');
+  await waitFor('document.documentElement.lang === "ja"');
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+  await waitFor('!document.querySelector(".al-settings-page")');
+  const restoredLink = await evaluate(`({
+    scrollY: window.scrollY,
+    activeIsRowLink: document.activeElement === document.querySelector('tbody tr[data-run-id="${targetRunId}"] .case-title a'),
+    activeHref: document.activeElement?.getAttribute?.("href") ?? null,
+  })`);
+  assert.equal(restoredLink.scrollY, linkScrollBefore, "Runs list link scroll must be restored on Escape return");
+  assert.equal(restoredLink.activeIsRowLink, true, `Runs list row link focus must be restored on Escape return (got href=${restoredLink.activeHref})`);
+
+  // Part B: Detail view with metadata <details> expanded & <summary> focused -> Settings -> Language save (ja -> ko) -> Return via Escape
+  await evaluate(`document.querySelector('tbody tr[data-run-id="${targetRunId}"] .case-title a').click()`);
+  await waitFor('Boolean(document.querySelector(".case-detail details.case-metadata > summary"))');
+  await evaluate(`(() => {
+    const summary = document.querySelector(".case-detail details.case-metadata > summary");
+    summary.click();
+    summary.focus({ preventScroll: true });
+    window.__prevSummaryNode = summary;
+  })()`);
+  await waitFor('document.querySelector(".case-detail details.case-metadata")?.open === true');
+  assert.equal(await evaluate('document.activeElement === document.querySelector(".case-detail details.case-metadata > summary")'), true);
+
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }))');
+  await waitFor('Boolean(document.querySelector(".al-settings-page"))');
+  await evaluate('document.querySelector(\'button[data-st-lang-trigger="true"]\').click()');
+  await waitFor('document.querySelector(\'button[data-st-lang="ko"]\') !== null');
+  await evaluate('document.querySelector(\'button[data-st-lang="ko"]\').click()');
+  await waitFor('document.documentElement.lang === "ko" && document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+
+  // Return via top-level Escape
+  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+  await waitFor('!document.querySelector(".al-settings-page")');
+
+  const restoredDetail = await evaluate(`({
+    hash: location.hash,
+    prevDetached: !window.__prevSummaryNode.isConnected,
+    detailsOpen: Boolean(document.querySelector(".case-detail details.case-metadata")?.open),
+    activeIsSummary: document.activeElement === document.querySelector(".case-detail details.case-metadata > summary"),
+    summaryText: document.querySelector(".case-detail details.case-metadata > summary")?.textContent?.trim() ?? null,
+    activeTag: document.activeElement?.tagName ?? null,
+    activeId: document.activeElement?.id ?? null,
+  })`);
+  assert.equal(restoredDetail.prevDetached, true, "Language save must have re-rendered detail DOM");
+  assert.equal(restoredDetail.hash, `#case/${targetRunId}`);
+  assert.equal(restoredDetail.detailsOpen, true, "Detail metadata <details> must remain expanded after language save re-render");
+  assert.equal(restoredDetail.activeIsSummary, true, `Detail metadata <summary> focus must be restored after language save re-render (got ${restoredDetail.activeTag}#${restoredDetail.activeId})`);
+  assert.equal(restoredDetail.summaryText, "자세히");
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
+
+test("First-click activation when Language, Theme, or 640x480 Page-Selector menu is open, while inert outside click only dismisses", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__TAURI__ = {
+        event: { listen: async () => () => {} },
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const realClick = async (selector) => {
+    const pt = await evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    assert.ok(pt, `Expected element to click: ${selector}`);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+  };
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('window.AlibaiDesktopUI?.isActive?.()');
+
+  // Open Settings at 1080x640
+  await realClick("#settings-toggle");
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+
+  // 1. Open Theme popup -> 1st real click on Language trigger switches directly to Language popup!
+  await realClick('button[data-st-theme-trigger="true"]');
+  await waitFor('document.querySelector(\'button[data-st-theme-trigger="true"]\')?.getAttribute("aria-expanded") === "true"');
+  await realClick('button[data-st-lang-trigger="true"]');
+  await waitFor('document.querySelector(\'button[data-st-lang-trigger="true"]\')?.getAttribute("aria-expanded") === "true"');
+  assert.equal(await evaluate('document.querySelector(\'button[data-st-theme-trigger="true"]\')?.getAttribute("aria-expanded")'), "false");
+
+  // 2. Inert outside click (pane heading) closes Language popup and STAYS in Settings!
+  await realClick(".al-settings-pane-title");
+  await waitFor('document.querySelector(\'button[data-st-lang-trigger="true"]\')?.getAttribute("aria-expanded") === "false"');
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-settings-page"))'), true, "Inert outside click must stay in Settings");
+
+  // 3. Language popup open -> 1st real click on Back (돌아가기) exits Settings immediately!
+  await realClick('button[data-st-lang-trigger="true"]');
+  await waitFor('document.querySelector(\'button[data-st-lang-trigger="true"]\')?.getAttribute("aria-expanded") === "true"');
+  await realClick('button[data-settings-back="true"]');
+  await waitFor('!document.querySelector(".al-settings-page")');
+
+  // 4. Theme popup open -> 1st real click on Back (돌아가기) exits Settings immediately!
+  await realClick("#settings-toggle");
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+  await realClick('button[data-st-theme-trigger="true"]');
+  await waitFor('document.querySelector(\'button[data-st-theme-trigger="true"]\')?.getAttribute("aria-expanded") === "true"');
+  await realClick('button[data-settings-back="true"]');
+  await waitFor('!document.querySelector(".al-settings-page")');
+
+  // 5. Narrow 640x480: Language popup open -> 1st real click on Page-Selector trigger opens Page-Selector immediately!
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+  await realClick("#settings-toggle");
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+  await realClick('button[data-st-lang-trigger="true"]');
+  await waitFor('document.querySelector(\'button[data-st-lang-trigger="true"]\')?.getAttribute("aria-expanded") === "true"');
+  await realClick('button[data-settings-page-trigger="true"]');
+  await waitFor('document.querySelector(\'button[data-settings-page-trigger="true"]\')?.getAttribute("aria-expanded") === "true"');
+  assert.equal(await evaluate('document.querySelector(\'button[data-st-lang-trigger="true"]\')?.getAttribute("aria-expanded")'), "false");
+
+  // 6. Narrow 640x480: Inert outside click closes Page-Selector menu and STAYS in Settings!
+  await realClick(".al-settings-pane-title");
+  await waitFor('document.querySelector(\'button[data-settings-page-trigger="true"]\')?.getAttribute("aria-expanded") === "false"');
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-settings-page"))'), true, "Inert outside click must stay in Settings");
+
+  // 7. Narrow 640x480: Page-Selector menu open -> 1st real click on compact Back exits Settings immediately!
+  await realClick('button[data-settings-page-trigger="true"]');
+  await waitFor('document.querySelector(\'button[data-settings-page-trigger="true"]\')?.getAttribute("aria-expanded") === "true"');
+  await realClick('button[data-settings-back-compact="true"]');
+  await waitFor('!document.querySelector(".al-settings-page")');
+
+  // 8. Language popup open -> 1st click on Theme trigger (and 1st real click on sidebar CLI tab) activates immediately!
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+  await realClick("#settings-toggle");
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "일반"');
+  await realClick('button[data-st-lang-trigger="true"]');
+  await waitFor('document.querySelector(\'button[data-st-lang-trigger="true"]\')?.getAttribute("aria-expanded") === "true"');
+  await evaluate('document.querySelector(\'button[data-st-theme-trigger="true"]\').click()');
+  await waitFor('document.querySelector(\'button[data-st-theme-trigger="true"]\')?.getAttribute("aria-expanded") === "true"');
+  assert.equal(await evaluate('document.querySelector(\'button[data-st-lang-trigger="true"]\')?.getAttribute("aria-expanded")'), "false");
+  await realClick('button[data-settings-tab="cli"]');
+  await waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "CLI"');
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
+
+test("Devices preset name input 1st Escape keeps draft and focuses inside Settings without Tab escape, 2nd Escape closes editor and returns trigger focus", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+    seedPresets: {
+      presets: {
+        mobile: { targets: [], web: { widths: [390, 1280] } },
+      },
+      defaultPresets: { web: "mobile" },
+    },
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 640, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__TAURI__ = {
+        event: { listen: async () => () => {} },
+        core: {
+          invoke: async (cmd) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const pressKey = async (key, code, windowsVirtualKeyCode) => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
+  };
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('window.AlibaiDesktopUI?.isActive?.()');
+
+  await evaluate('void window.AlibaiDesktopUI.openSettings("devices")');
+  await waitFor('Boolean(document.querySelector(\'button[data-focus-key="st-preset-edit:mobile"]\'))');
+
+  // Sequence 1: Edit existing preset ("편집" trigger)
+  await evaluate('document.querySelector(\'button[data-focus-key="st-preset-edit:mobile"]\').click()');
+  await waitFor('document.activeElement?.id === "al-st-preset-name"');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-st-preset-name");
+    inp.value = "mobile-unsaved-draft";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    inp.focus();
+  })()`);
+
+  // 1st Escape: keeps draft + moves focus inside Settings (NOT document.body)
+  await pressKey("Escape", "Escape", 27);
+  const afterFirstEsc = await evaluate(`({
+    stillInEditor: Boolean(document.getElementById("al-st-preset-name")),
+    draftValue: document.getElementById("al-st-preset-name")?.value ?? null,
+    activeIsBody: document.activeElement === document.body,
+    activeIsInput: document.activeElement?.id === "al-st-preset-name",
+    insideSettings: Boolean(document.querySelector(".al-settings-page")?.contains(document.activeElement)),
+    activeTag: document.activeElement?.tagName ?? null,
+  })`);
+  assert.equal(afterFirstEsc.stillInEditor, true, "1st Escape must keep preset editor open");
+  assert.equal(afterFirstEsc.draftValue, "mobile-unsaved-draft", "1st Escape must preserve unsaved draft");
+  assert.equal(afterFirstEsc.activeIsInput, false, "1st Escape must leave text input");
+  assert.equal(afterFirstEsc.activeIsBody, false, "1st Escape must NOT drop focus to document.body");
+  assert.equal(afterFirstEsc.insideSettings, true, `1st Escape must keep focus inside Settings (got ${afterFirstEsc.activeTag})`);
+
+  // Tab right after 1st Escape: MUST stay inside Settings (never escape to app/chrome)
+  await pressKey("Tab", "Tab", 9);
+  const afterTab = await evaluate(`({
+    activeIsBody: document.activeElement === document.body,
+    insideSettings: Boolean(document.querySelector(".al-settings-page")?.contains(document.activeElement)),
+    activeFocusKey: document.activeElement?.dataset?.focusKey ?? null,
+    activeTag: document.activeElement?.tagName ?? null,
+  })`);
+  assert.equal(afterTab.activeIsBody, false, "Tab after 1st Escape must not land on body");
+  assert.equal(afterTab.insideSettings, true, `Tab after 1st Escape must stay inside Settings (got ${afterTab.activeTag} ${afterTab.activeFocusKey})`);
+
+  // 2nd Escape: closes editor and returns focus to opener trigger ("편집") while staying on Devices page
+  await pressKey("Escape", "Escape", 27);
+  await waitFor('!document.getElementById("al-st-preset-name")');
+  const afterSecondEsc = await evaluate(`({
+    inSettings: Boolean(document.querySelector(".al-settings-page")),
+    tab: window.AlibaiDesktopUI.getState().settingsTab,
+    activeFocusKey: document.activeElement?.dataset?.focusKey ?? null,
+  })`);
+  assert.equal(afterSecondEsc.inSettings, true, "2nd Escape must stay in Settings");
+  assert.equal(afterSecondEsc.tab, "devices");
+  assert.equal(afterSecondEsc.activeFocusKey, "st-preset-edit:mobile", "2nd Escape must restore focus to preset edit trigger");
+
+  // Sequence 2: New preset ("새 프리셋" trigger)
+  await evaluate('document.querySelector(\'button[data-focus-key="st-devices-new"]\').click()');
+  await waitFor('document.activeElement?.id === "al-st-preset-name"');
+  await evaluate(`(() => {
+    const inp = document.getElementById("al-st-preset-name");
+    inp.value = "new-draft-preset";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    inp.focus();
+  })()`);
+  await pressKey("Escape", "Escape", 27);
+  assert.equal(await evaluate('document.getElementById("al-st-preset-name")?.value'), "new-draft-preset");
+  assert.equal(await evaluate('document.activeElement !== document.body && Boolean(document.querySelector(".al-settings-page")?.contains(document.activeElement))'), true);
+  await pressKey("Tab", "Tab", 9);
+  assert.equal(await evaluate('Boolean(document.querySelector(".al-settings-page")?.contains(document.activeElement))'), true);
+  await pressKey("Escape", "Escape", 27);
+  await waitFor('!document.getElementById("al-st-preset-name")');
+  assert.equal(await evaluate('document.activeElement?.dataset?.focusKey'), "st-devices-new", "2nd Escape from new preset editor must return focus to 새 프리셋 trigger");
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
