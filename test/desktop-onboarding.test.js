@@ -6978,3 +6978,460 @@ test("PR #114 single-flight language save: blocks concurrent IPC across all path
   });
   assert.deepEqual(browserErrors, [], `unexpected browser runtime errors: ${browserErrors.join("; ")}`);
 });
+
+test("PR #114 startup-pending & URL desktop language races: blocks browser fallback while get_desktop_state is pending, preserves init-failure fallback, persists explicit URL-match re-select, syncs stale ?lang= across reload, and preserves URL on failed saves", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  // ── Part 1: Startup get_desktop_state pending vs resolution ──
+  const pendingLoadWaiters = [];
+  const pendingErrors = [];
+  const pending = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (pendingLoadWaiters.length) pendingLoadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") pendingErrors.push(params.exceptionDetails?.text || "exception");
+  });
+  await pending.send("Page.enable");
+  await pending.send("Runtime.enable");
+  await pending.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      Object.defineProperty(navigator, "languages", { value: ["en-US"], configurable: true });
+      window.__initRace = {
+        diskLang: "ko",
+        calls: [],
+        resolveInit: null,
+        rejectInit: null,
+      };
+      window.__TAURI__ = {
+        event: { listen: async () => () => {} },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return await new Promise((resolve, reject) => {
+                window.__initRace.resolveInit = () => resolve({
+                  appVersion: "0.2.1",
+                  onboardingCompleted: true,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: false,
+                  autoCheckUpdates: true,
+                  language: window.__initRace.diskLang,
+                  runsTableColumns: null,
+                  reduceTransparency: false,
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  pendingSettings: null,
+                });
+                window.__initRace.rejectInit = (msg) => reject(new Error(msg || "desktop bridge unavailable"));
+              });
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "set_desktop_language") {
+              window.__initRace.calls.push(args?.language);
+              window.__initRace.diskLang = args?.language ?? window.__initRace.diskLang;
+              return { language: window.__initRace.diskLang };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const p1Loaded = new Promise((resolve) => pendingLoadWaiters.push(resolve));
+  await pending.send("Page.navigate", { url });
+  await p1Loaded;
+  await pending.waitFor('typeof window.__initRace?.resolveInit === "function"');
+
+  // Open topbar gear popover while get_desktop_state is still in flight and click ja (both normal & forced)
+  const whilePending = await pending.evaluate(`(() => {
+    document.getElementById("settings-toggle").click();
+    const btns = [...document.querySelectorAll('#settings button[data-lang]')];
+    const allLockedBefore = btns.length === 3 && btns.every((b) => b.disabled && b.getAttribute("aria-busy") === "true");
+    const jaBtn = document.querySelector('#settings button[data-lang="ja"]');
+    jaBtn.click();
+    jaBtn.disabled = false;
+    jaBtn.click();
+    return {
+      isActive: Boolean(window.AlibaiDesktopUI?.isActive?.()),
+      isInitializing: Boolean(window.AlibaiDesktopUI?.isInitializing?.()),
+      popoverOpen: document.getElementById("settings").matches(":popover-open"),
+      allLockedBefore,
+      calls: [...window.__initRace.calls],
+      urlLang: new URL(location.href).searchParams.get("lang"),
+      storageLang: localStorage.getItem("alibai-lang"),
+      docLang: document.documentElement.lang,
+    };
+  })()`);
+  assert.deepEqual(whilePending, {
+    isActive: false,
+    isInitializing: true,
+    popoverOpen: true,
+    allLockedBefore: true,
+    calls: [],
+    urlLang: null,
+    storageLang: null,
+    docLang: "en",
+  });
+
+  // Resolve get_desktop_state -> disk/UI/localStorage become ko with ZERO ?lang=ja URL drift, and controls unlock
+  await pending.evaluate('window.__initRace.resolveInit()');
+  await pending.waitFor('window.AlibaiDesktopUI?.isActive?.() && !window.AlibaiDesktopUI?.isInitializing?.() && document.documentElement.lang === "ko"');
+  const afterInitResolve = await pending.evaluate(`(() => {
+    const btns = [...document.querySelectorAll('#settings button[data-lang]')];
+    return {
+      diskLang: window.__initRace.diskLang,
+      docLang: document.documentElement.lang,
+      storageLang: localStorage.getItem("alibai-lang"),
+      urlLang: new URL(location.href).searchParams.get("lang"),
+      calls: [...window.__initRace.calls],
+      allUnlocked: btns.length === 3 && btns.every((b) => !b.disabled && !b.hasAttribute("aria-busy")),
+    };
+  })()`);
+  assert.deepEqual(afterInitResolve, {
+    diskLang: "ko",
+    docLang: "ko",
+    storageLang: "ko",
+    urlLang: null,
+    calls: [],
+    allUnlocked: true,
+  });
+
+  // Now clicking ja in #settings popover uses desktop IPC cleanly
+  await pending.evaluate('document.querySelector(\'#settings button[data-lang="ja"]\').click()');
+  await pending.waitFor('document.documentElement.lang === "ja" && window.__initRace.diskLang === "ja"');
+  assert.deepEqual(await pending.evaluate('({ calls: [...window.__initRace.calls], storage: localStorage.getItem("alibai-lang"), urlLang: new URL(location.href).searchParams.get("lang") })'), {
+    calls: ["ja"],
+    storage: "ja",
+    urlLang: "ja",
+  });
+  assert.deepEqual(pendingErrors, [], `unexpected startup-pending errors: ${pendingErrors.join("; ")}`);
+
+  // ── Part 2: Desktop init failure cleanly unlocks and falls back to plain-browser mode ──
+  const failInitWaiters = [];
+  const failInitErrors = [];
+  const failInit = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (failInitWaiters.length) failInitWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") failInitErrors.push(params.exceptionDetails?.text || "exception");
+  });
+  await failInit.send("Page.enable");
+  await failInit.send("Runtime.enable");
+  await failInit.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      Object.defineProperty(navigator, "languages", { value: ["en-US"], configurable: true });
+      window.__initFail = { calls: [], rejectInit: null };
+      window.__TAURI__ = {
+        event: { listen: async () => () => {} },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return await new Promise((_, reject) => {
+                window.__initFail.rejectInit = () => reject(new Error("bridge unavailable"));
+              });
+            }
+            if (cmd === "set_desktop_language") {
+              window.__initFail.calls.push(args?.language);
+              return { language: args?.language };
+            }
+            throw new Error("unsupported: " + cmd);
+          },
+        },
+      };
+    })()`,
+  });
+  const fLoaded = new Promise((resolve) => failInitWaiters.push(resolve));
+  await failInit.send("Page.navigate", { url });
+  await fLoaded;
+  await failInit.waitFor('typeof window.__initFail?.rejectInit === "function"');
+  // While pending, forced ja click must not mutate URL or localStorage
+  assert.deepEqual(await failInit.evaluate(`(() => {
+    const jaBtn = document.querySelector('#settings button[data-lang="ja"]');
+    const wasDisabled = jaBtn.disabled && jaBtn.getAttribute("aria-busy") === "true";
+    jaBtn.disabled = false;
+    jaBtn.click();
+    return {
+      wasDisabled,
+      urlLang: new URL(location.href).searchParams.get("lang"),
+      storageLang: localStorage.getItem("alibai-lang"),
+      docLang: document.documentElement.lang,
+    };
+  })()`), {
+    wasDisabled: true,
+    urlLang: null,
+    storageLang: null,
+    docLang: "en",
+  });
+  // Reject desktop init -> falls back to plain browser mode
+  await failInit.evaluate('window.__initFail.rejectInit()');
+  await failInit.waitFor('!window.AlibaiDesktopUI?.isInitializing?.() && !document.querySelector(\'#settings button[data-lang="ja"]\').disabled');
+  await failInit.evaluate('document.querySelector(\'#settings button[data-lang="ja"]\').click()');
+  await failInit.waitFor('document.documentElement.lang === "ja"');
+  assert.deepEqual(await failInit.evaluate(`({
+    isActive: Boolean(window.AlibaiDesktopUI?.isActive?.()),
+    calls: [...window.__initFail.calls],
+    docLang: document.documentElement.lang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    urlLang: new URL(location.href).searchParams.get("lang"),
+  })`), {
+    isActive: false,
+    calls: [],
+    docLang: "ja",
+    storageLang: "ja",
+    urlLang: "ja",
+  });
+  assert.deepEqual(failInitErrors, [], `unexpected init-failure fallback errors: ${failInitErrors.join("; ")}`);
+
+  // ── Part 3: Disk ko + URL ?lang=ja mismatch, explicit ja re-select, explicit en save + reload, and post-failure URL consistency ──
+  const urlWaiters = [];
+  const urlErrors = [];
+  const urlRace = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (urlWaiters.length) urlWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") urlErrors.push(params.exceptionDetails?.text || "exception");
+  });
+  await urlRace.send("Page.enable");
+  await urlRace.send("Runtime.enable");
+  await urlRace.send("Emulation.setDeviceMetricsOverride", { width: 1060, height: 780, deviceScaleFactor: 2, mobile: false });
+  await urlRace.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      if (!sessionStorage.getItem("__qaDiskLang")) sessionStorage.setItem("__qaDiskLang", "ko");
+      window.__urlLang = {
+        get diskLang() { return sessionStorage.getItem("__qaDiskLang"); },
+        set diskLang(v) { sessionStorage.setItem("__qaDiskLang", v); },
+        calls: [],
+        failNextSave: false,
+      };
+      window.__TAURI__ = {
+        event: { listen: async () => () => {} },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: window.__urlLang.diskLang,
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") {
+              return {
+                status: "installed_bundled",
+                linkPath: "/usr/local/bin/alibai",
+                targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+                bundledVersion: "0.10.0",
+                canReplaceDirectly: true,
+                requiresPrivilege: false,
+                isAdminUser: true,
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+              };
+            }
+            if (cmd === "set_desktop_language") {
+              window.__urlLang.calls.push(args?.language);
+              if (window.__urlLang.failNextSave) {
+                window.__urlLang.failNextSave = false;
+                throw new Error("EACCES: desktop.json read-only");
+              }
+              window.__urlLang.diskLang = args?.language ?? window.__urlLang.diskLang;
+              return { language: window.__urlLang.diskLang };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  // 3a. Disk ko + URL ?lang=ja -> pre-save displays ja without writing disk -> explicit ja popover click persists ja via IPC
+  const u1Loaded = new Promise((resolve) => urlWaiters.push(resolve));
+  await urlRace.send("Page.navigate", { url: `${url}?lang=ja` });
+  await u1Loaded;
+  await urlRace.waitFor('window.AlibaiDesktopUI?.isActive?.()');
+
+  assert.deepEqual(await urlRace.evaluate(`({
+    docLang: document.documentElement.lang,
+    diskLang: window.__urlLang.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    urlLang: new URL(location.href).searchParams.get("lang"),
+    calls: [...window.__urlLang.calls],
+  })`), {
+    docLang: "ja",
+    diskLang: "ko",
+    storageLang: null,
+    urlLang: "ja",
+    calls: [],
+  });
+
+  await urlRace.evaluate('document.querySelector(\'#settings button[data-lang="ja"]\').click()');
+  await urlRace.waitFor('window.__urlLang.diskLang === "ja"');
+  assert.deepEqual(await urlRace.evaluate(`({
+    docLang: document.documentElement.lang,
+    diskLang: window.__urlLang.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    urlLang: new URL(location.href).searchParams.get("lang"),
+    calls: [...window.__urlLang.calls],
+  })`), {
+    docLang: "ja",
+    diskLang: "ja",
+    storageLang: "ja",
+    urlLang: "ja",
+    calls: ["ja"],
+  });
+
+  // 3b. Same mismatch via Settings General: disk ko + URL ?lang=ja -> explicit ja click in Settings persists ja via IPC
+  await urlRace.evaluate('sessionStorage.setItem("__qaDiskLang", "ko"); localStorage.removeItem("alibai-lang");');
+  const u2Loaded = new Promise((resolve) => urlWaiters.push(resolve));
+  await urlRace.send("Page.navigate", { url: `${url}?lang=ja` });
+  await u2Loaded;
+  await urlRace.waitFor('window.AlibaiDesktopUI?.isActive?.()');
+  await urlRace.evaluate('document.getElementById("settings-toggle").click()');
+  await urlRace.waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "一般"');
+  assert.equal(await urlRace.evaluate('window.__urlLang.diskLang'), "ko");
+
+  await urlRace.evaluate('const b = document.querySelector(\'button[data-st-lang="ja"]\'); b.focus(); b.click();');
+  await urlRace.waitFor('window.__urlLang.diskLang === "ja" && !document.querySelector(\'button[data-st-lang="ja"]\').disabled');
+  assert.deepEqual(await urlRace.evaluate(`({
+    calls: [...window.__urlLang.calls],
+    diskLang: window.__urlLang.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    docLang: document.documentElement.lang,
+    urlLang: new URL(location.href).searchParams.get("lang"),
+    activeStLang: document.activeElement?.dataset?.stLang ?? null,
+  })`), {
+    calls: ["ja"],
+    diskLang: "ja",
+    storageLang: "ja",
+    docLang: "ja",
+    urlLang: "ja",
+    activeStLang: "ja",
+  });
+
+  // 3c. Disk ko + URL ?lang=ja -> explicit en save updates disk/localStorage/UI/URL -> reload preserves en -> subsequent failed ko save keeps all 4 at en
+  await urlRace.evaluate('sessionStorage.setItem("__qaDiskLang", "ko"); localStorage.removeItem("alibai-lang");');
+  const u3Loaded = new Promise((resolve) => urlWaiters.push(resolve));
+  await urlRace.send("Page.navigate", { url: `${url}?lang=ja` });
+  await u3Loaded;
+  await urlRace.waitFor('window.AlibaiDesktopUI?.isActive?.()');
+  await urlRace.evaluate('document.getElementById("settings-toggle").click()');
+  await urlRace.waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "一般"');
+
+  await urlRace.evaluate('document.querySelector(\'button[data-st-lang="en"]\').click()');
+  await urlRace.waitFor('document.documentElement.lang === "en" && document.querySelector(".al-settings-pane-title")?.textContent === "General"');
+  assert.deepEqual(await urlRace.evaluate(`({
+    calls: [...window.__urlLang.calls],
+    diskLang: window.__urlLang.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    docLang: document.documentElement.lang,
+    urlLang: new URL(location.href).searchParams.get("lang"),
+  })`), {
+    calls: ["en"],
+    diskLang: "en",
+    storageLang: "en",
+    docLang: "en",
+    urlLang: "en",
+  });
+
+  // Reload page -> stale ?lang=ja must NOT override saved en
+  const u3Reloaded = new Promise((resolve) => urlWaiters.push(resolve));
+  await urlRace.send("Page.reload", { ignoreCache: true });
+  await u3Reloaded;
+  await urlRace.waitFor('window.AlibaiDesktopUI?.isActive?.()');
+  assert.deepEqual(await urlRace.evaluate(`({
+    calls: [...window.__urlLang.calls],
+    diskLang: window.__urlLang.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    docLang: document.documentElement.lang,
+    urlLang: new URL(location.href).searchParams.get("lang"),
+  })`), {
+    calls: [],
+    diskLang: "en",
+    storageLang: "en",
+    docLang: "en",
+    urlLang: "en",
+  });
+
+  // Subsequent failed ko save from Settings General AND #settings popover must keep UI, disk, localStorage, AND URL all at en
+  await urlRace.evaluate('document.getElementById("settings-toggle").click()');
+  await urlRace.waitFor('document.querySelector(".al-settings-pane-title")?.textContent === "General"');
+  await urlRace.evaluate('window.__urlLang.failNextSave = true; document.querySelector(\'button[data-st-lang="ko"]\').click();');
+  await urlRace.waitFor('Boolean(document.querySelector(\'[data-st-lang-error="true"]\'))');
+  assert.deepEqual(await urlRace.evaluate(`({
+    calls: [...window.__urlLang.calls],
+    diskLang: window.__urlLang.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    docLang: document.documentElement.lang,
+    paneTitle: document.querySelector(".al-settings-pane-title")?.textContent,
+    urlLang: new URL(location.href).searchParams.get("lang"),
+  })`), {
+    calls: ["ko"],
+    diskLang: "en",
+    storageLang: "en",
+    docLang: "en",
+    paneTitle: "General",
+    urlLang: "en",
+  });
+
+  await urlRace.evaluate('window.__urlLang.failNextSave = true; document.querySelector(\'#settings button[data-lang="ko"]\').click();');
+  await urlRace.waitFor('window.__urlLang.calls.length === 2 && !document.querySelector(\'#settings button[data-lang="ko"]\').disabled');
+  assert.deepEqual(await urlRace.evaluate(`({
+    calls: [...window.__urlLang.calls],
+    diskLang: window.__urlLang.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    docLang: document.documentElement.lang,
+    paneTitle: document.querySelector(".al-settings-pane-title")?.textContent,
+    urlLang: new URL(location.href).searchParams.get("lang"),
+  })`), {
+    calls: ["ko", "ko"],
+    diskLang: "en",
+    storageLang: "en",
+    docLang: "en",
+    paneTitle: "General",
+    urlLang: "en",
+  });
+
+  // Onboarding Welcome switcher also preserves URL on failure and syncs URL on success
+  await urlRace.evaluate('window.AlibaiDesktopUI.openOnboarding()');
+  await urlRace.waitFor('Boolean(document.querySelector(\'button[data-ob-lang="ko"]\'))');
+  await urlRace.evaluate('window.__urlLang.failNextSave = true; document.querySelector(\'button[data-ob-lang="ko"]\').click();');
+  await urlRace.waitFor('Boolean(document.querySelector(\'[data-st-lang-error="true"]\'))');
+  assert.deepEqual(await urlRace.evaluate(`({
+    diskLang: window.__urlLang.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    docLang: document.documentElement.lang,
+    urlLang: new URL(location.href).searchParams.get("lang"),
+  })`), {
+    diskLang: "en",
+    storageLang: "en",
+    docLang: "en",
+    urlLang: "en",
+  });
+  await urlRace.evaluate('document.querySelector(\'button[data-ob-lang="ja"]\').click()');
+  await urlRace.waitFor('document.documentElement.lang === "ja" && window.__urlLang.diskLang === "ja"');
+  assert.deepEqual(await urlRace.evaluate(`({
+    diskLang: window.__urlLang.diskLang,
+    storageLang: localStorage.getItem("alibai-lang"),
+    docLang: document.documentElement.lang,
+    urlLang: new URL(location.href).searchParams.get("lang"),
+  })`), {
+    diskLang: "ja",
+    storageLang: "ja",
+    docLang: "ja",
+    urlLang: "ja",
+  });
+  assert.deepEqual(urlErrors, [], `unexpected URL-race errors: ${urlErrors.join("; ")}`);
+});
