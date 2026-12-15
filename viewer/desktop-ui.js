@@ -2151,6 +2151,7 @@
       if (reason === "pending_dir_replaced") return t("stCleanupReasonPendingDirReplaced");
       if (reason === "modified_pending_artifact") return t("stCleanupReasonModifiedPendingArtifact");
       if (reason === "unexpected_pending_entry") return t("stCleanupReasonUnexpectedPendingEntry");
+      if (reason === "still_referenced") return t("stCleanupReasonStillReferenced");
       return t("stCleanupReasonOwnershipUncertain");
     }
 

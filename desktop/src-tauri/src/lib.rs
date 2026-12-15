@@ -185,7 +185,7 @@ pub(crate) fn macos_reduce_transparency() -> bool {
     false
 }
 
-fn is_local_viewer_url(current: Option<&Url>, sidecar_url: Option<&Url>) -> bool {
+pub(crate) fn is_local_viewer_url(current: Option<&Url>, sidecar_url: Option<&Url>) -> bool {
     let (Some(url), Some(expected)) = (current, sidecar_url) else {
         return false;
     };
@@ -912,6 +912,7 @@ pub fn run() {
             retry_sidecar_startup,
             quit_desktop_app,
             export::print_report_html,
+            export::register_html_export,
             export::reveal_in_finder
         ])
         .setup(|app| {
@@ -1154,6 +1155,7 @@ mod origin_tests {
             "get_autostart_enabled",
             "set_autostart_enabled",
             "print_report_html",
+            "register_html_export",
             "reveal_in_finder",
             "get_desktop_state",
             "set_desktop_language",

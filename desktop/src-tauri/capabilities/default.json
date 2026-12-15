@@ -26,6 +26,7 @@
     "allow-set-auto-check-updates",
     "allow-get-reduce-transparency",
     "allow-print-report-html",
+    "allow-register-html-export",
     "allow-reveal-in-finder"
   ]
 }

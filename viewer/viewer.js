@@ -833,6 +833,35 @@ async function requestPendingCleanup() {
   return response.json();
 }
 
+async function runPendingCleanupRetry(button) {
+  if (button) {
+    button.disabled = true;
+    button.textContent = t("pendingLeftoverRetrying");
+  }
+  try {
+    const cleanupResult = await requestPendingCleanup();
+    await refreshRunsNow();
+    if (cleanupResult.failed?.length || cleanupResult.pendingLeftovers?.length) {
+      showToast({ message: t("pendingLeftoverFailed"), tone: "error", key: "pendingLeftoverFailed" });
+    } else if (cleanupResult.restored?.length) {
+      showToast({ message: t("pendingLeftoverRestored"), tone: "success", key: "pendingLeftoverRestored" });
+    } else if (!cleanupResult.removed?.length && cleanupResult.skipped?.some((entry) => entry.reason === "still_referenced")) {
+      showToast({ message: t("pendingLeftoverPreserved"), tone: "success", key: "pendingLeftoverPreserved" });
+    } else {
+      showToast({ message: t("pendingLeftoverCleaned"), tone: "success", key: "pendingLeftoverCleaned" });
+    }
+    return cleanupResult;
+  } catch {
+    showToast({ message: t("pendingLeftoverFailed"), tone: "error", key: "pendingLeftoverFailed" });
+    return null;
+  } finally {
+    if (button?.isConnected) {
+      button.disabled = false;
+      button.textContent = t("pendingLeftoverRetry");
+    }
+  }
+}
+
 async function requestRunItemsDeletion(payload) {
   const response = await fetch("./api/runs/items/delete", {
     method: "POST",
@@ -1610,23 +1639,8 @@ function showList(preservedState = null) {
   const pendingList = el("ul", "");
   const pendingRetryBtn = el("button", "evidence-button", t("pendingLeftoverRetry"));
   pendingRetryBtn.type = "button";
-  pendingRetryBtn.addEventListener("click", async () => {
-    pendingRetryBtn.disabled = true;
-    pendingRetryBtn.textContent = t("pendingLeftoverRetrying");
-    try {
-      const cleanupResult = await requestPendingCleanup();
-      await refreshRunsNow();
-      if (cleanupResult.failed?.length || cleanupResult.pendingLeftovers?.length) {
-        showToast({ message: t("pendingLeftoverFailed"), tone: "error", key: "pendingLeftoverFailed" });
-      } else {
-        showToast({ message: t("pendingLeftoverCleaned"), tone: "success", key: "pendingLeftoverCleaned" });
-      }
-    } catch {
-      showToast({ message: t("pendingLeftoverFailed"), tone: "error", key: "pendingLeftoverFailed" });
-    } finally {
-      pendingRetryBtn.disabled = false;
-      pendingRetryBtn.textContent = t("pendingLeftoverRetry");
-    }
+  pendingRetryBtn.addEventListener("click", () => {
+    void runPendingCleanupRetry(pendingRetryBtn);
   });
   const pendingBanner = el("section", "pending-cleanup-banner",
     el("div", "pending-cleanup-banner-copy", pendingTitle, pendingList),
@@ -2399,6 +2413,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
           const deletedCount = result.deletedIds.length;
           const failedScreenshots = Array.isArray(result.failedScreenshots) ? result.failedScreenshots : [];
           if (result.partialCleanupFailure || failedScreenshots.length > 0) {
+            void refreshRunsNow();
             const fileNames = failedScreenshots.map(pathBasename).filter(Boolean).join(", ");
             const key = deletedCount === 1 && failedScreenshots.length === 1
               ? "timelineItemsDeletedPartialWarningOne"
@@ -2418,6 +2433,11 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
               values,
               title: detailTitle,
               timeoutMs: DOWNLOAD_TOAST_TIMEOUT_MS,
+              action: {
+                label: t("pendingLeftoverRetry"),
+                key: "pendingLeftoverRetry",
+                onClick: (btn) => { void runPendingCleanupRetry(btn); },
+              },
             });
           } else {
             showToast({
@@ -2711,9 +2731,46 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
 
   updateNavigation();
   mountEvidence();
+  const casePendingTitle = el("strong", "");
+  const casePendingList = el("ul", "");
+  const casePendingRetryBtn = el("button", "evidence-button", t("pendingLeftoverRetry"));
+  casePendingRetryBtn.type = "button";
+  casePendingRetryBtn.addEventListener("click", () => {
+    void runPendingCleanupRetry(casePendingRetryBtn);
+  });
+  const casePendingBanner = el("section", "pending-cleanup-banner",
+    el("div", "pending-cleanup-banner-copy", casePendingTitle, casePendingList),
+    casePendingRetryBtn);
+  casePendingBanner.setAttribute("role", "status");
+  casePendingBanner.hidden = true;
+  function syncCasePendingBanner() {
+    if (demoRunsUrl) {
+      casePendingBanner.hidden = true;
+      casePendingBanner.remove();
+      return;
+    }
+    const matchingLeftovers = (files?.pendingLeftovers ?? []).filter(
+      (item) => item.runId === run.id || item.id === run.id || (typeof item.id === "string" && item.id.startsWith(`${run.id}/`)),
+    );
+    if (matchingLeftovers.length === 0) {
+      casePendingBanner.hidden = true;
+      casePendingBanner.remove();
+      return;
+    }
+    casePendingBanner.hidden = false;
+    casePendingTitle.textContent = t(matchingLeftovers.length === 1 ? "pendingLeftoverOne" : "pendingLeftoverMany", {
+      count: formats.count.format(matchingLeftovers.length),
+    });
+    casePendingList.replaceChildren(...matchingLeftovers.map((item) => el("li", "", item.title || item.id)));
+    if (!casePendingRetryBtn.disabled) casePendingRetryBtn.textContent = t("pendingLeftoverRetry");
+    if (!casePendingBanner.isConnected && navigation.isConnected) {
+      navigation.after(casePendingBanner);
+    }
+  }
   const announcement = el("span", "sr-only");
   announcement.setAttribute("role", "status");
   caseDetail.append(headerSpacer, summary, navigation, evidence, announcement);
+  syncCasePendingBanner();
   app.append(caseDetail);
 
   resizeObserver?.observe(headerSpacer);
@@ -2732,6 +2789,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     const latest = files.runs.find(({ id }) => id === run.id);
     if (!latest) return render();
     updateNavigation();
+    syncCasePendingBanner();
     if (sameData(run, latest)) return;
     const exhibitsChanged = run.platform !== latest.platform ||
       !sameData(run.steps, latest.steps) || !sameData(run.checks, latest.checks);
@@ -2927,6 +2985,7 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
   let barPausedByFocus = false;
   let pendingDownloadResolve = null;
   let pendingDownloadTimer = null;
+  let activeHtmlExportRequestId = null;
 
   const restoredBar = preservedExportBarStates.get(run.id);
   if (restoredBar) {
@@ -3177,33 +3236,53 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
     barData = null;
     exportStatus.textContent = t("preparingReport");
     updateSelection();
+    const requestId = print ? null : crypto.randomUUID();
     try {
       const group = state.view === "grouped" ? state.groupBy : undefined;
       const snapshotSelected = new Set(selected);
       if (!print && desktopInvoke) {
+        activeHtmlExportRequestId = requestId;
         let downloadEventPayload = null;
+        let downloadSettled = false;
+        let startDownloadTimeout = () => {};
         const waitForDownload = new Promise((resolve) => {
           pendingDownloadResolve = (payload) => {
+            if (downloadSettled || activeHtmlExportRequestId !== requestId) return false;
+            if (!payload || typeof payload.requestId !== "string" || payload.requestId !== requestId) {
+              return false;
+            }
+            downloadSettled = true;
             clearTimeout(pendingDownloadTimer);
             pendingDownloadTimer = null;
             pendingDownloadResolve = null;
+            activeHtmlExportRequestId = null;
             downloadEventPayload = payload;
             resolve(payload);
+            return true;
           };
-          const waitMs = Number.isFinite(exportReport.desktopDownloadTimeoutMs) && exportReport.desktopDownloadTimeoutMs > 0
-            ? exportReport.desktopDownloadTimeoutMs
-            : 8000;
-          pendingDownloadTimer = setTimeout(() => {
-            pendingDownloadTimer = null;
-            pendingDownloadResolve = null;
-            resolve(null);
-          }, waitMs);
+          startDownloadTimeout = () => {
+            if (downloadSettled || activeHtmlExportRequestId !== requestId) return;
+            const waitMs = Number.isFinite(exportReport.desktopDownloadTimeoutMs) && exportReport.desktopDownloadTimeoutMs > 0
+              ? exportReport.desktopDownloadTimeoutMs
+              : 8000;
+            pendingDownloadTimer = setTimeout(() => {
+              if (downloadSettled) return;
+              downloadSettled = true;
+              pendingDownloadTimer = null;
+              if (activeHtmlExportRequestId === requestId) {
+                activeHtmlExportRequestId = null;
+                pendingDownloadResolve = null;
+              }
+              resolve(null);
+            }, waitMs);
+          };
         });
-        const result = await exportReport(run, exhibits, snapshotSelected, false, group);
+        const result = await exportReport(run, exhibits, snapshotSelected, false, group, { requestId });
+        startDownloadTimeout();
         const eventResult = await waitForDownload;
         exporting = false;
         preparingKind = null;
-        if (eventResult?.success) {
+        if (eventResult?.success && eventResult.requestId === requestId) {
           showBarSuccess({
             kind: "html",
             path: eventResult.path || "",
@@ -3216,10 +3295,10 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
         return;
       }
 
-      const result = await exportReport(run, exhibits, snapshotSelected, print, group);
+      const result = await exportReport(run, exhibits, snapshotSelected, print, group, requestId ? { requestId } : undefined);
       exporting = false;
       preparingKind = null;
-      if (print || result?.confirmed === true) {
+      if (print || (result?.confirmed === true && result?.requestId === requestId)) {
         showBarSuccess({
           kind: print ? "pdf" : "html",
           path: result?.path || "",
@@ -3237,7 +3316,10 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
         clearTimeout(pendingDownloadTimer);
         pendingDownloadTimer = null;
       }
-      pendingDownloadResolve = null;
+      if (requestId && activeHtmlExportRequestId === requestId) {
+        activeHtmlExportRequestId = null;
+        pendingDownloadResolve = null;
+      }
       exporting = false;
       preparingKind = null;
       showBarFailure({ kind: print ? "pdf" : "html" });
@@ -3249,22 +3331,17 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
 
   activeExportBarHandler = {
     handleDownloadFinished(payload) {
+      const eventRequestId = typeof payload?.requestId === "string" ? payload.requestId.trim() : "";
+      if (!activeHtmlExportRequestId || !pendingDownloadResolve || !eventRequestId || eventRequestId !== activeHtmlExportRequestId) {
+        // Ignore stray or stale completion events when no matching HTML export request is pending.
+        return false;
+      }
       const success = Boolean(payload?.success);
       const fullPath = typeof payload?.path === "string" && payload.path.trim() ? payload.path.trim() : "";
       const displayPath = typeof payload?.displayPath === "string" && payload.displayPath.trim()
         ? payload.displayPath.trim()
         : fullPath;
-      if (pendingDownloadResolve) {
-        pendingDownloadResolve({ success, path: fullPath, displayPath });
-        return true;
-      }
-      if (!remote.isConnected || editMode) return false;
-      if (success) {
-        showBarSuccess({ kind: "html", path: fullPath, displayPath });
-      } else {
-        showBarFailure({ kind: "html" });
-      }
-      return true;
+      return pendingDownloadResolve({ requestId: eventRequestId, success, path: fullPath, displayPath });
     },
     refreshLocale() {
       if (!remote.isConnected) return;
@@ -3365,6 +3442,7 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
         pendingDownloadTimer = null;
       }
       pendingDownloadResolve = null;
+      activeHtmlExportRequestId = null;
       if (activeExportBarHandler) activeExportBarHandler = null;
     },
   };
@@ -4555,40 +4633,7 @@ function showToast({ message, tone = "info", key = null, values = null, action =
 }
 
 function showDownloadToast(payload) {
-  if (activeExportBarHandler?.handleDownloadFinished?.(payload)) {
-    return;
-  }
-  const success = Boolean(payload?.success);
-  const fullPath = typeof payload?.path === "string" && payload.path.trim() ? payload.path.trim() : "";
-  const displayPath = typeof payload?.displayPath === "string" && payload.displayPath.trim()
-    ? payload.displayPath.trim()
-    : fullPath;
-  const titleText = t(success ? "downloadSavedTitle" : "downloadFailedTitle");
-  const shortName = displayPath ? pathBasename(displayPath) : "";
-  const message = shortName ? `${titleText} · ${shortName}` : titleText;
-  const timeoutMs = Number.isFinite(showDownloadToast.autoDismissMs) && showDownloadToast.autoDismissMs > 0
-    ? showDownloadToast.autoDismissMs
-    : DOWNLOAD_TOAST_TIMEOUT_MS;
-  showToast({
-    message,
-    tone: success ? "success" : "error",
-    key: shortName ? null : (success ? "downloadSavedTitle" : "downloadFailedTitle"),
-    timeoutMs,
-    action: success && fullPath && desktopInvoke ? {
-      label: t("revealInFinder"),
-      key: "revealInFinder",
-      onClick: async (btn) => {
-        btn.disabled = true;
-        try {
-          await desktopInvoke("reveal_in_finder", { path: fullPath });
-        } catch {
-          showToast({ message: t("revealInFinderError"), tone: "error", key: "revealInFinderError" });
-        } finally {
-          btn.disabled = false;
-        }
-      },
-    } : null,
-  });
+  return Boolean(activeExportBarHandler?.handleDownloadFinished?.(payload));
 }
 showDownloadToast.autoDismissMs = EXPORT_BAR_SUCCESS_TIMEOUT_MS;
 
@@ -4598,7 +4643,7 @@ if (desktopListen) {
     void refreshRunsNow();
   }).catch(() => {});
   desktopListen("alibai://download-finished", (event) => {
-    showDownloadToast(event?.payload ?? {});
+    activeExportBarHandler?.handleDownloadFinished?.(event?.payload ?? {});
   }).catch(() => {});
 }
 
