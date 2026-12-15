@@ -13,6 +13,11 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 pub const DEFAULT_CLI_LINK_PATH: &str = "/usr/local/bin/alibai";
 pub const CLI_LINK_PATH_ENV: &str = "ALIBAI_CLI_LINK_PATH";
 pub const CLI_EXTRA_DIRS_ENV: &str = "ALIBAI_CLI_EXTRA_DIRS";
+pub const CLI_MANAGED_DIR_ENV: &str = "ALIBAI_CLI_MANAGED_DIR";
+pub const MANAGED_CLI_CURRENT_NAME: &str = "current";
+pub const MANAGED_CLI_VERSIONS_DIR: &str = "versions";
+pub const MANAGED_CLI_STAGING_DIR: &str = "staging";
+pub const MANAGED_CLI_STATE_FILE: &str = "state.json";
 pub const NPM_UNINSTALL_COMMAND: &str = "npm uninstall -g alibai";
 const EXTRA_SEARCH_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -31,13 +36,13 @@ fn cli_install_receipt_path() -> Option<PathBuf> {
         .map(|dir| dir.join(CLI_INSTALL_RECEIPT_FILE))
 }
 
-fn load_cli_install_receipt() -> Option<CliInstallReceipt> {
+pub(crate) fn load_cli_install_receipt() -> Option<CliInstallReceipt> {
     let path = cli_install_receipt_path()?;
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn save_cli_install_receipt(link_path: &Path, target_path: &Path) {
+pub(crate) fn save_cli_install_receipt(link_path: &Path, target_path: &Path) {
     let Some(path) = cli_install_receipt_path() else {
         return;
     };
@@ -118,10 +123,25 @@ pub enum InstallOutcome {
 pub enum CliStatusKind {
     NotInstalled,
     InstalledBundled,
+    InstalledStandalone,
     BrokenSymlink,
     ExistingNpm,
     ExistingOther,
     SidecarMissing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliSourceKind {
+    Bundled,
+    Standalone,
+}
+
+pub fn is_app_managed_status(status: CliStatusKind) -> bool {
+    matches!(
+        status,
+        CliStatusKind::InstalledBundled | CliStatusKind::InstalledStandalone
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -140,6 +160,10 @@ pub struct CliStatus {
     pub target_path: Option<String>,
     pub bundled_path: Option<String>,
     pub bundled_version: Option<String>,
+    pub active_version: Option<String>,
+    pub cli_source: Option<CliSourceKind>,
+    pub managed_cli_path: Option<String>,
+    pub managed_cli_version: Option<String>,
     pub existing_path: Option<String>,
     pub existing_version: Option<String>,
     pub existing_kind: Option<ExistingCliKind>,
@@ -318,8 +342,145 @@ pub fn current_user_is_admin() -> bool {
     true
 }
 
-fn current_home_dir() -> Option<PathBuf> {
+pub(crate) fn current_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
+}
+
+pub fn managed_cli_root_dir_from(
+    env_override: Option<&str>,
+    home: Option<&Path>,
+    xdg_data_home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        let path = Path::new(trimmed);
+        if !trimmed.is_empty() && path.is_absolute() {
+            return Some(path.to_path_buf());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = xdg_data_home;
+        home.filter(|h| h.is_absolute()).map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("dev.alibai.desktop")
+                .join("cli")
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let base = xdg_data_home
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
+            .map(PathBuf::from)
+            .or_else(|| {
+                home.filter(|h| h.is_absolute())
+                    .map(|h| h.join(".local").join("share"))
+            })?;
+        Some(base.join("dev.alibai.desktop").join("cli"))
+    }
+}
+
+pub fn managed_cli_root_dir_for_home(home: Option<&Path>) -> Option<PathBuf> {
+    let env_override = std::env::var(CLI_MANAGED_DIR_ENV).ok();
+    let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();
+    managed_cli_root_dir_from(env_override.as_deref(), home, xdg_data_home.as_deref())
+}
+
+pub fn managed_cli_root_dir() -> Option<PathBuf> {
+    let home = current_home_dir();
+    managed_cli_root_dir_for_home(home.as_deref())
+}
+
+pub fn managed_cli_current_link(root: &Path) -> PathBuf {
+    root.join(MANAGED_CLI_CURRENT_NAME)
+}
+
+pub fn managed_cli_versions_dir(root: &Path) -> PathBuf {
+    root.join(MANAGED_CLI_VERSIONS_DIR)
+}
+
+pub fn managed_cli_staging_dir(root: &Path) -> PathBuf {
+    root.join(MANAGED_CLI_STAGING_DIR)
+}
+
+pub fn managed_cli_state_path(root: &Path) -> PathBuf {
+    root.join(MANAGED_CLI_STATE_FILE)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedManagedCli {
+    pub current_link: PathBuf,
+    pub canonical_bin: PathBuf,
+    pub version: Option<String>,
+}
+
+/// Validates an app-managed standalone CLI installation under `managed_root`.
+/// Strictly requires:
+/// - `managed_root` is a real directory (never a symlink)
+/// - `managed_root/current` is a symlink resolving to a regular executable file
+///   strictly inside `managed_root/versions/<version>/bin/alibai`
+/// - When `probe_versions` is true, `<bin> --version` succeeds and returns valid semver.
+pub(crate) fn validate_managed_cli(
+    managed_root: Option<&Path>,
+    probe_versions: bool,
+) -> Option<ValidatedManagedCli> {
+    let root = managed_root?;
+    let root_meta = fs::symlink_metadata(root).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return None;
+    }
+
+    let current_link = managed_cli_current_link(root);
+    let current_meta = fs::symlink_metadata(&current_link).ok()?;
+    if !current_meta.file_type().is_symlink() {
+        return None;
+    }
+
+    let versions_dir = managed_cli_versions_dir(root);
+    let versions_meta = fs::symlink_metadata(&versions_dir).ok()?;
+    if versions_meta.file_type().is_symlink() || !versions_meta.is_dir() {
+        return None;
+    }
+    let versions_canon = fs::canonicalize(&versions_dir).ok()?;
+
+    let canonical_bin = fs::canonicalize(&current_link).ok()?;
+    if !canonical_bin.is_file() || !is_executable_file(&canonical_bin) {
+        return None;
+    }
+
+    // Strict containment: canonical_bin MUST be `<versions_canon>/<version>/bin/alibai`.
+    let rel = canonical_bin.strip_prefix(&versions_canon).ok()?;
+    let mut comps = rel.components();
+    let version_comp = match comps.next()? {
+        std::path::Component::Normal(v) => v.to_str()?,
+        _ => return None,
+    };
+    let bin_comp = match comps.next()? {
+        std::path::Component::Normal(b) => b.to_str()?,
+        _ => return None,
+    };
+    let exe_comp = match comps.next()? {
+        std::path::Component::Normal(e) => e.to_str()?,
+        _ => return None,
+    };
+    if comps.next().is_some() || version_comp.is_empty() || bin_comp != "bin" || exe_comp != "alibai"
+    {
+        return None;
+    }
+
+    let version = if probe_versions {
+        Some(probe_cli_version(&canonical_bin)?)
+    } else {
+        None
+    };
+
+    Some(ValidatedManagedCli {
+        current_link,
+        canonical_bin,
+        version,
+    })
 }
 
 fn normalize_dir_path(path: &Path) -> PathBuf {
@@ -733,7 +894,7 @@ pub fn classify_osascript_output(
 }
 
 #[cfg(target_os = "macos")]
-fn run_elevated_macos_install(shell_cmd: &str) -> ElevatedExecResult {
+pub(crate) fn run_elevated_macos_install(shell_cmd: &str) -> ElevatedExecResult {
     const PROMPT: &str = "Alibai needs administrator permission to install the 'alibai' command.";
     match Command::new("/usr/bin/osascript")
         .arg("-e")
@@ -762,7 +923,7 @@ fn run_elevated_macos_install(shell_cmd: &str) -> ElevatedExecResult {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run_elevated_macos_install(_shell_cmd: &str) -> ElevatedExecResult {
+pub(crate) fn run_elevated_macos_install(_shell_cmd: &str) -> ElevatedExecResult {
     ElevatedExecResult::Failed(
         "Elevated CLI installation is only supported on macOS.".to_owned(),
     )
@@ -776,7 +937,7 @@ fn default_extra_search_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-fn configured_extra_search_dirs() -> Vec<PathBuf> {
+pub(crate) fn configured_extra_search_dirs() -> Vec<PathBuf> {
     if let Ok(raw) = std::env::var(CLI_EXTRA_DIRS_ENV) {
         if raw.trim().is_empty() {
             return Vec::new();
@@ -828,7 +989,7 @@ fn collect_search_dirs(path_dirs: &[PathBuf], include_standard_dirs: bool) -> Ve
     collect_search_dirs_with_extra(path_dirs, &extra)
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -879,7 +1040,7 @@ fn validate_bundled_sidecar(
     }
 }
 
-fn points_to_canonical_target(candidate: &Path, expected_canonical: &Path) -> bool {
+pub(crate) fn points_to_canonical_target(candidate: &Path, expected_canonical: &Path) -> bool {
     fs::canonicalize(candidate)
         .map(|resolved| resolved == expected_canonical)
         .unwrap_or(false)
@@ -895,7 +1056,11 @@ fn describe_existing_target(candidate: &Path) -> Option<PathBuf> {
         .or_else(|| fs::read_link(candidate).ok())
 }
 
-fn is_broken_app_symlink(candidate: &Path) -> Option<PathBuf> {
+fn is_broken_app_symlink_with_context(
+    candidate: &Path,
+    managed_root: Option<&Path>,
+    receipt: Option<&CliInstallReceipt>,
+) -> Option<PathBuf> {
     let meta = fs::symlink_metadata(candidate).ok()?;
     if !meta.file_type().is_symlink() {
         return None;
@@ -909,10 +1074,17 @@ fn is_broken_app_symlink(candidate: &Path) -> Option<PathBuf> {
     let raw_target = fs::read_link(candidate).ok()?;
     let target_str = raw_target.to_string_lossy();
     if target_str.contains("Alibai.app") || target_str.contains("alibai-sidecar") {
-        Some(raw_target)
-    } else {
-        None
+        return Some(raw_target);
     }
+    if matches_recorded_receipt(candidate, &raw_target, receipt) {
+        return Some(raw_target);
+    }
+    if let Some(root) = managed_root {
+        if raw_target == managed_cli_current_link(root) || raw_target.starts_with(root) {
+            return Some(raw_target);
+        }
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -939,12 +1111,15 @@ fn matches_recorded_receipt(
         && raw_target == Path::new(&rec.target_path)
 }
 
-/// Strictly proves whether a symlink at `candidate` is owned by THIS Alibai desktop app.
+/// Strictly proves whether a symlink at `candidate` is owned by THIS Alibai desktop app
+/// (either pointing live to the bundled sidecar or validated app-managed standalone CLI,
+/// or matching an exact recorded install receipt when dangling).
 /// Never assumes ownership from a target path suffix heuristic, and never conflates
 /// permission/access errors with `NotFound`/dangling symlinks.
 fn probe_cli_symlink_ownership(
     candidate: &Path,
     sidecar_canonical: Option<&Path>,
+    managed_canonical: Option<&Path>,
     receipt: Option<&CliInstallReceipt>,
 ) -> SymlinkOwnershipProbe {
     let raw_target = match fs::read_link(candidate) {
@@ -955,7 +1130,11 @@ fn probe_cli_symlink_ownership(
 
     match fs::canonicalize(candidate) {
         Ok(canonical_target) => {
-            if sidecar_canonical.is_some_and(|expected| canonical_target == expected) {
+            let owned_sidecar =
+                sidecar_canonical.is_some_and(|expected| canonical_target == expected);
+            let owned_managed =
+                managed_canonical.is_some_and(|expected| canonical_target == expected);
+            if owned_sidecar || owned_managed {
                 SymlinkOwnershipProbe::OwnedLive(canonical_target)
             } else {
                 SymlinkOwnershipProbe::NotOwned {
@@ -980,8 +1159,13 @@ fn probe_cli_symlink_ownership(
     }
 }
 
-fn classify_existing_cli(candidate: &Path, resolved_target: Option<&Path>) -> ExistingCliKind {
-    if is_broken_app_symlink(candidate).is_some() {
+fn classify_existing_cli_with_context(
+    candidate: &Path,
+    resolved_target: Option<&Path>,
+    managed_root: Option<&Path>,
+    receipt: Option<&CliInstallReceipt>,
+) -> ExistingCliKind {
+    if is_broken_app_symlink_with_context(candidate, managed_root, receipt).is_some() {
         return ExistingCliKind::BrokenAppSymlink;
     }
 
@@ -1048,7 +1232,7 @@ pub fn is_legacy_outdated_version(version: Option<&str>) -> bool {
     (major, minor) < (0, 10)
 }
 
-fn probe_cli_version(binary: &Path) -> Option<String> {
+pub(crate) fn probe_cli_version(binary: &Path) -> Option<String> {
     if !is_executable_file(binary) {
         return None;
     }
@@ -1085,7 +1269,7 @@ fn probe_cli_version(binary: &Path) -> Option<String> {
     }
 }
 
-fn paths_refer_to_same_slot(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_refer_to_same_slot(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -1126,7 +1310,41 @@ pub fn inspect_cli_status_with_context(
     is_admin_user: bool,
     probe_versions: bool,
 ) -> CliStatus {
+    let managed_root = managed_cli_root_dir_for_home(home);
+    let receipt = load_cli_install_receipt();
+    inspect_cli_status_with_managed_root(
+        target_link,
+        sidecar_bin,
+        path_dirs,
+        extra_dirs,
+        home,
+        managed_root.as_deref(),
+        receipt.as_ref(),
+        is_admin_user,
+        probe_versions,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inspect_cli_status_with_managed_root(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    home: Option<&Path>,
+    managed_root: Option<&Path>,
+    receipt: Option<&CliInstallReceipt>,
+    is_admin_user: bool,
+    probe_versions: bool,
+) -> CliStatus {
     let requires_admin = target_link_requires_admin(target_link);
+    let managed_cli = validate_managed_cli(managed_root, probe_versions);
+    let managed_cli_path = managed_cli
+        .as_ref()
+        .map(|m| m.current_link.display().to_string());
+    let managed_cli_version = managed_cli.as_ref().and_then(|m| m.version.clone());
+    let managed_canonical = managed_cli.as_ref().map(|m| m.canonical_bin.as_path());
+
     let (sidecar_canonical, bundled_version) =
         match validate_bundled_sidecar(sidecar_bin, probe_versions) {
             Ok(validated) => validated,
@@ -1139,6 +1357,10 @@ pub fn inspect_cli_status_with_context(
                     target_path: None,
                     bundled_path: None,
                     bundled_version: None,
+                    active_version: None,
+                    cli_source: None,
+                    managed_cli_path,
+                    managed_cli_version,
                     existing_path: None,
                     existing_version: None,
                     existing_kind: None,
@@ -1172,32 +1394,43 @@ pub fn inspect_cli_status_with_context(
     // Walk PATH directories first, then standard extra directories, preserving exact
     // executable precedence: the FIRST matching `alibai` entry wins.
     let search_dirs = collect_search_dirs_with_extra(path_dirs, extra_dirs);
-    let mut winning_bundled: Option<PathBuf> = None;
-    let mut shadowed_non_bundled: Option<PathBuf> = None;
+    let mut winning_ours: Option<(PathBuf, CliSourceKind)> = None;
+    let mut shadowed_non_ours: Option<PathBuf> = None;
 
     for dir in &search_dirs {
         let candidate = dir.join("alibai");
         if fs::symlink_metadata(&candidate).is_err() {
             continue;
         }
+        if managed_canonical.is_some_and(|mc| points_to_canonical_target(&candidate, mc)) {
+            if winning_ours.is_none() {
+                winning_ours = Some((candidate, CliSourceKind::Standalone));
+            }
+            continue;
+        }
         if points_to_canonical_target(&candidate, &sidecar_canonical) {
-            if winning_bundled.is_none() {
-                winning_bundled = Some(candidate);
+            if winning_ours.is_none() {
+                winning_ours = Some((candidate, CliSourceKind::Bundled));
             }
             continue;
         }
 
-        // If a bundled CLI already won earlier in PATH, record this later non-bundled
+        // If an app-managed CLI already won earlier in PATH, record this later non-managed
         // entry only as informational `shadowed_path` instead of misclassifying primary status.
-        if winning_bundled.is_some() {
-            if shadowed_non_bundled.is_none() {
-                shadowed_non_bundled = Some(candidate);
+        if winning_ours.is_some() {
+            if shadowed_non_ours.is_none() {
+                shadowed_non_ours = Some(candidate);
             }
             continue;
         }
 
         let resolved_target = describe_existing_target(&candidate);
-        let kind = classify_existing_cli(&candidate, resolved_target.as_deref());
+        let kind = classify_existing_cli_with_context(
+            &candidate,
+            resolved_target.as_deref(),
+            managed_root,
+            receipt,
+        );
         let same_slot = paths_refer_to_same_slot(&candidate, target_link);
         let path_conflict = !same_slot;
         // Safety: only probe `--version` on recognized npm/Alibai CLI installations,
@@ -1221,6 +1454,10 @@ pub fn inspect_cli_status_with_context(
             target_path: resolved_target.as_ref().map(|p| p.display().to_string()),
             bundled_path: Some(sidecar_canonical.display().to_string()),
             bundled_version,
+            active_version: existing_version.clone(),
+            cli_source: None,
+            managed_cli_path,
+            managed_cli_version,
             existing_path: Some(candidate.display().to_string()),
             existing_version,
             existing_kind: Some(kind),
@@ -1242,24 +1479,52 @@ pub fn inspect_cli_status_with_context(
         };
     }
 
-    // If a bundled CLI won in PATH, report InstalledBundled immediately (alongside any shadowed path).
-    if let Some(existing_ours) = winning_bundled {
-        if shadowed_non_bundled.is_none()
+    // If an app-managed CLI (bundled or standalone) won in PATH, report it immediately.
+    if let Some((existing_ours, source)) = winning_ours {
+        let target_link_is_ours = points_to_canonical_target(target_link, &sidecar_canonical)
+            || managed_canonical.is_some_and(|mc| points_to_canonical_target(target_link, mc));
+        if shadowed_non_ours.is_none()
             && fs::symlink_metadata(target_link).is_ok()
-            && !points_to_canonical_target(target_link, &sidecar_canonical)
+            && !target_link_is_ours
         {
-            shadowed_non_bundled = Some(target_link.to_path_buf());
+            shadowed_non_ours = Some(target_link.to_path_buf());
         }
+        let (status, target_display, active_version) = match source {
+            CliSourceKind::Standalone => {
+                let raw_target = fs::read_link(&existing_ours)
+                    .ok()
+                    .unwrap_or_else(|| {
+                        managed_cli
+                            .as_ref()
+                            .map(|m| m.current_link.clone())
+                            .unwrap_or_else(|| sidecar_canonical.clone())
+                    });
+                (
+                    CliStatusKind::InstalledStandalone,
+                    raw_target.display().to_string(),
+                    managed_cli_version.clone(),
+                )
+            }
+            CliSourceKind::Bundled => (
+                CliStatusKind::InstalledBundled,
+                sidecar_canonical.display().to_string(),
+                bundled_version.clone(),
+            ),
+        };
         return CliStatus {
-            status: CliStatusKind::InstalledBundled,
+            status,
             link_path: existing_ours.display().to_string(),
-            target_path: Some(sidecar_canonical.display().to_string()),
+            target_path: Some(target_display),
             bundled_path: Some(sidecar_canonical.display().to_string()),
             bundled_version,
+            active_version,
+            cli_source: Some(source),
+            managed_cli_path,
+            managed_cli_version,
             existing_path: None,
             existing_version: None,
             existing_kind: None,
-            shadowed_path: shadowed_non_bundled.map(|p| p.display().to_string()),
+            shadowed_path: shadowed_non_ours.map(|p| p.display().to_string()),
             path_conflict: false,
             can_replace_directly: true,
             is_legacy_outdated: false,
@@ -1279,13 +1544,54 @@ pub fn inspect_cli_status_with_context(
 
     // Inspect target_link directly when its parent was not in search_dirs.
     if fs::symlink_metadata(target_link).is_ok() {
+        if managed_canonical.is_some_and(|mc| points_to_canonical_target(target_link, mc)) {
+            let raw_target = fs::read_link(target_link).ok().unwrap_or_else(|| {
+                managed_cli
+                    .as_ref()
+                    .map(|m| m.current_link.clone())
+                    .unwrap_or_else(|| sidecar_canonical.clone())
+            });
+            return CliStatus {
+                status: CliStatusKind::InstalledStandalone,
+                link_path: target_link.display().to_string(),
+                target_path: Some(raw_target.display().to_string()),
+                bundled_path: Some(sidecar_canonical.display().to_string()),
+                bundled_version,
+                active_version: managed_cli_version.clone(),
+                cli_source: Some(CliSourceKind::Standalone),
+                managed_cli_path,
+                managed_cli_version,
+                existing_path: None,
+                existing_version: None,
+                existing_kind: None,
+                shadowed_path: None,
+                path_conflict: false,
+                can_replace_directly: true,
+                is_legacy_outdated: false,
+                requires_admin,
+                is_admin_user,
+                user_scope_available: false,
+                user_scope_link_path: None,
+                manual_install_command: format_manual_install_command_with_force(
+                    target_link,
+                    &sidecar_canonical,
+                    true,
+                ),
+                npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                error: None,
+            };
+        }
         if points_to_canonical_target(target_link, &sidecar_canonical) {
             return CliStatus {
                 status: CliStatusKind::InstalledBundled,
                 link_path: target_link.display().to_string(),
                 target_path: Some(sidecar_canonical.display().to_string()),
                 bundled_path: Some(sidecar_canonical.display().to_string()),
-                bundled_version,
+                bundled_version: bundled_version.clone(),
+                active_version: bundled_version,
+                cli_source: Some(CliSourceKind::Bundled),
+                managed_cli_path,
+                managed_cli_version,
                 existing_path: None,
                 existing_version: None,
                 existing_kind: None,
@@ -1308,7 +1614,12 @@ pub fn inspect_cli_status_with_context(
         }
 
         let resolved_target = describe_existing_target(target_link);
-        let kind = classify_existing_cli(target_link, resolved_target.as_deref());
+        let kind = classify_existing_cli_with_context(
+            target_link,
+            resolved_target.as_deref(),
+            managed_root,
+            receipt,
+        );
         let existing_version = if probe_versions && kind == ExistingCliKind::Npm {
             probe_cli_version(target_link)
         } else {
@@ -1327,6 +1638,10 @@ pub fn inspect_cli_status_with_context(
             target_path: resolved_target.as_ref().map(|p| p.display().to_string()),
             bundled_path: Some(sidecar_canonical.display().to_string()),
             bundled_version,
+            active_version: existing_version.clone(),
+            cli_source: None,
+            managed_cli_path,
+            managed_cli_version,
             existing_path: Some(target_link.display().to_string()),
             existing_version,
             existing_kind: Some(kind),
@@ -1354,6 +1669,10 @@ pub fn inspect_cli_status_with_context(
         target_path: None,
         bundled_path: Some(sidecar_canonical.display().to_string()),
         bundled_version,
+        active_version: None,
+        cli_source: None,
+        managed_cli_path,
+        managed_cli_version,
         existing_path: None,
         existing_version: None,
         existing_kind: None,
@@ -1645,7 +1964,7 @@ where
     if options.user_scope {
         if initial.status != CliStatusKind::NotInstalled {
             return CliActionResult {
-                outcome: if initial.status == CliStatusKind::InstalledBundled {
+                outcome: if is_app_managed_status(initial.status) {
                     CliActionOutcomeKind::AlreadyInstalled
                 } else {
                     CliActionOutcomeKind::ExistingCommandFound
@@ -1703,7 +2022,7 @@ where
     }
 
     match initial.status {
-        CliStatusKind::InstalledBundled => {
+        CliStatusKind::InstalledBundled | CliStatusKind::InstalledStandalone => {
             if !options.replace_existing && !options.repair_only {
                 return CliActionResult {
                     outcome: CliActionOutcomeKind::AlreadyInstalled,
@@ -1941,7 +2260,7 @@ fn ensure_parent_and_create_symlink(target: &Path, link_path: &Path) -> std::io:
 /// Atomically replaces `link_path` with a symlink to `target` by creating a sibling
 /// temporary symlink and renaming it over `link_path`. If symlink creation or rename fails,
 /// any pre-existing file/symlink at `link_path` stays completely untouched.
-fn replace_symlink_atomic(target: &Path, link_path: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_symlink_atomic(target: &Path, link_path: &Path) -> std::io::Result<()> {
     let parent = link_path
         .parent()
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Link path has no parent"))?;
@@ -2160,6 +2479,116 @@ pub fn uninstall_cli(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ElevatedLinkError {
+    PermissionDenied {
+        message: String,
+        manual_command: String,
+    },
+    AuthCanceled,
+    Failed {
+        message: String,
+        manual_command: Option<String>,
+    },
+}
+
+/// Hardened one-time elevated symlink swap for transitioning a proven app-managed
+/// root-owned link (e.g. `/usr/local/bin/alibai`) to a new target such as the
+/// app-managed standalone CLI `current` pointer. Reuses the exact pre-auth TOCTOU
+/// expectation + ancestor symlink checks + atomic `mv -f` from `cli_install`.
+pub(crate) fn perform_elevated_link_to_target<F>(
+    link_to_update: &Path,
+    new_target: &Path,
+    expected_canonical_after: &Path,
+    is_admin_user: bool,
+    allow_override_for_qa: bool,
+    run_elevated: F,
+) -> Result<(), ElevatedLinkError>
+where
+    F: FnOnce(&str) -> ElevatedExecResult,
+{
+    if !is_admin_user {
+        return Err(ElevatedLinkError::PermissionDenied {
+            message: "This macOS account does not have administrator privileges.".to_owned(),
+            manual_command: format_manual_install_command_with_force(
+                link_to_update,
+                new_target,
+                true,
+            ),
+        });
+    }
+
+    let validated_link =
+        validate_elevated_link_path_with_policy(link_to_update, allow_override_for_qa).map_err(
+            |reason| ElevatedLinkError::Failed {
+                message: reason,
+                manual_command: Some(format_manual_install_command_with_force(
+                    link_to_update,
+                    new_target,
+                    true,
+                )),
+            },
+        )?;
+
+    let expectation = capture_elevated_target_expectation(&validated_link, true).map_err(|reason| {
+        ElevatedLinkError::Failed {
+            message: reason,
+            manual_command: Some(format_manual_install_command_with_force(
+                &validated_link,
+                new_target,
+                true,
+            )),
+        }
+    })?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unique_suffix = format!("{}-{nanos}", std::process::id());
+    let shell_cmd = build_elevated_install_shell_command_with_policy(
+        &validated_link,
+        new_target,
+        &expectation,
+        &unique_suffix,
+        allow_override_for_qa,
+    )
+    .map_err(|reason| ElevatedLinkError::Failed {
+        message: reason,
+        manual_command: None,
+    })?;
+
+    match run_elevated(&shell_cmd) {
+        ElevatedExecResult::Canceled => Err(ElevatedLinkError::AuthCanceled),
+        ElevatedExecResult::Failed(reason) => Err(ElevatedLinkError::Failed {
+            message: reason,
+            manual_command: Some(format_manual_install_command_with_force(
+                &validated_link,
+                new_target,
+                true,
+            )),
+        }),
+        ElevatedExecResult::Succeeded => {
+            if points_to_canonical_target(&validated_link, expected_canonical_after) {
+                Ok(())
+            } else {
+                Err(ElevatedLinkError::Failed {
+                    message: format!(
+                        "Administrator authorization completed, but {} could not be verified on disk.",
+                        validated_link.display()
+                    ),
+                    manual_command: Some(format_manual_install_command_with_force(
+                        &validated_link,
+                        new_target,
+                        true,
+                    )),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn uninstall_cli_with_receipt(
     target_link: &Path,
     sidecar_bin: Option<&Path>,
@@ -2168,9 +2597,30 @@ pub fn uninstall_cli_with_receipt(
     receipt: Option<&CliInstallReceipt>,
     probe_versions: bool,
 ) -> CliUninstallResult {
+    uninstall_cli_with_managed_root(
+        target_link,
+        sidecar_bin,
+        path_dirs,
+        extra_dirs,
+        None,
+        receipt,
+        probe_versions,
+    )
+}
+
+pub(crate) fn uninstall_cli_with_managed_root(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    managed_root: Option<&Path>,
+    receipt: Option<&CliInstallReceipt>,
+    probe_versions: bool,
+) -> CliUninstallResult {
     let sidecar_canonical = validate_bundled_sidecar(sidecar_bin, false)
         .ok()
         .map(|(canonical, _)| canonical);
+    let managed_canonical = validate_managed_cli(managed_root, false).map(|m| m.canonical_bin);
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.push(target_link.to_path_buf());
@@ -2188,6 +2638,7 @@ pub fn uninstall_cli_with_receipt(
     let mut removed = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
+    let mut failed_depends_on_managed = false;
 
     for candidate in candidates {
         let meta = match fs::symlink_metadata(&candidate) {
@@ -2218,7 +2669,12 @@ pub fn uninstall_cli_with_receipt(
         };
 
         if meta.file_type().is_symlink() {
-            match probe_cli_symlink_ownership(&candidate, sidecar_canonical.as_deref(), receipt) {
+            match probe_cli_symlink_ownership(
+                &candidate,
+                sidecar_canonical.as_deref(),
+                managed_canonical.as_deref(),
+                receipt,
+            ) {
                 SymlinkOwnershipProbe::Disappeared => continue,
                 SymlinkOwnershipProbe::AccessError(err) => {
                     let is_perm = err.kind() == ErrorKind::PermissionDenied;
@@ -2254,7 +2710,8 @@ pub fn uninstall_cli_with_receipt(
                         probe_cli_symlink_ownership(
                             &candidate,
                             sidecar_canonical.as_deref(),
-                            receipt
+                            managed_canonical.as_deref(),
+                            receipt,
                         ),
                         SymlinkOwnershipProbe::OwnedLive(_)
                             | SymlinkOwnershipProbe::OwnedDanglingReceipt(_)
@@ -2268,6 +2725,10 @@ pub fn uninstall_cli_with_receipt(
                         });
                         continue;
                     }
+                    let target_is_managed = managed_canonical
+                        .as_deref()
+                        .is_some_and(|mc| proven_target == mc)
+                        || managed_root.is_some_and(|mr| proven_target.starts_with(mr));
                     match fs::remove_file(&candidate) {
                         Ok(()) => {
                             removed.push(CliCleanupRemovedItem {
@@ -2279,6 +2740,9 @@ pub fn uninstall_cli_with_receipt(
                             // Already removed concurrently; treat as idempotent.
                         }
                         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                            if target_is_managed {
+                                failed_depends_on_managed = true;
+                            }
                             failed.push(CliCleanupFailedItem {
                                 path: candidate.display().to_string(),
                                 code: "permission_denied".to_owned(),
@@ -2290,6 +2754,9 @@ pub fn uninstall_cli_with_receipt(
                             });
                         }
                         Err(err) => {
+                            if target_is_managed {
+                                failed_depends_on_managed = true;
+                            }
                             failed.push(CliCleanupFailedItem {
                                 path: candidate.display().to_string(),
                                 code: "failed".to_owned(),
@@ -2304,7 +2771,12 @@ pub fn uninstall_cli_with_receipt(
                     let reason = if dangling || sidecar_canonical.is_none() {
                         CliCleanupItemReason::OwnershipUncertain
                     } else {
-                        match classify_existing_cli(&candidate, target.as_deref()) {
+                        match classify_existing_cli_with_context(
+                            &candidate,
+                            target.as_deref(),
+                            managed_root,
+                            receipt,
+                        ) {
                             ExistingCliKind::Npm => CliCleanupItemReason::SeparateNpmCli,
                             ExistingCliKind::BrokenAppSymlink => {
                                 CliCleanupItemReason::OwnershipUncertain
@@ -2332,7 +2804,8 @@ pub fn uninstall_cli_with_receipt(
         }
 
         // Preserve any non-symlink binary/file and report its exact path & reason.
-        let reason = match classify_existing_cli(&candidate, None) {
+        let reason = match classify_existing_cli_with_context(&candidate, None, managed_root, receipt)
+        {
             ExistingCliKind::Npm => CliCleanupItemReason::SeparateNpmCli,
             ExistingCliKind::BrokenAppSymlink => CliCleanupItemReason::OwnershipUncertain,
             ExistingCliKind::Other => CliCleanupItemReason::SeparateOtherCli,
@@ -2344,12 +2817,53 @@ pub fn uninstall_cli_with_receipt(
         });
     }
 
+    // Remove app-managed standalone CLI directory (versions, staging, current, state.json)
+    // as long as no failed symlink removal still points into it. Never delete if root is a symlink!
+    if !failed_depends_on_managed {
+        if let Some(root) = managed_root {
+            if let Ok(meta) = fs::symlink_metadata(root) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    match fs::remove_dir_all(root) {
+                        Ok(()) => {
+                            removed.push(CliCleanupRemovedItem {
+                                path: root.display().to_string(),
+                                target: None,
+                            });
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => {
+                            failed.push(CliCleanupFailedItem {
+                                path: root.display().to_string(),
+                                code: if err.kind() == ErrorKind::PermissionDenied {
+                                    "permission_denied"
+                                } else {
+                                    "failed"
+                                }
+                                .to_owned(),
+                                error: format!(
+                                    "Failed to remove managed standalone CLI directory {}: {err}",
+                                    root.display()
+                                ),
+                                manual_command: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let already_absent = removed.is_empty() && skipped.is_empty() && failed.is_empty();
-    let status = inspect_cli_status(
+    let home = current_home_dir();
+    let status = inspect_cli_status_with_managed_root(
         target_link,
         sidecar_bin,
         path_dirs,
         extra_dirs,
+        home.as_deref(),
+        managed_root,
+        receipt,
+        current_user_is_admin(),
         probe_versions,
     );
 
@@ -2367,17 +2881,28 @@ pub fn uninstall_current_cli() -> CliUninstallResult {
     let path_dirs = current_path_dirs();
     let extra_dirs = configured_extra_search_dirs();
     let sidecar = resolve_sidecar_path().ok();
+    let managed_root = managed_cli_root_dir();
     let receipt = load_cli_install_receipt();
-    let result = uninstall_cli_with_receipt(
+    let result = uninstall_cli_with_managed_root(
         &target_link,
         sidecar.as_deref(),
         &path_dirs,
         &extra_dirs,
+        managed_root.as_deref(),
         receipt.as_ref(),
         true,
     );
     for item in &result.removed {
         clear_cli_install_receipt_if_matches(Path::new(&item.path));
+    }
+    if let Some(ref rec) = receipt {
+        if let Some(ref root) = managed_root {
+            let rec_target = Path::new(&rec.target_path);
+            let rec_link = Path::new(&rec.link_path);
+            if rec_target.starts_with(root) && fs::symlink_metadata(rec_link).is_err() {
+                clear_cli_install_receipt_if_matches(rec_link);
+            }
+        }
     }
     result
 }
@@ -3835,6 +4360,128 @@ mod tests {
         );
 
         let _ = fs::set_permissions(&priv_bin, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_cli_supports_reinstall_broken_repair_fallback_and_cleanup_preserving_third_party() {
+        let root = make_temp_dir("standalone-lifecycle");
+        let sidecar = create_fake_binary(
+            &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let home = root.join("home");
+        let managed_root = managed_cli_root_dir_from(None, Some(&home), None).unwrap();
+        let standalone_bin = create_fake_binary(
+            &managed_root.join("versions/0.11.0/bin/alibai"),
+            "#!/bin/sh\necho 0.11.0\n",
+        );
+        let managed_current = managed_cli_current_link(&managed_root);
+        std::os::unix::fs::symlink(&standalone_bin, &managed_current).unwrap();
+
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target_link = bin_dir.join("alibai");
+        std::os::unix::fs::symlink(&managed_current, &target_link).unwrap();
+
+        // 1. Inspect recognizes InstalledStandalone with exact version & source
+        let st = inspect_cli_status_with_managed_root(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            Some(&managed_root),
+            None,
+            true,
+            true,
+        );
+        assert_eq!(st.status, CliStatusKind::InstalledStandalone);
+        assert_eq!(st.cli_source, Some(CliSourceKind::Standalone));
+        assert_eq!(st.active_version.as_deref(), Some("0.11.0"));
+        assert_eq!(st.bundled_version.as_deref(), Some("0.10.0"));
+
+        // 2. Reinstall resets cleanly to bundled sidecar (safe fallback)
+        let reinstalled = install_cli_with_runner(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            true,
+            CliInstallOptions {
+                replace_existing: true,
+                ..Default::default()
+            },
+            |_| ElevatedExecResult::Failed("should not elevate".to_owned()),
+        );
+        assert_eq!(reinstalled.outcome, CliActionOutcomeKind::Installed);
+        assert_eq!(reinstalled.status.status, CliStatusKind::InstalledBundled);
+        assert_eq!(
+            fs::canonicalize(&target_link).unwrap(),
+            fs::canonicalize(&sidecar).unwrap()
+        );
+
+        // 3. Broken standalone symlink falls back cleanly to bundled sidecar on repair
+        replace_symlink_atomic(&managed_current, &target_link).unwrap();
+        fs::remove_dir_all(managed_root.join("versions")).unwrap();
+        let broken = inspect_cli_status_with_managed_root(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            Some(&managed_root),
+            None,
+            true,
+            true,
+        );
+        assert_eq!(broken.status, CliStatusKind::BrokenSymlink);
+
+        let repaired = install_cli_with_runner(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            true,
+            CliInstallOptions {
+                repair_only: true,
+                ..Default::default()
+            },
+            |_| ElevatedExecResult::Failed("should not elevate".to_owned()),
+        );
+        assert_eq!(repaired.outcome, CliActionOutcomeKind::Repaired);
+        assert_eq!(repaired.status.status, CliStatusKind::InstalledBundled);
+
+        // 4. Cleanup removes leftover managed_root + app symlink while preserving third-party npm CLI
+        let other_bin = root.join("npm-bin");
+        fs::create_dir_all(&other_bin).unwrap();
+        let npm_cli = create_fake_binary(
+            &root.join("node_modules/alibai/dist/cli.js"),
+            "#!/bin/sh\necho 0.9.5\n",
+        );
+        let npm_link = other_bin.join("alibai");
+        std::os::unix::fs::symlink(&npm_cli, &npm_link).unwrap();
+
+        let cleaned = uninstall_cli_with_managed_root(
+            &target_link,
+            Some(&sidecar),
+            &[bin_dir.clone(), other_bin.clone()],
+            &[],
+            Some(&managed_root),
+            None,
+            true,
+        );
+        assert!(cleaned.failed.is_empty());
+        assert!(fs::symlink_metadata(&target_link).is_err());
+        assert!(!managed_root.exists());
+        assert!(fs::symlink_metadata(&npm_link).is_ok(), "npm CLI must stay untouched");
+        assert_eq!(cleaned.skipped.len(), 1);
+        assert_eq!(cleaned.skipped[0].reason, CliCleanupItemReason::SeparateNpmCli);
+        assert!(sidecar.exists(), "bundled sidecar must stay untouched");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
