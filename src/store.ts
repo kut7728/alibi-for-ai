@@ -1,6 +1,6 @@
 import { constants, type BigIntStats, type Dirent } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readlink, rename, rm, rmdir, stat, symlink, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { hasCode, readOptionalFile, readOptionalJson, saveJson, withDirectoryLock } from "./files";
@@ -1309,11 +1309,213 @@ export class RunStore {
   }
 
   /**
+   * Non-destructively restores a single staged file or symlink back to `originalFull` inside `runDir`.
+   * Shared identically by BOTH initial pre-check rollback (`verifyNonMetadataMovable`) and retry recovery
+   * (`sweepPendingRuns` / `processDisplaced`), guaranteeing zero raw-rename overwrites anywhere.
+   */
+  private async restoreDisplacedFile(
+    runDir: string,
+    relPath: string,
+    stagedFull: string,
+    originalFull: string,
+    existingStagedStat?: BigIntStats,
+  ): Promise<
+    | { status: "restored" }
+    | { status: "missing_staged" }
+    | { status: "failed"; code: "conflict" | "permission_denied" | "failed"; path: string; error: string }
+  > {
+    let stagedStat = existingStagedStat;
+    if (!stagedStat) {
+      try {
+        stagedStat = await lstat(stagedFull, { bigint: true });
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) {
+          return { status: "missing_staged" };
+        }
+        const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+        return {
+          status: "failed",
+          code: isPerm ? "permission_denied" : "failed",
+          path: stagedFull,
+          error: (error as Error).message,
+        };
+      }
+    }
+
+    // Non-destructively verify every ancestor component inside `runDir` before inspecting or writing.
+    const relParts = relPath.split("/");
+    let currAncestor = runDir;
+    let firstMissingAncestorIdx = -1;
+    for (let idx = 0; idx < relParts.length - 1; idx++) {
+      currAncestor = join(currAncestor, relParts[idx]);
+      try {
+        const ancStat = await lstat(currAncestor);
+        if (ancStat.isSymbolicLink() || !ancStat.isDirectory()) {
+          const ancKind = ancStat.isSymbolicLink() ? "symlink" : ancStat.isFile() ? "file" : "non-directory";
+          return {
+            status: "failed",
+            code: "conflict",
+            path: currAncestor,
+            error: `Path conflict restoring ${relPath}: ancestor path ${currAncestor} is occupied by an existing ${ancKind}. Clear the occupying ${ancKind} and retry pending cleanup.`,
+          };
+        }
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) {
+          firstMissingAncestorIdx = idx;
+          break;
+        }
+        const isConflict = hasCode(error, "ENOTDIR");
+        const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+        return {
+          status: "failed",
+          code: isConflict ? "conflict" : isPerm ? "permission_denied" : "failed",
+          path: currAncestor,
+          error: (error as Error).message,
+        };
+      }
+    }
+
+    // Non-destructively check whether the original target path is currently occupied (file, symlink, directory, or entry).
+    let occupiedKind: string | null = null;
+    try {
+      const origStat = await lstat(originalFull);
+      occupiedKind = origStat.isDirectory()
+        ? "directory"
+        : origStat.isSymbolicLink()
+          ? "symlink"
+          : origStat.isFile()
+            ? "file"
+            : "entry";
+    } catch (error) {
+      if (!hasCode(error, "ENOENT")) {
+        const isConflict = hasCode(error, "ENOTDIR");
+        const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+        return {
+          status: "failed",
+          code: isConflict ? "conflict" : isPerm ? "permission_denied" : "failed",
+          path: originalFull,
+          error: (error as Error).message,
+        };
+      }
+    }
+
+    if (occupiedKind !== null) {
+      // NEVER overwrite the occupying path, NEVER delete the staged original, and NEVER drop its tracking entry!
+      return {
+        status: "failed",
+        code: "conflict",
+        path: originalFull,
+        error: `Path conflict restoring ${relPath}: original path ${originalFull} is occupied by an existing ${occupiedKind}. Clear or move the occupying ${occupiedKind} and retry pending cleanup.`,
+      };
+    }
+
+    try {
+      // Create any missing ancestor directories step-by-step and verify none is a symlink or non-directory.
+      if (firstMissingAncestorIdx !== -1) {
+        let buildDir = runDir;
+        for (let idx = 0; idx < relParts.length - 1; idx++) {
+          buildDir = join(buildDir, relParts[idx]);
+          if (idx >= firstMissingAncestorIdx) {
+            try {
+              await mkdir(buildDir);
+            } catch (mkdirErr) {
+              if (!hasCode(mkdirErr, "EEXIST")) throw mkdirErr;
+            }
+          }
+          const dirStat = await lstat(buildDir);
+          if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+            const ancKind = dirStat.isSymbolicLink() ? "symlink" : dirStat.isFile() ? "file" : "non-directory";
+            return {
+              status: "failed",
+              code: "conflict",
+              path: buildDir,
+              error: `Path conflict restoring ${relPath}: ancestor path ${buildDir} is occupied by an existing ${ancKind}. Clear the occupying ${ancKind} and retry pending cleanup.`,
+            };
+          }
+        }
+      }
+
+      const usesDefaultRename = this.renamePath === RunStore.prototype.renamePath;
+      if (usesDefaultRename && !stagedStat.isSymbolicLink() && stagedStat.isFile()) {
+        // Atomic non-overwriting move via hard link (or COPYFILE_EXCL fallback) + unlink so a concurrent occupant is never clobbered.
+        let materialized = false;
+        try {
+          await link(stagedFull, originalFull);
+          materialized = true;
+        } catch (linkError) {
+          if (hasCode(linkError, "EXDEV") || hasCode(linkError, "ENOTSUP") || hasCode(linkError, "ENOSYS")) {
+            await copyFile(stagedFull, originalFull, constants.COPYFILE_EXCL);
+            materialized = true;
+          } else {
+            throw linkError;
+          }
+        }
+        if (materialized) {
+          try {
+            await unlink(stagedFull);
+          } catch (unlinkError) {
+            await rm(originalFull, { force: true }).catch(() => {});
+            throw unlinkError;
+          }
+        }
+      } else if (usesDefaultRename && stagedStat.isSymbolicLink()) {
+        // Atomic non-overwriting symlink restoration: symlink() fails with EEXIST if anything appeared at originalFull.
+        const linkTarget = await readlink(stagedFull);
+        await symlink(linkTarget, originalFull);
+        try {
+          await unlink(stagedFull);
+        } catch (unlinkError) {
+          await rm(originalFull, { force: true }).catch(() => {});
+          throw unlinkError;
+        }
+      } else {
+        await this.renamePath(stagedFull, originalFull);
+      }
+      return { status: "restored" };
+    } catch (error) {
+      // NEVER delete `stagedFull` if restoring fails!
+      const isConflict =
+        hasCode(error, "EEXIST") ||
+        hasCode(error, "EISDIR") ||
+        hasCode(error, "ENOTDIR") ||
+        hasCode(error, "ENOTEMPTY");
+      const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+      const errMsg = isConflict
+        ? `Path conflict restoring ${relPath}: original path ${originalFull} is occupied (${(error as Error).message}). Clear or move the occupying entry and retry pending cleanup.`
+        : (error as Error).message;
+      return {
+        status: "failed",
+        code: isConflict ? "conflict" : isPerm ? "permission_denied" : "failed",
+        path: isConflict ? originalFull : stagedFull,
+        error: errMsg,
+      };
+    }
+  }
+
+  private async restoreStagedDirectoryIfAbsent(from: string, to: string): Promise<boolean> {
+    try {
+      await lstat(to);
+      // Target directory path is already occupied (file, symlink, or directory); never overwrite it.
+      return false;
+    } catch (error) {
+      if (!hasCode(error, "ENOENT")) return false;
+    }
+    try {
+      await this.renamePath(from, to);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Tests moving every non-metadata entry (screenshots, subdirs' files, symlinks) out of `directory`
-   * into a temporary sibling directory and back WITHOUT deleting any file.
-   * If any exclusive file cannot be moved, every already-moved entry is restored to its exact original path.
-   * If restoring ANY moved file back to its original path fails, the staged copy is NEVER deleted:
-   * it is preserved intact on disk and recorded in `.cleanup-pending/manifest.json` for tracked recovery.
+   * into a temporary sibling directory and back WITHOUT deleting or overwriting any file.
+   * If any exclusive file cannot be moved, every already-moved entry is restored through the same
+   * non-overwriting conflict-checked helper used by pending cleanup retry.
+   * If restoring ANY moved file back to its original path fails or conflicts with an occupying entry,
+   * BOTH the occupying entry and the staged copy are preserved untouched and recorded in
+   * `.cleanup-pending/manifest.json` for tracked recovery.
    */
   private async verifyNonMetadataMovable(directory: string, id: string, title: string): Promise<string[]> {
     const symlinks: string[] = [];
@@ -1349,31 +1551,35 @@ export class RunStore {
 
     const restoreMoved = async (triggerError?: unknown): Promise<void> => {
       const unrestored: PendingDisplacedFileEntry[] = [];
+      let hasConflict = false;
       for (let i = moved.length - 1; i >= 0; i--) {
         const { rel, from, to, isSymlink } = moved[i];
-        try {
-          await this.renamePath(to, from);
-        } catch (restoreErr) {
-          // NEVER delete `to` or `stageDir` when rollback restore fails!
-          let sha256: string | undefined;
-          let size: number | undefined;
-          if (!isSymlink) {
-            const content = await readOptionalFile(to).catch(() => undefined);
-            if (content !== undefined) {
-              sha256 = createHash("sha256").update(content).digest("hex");
-              size = content.length;
-            }
-          }
-          unrestored.push({
-            relPath: rel,
-            stagedRelPath: `${stageDirRel}/${rel}`,
-            originalRelPath: `${id}/${rel}`,
-            kind: isSymlink ? "symlink" : "file",
-            ...(sha256 !== undefined ? { sha256 } : {}),
-            ...(size !== undefined ? { size } : {}),
-            restoreError: (restoreErr as Error).message,
-          });
+        const outcome = await this.restoreDisplacedFile(directory, rel, to, from);
+        if (outcome.status === "restored" || outcome.status === "missing_staged") {
+          continue;
         }
+        if (outcome.code === "conflict") {
+          hasConflict = true;
+        }
+        // NEVER delete `to` or `stageDir` when rollback restore fails or hits a path conflict!
+        let sha256: string | undefined;
+        let size: number | undefined;
+        if (!isSymlink) {
+          const content = await readOptionalFile(to).catch(() => undefined);
+          if (content !== undefined) {
+            sha256 = createHash("sha256").update(content).digest("hex");
+            size = content.length;
+          }
+        }
+        unrestored.push({
+          relPath: rel,
+          stagedRelPath: `${stageDirRel}/${rel}`,
+          originalRelPath: `${id}/${rel}`,
+          kind: isSymlink ? "symlink" : "file",
+          ...(sha256 !== undefined ? { sha256 } : {}),
+          ...(size !== undefined ? { size } : {}),
+          restoreError: outcome.error,
+        });
       }
 
       if (unrestored.length === 0) {
@@ -1384,7 +1590,9 @@ export class RunStore {
       // Preserve every unrestored file on disk and record a tracked recovery entry in `.cleanup-pending/manifest.json`.
       const recoveryId = randomUUID();
       const recordedAt = new Date().toISOString();
-      const triggerMessage = triggerError instanceof Error ? triggerError.message : String(triggerError ?? "Rollback restore failed");
+      const triggerMessage = triggerError instanceof Error
+        ? triggerError.message
+        : String(triggerError ?? (hasConflict ? "Path conflict during pre-check restore" : "Rollback restore failed"));
       const recoveryEntry: PendingDisplacedRecoveryEntry = {
         id: recoveryId,
         runId: id,
@@ -1427,9 +1635,13 @@ export class RunStore {
         originalPath: displacedFiles[0].originalPath,
         files: displacedFiles,
       };
-      const fileSummary = displacedFiles.map((file) => `${file.relPath} (preserved at ${file.stagedPath})`).join(", ");
+      const fileSummary = displacedFiles
+        .map((file) => `${file.relPath} (preserved at ${file.stagedPath}, target ${file.originalPath}: ${file.restoreError})`)
+        .join(", ");
       const recoveryNote = manifestPersisted
-        ? "Run pending cleanup recovery after restoring permissions to move the file(s) back to their original path."
+        ? hasConflict
+          ? "Clear or move any occupying path and run pending cleanup recovery to restore the displaced file(s) back to their original path."
+          : "Run pending cleanup recovery after restoring permissions to move the file(s) back to their original path."
         : `Manual recovery needed from ${stageDir} (pending manifest could not be written).`;
       throw new RunMutationError(
         "pending_leftover",
@@ -1529,7 +1741,7 @@ export class RunStore {
           if (st.isSymbolicLink()) await this.unlinkFile(linkPath);
         } catch (error) {
           if (!hasCode(error, "ENOENT")) {
-            const restored = await this.renamePath(pendingRecord, directory).then(() => true, () => false);
+            const restored = await this.restoreStagedDirectoryIfAbsent(pendingRecord, directory);
             await pruneEmptyPendingRoot(pendingRoot);
             throw new RunMutationError(
               restored ? "failed" : "pending_leftover",
@@ -1552,13 +1764,21 @@ export class RunStore {
         }
         inventory = await inventoryStagedRunDirectory(pendingRecord);
       } catch (error) {
-        await rename(pendingRecord, directory).catch(() => {});
+        const restored = await this.restoreStagedDirectoryIfAbsent(pendingRecord, directory);
         await pruneEmptyPendingRoot(pendingRoot);
+        if (!restored) {
+          throw new RunMutationError(
+            "pending_leftover",
+            500,
+            `Deletion of run ${id} failed and could not restore the staged directory from ${pendingRecord}: ${(error as Error).message}`,
+            { id, title: run.title, path: pendingRecord, kind: "run", runId: id },
+          );
+        }
         throw error;
       }
 
       if (inventory.status === "unsafe") {
-        const restored = await this.renamePath(pendingRecord, directory).then(() => true, () => false);
+        const restored = await this.restoreStagedDirectoryIfAbsent(pendingRecord, directory);
         await pruneEmptyPendingRoot(pendingRoot);
         throw new RunMutationError(
           restored ? "failed" : "pending_leftover",
@@ -1587,8 +1807,16 @@ export class RunStore {
           return true;
         }, true);
       } catch (error) {
-        await rename(pendingRecord, directory).catch(() => {});
+        const restored = await this.restoreStagedDirectoryIfAbsent(pendingRecord, directory);
         await pruneEmptyPendingRoot(pendingRoot);
+        if (!restored) {
+          throw new RunMutationError(
+            "pending_leftover",
+            500,
+            `Deletion of run ${id} failed and could not restore the staged directory from ${pendingRecord}: ${(error as Error).message}`,
+            { id, title: run.title, path: pendingRecord, kind: "run", runId: id },
+          );
+        }
         throw error;
       }
 
@@ -2021,126 +2249,11 @@ export class RunStore {
             }
 
             if (runStillLive && runDir) {
-              // Non-destructively verify every ancestor component inside `runDir` before inspecting or writing.
-              const relParts = file.relPath.split("/");
-              let ancestorBlocked = false;
-              let currAncestor = runDir;
-              for (let idx = 0; idx < relParts.length - 1; idx++) {
-                currAncestor = join(currAncestor, relParts[idx]);
-                try {
-                  const ancStat = await lstat(currAncestor);
-                  if (ancStat.isSymbolicLink() || !ancStat.isDirectory()) {
-                    const ancKind = ancStat.isSymbolicLink() ? "symlink" : ancStat.isFile() ? "file" : "non-directory";
-                    const conflictMsg =
-                      `Path conflict restoring ${file.relPath}: ancestor path ${currAncestor} is occupied by an existing ${ancKind}. Clear the occupying ${ancKind} and retry pending cleanup.`;
-                    failed.push({
-                      id: recoveryId,
-                      title: entry.title,
-                      path: currAncestor,
-                      code: "conflict",
-                      error: conflictMsg,
-                    });
-                    remainingFiles.push({ ...file, restoreError: conflictMsg });
-                    ancestorBlocked = true;
-                    break;
-                  }
-                } catch (error) {
-                  if (hasCode(error, "ENOENT")) break;
-                  const isConflict = hasCode(error, "ENOTDIR");
-                  const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
-                  const errMsg = (error as Error).message;
-                  failed.push({
-                    id: recoveryId,
-                    title: entry.title,
-                    path: currAncestor,
-                    code: isConflict ? "conflict" : isPerm ? "permission_denied" : "failed",
-                    error: errMsg,
-                  });
-                  remainingFiles.push({ ...file, restoreError: errMsg });
-                  ancestorBlocked = true;
-                  break;
-                }
-              }
-              if (ancestorBlocked) continue;
-
-              // Non-destructively check whether the original target path is currently occupied.
-              let occupiedKind: string | null = null;
-              try {
-                const origStat = await lstat(originalFull);
-                occupiedKind = origStat.isDirectory()
-                  ? "directory"
-                  : origStat.isSymbolicLink()
-                    ? "symlink"
-                    : origStat.isFile()
-                      ? "file"
-                      : "entry";
-              } catch (error) {
-                if (!hasCode(error, "ENOENT")) {
-                  const isConflict = hasCode(error, "ENOTDIR");
-                  const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
-                  const errMsg = (error as Error).message;
-                  failed.push({
-                    id: recoveryId,
-                    title: entry.title,
-                    path: originalFull,
-                    code: isConflict ? "conflict" : isPerm ? "permission_denied" : "failed",
-                    error: errMsg,
-                  });
-                  remainingFiles.push({ ...file, restoreError: errMsg });
-                  continue;
-                }
-              }
-
-              if (occupiedKind !== null) {
-                // NEVER overwrite the occupying path, NEVER delete the staged original, and NEVER drop its tracking entry!
-                const conflictMsg =
-                  `Path conflict restoring ${file.relPath}: original path ${originalFull} is occupied by an existing ${occupiedKind}. Clear or move the occupying ${occupiedKind} and retry pending cleanup.`;
-                failed.push({
-                  id: recoveryId,
-                  title: entry.title,
-                  path: originalFull,
-                  code: "conflict",
-                  error: conflictMsg,
-                });
-                remainingFiles.push({ ...file, restoreError: conflictMsg });
+              const outcome = await this.restoreDisplacedFile(runDir, file.relPath, stagedFull, originalFull, stagedStat);
+              if (outcome.status === "missing_staged") {
                 continue;
               }
-
-              try {
-                await mkdir(dirname(originalFull), { recursive: true });
-                const usesDefaultRename = this.renamePath === RunStore.prototype.renamePath;
-                if (usesDefaultRename && !stagedStat.isSymbolicLink() && stagedStat.isFile()) {
-                  // Atomic non-overwriting move via hard link + unlink so a concurrent occupant is never clobbered.
-                  let linked = false;
-                  try {
-                    await link(stagedFull, originalFull);
-                    linked = true;
-                  } catch (linkError) {
-                    if (hasCode(linkError, "EXDEV") || hasCode(linkError, "ENOTSUP") || hasCode(linkError, "ENOSYS")) {
-                      // Re-verify target is still absent before falling back to rename on filesystems without hardlinks.
-                      const stillMissing = await lstat(originalFull).then(() => false, (err) => {
-                        if (hasCode(err, "ENOENT")) return true;
-                        throw err;
-                      });
-                      if (!stillMissing) {
-                        throw Object.assign(new Error(`Path conflict restoring ${file.relPath}: ${originalFull} already exists.`), { code: "EEXIST" });
-                      }
-                      await this.renamePath(stagedFull, originalFull);
-                    } else {
-                      throw linkError;
-                    }
-                  }
-                  if (linked) {
-                    try {
-                      await this.unlinkFile(stagedFull);
-                    } catch (unlinkError) {
-                      await rm(originalFull, { force: true }).catch(() => {});
-                      throw unlinkError;
-                    }
-                  }
-                } else {
-                  await this.renamePath(stagedFull, originalFull);
-                }
+              if (outcome.status === "restored") {
                 restored.push({
                   id: recoveryId,
                   runId: entry.runId,
@@ -2149,23 +2262,15 @@ export class RunStore {
                   originalPath: originalFull,
                   relPath: file.relPath,
                 });
-              } catch (error) {
-                // NEVER delete `stagedFull` if restoring fails!
-                const isConflict =
-                  hasCode(error, "EEXIST") ||
-                  hasCode(error, "EISDIR") ||
-                  hasCode(error, "ENOTDIR") ||
-                  hasCode(error, "ENOTEMPTY");
-                const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
-                const errMsg = (error as Error).message;
+              } else {
                 failed.push({
                   id: recoveryId,
                   title: entry.title,
-                  path: isConflict ? originalFull : stagedFull,
-                  code: isConflict ? "conflict" : isPerm ? "permission_denied" : "failed",
-                  error: errMsg,
+                  path: outcome.path,
+                  code: outcome.code,
+                  error: outcome.error,
                 });
-                remainingFiles.push({ ...file, restoreError: errMsg });
+                remainingFiles.push({ ...file, restoreError: outcome.error });
               }
             } else {
               // The owning run no longer exists on disk: verify staged file before unlinking.
@@ -2498,13 +2603,13 @@ export class RunStore {
             }
             inventory = await inventoryStagedRunDirectory(pendingRecord);
           } catch (inventoryError) {
-            // Restore the untouched run directory back to `runs/<id>` if inventory capture fails.
-            await rename(pendingRecord, directory).catch(() => {});
+            // Restore the untouched run directory back to `runs/<id>` only if `directory` is still absent.
+            await this.restoreStagedDirectoryIfAbsent(pendingRecord, directory);
             throw inventoryError;
           }
 
           if (inventory.status === "unsafe") {
-            await rename(pendingRecord, directory).catch(() => {});
+            await this.restoreStagedDirectoryIfAbsent(pendingRecord, directory);
             return {
               status: "unsafe" as const,
               title: latest.run.title,
@@ -2531,7 +2636,7 @@ export class RunStore {
               return true;
             }, true);
           } catch (manifestError) {
-            await rename(pendingRecord, directory).catch(() => {});
+            await this.restoreStagedDirectoryIfAbsent(pendingRecord, directory);
             throw manifestError;
           }
 
