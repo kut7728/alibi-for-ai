@@ -39,7 +39,7 @@ export async function prune(
     try {
       const preview = await store.deletionPreview(run.id, true);
       if (preview.run !== run) throw new Error("Run changed during planning. Try again.");
-      plan.push({ run, id: run.id, path: preview.path, title: run.title, timestamp, bytes: preview.bytes });
+      plan.push({ run, id: run.id, revision: preview.revision, path: preview.path, title: run.title, timestamp, bytes: preview.bytes });
     } catch (error) {
       failed.push({ id: run.id, error: (error as Error).message });
     }
@@ -60,16 +60,16 @@ export async function prune(
     }
   }
   if (!dryRun && !cancelled) {
-    for (const { id, run } of plan) {
+    for (const { id, run, revision } of plan) {
       try {
-        deleted.push(await store.deleteRun(id, { run }));
+        deleted.push(await store.deleteRun(id, { run, revision }));
       } catch (error) {
         failed.push({ id, error: (error as Error).message });
       }
     }
   }
 
-  const planned = plan.map(({ run, ...entry }) => entry);
+  const planned = plan.map(({ run, revision: _revision, ...entry }) => entry);
   const outcomes = dryRun ? planned : deleted;
   const bytes = outcomes.reduce((total, run) => total + run.bytes, 0);
   if (json) console.log(JSON.stringify({ dryRun, cancelled, planned, deleted, bytes, failed, invalidRuns }));

@@ -9,16 +9,29 @@ import { imageDimensions, screenshotDimensions, type ImageDimensions, type Image
 
 export class DataDirError extends Error {}
 
-export type RunMutationErrorCode = "not_found" | "in_progress" | "conflict" | "invalid" | "failed";
+export type RunMutationErrorCode =
+  | "not_found"
+  | "in_progress"
+  | "conflict"
+  | "invalid"
+  | "pending_leftover"
+  | "failed";
 
 export class RunMutationError extends Error {
   readonly code: RunMutationErrorCode;
   readonly status: 400 | 404 | 409 | 500;
+  readonly pendingLeftover?: PendingCleanupLeftover;
 
-  constructor(code: RunMutationErrorCode, status: 400 | 404 | 409 | 500, message: string) {
+  constructor(
+    code: RunMutationErrorCode,
+    status: 400 | 404 | 409 | 500,
+    message: string,
+    pendingLeftover?: PendingCleanupLeftover,
+  ) {
     super(message);
     this.code = code;
     this.status = status;
+    this.pendingLeftover = pendingLeftover;
   }
 }
 
@@ -31,6 +44,11 @@ export type RunItemsDeletePreview = {
   comments: number;
 };
 
+export type FailedScreenshotCleanup = {
+  path: string;
+  error: string;
+};
+
 export type RunItemsDeleteResult = {
   id: string;
   run: Run;
@@ -39,6 +57,9 @@ export type RunItemsDeleteResult = {
   preservedSharedScreenshots: number;
   removedComments: number;
   failedScreenshots: string[];
+  failedScreenshotDetails: FailedScreenshotCleanup[];
+  partialCleanupFailure: boolean;
+  warning?: string;
 };
 
 export function sharedDataDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -83,7 +104,7 @@ async function save(directory: string, run: Run): Promise<void> {
 
 type StoredRun = { path: string; run: Run };
 export type InvalidRun = { id: string; path: string; error: string };
-type RunList = { runs: StoredRun[]; invalidRuns: InvalidRun[] };
+type RunList = { runs: StoredRun[]; invalidRuns: InvalidRun[]; pendingLeftovers: PendingCleanupLeftover[] };
 type Cached<T> = { stamp: string; value: T };
 type ExhibitComment = { id: string; text: string; createdAt: string; updatedAt?: string };
 type Comments = Record<string, ExhibitComment[]>;
@@ -487,7 +508,19 @@ export class RunStore {
   private readonly runs: string;
   private readonly runCache = new Map<string, Cached<StoredRun>>();
   private readonly commentCache = new Map<string, Cached<Comments>>();
-  private listed: RunList = { runs: [], invalidRuns: [] };
+  private listed: RunList = { runs: [], invalidRuns: [], pendingLeftovers: [] };
+
+  protected async saveRunFile(directory: string, run: Run): Promise<void> {
+    await save(directory, run);
+  }
+
+  protected async saveCommentsFile(directory: string, comments: Comments): Promise<void> {
+    await saveJson(directory, "comments.json", comments);
+  }
+
+  protected async unlinkFile(path: string): Promise<void> {
+    await rm(path, { force: false });
+  }
 
   constructor(dataDir: string = sharedDataDir()) {
     this.home = resolve(dataDir);
@@ -549,25 +582,55 @@ export class RunStore {
       .map(({ name }) => name);
   }
 
+  async listPendingLeftovers(): Promise<PendingCleanupLeftover[]> {
+    const pendingRoot = join(this.runs, ".cleanup-pending");
+    try {
+      const pendingStat = await lstat(pendingRoot);
+      if (pendingStat.isSymbolicLink() || !pendingStat.isDirectory()) return [];
+      const manifestRead = await readPendingManifest(pendingRoot);
+      if (manifestRead.status !== "ok") return [];
+      const leftovers: PendingCleanupLeftover[] = [];
+      for (const [id, entry] of Object.entries(manifestRead.manifest.entries)) {
+        const pendingRecord = join(pendingRoot, id);
+        try {
+          const st = await lstat(pendingRecord);
+          if (!st.isSymbolicLink() && st.isDirectory()) {
+            leftovers.push({ id, title: entry.title, path: pendingRecord });
+          }
+        } catch {
+          // Already absent on disk; omit from active leftovers.
+        }
+      }
+      leftovers.sort((a, b) => a.id.localeCompare(b.id));
+      return leftovers;
+    } catch {
+      return [];
+    }
+  }
+
   async list(): Promise<RunList> {
     const ids = new Set(await this.recordIds());
     for (const id of this.runCache.keys()) if (!ids.has(id)) this.runCache.delete(id);
     for (const id of this.commentCache.keys()) if (!ids.has(id)) this.commentCache.delete(id);
-    const discovered = await Promise.all([...ids].map(async (id) => {
-      const directory = join(this.runs, id);
-      try {
-        return await this.read(directory, id);
-      } catch (error) {
-        return { id, path: join(directory, "run.json"), error: (error as Error).message };
-      }
-    }));
+    const [discovered, pendingLeftovers] = await Promise.all([
+      Promise.all([...ids].map(async (id) => {
+        const directory = join(this.runs, id);
+        try {
+          return await this.read(directory, id);
+        } catch (error) {
+          return { id, path: join(directory, "run.json"), error: (error as Error).message };
+        }
+      })),
+      this.listPendingLeftovers(),
+    ]);
     const runs = discovered.filter((entry) => "run" in entry);
     const invalidRuns = discovered.filter((entry) => "error" in entry);
     runs.sort((a, b) => b.run.createdAt.localeCompare(a.run.createdAt) || b.run.id.localeCompare(a.run.id));
     invalidRuns.sort((a, b) => a.id.localeCompare(b.id));
     if (runs.length !== this.listed.runs.length || runs.some((run, i) => run !== this.listed.runs[i]) ||
-        JSON.stringify(invalidRuns) !== JSON.stringify(this.listed.invalidRuns)) {
-      this.listed = { runs, invalidRuns };
+        JSON.stringify(invalidRuns) !== JSON.stringify(this.listed.invalidRuns) ||
+        JSON.stringify(pendingLeftovers) !== JSON.stringify(this.listed.pendingLeftovers)) {
+      this.listed = { runs, invalidRuns, pendingLeftovers };
     }
     return this.listed;
   }
@@ -627,13 +690,17 @@ export class RunStore {
 
   async deletionPreview(id: string, measure = false) {
     const directory = await this.existingDirectory(id);
-    if (!directory) throw new Error(`Run ${id} was not found.`);
+    if (!directory) throw new RunMutationError("not_found", 404, `Run ${id} was not found.`);
     const stored = await this.read(directory, id);
-    if (stored.run.verdict === undefined) throw new Error(`Run ${id} is still in progress.`);
-    const comments = Object.values(await readComments(directory)).reduce((count, thread) => count + thread.length, 0);
+    if (stored.run.verdict === undefined) {
+      throw new RunMutationError("in_progress", 409, `Run ${id} is still in progress.`);
+    }
+    const commentsMap = await readComments(directory);
+    const comments = Object.values(commentsMap).reduce((count, thread) => count + thread.length, 0);
     const exhibits = stored.run.steps.length + stored.run.checks.length;
     const screenshots = new Set(stored.run.steps.flatMap(stepScreenshots)).size;
-    return { ...stored, comments, exhibits, screenshots, bytes: measure ? await directoryBytes(directory) : 0 };
+    const revision = computeRunRevision(stored.run, commentsMap);
+    return { ...stored, comments, exhibits, screenshots, revision, bytes: measure ? await directoryBytes(directory) : 0 };
   }
 
   private planItemDeletion(run: Run, comments: Comments, itemIds: readonly string[]) {
@@ -727,17 +794,41 @@ export class RunStore {
         steps: structuredClone(plan.remainingSteps),
         checks: structuredClone(plan.remainingChecks),
       };
-      // Persist updated run.json first (schema-validated and atomic) before deleting any comments or screenshots.
-      await save(verifiedDir, nextRun);
+      // Validate nextRun BEFORE writing any file.
+      assertRun(nextRun, join(verifiedDir, "run.json"));
+      // Persist comments.json FIRST so a comment save failure never mutates run.json or deletes screenshots.
+      // If saving run.json subsequently fails, roll comments.json back to its exact previous state.
+      let commentsWritten = false;
+      const hadCommentsFile = plan.commentsChanged
+        ? await lstat(join(verifiedDir, "comments.json")).then(() => true, () => false)
+        : false;
       if (plan.commentsChanged) {
-        await saveJson(verifiedDir, "comments.json", plan.nextComments);
+        await this.saveCommentsFile(verifiedDir, plan.nextComments);
+        commentsWritten = true;
+      }
+      try {
+        await this.saveRunFile(verifiedDir, nextRun);
+      } catch (error) {
+        if (commentsWritten) {
+          try {
+            if (hadCommentsFile) await this.saveCommentsFile(verifiedDir, comments);
+            else await rm(join(verifiedDir, "comments.json"), { force: true });
+          } catch {
+            // Preserve the original run.json write error after best-effort rollback.
+          }
+        }
+        this.runCache.delete(id);
+        this.commentCache.delete(id);
+        this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
+        throw error;
       }
       this.runCache.delete(id);
       this.commentCache.delete(id);
-      this.listed = { runs: [], invalidRuns: [] };
+      this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
 
       let removedScreenshots = 0;
       const failedScreenshots: string[] = [];
+      const failedScreenshotDetails: FailedScreenshotCleanup[] = [];
       for (const rel of plan.exclusivePaths) {
         const match = SAFE_SCREENSHOT_REL_PATTERN.exec(rel);
         if (!match) continue;
@@ -745,14 +836,20 @@ export class RunStore {
         try {
           const st = await lstat(full);
           if (st.isSymbolicLink() || !st.isFile()) continue;
-          await rm(full, { force: false });
+          await this.unlinkFile(full);
           removedScreenshots++;
         } catch (error) {
           if (!hasCode(error, "ENOENT")) {
             failedScreenshots.push(rel);
+            failedScreenshotDetails.push({ path: rel, error: (error as Error).message });
           }
         }
       }
+
+      const partialCleanupFailure = failedScreenshots.length > 0;
+      const warning = partialCleanupFailure
+        ? `Removed ${itemIds.length} timeline item(s), but ${failedScreenshots.length} exclusive screenshot file(s) could not be deleted: ${failedScreenshots.join(", ")}.`
+        : undefined;
 
       return {
         id,
@@ -762,36 +859,219 @@ export class RunStore {
         preservedSharedScreenshots: plan.sharedPreservedPaths.length,
         removedComments: plan.removedComments,
         failedScreenshots,
+        failedScreenshotDetails,
+        partialCleanupFailure,
+        ...(warning ? { warning } : {}),
       };
     }, false);
   }
 
-  async deleteRun(id: string, expected: { comments: number } | { run: Run }) {
-    const directory = await this.existingDirectory(id);
-    if (!directory) throw new Error(`Run ${id} was not found.`);
-    return this.withRunLock(directory, id, async (markLockMoved) => {
-      const { run, comments, bytes } = await this.deletionPreview(id, "run" in expected);
-      if ("run" in expected ? expected.run !== run : expected.comments !== comments) {
-        throw new Error(`Run ${id} changed since the preview. Review it and try again.`);
+  /**
+   * Tests moving every non-metadata entry (screenshots, subdirs' files, symlinks) out of `directory`
+   * into a temporary sibling directory and back WITHOUT deleting any file.
+   * If any exclusive file cannot be moved (e.g. unwritable screenshots/ directory or immutable file),
+   * every already-moved entry is restored to its exact original path so the run remains 100% intact.
+   */
+  private async verifyNonMetadataMovable(directory: string): Promise<string[]> {
+    const symlinks: string[] = [];
+    const nonMetaRelPaths: string[] = [];
+
+    const collect = async (dir: string, relPrefix: string): Promise<void> => {
+      const entries = await readdir(dir, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (!relPrefix && (entry.name === ".lock" || entry.name === "run.json" || entry.name === "comments.json")) {
+          continue;
+        }
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        const full = join(dir, entry.name);
+        const st = await lstat(full);
+        if (st.isSymbolicLink()) {
+          symlinks.push(rel);
+          nonMetaRelPaths.push(rel);
+        } else if (st.isDirectory()) {
+          await collect(full, rel);
+        } else {
+          nonMetaRelPaths.push(rel);
+        }
       }
-      const staging = await mkdtemp(join(this.runs, ".delete-"));
-      const stagedRecord = join(staging, id);
-      // Move the record with its lock so pending writers cannot enter a partially removed record.
+    };
+
+    await collect(directory, "");
+    if (!nonMetaRelPaths.length) return symlinks;
+
+    const stageDir = await mkdtemp(join(this.runs, ".delete-check-"));
+    const moved: Array<{ from: string; to: string }> = [];
+    const restoreMoved = async () => {
+      for (let i = moved.length - 1; i >= 0; i--) {
+        const { from, to } = moved[i];
+        await rename(to, from).catch(() => {});
+      }
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    };
+
+    try {
+      for (const rel of nonMetaRelPaths) {
+        const from = join(directory, rel);
+        const to = join(stageDir, rel);
+        await mkdir(dirname(to), { recursive: true });
+        await rename(from, to);
+        moved.push({ from, to });
+      }
+    } catch (error) {
+      await restoreMoved();
+      throw error;
+    }
+
+    await restoreMoved();
+    return symlinks;
+  }
+
+  async deleteRun(id: string, expected: { revision: string; comments?: number } | { run: Run; revision?: string }) {
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new RunMutationError("not_found", 404, `Run ${id} was not found.`);
+    return this.withRunLock(directory, id, async (markLockMoved) => {
+      const preview = await this.deletionPreview(id, "run" in expected);
+      const { run, comments, revision, bytes } = preview;
+      const changed = "run" in expected
+        ? expected.run !== run || (expected.revision !== undefined && expected.revision !== revision)
+        : expected.revision !== revision || (expected.comments !== undefined && expected.comments !== comments);
+      if (changed) {
+        throw new RunMutationError("conflict", 409, `Run ${id} changed since the preview. Review it and try again.`);
+      }
+
+      const pendingRoot = join(this.runs, ".cleanup-pending");
+      const pendingRecord = join(pendingRoot, id);
+      const pendingExists = await lstat(pendingRecord).then(() => true, (err) => {
+        if (hasCode(err, "ENOENT")) return false;
+        throw err;
+      });
+      if (pendingExists) {
+        throw new RunMutationError(
+          "pending_leftover",
+          500,
+          `A previous deletion attempt for run ${id} left pending files that must be retried first.`,
+          { id, title: run.title, path: pendingRecord },
+        );
+      }
+
+      // Phase 1: Reversible check while run.json & comments.json remain live and untouched.
+      // If any screenshot or non-metadata asset cannot be moved/deleted, everything is restored intact.
+      let symlinks: string[];
       try {
-        await rename(directory, stagedRecord);
+        symlinks = await this.verifyNonMetadataMovable(directory);
+      } catch (error) {
+        throw new RunMutationError(
+          "failed",
+          500,
+          `Could not remove files for run ${id}; the case record was preserved intact: ${(error as Error).message}`,
+        );
+      }
+
+      // Phase 2: Atomically move into tracked `.cleanup-pending/<id>` with SHA-256 manifest before unlinking.
+      await ensureDirectory(pendingRoot);
+      try {
+        await rename(directory, pendingRecord);
         markLockMoved();
       } catch (error) {
-        await rmdir(staging).catch(() => {});
+        await rmdir(pendingRoot).catch(() => {});
         throw error;
       }
+      await rmdir(join(pendingRecord, ".lock")).catch(() => {});
+
+      // Unlink any symlinks inside the staged run WITHOUT following them (preserving external targets).
+      for (const rel of symlinks) {
+        const linkPath = join(pendingRecord, rel);
+        try {
+          const st = await lstat(linkPath);
+          if (st.isSymbolicLink()) await this.unlinkFile(linkPath);
+        } catch (error) {
+          if (!hasCode(error, "ENOENT")) {
+            await rename(pendingRecord, directory).catch(() => {});
+            await rmdir(pendingRoot).catch(() => {});
+            throw new RunMutationError(
+              "failed",
+              500,
+              `Could not remove link inside run ${id}; the case record was preserved intact: ${(error as Error).message}`,
+            );
+          }
+        }
+      }
+
+      let stagedStat: BigIntStats;
+      let inventory: Awaited<ReturnType<typeof inventoryStagedRunDirectory>>;
+      try {
+        stagedStat = await lstat(pendingRecord, { bigint: true });
+        if (stagedStat.isSymbolicLink() || !stagedStat.isDirectory()) {
+          throw new Error(`Expected staged directory at ${pendingRecord}.`);
+        }
+        inventory = await inventoryStagedRunDirectory(pendingRecord);
+      } catch (error) {
+        await rename(pendingRecord, directory).catch(() => {});
+        await rmdir(pendingRoot).catch(() => {});
+        throw error;
+      }
+
+      if (inventory.status === "unsafe") {
+        await rename(pendingRecord, directory).catch(() => {});
+        await rmdir(pendingRoot).catch(() => {});
+        throw new RunMutationError(
+          "failed",
+          500,
+          `Could not safely verify files for run ${id} (${inventory.reason}); the case record was preserved intact.`,
+        );
+      }
+
+      const manifestEntry: PendingCleanupManifestEntry = {
+        id,
+        title: run.title,
+        dirDev: stagedStat.dev.toString(),
+        dirIno: stagedStat.ino.toString(),
+        stagedAt: new Date().toISOString(),
+        bytes: inventory.bytes,
+        dirs: inventory.dirs,
+        files: inventory.files,
+      };
+
+      try {
+        await updatePendingManifest(pendingRoot, (current) => {
+          current.entries[id] = manifestEntry;
+          return true;
+        });
+      } catch (error) {
+        await rename(pendingRecord, directory).catch(() => {});
+        await rmdir(pendingRoot).catch(() => {});
+        throw error;
+      }
+
       this.runCache.delete(id);
       this.commentCache.delete(id);
+      this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
+
       try {
-        await rm(stagedRecord, { recursive: true });
+        // Deletes non-run.json files first, run.json LAST, then empty subdirs & pendingRecord.
+        await this.removeVerifiedPendingRunDirectory(
+          pendingRecord,
+          manifestEntry,
+          Object.keys(inventory.files),
+          inventory.dirs,
+        );
+        await updatePendingManifest(pendingRoot, (current) => {
+          if (!Object.hasOwn(current.entries, id)) return false;
+          delete current.entries[id];
+          return true;
+        });
       } catch (error) {
-        throw new Error(`Run ${id} was moved to ${stagedRecord}, but its files could not be fully removed: ${(error as Error).message}`);
+        this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
+        throw new RunMutationError(
+          "pending_leftover",
+          500,
+          `Run ${id} could not be fully removed and was saved in pending cleanup for retry: ${(error as Error).message}`,
+          { id, title: run.title, path: pendingRecord },
+        );
       }
-      await rmdir(staging).catch(() => {});
+
+      await rmdir(pendingRoot).catch(() => {});
       return { id, bytes };
     }, false);
   }
@@ -814,7 +1094,7 @@ export class RunStore {
     for (const rel of orderedFiles) {
       const full = join(pendingRecord, rel);
       try {
-        await rm(full, { force: false });
+        await this.unlinkFile(full);
       } catch (error) {
         if (!hasCode(error, "ENOENT")) throw error;
       }
@@ -1055,6 +1335,7 @@ export class RunStore {
       await rmdir(pendingRoot).catch(() => {});
     }
 
+    this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
     return {
       removed,
       skipped,
@@ -1286,7 +1567,7 @@ export class RunStore {
       await rmdir(pendingRoot).catch(() => {});
     }
 
-    this.listed = { runs: [], invalidRuns: [] };
+    this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
     return {
       removed,
       skipped,
