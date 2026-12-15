@@ -11,7 +11,7 @@ import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } fro
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
-import { DataDirError, RunStore, sharedDataDir, type CommentChange } from "./store";
+import { DataDirError, RunMutationError, RunStore, sharedDataDir, type CommentChange } from "./store";
 import { runId, type ProjectMetadata, type Run } from "./report";
 import { inspectSkills, installSkillsForAgents, isSkillInstallTarget, type SkillInstallTarget } from "./skill";
 
@@ -84,10 +84,21 @@ function isRunId(value: unknown): value is string {
   return typeof value === "string" && value.length === 36 && runId.test(value);
 }
 
-function isConfirmedRun(value: unknown): value is { id: string; comments: number } {
-  if (!value || typeof value !== "object" || Object.keys(value).length !== 2) return false;
-  const { id, comments } = value as { id?: unknown; comments?: number };
-  return isRunId(id) && typeof comments === "number" && Number.isSafeInteger(comments) && comments >= 0;
+const REVISION_PATTERN = /^[0-9a-f]{64}$/;
+
+function isConfirmedRun(value: unknown): value is { id: string; revision: string; comments?: number } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length < 2 || keys.length > 3) return false;
+  if (!keys.every((key) => key === "id" || key === "revision" || key === "comments")) return false;
+  if (!isRunId(record.id)) return false;
+  if (typeof record.revision !== "string" || !REVISION_PATTERN.test(record.revision)) return false;
+  if (record.comments !== undefined &&
+      (typeof record.comments !== "number" || !Number.isSafeInteger(record.comments) || record.comments < 0)) {
+    return false;
+  }
+  return true;
 }
 
 function parseSkillInstall(value: unknown): { agents: SkillInstallTarget[]; force: boolean } | undefined {
@@ -107,6 +118,27 @@ function parseRunDeletion(value: unknown) {
   if (action === "preview" && runs.every(isRunId) && new Set(runs).size === runs.length) return { action, runs };
   if (action === "delete" && runs.every(isConfirmedRun) && new Set(runs.map(({ id }) => id)).size === runs.length) {
     return { action, runs };
+  }
+}
+
+function parseRunItemsDeletion(value: unknown):
+  | { action: "preview"; runId: string; items: string[] }
+  | { action: "delete"; runId: string; items: string[]; revision: string }
+  | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  const { action, runId: targetRunId, items, revision } = record;
+  if (!isRunId(targetRunId)) return;
+  if (!Array.isArray(items) || items.length === 0 || items.length > 250) return;
+  if (!items.every(isRunId) || new Set(items).size !== items.length) return;
+  if (action === "preview" && keys.length === 3 && keys.every((k) => k === "action" || k === "runId" || k === "items")) {
+    return { action: "preview", runId: targetRunId, items };
+  }
+  if (action === "delete" && keys.length === 4 &&
+      keys.every((k) => k === "action" || k === "runId" || k === "items" || k === "revision") &&
+      typeof revision === "string" && REVISION_PATTERN.test(revision)) {
+    return { action: "delete", runId: targetRunId, items, revision };
   }
 }
 
@@ -394,22 +426,89 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
         }
         const change = parseRunDeletion(body.value);
         if (!change) return text(400, "Invalid run deletion request.");
-        const results = [];
+        const results: Array<Record<string, unknown>> = [];
         for (const run of change.runs) {
           const id = typeof run === "string" ? run : run.id;
           try {
             if (typeof run === "string") {
-              const { comments } = await store.deletionPreview(id);
-              results.push({ id, comments });
+              const { run: storedRun, comments, exhibits, screenshots, revision } = await store.deletionPreview(id);
+              results.push({ id, title: storedRun.title, comments, exhibits, screenshots, revision });
             } else {
               await store.deleteRun(id, run);
               results.push({ id, deleted: true });
             }
           } catch (error) {
-            results.push({ id, error: (error as Error).message });
+            if (error instanceof RunMutationError) {
+              results.push({
+                id,
+                error: error.message,
+                code: error.code,
+                ...(error.pendingLeftover ? { pendingLeftover: error.pendingLeftover } : {}),
+              });
+            } else {
+              results.push({ id, error: (error as Error).message, code: "failed" });
+            }
           }
         }
-        return json({ results });
+        const status = change.action === "delete" &&
+            results.length > 0 &&
+            results.every((entry) => "error" in entry && (entry.code === "conflict" || entry.code === "in_progress"))
+          ? 409
+          : 200;
+        return json({ results }, status);
+      }
+      if (path === "/api/runs/cleanup-pending") {
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        if (!hasStrictOrigin || (site !== undefined && site !== "same-origin")) {
+          return text(403, "Forbidden.");
+        }
+        if (contentType() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        sharedDataDir();
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid pending cleanup request.");
+        }
+        if (!body.value || typeof body.value !== "object" || Array.isArray(body.value) || Object.keys(body.value).length !== 0) {
+          return text(400, "Invalid pending cleanup request.");
+        }
+        return json(await store.cleanupPendingRuns());
+      }
+      if (path === "/api/runs/items/delete") {
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        if (!hasStrictOrigin || (site !== undefined && site !== "same-origin")) {
+          return text(403, "Forbidden.");
+        }
+        if (contentType() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        sharedDataDir();
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid timeline item deletion request.");
+        }
+        const change = parseRunItemsDeletion(body.value);
+        if (!change) return text(400, "Invalid timeline item deletion request.");
+        try {
+          if (change.action === "preview") {
+            return json(await store.previewDeleteItems(change.runId, change.items));
+          }
+          return json(await store.deleteItems(change.runId, change.items, change.revision));
+        } catch (error) {
+          if (error instanceof RunMutationError) {
+            return json({ error: error.message, code: error.code }, error.status);
+          }
+          return json({ error: (error as Error).message, code: "failed" }, 500);
+        }
       }
       if (request.method !== "GET") {
         response.setHeader("Allow", "GET");
@@ -426,7 +525,7 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
       if (path === "/api/runs") {
         sharedDataDir();
         const listed = await store.list();
-        const { runs, invalidRuns } = listed;
+        const { runs, invalidRuns, pendingLeftovers } = listed;
         const rawProject = requestUrl.searchParams.get("project");
         const projectFilter = rawProject?.trim() ?? "";
         return snapshot(listed, () => {
@@ -445,6 +544,7 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
             totalCount: allRuns.length,
             runs: filtered,
             invalidRuns,
+            pendingLeftovers,
           };
         }, projectFilter);
       }

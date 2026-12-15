@@ -18,6 +18,7 @@ fn main() {
             "set_auto_check_updates",
             "get_reduce_transparency",
             "print_report_html",
+            "register_html_export",
             "reveal_in_finder",
             "get_startup_state",
             "mark_startup_shell_ready",

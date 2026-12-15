@@ -30,19 +30,93 @@ pub struct DownloadFinishedPayload {
     pub success: bool,
     pub path: Option<String>,
     pub display_path: Option<String>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingDownload {
+    destination: PathBuf,
+    request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedDownload {
+    pub path: Option<PathBuf>,
+    pub request_id: Option<String>,
+}
+
+fn normalize_download_url(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url).trim()
+}
+
+pub fn validate_html_export_registration(
+    request_id: &str,
+    url: &str,
+    sidecar_url: Option<&Url>,
+) -> Result<(String, String), String> {
+    let req = request_id.trim();
+    if req.is_empty()
+        || req.len() > 128
+        || !req
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Invalid HTML export request ID.".to_owned());
+    }
+    let normalized = normalize_download_url(url);
+    let inner_str = normalized
+        .strip_prefix("blob:")
+        .ok_or_else(|| "HTML export URL must be a local blob URL.".to_owned())?;
+    let inner_url =
+        Url::parse(inner_str).map_err(|_| "Invalid HTML export blob URL.".to_owned())?;
+    if !crate::is_local_viewer_url(Some(&inner_url), sidecar_url) {
+        return Err("HTML export blob URL must match the local viewer origin.".to_owned());
+    }
+    Ok((req.to_owned(), normalized.to_owned()))
 }
 
 #[derive(Debug, Default)]
 pub struct DownloadTracker {
-    pending: HashMap<String, VecDeque<PathBuf>>,
+    registered_requests: HashMap<String, String>,
+    registered_order: VecDeque<String>,
+    pending: HashMap<String, VecDeque<PendingDownload>>,
     pending_order: VecDeque<String>,
     allowed_paths: VecDeque<PathBuf>,
 }
 
 impl DownloadTracker {
+    pub fn register_request(&mut self, url: &str, request_id: String) {
+        let key = normalize_download_url(url);
+        if key.is_empty() || request_id.trim().is_empty() {
+            return;
+        }
+        if !self.registered_requests.contains_key(key)
+            && self.registered_requests.len() >= MAX_PENDING_DOWNLOADS
+        {
+            while let Some(oldest) = self.registered_order.pop_front() {
+                if self.registered_requests.remove(&oldest).is_some() {
+                    break;
+                }
+            }
+        }
+        self.registered_requests
+            .insert(key.to_owned(), request_id.trim().to_owned());
+        if let Some(pos) = self.registered_order.iter().position(|entry| entry == key) {
+            self.registered_order.remove(pos);
+        }
+        self.registered_order.push_back(key.to_owned());
+    }
+
     pub fn record_requested(&mut self, url: &str, destination: PathBuf) {
         if !destination.is_absolute() {
             return;
+        }
+        let key = normalize_download_url(url);
+        let request_id = self.registered_requests.remove(key);
+        if request_id.is_some() {
+            if let Some(pos) = self.registered_order.iter().position(|entry| entry == key) {
+                self.registered_order.remove(pos);
+            }
         }
         let total_pending: usize = self.pending.values().map(VecDeque::len).sum();
         if total_pending >= MAX_PENDING_DOWNLOADS {
@@ -57,10 +131,13 @@ impl DownloadTracker {
             }
         }
         self.pending
-            .entry(url.to_owned())
+            .entry(key.to_owned())
             .or_default()
-            .push_back(destination);
-        self.pending_order.push_back(url.to_owned());
+            .push_back(PendingDownload {
+                destination,
+                request_id,
+            });
+        self.pending_order.push_back(key.to_owned());
     }
 
     pub fn finish(
@@ -68,28 +145,44 @@ impl DownloadTracker {
         url: &str,
         reported_path: Option<PathBuf>,
         success: bool,
-    ) -> Option<PathBuf> {
-        let mapped = if let Some(queue) = self.pending.get_mut(url) {
+    ) -> FinishedDownload {
+        let key = normalize_download_url(url);
+        let mapped = if let Some(queue) = self.pending.get_mut(key) {
             let item = queue.pop_front();
             if queue.is_empty() {
-                self.pending.remove(url);
+                self.pending.remove(key);
             }
             item
         } else {
             None
         };
 
-        if let Some(pos) = self.pending_order.iter().position(|entry| entry == url) {
+        if let Some(pos) = self.pending_order.iter().position(|entry| entry == key) {
             self.pending_order.remove(pos);
         }
 
-        let resolved = reported_path.or(mapped);
+        let fallback_request_id = self.registered_requests.remove(key);
+        if fallback_request_id.is_some() {
+            if let Some(pos) = self.registered_order.iter().position(|entry| entry == key) {
+                self.registered_order.remove(pos);
+            }
+        }
+
+        let (mapped_path, request_id) = match mapped {
+            Some(entry) => (Some(entry.destination), entry.request_id.or(fallback_request_id)),
+            None => (None, fallback_request_id),
+        };
+
+        let resolved = reported_path.or(mapped_path);
         if success {
             if let Some(ref path) = resolved {
                 self.allow_path(path.clone());
             }
         }
-        resolved
+        FinishedDownload {
+            path: resolved,
+            request_id,
+        }
     }
 
     fn allow_path(&mut self, path: PathBuf) {
@@ -168,6 +261,7 @@ pub fn build_download_payload(
     path: Option<&Path>,
     success: bool,
     home: Option<&Path>,
+    request_id: Option<String>,
 ) -> DownloadFinishedPayload {
     let path_str = path.map(|p| p.display().to_string());
     let display_path = path.map(|p| format_display_path(p, home));
@@ -175,6 +269,7 @@ pub fn build_download_payload(
         success,
         path: path_str,
         display_path,
+        request_id,
     }
 }
 
@@ -190,13 +285,22 @@ pub fn handle_download_event<R: Runtime>(webview: &Webview<R>, event: DownloadEv
             true
         }
         DownloadEvent::Finished { url, path, success } => {
-            let resolved = state
+            let finished = state
                 .downloads
                 .lock()
                 .ok()
-                .and_then(|mut tracker| tracker.finish(url.as_str(), path, success));
+                .map(|mut tracker| tracker.finish(url.as_str(), path, success))
+                .unwrap_or(FinishedDownload {
+                    path: None,
+                    request_id: None,
+                });
             let home = current_home_dir();
-            let payload = build_download_payload(resolved.as_deref(), success, home.as_deref());
+            let payload = build_download_payload(
+                finished.path.as_deref(),
+                success,
+                home.as_deref(),
+                finished.request_id,
+            );
             let _ = webview.emit(DOWNLOAD_FINISHED_EVENT, payload);
             true
         }
@@ -602,6 +706,31 @@ pub async fn print_report_html(
 }
 
 #[tauri::command]
+pub fn register_html_export(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: tauri::State<'_, ExportState>,
+    request_id: String,
+    url: String,
+) -> Result<(), String> {
+    crate::require_local_viewer_origin(&window, &app)?;
+    let expected = app
+        .state::<crate::SidecarUrlState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let (valid_request_id, valid_url) =
+        validate_html_export_registration(&request_id, &url, expected.as_ref())?;
+    state
+        .downloads
+        .lock()
+        .map_err(|_| "Failed to lock download state.".to_owned())?
+        .register_request(&valid_url, valid_request_id);
+    Ok(())
+}
+
+#[tauri::command]
 pub fn reveal_in_finder(
     window: WebviewWindow,
     app: AppHandle,
@@ -684,7 +813,8 @@ mod tests {
 
         // macOS wry passes path = None on Finished; tracker must return recorded destination.
         let finished = tracker.finish(blob_url, None, true);
-        assert_eq!(finished.as_deref(), Some(saved_file.as_path()));
+        assert_eq!(finished.path.as_deref(), Some(saved_file.as_path()));
+        assert_eq!(finished.request_id, None);
 
         // Completed file is now allowed; arbitrary or relative paths are strictly rejected.
         assert!(tracker.resolve_allowed_path(&saved_file).is_some());
@@ -700,11 +830,65 @@ mod tests {
         fs::write(&failed_file, "partial").unwrap();
         let failed_url = "blob:http://127.0.0.1:43123/22222222-2222-4222-8222-222222222222";
         tracker.record_requested(failed_url, failed_file.clone());
-        assert_eq!(
-            tracker.finish(failed_url, None, false).as_deref(),
-            Some(failed_file.as_path())
-        );
+        let failed_finished = tracker.finish(failed_url, None, false);
+        assert_eq!(failed_finished.path.as_deref(), Some(failed_file.as_path()));
+        assert_eq!(failed_finished.request_id, None);
         assert_eq!(tracker.resolve_allowed_path(&failed_file), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn correlates_html_export_request_ids_even_out_of_order() {
+        let root = make_temp_dir("request-id");
+        let file1 = root.join("attempt-1.html");
+        let file2 = root.join("attempt-2.html");
+        fs::write(&file1, "<!doctype html>1").unwrap();
+        fs::write(&file2, "<!doctype html>2").unwrap();
+
+        let sidecar = Url::parse("http://127.0.0.1:43123/").unwrap();
+        let blob1 = "blob:http://127.0.0.1:43123/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let blob2 = "blob:http://127.0.0.1:43123/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+        let (req1, url1) =
+            validate_html_export_registration("req-attempt-1", blob1, Some(&sidecar)).unwrap();
+        let (req2, url2) =
+            validate_html_export_registration("req-attempt-2", blob2, Some(&sidecar)).unwrap();
+
+        // Reject cross-origin blob URLs and invalid request IDs.
+        assert!(validate_html_export_registration("", blob1, Some(&sidecar)).is_err());
+        assert!(validate_html_export_registration("req 1", blob1, Some(&sidecar)).is_err());
+        assert!(validate_html_export_registration(
+            "req-ok",
+            "blob:http://127.0.0.1:99999/other",
+            Some(&sidecar)
+        )
+        .is_err());
+        assert!(validate_html_export_registration(
+            "req-ok",
+            "https://evil.example/file.html",
+            Some(&sidecar)
+        )
+        .is_err());
+
+        let mut tracker = DownloadTracker::default();
+        tracker.register_request(&url1, req1.clone());
+        tracker.record_requested(&url1, file1.clone());
+
+        tracker.register_request(&url2, req2.clone());
+        tracker.record_requested(&url2, file2.clone());
+
+        // Attempt #2 finishes before stale Attempt #1 -> each must echo its exact requestId!
+        let fin2 = tracker.finish(&url2, None, true);
+        assert_eq!(fin2.request_id.as_deref(), Some("req-attempt-2"));
+        assert_eq!(fin2.path.as_deref(), Some(file2.as_path()));
+
+        let fin1 = tracker.finish(&url1, None, true);
+        assert_eq!(fin1.request_id.as_deref(), Some("req-attempt-1"));
+        assert_eq!(fin1.path.as_deref(), Some(file1.as_path()));
+
+        let payload = build_download_payload(fin1.path.as_deref(), true, None, fin1.request_id);
+        assert_eq!(payload.request_id.as_deref(), Some("req-attempt-1"));
 
         let _ = fs::remove_dir_all(&root);
     }

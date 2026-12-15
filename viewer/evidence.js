@@ -714,22 +714,36 @@ async function buildReport(run, exhibits, selected, groupBy) {
 }
 
 const AFTERPRINT_TIMEOUT_MS = 10_000;
+const DESKTOP_DOWNLOAD_TIMEOUT_MS = 8_000;
 let activePrintFrame = null;
 
-async function exportReport(run, exhibits, selected, print, groupBy) {
+async function exportReport(run, exhibits, selected, print, groupBy, options = {}) {
   const report = await buildReport(run, exhibits, selected, groupBy);
   if (!print) {
+    const requestId = typeof options?.requestId === "string" && options.requestId.trim()
+      ? options.requestId.trim()
+      : crypto.randomUUID();
+    const filename = `alibai-${run.id.slice(0, 8)}.html`;
     const href = URL.createObjectURL(new Blob([report], { type: "text/html;charset=utf-8" }));
-    const download = link("", href);
-    download.download = `alibai-${run.id.slice(0, 8)}.html`;
-    download.click();
+    try {
+      if (typeof desktopInvoke === "function") {
+        await desktopInvoke("register_html_export", { requestId, url: href });
+      }
+      const download = link("", href);
+      download.download = filename;
+      download.dataset.exportRequestId = requestId;
+      download.click();
+    } catch (error) {
+      URL.revokeObjectURL(href);
+      throw error;
+    }
     setTimeout(() => URL.revokeObjectURL(href), 30_000);
-    return;
+    return { filename, requestId, confirmed: false };
   }
 
   if (typeof desktopInvoke === "function") {
     await desktopInvoke("print_report_html", { html: report });
-    return;
+    return { printed: true };
   }
 
   if (activePrintFrame) {
@@ -791,3 +805,4 @@ async function exportReport(run, exhibits, selected, print, groupBy) {
   }
 }
 exportReport.afterprintTimeoutMs = AFTERPRINT_TIMEOUT_MS;
+exportReport.desktopDownloadTimeoutMs = DESKTOP_DOWNLOAD_TIMEOUT_MS;

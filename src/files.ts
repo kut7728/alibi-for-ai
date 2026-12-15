@@ -47,6 +47,7 @@ export async function withDirectoryLock<T>(
   lock: string, label: string, owner: string, action: (markLockMoved: () => void) => Promise<T>, wait = true,
 ): Promise<T> {
   const deadline = Date.now() + 5000;
+  let backoffMs = 10;
   // shortcut: recover interrupted writers manually as lock age cannot prove that a writer has exited.
   for (;;) {
     try {
@@ -61,7 +62,9 @@ export async function withDirectoryLock<T>(
           `If all writers for ${owner} have exited, remove the empty lock with rmdir -- ${quotedLock} and retry.`,
         );
       }
-      await delay(25);
+      const jitterMs = Math.floor(Math.random() * 10);
+      await delay(Math.min(backoffMs + jitterMs, Math.max(1, deadline - Date.now())));
+      backoffMs = Math.min(50, backoffMs * 2);
     }
   }
   let moved = false;

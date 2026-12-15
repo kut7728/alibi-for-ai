@@ -2151,12 +2151,14 @@
       if (reason === "pending_dir_replaced") return t("stCleanupReasonPendingDirReplaced");
       if (reason === "modified_pending_artifact") return t("stCleanupReasonModifiedPendingArtifact");
       if (reason === "unexpected_pending_entry") return t("stCleanupReasonUnexpectedPendingEntry");
+      if (reason === "still_referenced") return t("stCleanupReasonStillReferenced");
       return t("stCleanupReasonOwnershipUncertain");
     }
 
     function cleanupFailureCodeLabel(code) {
       if (code === "permission_denied") return t("stCleanupFailPerm");
       if (code === "locked") return t("stCleanupFailLocked");
+      if (code === "conflict") return t("stCleanupFailConflict");
       return t("stCleanupFailGeneric");
     }
 
