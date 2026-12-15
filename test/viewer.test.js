@@ -4336,6 +4336,7 @@ test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and sta
                 }
                 return null;
               }
+              if (cmd === "register_html_export") return null;
               if (cmd === "reveal_in_finder") return null;
               throw new Error("unexpected command: " + cmd);
             },
@@ -4376,12 +4377,21 @@ test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and sta
   assert.deepEqual(pdfCall, { hasDoctype: true, frames: 0, status: "PDF ready", disabled: false });
   assert.equal(await evaluate('document.querySelector(".export-remote").dataset.barState'), "success");
 
-  // Trigger HTML download-finished event while .export-remote is visible: renders INSIDE .export-remote with Reveal in Finder.
+  // Trigger request-correlated HTML export while .export-remote is visible: renders INSIDE .export-remote with Reveal in Finder.
   const fullPath = "/Users/tester/Downloads/alibai-12345678.html";
   const displayPath = "~/Downloads/alibai-12345678.html";
   await evaluate(`(() => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origClick; };
     showDownloadToast.autoDismissMs = 350;
+    document.querySelector(".export-remote .report-html").click();
+  })()`);
+  await waitFor('window.__mockInvokes.some((call) => call.cmd === "register_html_export")');
+  await evaluate(`(() => {
+    const reg = [...window.__mockInvokes].reverse().find((call) => call.cmd === "register_html_export");
     window.__emitDesktopEvent("alibai://download-finished", {
+      requestId: reg.args.requestId,
       success: true,
       path: ${JSON.stringify(fullPath)},
       displayPath: ${JSON.stringify(displayPath)},
@@ -4453,7 +4463,20 @@ test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and sta
 
   // Verify HTML download failure renders inside the bar with Retry + Close (no auto-dismiss) and Close restores selection.
   await evaluate(`(() => {
-    window.__emitDesktopEvent("alibai://download-finished", { success: false, path: null, displayPath: null });
+    window.__prevRegCount = window.__mockInvokes.filter((call) => call.cmd === "register_html_export").length;
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origClick; };
+    document.querySelector(".export-remote .report-html").click();
+  })()`);
+  await waitFor('window.__mockInvokes.filter((call) => call.cmd === "register_html_export").length > window.__prevRegCount');
+  await evaluate(`(() => {
+    const reg = [...window.__mockInvokes].reverse().find((call) => call.cmd === "register_html_export");
+    window.__emitDesktopEvent("alibai://download-finished", {
+      requestId: reg.args.requestId,
+      success: false,
+      path: null,
+      displayPath: null,
+    });
   })()`);
   await waitFor('document.querySelector(".export-remote").dataset.barState === "failure"');
   assert.deepEqual(await evaluate(`({

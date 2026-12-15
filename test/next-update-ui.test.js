@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } = require("node:fs/promises");
+const { chmod, copyFile, link: hardlink, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const test = require("node:test");
@@ -697,13 +697,24 @@ test("Chromium E2E: all 4 next-update UI pillars (toasts, export bar stability, 
     bar.querySelector(".remote-close-fail").click();
     const preservedAfterClose = bar.querySelector(".selection-count").textContent;
 
-    // Emit HTML download success -> inside bar with Finder에서 보기
+    // Emit request-correlated HTML download success -> inside bar with Finder에서 보기
     showDownloadToast.autoDismissMs = 60000;
+    const prevRegCount = window.__mockInvokes.filter((c) => c.cmd === "register_html_export").length;
+    const origAnchorClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origAnchorClick; };
+    htmlBtn.click();
+    for (let i = 0; i < 40; i++) {
+      if (window.__mockInvokes.filter((c) => c.cmd === "register_html_export").length > prevRegCount) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const htmlReg = [...window.__mockInvokes].reverse().find((c) => c.cmd === "register_html_export");
     window.__emitDesktopEvent("alibai://download-finished", {
+      requestId: htmlReg?.args?.requestId,
       success: true,
       path: "/tmp/alibai-demo-report.html",
       displayPath: "/tmp/alibai-demo-report.html",
     });
+    await new Promise((r) => setTimeout(r, 40));
     const mSuccess = measure();
     const successInfo = {
       barState: bar.dataset.barState,
@@ -1285,9 +1296,18 @@ test("Chromium E2E: Findings 1B, 2, 4, 5, 6, 7 regressions (375x667 portrait zoo
         window.__cspViolations.push({ directive: e.violatedDirective, blocked: e.blockedURI });
       });
       if (!location.search.includes("mode=browser")) {
+        window.__mockInvokes = [];
         window.__mockListeners = new Map();
+        window.__emitDesktopEvent = (name, payload) => {
+          for (const fn of window.__mockListeners.get(name) ?? []) fn({ event: name, payload });
+        };
         window.__TAURI__ = {
-          core: { invoke: async () => null },
+          core: {
+            invoke: async (cmd, args) => {
+              window.__mockInvokes.push({ cmd, args });
+              return null;
+            },
+          },
           event: {
             listen: async (name, cb) => {
               const list = window.__mockListeners.get(name) ?? [];
@@ -1485,34 +1505,135 @@ test("Chromium E2E: Findings 1B, 2, 4, 5, 6, 7 regressions (375x667 portrait zoo
     focusedTrigger: document.activeElement === document.querySelector(".case-menu-trigger"),
   })`), { menuOpen: false, scrollLock: false, focusedTrigger: true });
 
-  // ── Finding 7 (Desktop mode): HTML export without completion signal MUST fail on timeout (NO fake success!) and preserve selection ──
+  // ── Finding 7 & Re-Review Finding 3 (Desktop mode): requestId-correlated HTML export completion ──
+  // 1) Idle state (no pending request) receiving stray completion events MUST NOT mutate UI state!
   await evaluate(`(() => {
-    exportReport.desktopDownloadTimeoutMs = 150;
-    const origClick = HTMLAnchorElement.prototype.click;
-    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origClick; };
     document.querySelectorAll(".exhibit-select input")[0].click();
     document.querySelectorAll(".exhibit-select input")[1].click();
   })()`);
   await waitFor('!document.querySelector(".export-remote").hidden');
+  const idleStrayResult = await evaluate(`(async () => {
+    const bar = document.querySelector(".export-remote");
+    window.__emitDesktopEvent("alibai://download-finished", {
+      success: true,
+      path: "/tmp/stray-no-id.html",
+      displayPath: "/tmp/stray-no-id.html",
+    });
+    window.__emitDesktopEvent("alibai://download-finished", {
+      requestId: "stray-unrequested-id",
+      success: true,
+      path: "/tmp/stray-with-id.html",
+      displayPath: "/tmp/stray-with-id.html",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    return {
+      barState: bar.dataset.barState,
+      hasReveal: Boolean(bar.querySelector(".remote-reveal")),
+      hasToast: Boolean(document.querySelector(".viewer-toast")),
+      selection: bar.querySelector(".selection-count").textContent,
+    };
+  })()`);
+  assert.deepEqual(idleStrayResult, {
+    barState: "selection",
+    hasReveal: false,
+    hasToast: false,
+    selection: "2개 선택",
+  }, "Idle state must completely ignore stray HTML export completion events");
+
+  // 2) Same selection -> attempt #1 times out (selection preserved) -> stale completion for req #1 arrives while idle AND during Retry attempt #2 (req #2) -> MUST NOT settle attempt #2! Only req #2 settles attempt #2 cleanly!
+  await evaluate(`(() => {
+    exportReport.desktopDownloadTimeoutMs = 150;
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origClick; };
+  })()`);
   await evaluate('document.querySelector(".export-remote .report-html").click()');
   await waitFor('document.querySelector(".export-remote").dataset.barState === "failure"', 3000);
   const desktopTimeoutState = await evaluate(`(() => {
     const bar = document.querySelector(".export-remote");
+    const regs = window.__mockInvokes.filter((c) => c.cmd === "register_html_export");
     return {
       barState: bar.dataset.barState,
       failureReason: bar.dataset.failureReason,
       hasRetry: Boolean(bar.querySelector(".remote-retry")),
       hasClose: Boolean(bar.querySelector(".remote-close-fail")),
+      requestId1: regs.at(-1)?.args?.requestId || "",
     };
   })()`);
-  assert.deepEqual(desktopTimeoutState, {
-    barState: "failure",
-    failureReason: "timeout",
-    hasRetry: true,
-    hasClose: true,
-  });
-  await evaluate('document.querySelector(".export-remote .remote-close-fail").click()');
-  assert.equal(await evaluate('document.querySelector(".export-remote .selection-count").textContent'), "2개 선택", "Timeout close must preserve selection");
+  assert.equal(desktopTimeoutState.barState, "failure");
+  assert.equal(desktopTimeoutState.failureReason, "timeout");
+  assert.equal(desktopTimeoutState.hasRetry, true);
+  assert.equal(desktopTimeoutState.hasClose, true);
+  assert.ok(desktopTimeoutState.requestId1.length > 0, "Attempt #1 must register a unique requestId");
+
+  // Stray late event for timed-out attempt #1 while sitting on timeout failure screen must be ignored!
+  const staleDuringFailure = await evaluate(`(async () => {
+    const bar = document.querySelector(".export-remote");
+    window.__emitDesktopEvent("alibai://download-finished", {
+      requestId: ${JSON.stringify(desktopTimeoutState.requestId1)},
+      success: true,
+      path: "/tmp/stale-after-timeout.html",
+      displayPath: "/tmp/stale-after-timeout.html",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    return { barState: bar.dataset.barState, hasToast: Boolean(document.querySelector(".viewer-toast")) };
+  })()`);
+  assert.deepEqual(staleDuringFailure, { barState: "failure", hasToast: false });
+
+  // Click Retry -> starts attempt #2 with a fresh requestId #2; give it enough timeout to test stale req #1 arrival mid-flight!
+  await evaluate(`(() => {
+    exportReport.desktopDownloadTimeoutMs = 4000;
+    window.__prevRegCount = window.__mockInvokes.filter((c) => c.cmd === "register_html_export").length;
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origClick; };
+    document.querySelector(".export-remote .remote-retry").click();
+  })()`);
+  await waitFor('window.__mockInvokes.filter((c) => c.cmd === "register_html_export").length > window.__prevRegCount');
+  const retryRaceCheck = await evaluate(`(async () => {
+    const bar = document.querySelector(".export-remote");
+    const regs = window.__mockInvokes.filter((c) => c.cmd === "register_html_export");
+    const req2 = regs.at(-1)?.args?.requestId || "";
+    // Late stale completion for attempt #1 arrives while attempt #2 is in-flight!
+    window.__emitDesktopEvent("alibai://download-finished", {
+      requestId: ${JSON.stringify(desktopTimeoutState.requestId1)},
+      success: true,
+      path: "/tmp/stale-attempt-1.html",
+      displayPath: "/tmp/stale-attempt-1.html",
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    const afterStale = {
+      barState: bar.dataset.barState,
+      hasReveal: Boolean(bar.querySelector(".remote-reveal")),
+      hasToast: Boolean(document.querySelector(".viewer-toast")),
+    };
+    // Now matching completion for attempt #2 arrives -> settles attempt #2 cleanly!
+    showDownloadToast.autoDismissMs = 60000;
+    window.__emitDesktopEvent("alibai://download-finished", {
+      requestId: req2,
+      success: true,
+      path: "/tmp/fresh-attempt-2.html",
+      displayPath: "/tmp/fresh-attempt-2.html",
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    const afterMatch = {
+      barState: bar.dataset.barState,
+      shortPath: bar.querySelector(".remote-feedback-path")?.textContent || "",
+      hasReveal: Boolean(bar.querySelector(".remote-reveal")),
+    };
+    bar.querySelector(".remote-dismiss")?.click();
+    return {
+      req2,
+      afterStale,
+      afterMatch,
+      preservedSelection: bar.querySelector(".selection-count").textContent,
+    };
+  })()`);
+  assert.ok(retryRaceCheck.req2.length > 0);
+  assert.notEqual(retryRaceCheck.req2, desktopTimeoutState.requestId1, "Retry must allocate a brand-new requestId");
+  assert.deepEqual(retryRaceCheck.afterStale, { barState: "preparing", hasReveal: false, hasToast: false },
+    "Stale requestId #1 completion must NOT flip attempt #2 to success");
+  assert.deepEqual(retryRaceCheck.afterMatch, { barState: "success", shortPath: "fresh-attempt-2.html", hasReveal: true },
+    "Matching requestId #2 completion must settle attempt #2 cleanly");
+  assert.equal(retryRaceCheck.preservedSelection, "2개 선택", "Selection must remain preserved after retry completion");
 
   // ── Finding 1B UI: Partial timeline delete when exclusive screenshot fails MUST NOT render full-success toast ──
   if (process.platform !== "win32") {
@@ -1544,6 +1665,12 @@ test("Chromium E2E: Findings 1B, 2, 4, 5, 6, 7 regressions (375x667 portrait zoo
     assert.equal(partialToast.isWarning, true, "Exclusive photo cleanup failure must render warning toast");
     assert.equal(partialToast.role, "alert");
     assert.match(partialToast.text, /portrait-single\.png/);
+    // Re-Review Finding 1 UI: Warning toast AND case pending banner provide Retry cleanup; clicking Retry after unlocking removes the leftover file!
+    assert.equal(await evaluate('Boolean(document.querySelector(".viewer-toast .viewer-toast-action"))'), true);
+    await waitFor('Boolean(document.querySelector(".case-detail .pending-cleanup-banner:not([hidden])"))');
+    await evaluate('document.querySelector(".viewer-toast .viewer-toast-action").click()');
+    await waitFor('!document.querySelector(".case-detail .pending-cleanup-banner")');
+    assert.equal(await exists(join(shotsDirA, "portrait-single.png")), false, "UI retry cleanup must remove unlocked leftover exclusive screenshot");
     await evaluate("dismissToast()");
   }
 
@@ -1592,4 +1719,302 @@ test("Chromium E2E: Findings 1B, 2, 4, 5, 6, 7 regressions (375x667 portrait zoo
   assert.deepEqual(browserHtmlState, { barState: "selection", selection: "1개 선택" });
 
   assert.deepEqual(await evaluate("window.__cspViolations"), []);
+});
+
+test("Re-Review Finding 1: leftover exclusive screenshots after partial timeline deletion are persisted, retryable immediately & after restart, idempotent on duplicate retry, and preserved if later referenced by any item or run", async (t) => {
+  if (process.platform === "win32") return;
+  const runA = makeRichRun(RUN_A, { completed: true, title: "Leftover Screenshot Retry Target" });
+  const runB = makeRichRun(RUN_B, { completed: true, title: "Cross-Run Reference Holder", branch: "feat/cross-ref" });
+  const { root, url, dataDir, server } = await createIsolatedViewer(t, [
+    {
+      run: runA,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+    {
+      run: runB,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+  ]);
+
+  const shotsDirA = join(dataDir, "runs", RUN_A, "screenshots");
+  const runJsonPathA = join(dataDir, "runs", RUN_A, "run.json");
+  const shotsDirB = join(dataDir, "runs", RUN_B, "screenshots");
+  const runJsonPathB = join(dataDir, "runs", RUN_B, "run.json");
+
+  const apiPost = (baseUrl, path, body) => {
+    const origin = new URL(baseUrl).origin;
+    return fetch(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  };
+
+  // ── 1A: Immediate retry after unlocking deletes leftover exclusive file cleanly ──
+  const prev3 = await (await apiPost(url, "api/runs/items/delete", { action: "preview", runId: RUN_A, items: [STEP_3] })).json();
+  await chmod(shotsDirA, 0o500);
+  let del3;
+  try {
+    const res = await apiPost(url, "api/runs/items/delete", {
+      action: "delete",
+      runId: RUN_A,
+      items: [STEP_3],
+      revision: prev3.revision,
+    });
+    assert.equal(res.status, 200);
+    del3 = await res.json();
+  } finally {
+    await chmod(shotsDirA, 0o700);
+  }
+  assert.equal(del3.partialCleanupFailure, true);
+  assert.deepEqual(del3.failedScreenshots, ["screenshots/step3-only.webp"]);
+  assert.equal(await exists(join(shotsDirA, "step3-only.webp")), true);
+
+  const listedBeforeImmediate = await (await fetch(`${url}api/runs`)).json();
+  assert.equal(listedBeforeImmediate.pendingLeftovers.length, 1);
+  assert.equal(listedBeforeImmediate.pendingLeftovers[0].kind, "screenshot");
+  assert.equal(listedBeforeImmediate.pendingLeftovers[0].relPath, "screenshots/step3-only.webp");
+
+  const immediateRetry = await (await apiPost(url, "api/runs/cleanup-pending", {})).json();
+  assert.equal(immediateRetry.removed.length, 1);
+  assert.equal(immediateRetry.failed.length, 0);
+  assert.equal(immediateRetry.pendingLeftovers.length, 0);
+  assert.equal(await exists(join(shotsDirA, "step3-only.webp")), false, "Immediate retry must delete unlocked leftover screenshot");
+
+  // ── 1B: Duplicate retry is completely idempotent (no error/crash) ──
+  const dupRes = await apiPost(url, "api/runs/cleanup-pending", {});
+  assert.equal(dupRes.status, 200);
+  const dupBody = await dupRes.json();
+  assert.equal(dupBody.alreadyAbsent, true);
+  assert.deepEqual(dupBody.removed, []);
+  assert.deepEqual(dupBody.failed, []);
+  assert.deepEqual(dupBody.pendingLeftovers, []);
+
+  // ── 1C: Retry after simulated app/server restart succeeds cleanly ──
+  const prev2 = await (await apiPost(url, "api/runs/items/delete", { action: "preview", runId: RUN_A, items: [STEP_2] })).json();
+  await chmod(shotsDirA, 0o500);
+  try {
+    const res = await apiPost(url, "api/runs/items/delete", {
+      action: "delete",
+      runId: RUN_A,
+      items: [STEP_2],
+      revision: prev2.revision,
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).partialCleanupFailure, true);
+  } finally {
+    await chmod(shotsDirA, 0o700);
+  }
+  assert.equal(await exists(join(shotsDirA, "step2-after.webp")), true);
+
+  // Close initial server and start a brand-new server instance (fresh RunStore, fresh caches)
+  await new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  });
+  const restarted = await startViewer(root);
+  t.after(() => new Promise((resolve) => {
+    restarted.server.close(resolve);
+    restarted.server.closeAllConnections();
+  }));
+
+  const listedAfterRestart = await (await fetch(`${restarted.url}api/runs`)).json();
+  assert.equal(listedAfterRestart.pendingLeftovers.length, 1);
+  assert.equal(listedAfterRestart.pendingLeftovers[0].relPath, "screenshots/step2-after.webp");
+
+  const restartRetry = await (await apiPost(restarted.url, "api/runs/cleanup-pending", {})).json();
+  assert.equal(restartRetry.removed.length, 1);
+  assert.equal(restartRetry.failed.length, 0);
+  assert.equal(restartRetry.pendingLeftovers.length, 0);
+  assert.equal(await exists(join(shotsDirA, "step2-after.webp")), false, "Post-restart retry must delete leftover screenshot");
+
+  // ── 1D: Later-referenced photo (by another timeline item in same run AND by another run) is PRESERVED on retry! ──
+  const prev1 = await (await apiPost(restarted.url, "api/runs/items/delete", { action: "preview", runId: RUN_A, items: [STEP_1] })).json();
+  await chmod(shotsDirA, 0o500);
+  try {
+    const res = await apiPost(restarted.url, "api/runs/items/delete", {
+      action: "delete",
+      runId: RUN_A,
+      items: [STEP_1],
+      revision: prev1.revision,
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.partialCleanupFailure, true);
+    assert.ok(body.failedScreenshots.includes("screenshots/step1-before.webp"));
+    assert.ok(body.failedScreenshots.includes("screenshots/step1-after.webp"));
+  } finally {
+    await chmod(shotsDirA, 0o700);
+  }
+
+  // Re-reference `step1-before.webp` from another remaining timeline item (STEP_4) in the SAME run!
+  const latestRunA = JSON.parse(await readFile(runJsonPathA, "utf8"));
+  const step4 = latestRunA.steps.find((s) => s.id === STEP_4);
+  step4.after = "screenshots/step1-before.webp";
+  await writeFile(runJsonPathA, JSON.stringify(latestRunA, null, 2));
+
+  // Re-reference `step1-after.webp` from ANOTHER run (`RUN_B`) via hardlink to the exact same file on disk!
+  const crossRefFile = join(shotsDirB, "linked-from-run-a.webp");
+  await hardlink(join(shotsDirA, "step1-after.webp"), crossRefFile);
+  const latestRunB = JSON.parse(await readFile(runJsonPathB, "utf8"));
+  const runBStep3 = latestRunB.steps.find((s) => s.id === STEP_3);
+  runBStep3.after = "screenshots/linked-from-run-a.webp";
+  await writeFile(runJsonPathB, JSON.stringify(latestRunB, null, 2));
+
+  const preserveRetry = await (await apiPost(restarted.url, "api/runs/cleanup-pending", {})).json();
+  assert.equal(preserveRetry.failed.length, 0);
+  assert.equal(preserveRetry.pendingLeftovers.length, 0, "Preserved files must be cleared from pending list");
+  assert.equal(preserveRetry.skipped.filter((s) => s.reason === "still_referenced").length >= 2, true);
+  assert.equal(await exists(join(shotsDirA, "step1-before.webp")), true, "Same-run later-referenced screenshot must be preserved on disk");
+  assert.equal(await exists(join(shotsDirA, "step1-after.webp")), true, "Cross-run later-referenced screenshot must be preserved on disk");
+  assert.equal(await exists(crossRefFile), true);
+
+  // Also ensure subsequent duplicate retry stays clean & idempotent without touching preserved files
+  const finalDup = await (await apiPost(restarted.url, "api/runs/cleanup-pending", {})).json();
+  assert.equal(finalDup.alreadyAbsent, true);
+  assert.equal(await exists(join(shotsDirA, "step1-before.webp")), true);
+  assert.equal(await exists(join(shotsDirA, "step1-after.webp")), true);
+});
+
+test("Re-Review Finding 2: full case deletion pre-check rollback failure preserves staged file, surfaces honest recovery record, and recovers cleanly once permissions return", async (t) => {
+  const runA = makeRichRun(RUN_A, { completed: true, title: "Fault-Injected Rollback Recovery Run" });
+  const runB = makeRichRun(RUN_B, { completed: true, title: "Unrelated Healthy Run", branch: "feat/untouched" });
+  const { url, dataDir } = await createIsolatedViewer(t, [
+    {
+      run: runA,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+    {
+      run: runB,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+  ]);
+
+  const firstSortedOriginal = join(dataDir, "runs", RUN_A, "screenshots", "shared-design.webp");
+  const originalBytes = await readFile(firstSortedOriginal);
+
+  // Deterministic fault injection:
+  // 1) Moving file #1 into `.delete-check-*` SUCCEEDS.
+  // 2) Moving file #2 into `.delete-check-*` FAILS with EACCES.
+  // 3) Restoring file #1 from `.delete-check-*` back to original path ALSO FAILS with EACCES!
+  class FaultInjectingRollbackStore extends RunStore {
+    constructor(dir) {
+      super(dir);
+      this.stageMoveCount = 0;
+      this.blockRestores = true;
+    }
+
+    async renamePath(from, to) {
+      const movingIntoStage = to.includes(".delete-check-");
+      const restoringFromStage = from.includes(".delete-check-");
+      if (movingIntoStage) {
+        this.stageMoveCount++;
+        if (this.stageMoveCount === 2) {
+          throw Object.assign(new Error("EACCES: simulated failure on file #2 move"), { code: "EACCES" });
+        }
+      }
+      if (restoringFromStage && this.blockRestores) {
+        throw Object.assign(new Error("EACCES: simulated rollback restore failure on file #1"), { code: "EACCES" });
+      }
+      return super.renamePath(from, to);
+    }
+  }
+
+  const faultStore = new FaultInjectingRollbackStore(dataDir);
+  const preview = await faultStore.deletionPreview(RUN_A);
+
+  let caughtError = null;
+  try {
+    await faultStore.deleteRun(RUN_A, { revision: preview.revision, comments: preview.comments });
+  } catch (error) {
+    caughtError = error;
+  }
+
+  // Assert honest error (NEVER claims case is untouched/intact!) and tracked recovery metadata.
+  assert.ok(caughtError, "deleteRun must reject when move and rollback restore both fail");
+  assert.equal(caughtError.code, "pending_leftover");
+  assert.doesNotMatch(caughtError.message, /preserved intact|untouched/i, "Error must NEVER claim the case is intact when a file remains displaced");
+  assert.match(caughtError.message, /NOT intact|displaced/i);
+  assert.ok(caughtError.pendingLeftover, "Must attach tracked pendingLeftover recovery info");
+  assert.equal(caughtError.pendingLeftover.kind, "displaced_recovery");
+  assert.equal(caughtError.pendingLeftover.runId, RUN_A);
+  assert.equal(caughtError.pendingLeftover.originalPath, firstSortedOriginal);
+  assert.ok(caughtError.pendingLeftover.stagedPath.includes(".delete-check-"));
+
+  const stagedCopyPath = caughtError.pendingLeftover.stagedPath;
+  // 1. Staged copy of file #1 MUST still exist intact on disk with exact original bytes!
+  assert.equal(await exists(firstSortedOriginal), false, "Original path was moved and failed to restore");
+  assert.equal(await exists(stagedCopyPath), true, "Staged copy of file #1 MUST NOT be deleted when rollback restore fails!");
+  assert.deepEqual(await readFile(stagedCopyPath), originalBytes, "Staged copy bytes must be 100% intact");
+
+  // 2. Tracked recovery record is persisted in `.cleanup-pending/manifest.json` and surfaced via `/api/runs`!
+  const manifest = JSON.parse(await readFile(join(dataDir, "runs", ".cleanup-pending", "manifest.json"), "utf8"));
+  assert.equal(manifest.version, 2);
+  assert.ok(manifest.displaced?.[caughtError.pendingLeftover.id], "Manifest must persist displaced recovery entry");
+
+  const listedWhileDisplaced = await (await fetch(`${url}api/runs`)).json();
+  const surfaced = listedWhileDisplaced.pendingLeftovers.find((item) => item.id === caughtError.pendingLeftover.id);
+  assert.ok(surfaced, "/api/runs must surface displaced recovery entry in pendingLeftovers");
+  assert.equal(surfaced.kind, "displaced_recovery");
+  assert.equal(surfaced.stagedPath, stagedCopyPath);
+  assert.equal(surfaced.originalPath, firstSortedOriginal);
+
+  // Attempting recovery while permissions are STILL blocked MUST preserve stagedCopyPath (NEVER delete it)!
+  const blockedRetry = await faultStore.cleanupPendingRuns();
+  assert.equal(blockedRetry.failed.length, 1);
+  assert.equal(blockedRetry.pendingLeftovers.length, 1);
+  assert.equal(await exists(stagedCopyPath), true, "Failed recovery retry must still preserve staged file on disk");
+
+  // 3. Once permissions recover, calling POST /api/runs/cleanup-pending restores file #1 cleanly back to its original path!
+  const origin = new URL(url).origin;
+  const recoverRes = await fetch(`${url}api/runs/cleanup-pending`, {
+    method: "POST",
+    headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(recoverRes.status, 200);
+  const recoverBody = await recoverRes.json();
+  assert.equal(recoverBody.failed.length, 0);
+  assert.equal(recoverBody.pendingLeftovers.length, 0);
+  assert.equal(recoverBody.restored.length, 1);
+  assert.equal(recoverBody.restored[0].originalPath, firstSortedOriginal);
+  assert.equal(recoverBody.restored[0].stagedPath, stagedCopyPath);
+
+  assert.equal(await exists(firstSortedOriginal), true, "File #1 must be restored to its exact original path");
+  assert.deepEqual(await readFile(firstSortedOriginal), originalBytes, "Restored file bytes must match original 100%");
+  assert.equal(await exists(stagedCopyPath), false, "Staged file should be moved back out of staging dir");
+  assert.equal(await exists(caughtError.pendingLeftover.path), false, "Empty staging dir should be removed after recovery");
+
+  const listedAfterRecovery = await (await fetch(`${url}api/runs`)).json();
+  assert.equal(listedAfterRecovery.pendingLeftovers.length, 0);
+  assert.equal(listedAfterRecovery.runs.some((r) => r.id === RUN_A), true);
+  assert.equal(listedAfterRecovery.runs.some((r) => r.id === RUN_B), true);
 });
