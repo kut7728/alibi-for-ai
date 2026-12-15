@@ -2047,9 +2047,9 @@ body:has(.confirm-sheet[open]) { overflow: hidden; }
   gap: var(--al-space-1);
 }
 .capture-actions :is(.shot-open, .shot-copy, .shot-link) { min-width: 36px; min-height: 36px; width: 36px; height: 36px; }
-.capture-stills .thumb { width: 100%; align-self: start; }
+.capture-stills .thumb { display: block; width: 100%; align-self: start; }
 .capture-stills figure { width: 100%; min-width: 0; margin-inline: auto; }
-.capture-stills:not(.is-portrait-pair):not(.single) figure:has(.portrait) { max-width: 288px; }
+.capture-stills.capture-trio figure:has(.portrait) { max-width: 288px; }
 .capture-stills .shot-open:not(.icon-control) { display: block; width: 100%; min-height: 0; }
 .capture-stills .shot-open.shot-open-broken { height: 100%; }
 .capture-stills figcaption { justify-content: center; text-align: center; }
@@ -2066,6 +2066,14 @@ body:has(.confirm-sheet[open]) { overflow: hidden; }
 .screenshot-pair.single:not(:has(.shot)) {
   width: min(100%, 520px);
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.screenshot-pair.is-mixed-portrait-first {
+  width: min(100%, 764px);
+  grid-template-columns: minmax(0, 288fr) minmax(0, 464fr);
+}
+.screenshot-pair.is-mixed-portrait-last {
+  width: min(100%, 764px);
+  grid-template-columns: minmax(0, 464fr) minmax(0, 288fr);
 }
 .screenshot-pair:has(> figure:only-child) {
   grid-template-columns: minmax(0, 1fr);

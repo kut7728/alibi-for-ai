@@ -3649,11 +3649,16 @@ function renderScreenshots(runId, step, reportImages, platform) {
   const loadedEntries = ordered.map(([, path]) => imageEntry(path)).filter((entry) => Boolean(entry?.src));
   const availableCount = loadedEntries.length;
   const allPortrait = availableCount > 0 && loadedEntries.every((entry) => Boolean(entry.portrait));
+  const firstPortrait = ordered.length === 2 && Boolean(imageEntry(ordered[0][1])?.portrait);
+  const secondPortrait = ordered.length === 2 && Boolean(imageEntry(ordered[1][1])?.portrait);
+  const isMixedPair = ordered.length === 2 && availableCount === 2 && firstPortrait !== secondPortrait;
   const stills = el("div", "screenshot-pair capture-stills");
   stills.classList.toggle("capture-trio", ordered.length === 3);
   stills.classList.toggle("single", availableCount < 2);
   stills.classList.toggle("is-portrait-pair", ordered.length === 2 && allPortrait);
   stills.classList.toggle("is-portrait-single", ordered.length === 1 && allPortrait);
+  stills.classList.toggle("is-mixed-portrait-first", isMixedPair && firstPortrait);
+  stills.classList.toggle("is-mixed-portrait-last", isMixedPair && secondPortrait);
   for (const [side, path] of ordered) {
     const label = t(side);
     const entry = imageEntry(path);
@@ -3780,11 +3785,20 @@ function renderLiveScreenshots(runId, step, sides, platform) {
 
     const loadedImages = ordered.map((side) => pictures.get(side)).filter(Boolean);
     const allPortrait = loadedImages.length > 0 && loadedImages.every((img) => img.naturalWidth < img.naturalHeight);
+    const isPortraitSide = (side) => {
+      const img = pictures.get(side);
+      return Boolean(img && img.naturalWidth < img.naturalHeight);
+    };
+    const firstPortrait = ordered.length === 2 && isPortraitSide(ordered[0]);
+    const secondPortrait = ordered.length === 2 && isPortraitSide(ordered[1]);
+    const isMixedPair = ordered.length === 2 && loadedImages.length === 2 && firstPortrait !== secondPortrait;
     const stills = el("div", "screenshot-pair capture-stills", ...ordered.map(still));
     stills.classList.toggle("capture-trio", ordered.length === 3);
     stills.classList.toggle("single", pictures.size < 2);
     stills.classList.toggle("is-portrait-pair", ordered.length === 2 && allPortrait);
     stills.classList.toggle("is-portrait-single", ordered.length === 1 && allPortrait);
+    stills.classList.toggle("is-mixed-portrait-first", isMixedPair && firstPortrait);
+    stills.classList.toggle("is-mixed-portrait-last", isMixedPair && secondPortrait);
     loading.replaceWith(stills);
     const note = step.note ? el("p", "note", step.note) : null;
     if (!pair) {
