@@ -33,11 +33,11 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero-ko.gif" alt="여러 로컬 프로젝트에서 기록된 테스트 캡처를 한 창에 모아 보고, 슬라이더로 변경 전·후 UI 스크린샷을 비교하는 Alibai macOS 데스크톱 앱 데모" width="1120">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Alibai macOS 데스크톱 앱의 하나의 사건 목록(Case files)에서 여러 프로젝트(Studio Times와 Kanjiyomi)를 모아 보고, 디자인·전후 UI 캡처와 인터랙티브 비교 슬라이더로 변경 사항을 검수하는 데모" width="1120">
 </p>
 
 <p align="center">
-  여러 프로젝트의 캡처를 한곳에서 검수하는 Alibai macOS 데스크톱 앱 ·
+  하나의 사건 목록에서 Studio Times와 Kanjiyomi의 전·후 캡처를 비교하는 Alibai macOS 데스크톱 앱 ·
   <a href="https://kut7728.github.io/alibi-for-ai/?lang=ko">공개 웹 데모 살펴보기</a> ·
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">소개 영상 보기 (MP4)</a>
 </p>
