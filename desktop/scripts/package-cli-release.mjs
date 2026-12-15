@@ -20,7 +20,7 @@ import {
   verify as cryptoVerify,
 } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, mkdtemp, open as openFile, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,24 +33,289 @@ const tauriDir = join(desktopDir, "src-tauri");
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 // Strict stable MAJOR.MINOR.PATCH semver policy — aligned identically with
-// desktop/src-tauri/src/cli_updater.rs (`parse_strict_stable_version`).
+// desktop/src-tauri/src/cli_updater.rs (`parse_strict_stable_version` / `parse_macos_version_tuple`),
+// including exact unsigned 64-bit integer segment bounds (`0 <= segment <= u64::MAX`).
 export const STRICT_STABLE_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 export const STRICT_MACOS_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$/;
+export const MAX_VERSION_SEGMENT_U64 = (1n << 64n) - 1n; // 18446744073709551615n
+
+function parseBoundedU64Segment(segment, rawValue, label) {
+  const parsed = BigInt(segment);
+  assert.ok(
+    parsed >= 0n && parsed <= MAX_VERSION_SEGMENT_U64,
+    `Invalid ${label} '${rawValue}': numeric segment '${segment}' exceeds u64 range (0..=${MAX_VERSION_SEGMENT_U64}).`,
+  );
+  return parsed;
+}
 
 export function assertStrictStableVersion(value, fieldName) {
   assert.ok(
     typeof value === "string" && STRICT_STABLE_SEMVER_RE.test(value),
     `Invalid ${fieldName} '${value}': must be a strict stable MAJOR.MINOR.PATCH version (prerelease/build metadata rejected).`,
   );
+  for (const seg of value.split(".")) {
+    parseBoundedU64Segment(seg, value, `${fieldName} (strict stable MAJOR.MINOR.PATCH)`);
+  }
   return value;
 }
 
-export function assertStrictMacosVersion(value, fieldName = "minMacosVersion") {
+export function parseStrictMacosVersionTuple(value, fieldName = "minMacosVersion") {
   assert.ok(
     typeof value === "string" && STRICT_MACOS_VERSION_RE.test(value),
-    `Invalid ${fieldName} '${value}': must be a strict macOS version such as '12.0' or '15.3.1'.`,
+    `Invalid ${fieldName} '${value}': must be a strict macOS version such as '13.0' or '15.3.1'.`,
   );
+  const parts = value.split(".");
+  const major = parseBoundedU64Segment(parts[0], value, `${fieldName} (strict macOS version)`);
+  const minor = parseBoundedU64Segment(parts[1], value, `${fieldName} (strict macOS version)`);
+  const patch =
+    parts.length === 3
+      ? parseBoundedU64Segment(parts[2], value, `${fieldName} (strict macOS version)`)
+      : 0n;
+  return [major, minor, patch];
+}
+
+export function assertStrictMacosVersion(value, fieldName = "minMacosVersion") {
+  parseStrictMacosVersionTuple(value, fieldName);
   return value;
+}
+
+export function compareOsVersionTuples(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
+}
+
+export function formatOsVersionTuple([major, minor, patch]) {
+  return patch === 0n ? `${major}.${minor}` : `${major}.${minor}.${patch}`;
+}
+
+function readU32(buf, offset, isBe) {
+  return isBe ? buf.readUInt32BE(offset) : buf.readUInt32LE(offset);
+}
+
+function readU64(buf, offset, isBe) {
+  return isBe ? buf.readBigUInt64BE(offset) : buf.readBigUInt64LE(offset);
+}
+
+function decodeMachoPackedVersion(raw) {
+  const major = BigInt((raw >>> 16) & 0xffff);
+  const minor = BigInt((raw >>> 8) & 0xff);
+  const patch = BigInt(raw & 0xff);
+  return [major, minor, patch];
+}
+
+function machoCpuTypeName(cputype) {
+  if (cputype === 0x0100000c) return "arm64";
+  if (cputype === 0x01000007) return "x86_64";
+  return `cpu-0x${cputype.toString(16)}`;
+}
+
+async function readExactAt(fh, length, position) {
+  const buf = Buffer.alloc(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await fh.read(buf, offset, length - offset, Number(position) + offset);
+    if (bytesRead <= 0) {
+      throw new Error("Unexpected EOF while reading Mach-O binary.");
+    }
+    offset += bytesRead;
+  }
+  return buf;
+}
+
+async function parseThinMachoSlice(fh, sliceOffset, sliceSize) {
+  const LC_VERSION_MIN_MACOSX = 0x00000024;
+  const LC_BUILD_VERSION = 0x00000032;
+  const PLATFORM_MACOS = 1;
+  const MAX_LOAD_CMDS_BYTES = 16n * 1024n * 1024n;
+
+  if (sliceSize < 28n) {
+    throw new Error("Mach-O slice is truncated.");
+  }
+
+  const hdr28 = await readExactAt(fh, 28, sliceOffset);
+  const magic = hdr28.readUInt32BE(0);
+  let is64;
+  let isBe;
+  if (magic === 0xfeedface) {
+    is64 = false;
+    isBe = true;
+  } else if (magic === 0xcefaedfe) {
+    is64 = false;
+    isBe = false;
+  } else if (magic === 0xfeedfacf) {
+    is64 = true;
+    isBe = true;
+  } else if (magic === 0xcffaedfe) {
+    is64 = true;
+    isBe = false;
+  } else {
+    throw new Error("Binary is not a valid Mach-O executable.");
+  }
+
+  const headerSize = is64 ? 32n : 28n;
+  if (sliceSize < headerSize) {
+    throw new Error("64-bit Mach-O slice header is truncated.");
+  }
+
+  const cputype = readU32(hdr28, 4, isBe);
+  const ncmds = readU32(hdr28, 16, isBe);
+  const sizeofcmds = BigInt(readU32(hdr28, 20, isBe));
+  if (sizeofcmds > MAX_LOAD_CMDS_BYTES || headerSize + sizeofcmds > sliceSize) {
+    throw new Error("Mach-O slice load commands exceed slice bounds.");
+  }
+
+  const cmdsBuf = await readExactAt(fh, Number(sizeofcmds), sliceOffset + headerSize);
+  const arch = machoCpuTypeName(cputype);
+  let cursor = 0;
+  let foundMinos = null;
+
+  for (let i = 0; i < ncmds; i++) {
+    if (cursor + 8 > cmdsBuf.length) {
+      throw new Error(`Truncated Mach-O load command in ${arch} slice.`);
+    }
+    const cmd = readU32(cmdsBuf, cursor, isBe);
+    const cmdsize = readU32(cmdsBuf, cursor + 4, isBe);
+    if (cmdsize < 8 || cursor + cmdsize > cmdsBuf.length) {
+      throw new Error(`Invalid Mach-O load command size in ${arch} slice.`);
+    }
+
+    if (cmd === LC_BUILD_VERSION && cmdsize >= 24) {
+      const platform = readU32(cmdsBuf, cursor + 8, isBe);
+      if (platform === PLATFORM_MACOS) {
+        const decoded = decodeMachoPackedVersion(readU32(cmdsBuf, cursor + 12, isBe));
+        if (!foundMinos || compareOsVersionTuples(decoded, foundMinos) > 0) {
+          foundMinos = decoded;
+        }
+      }
+    } else if (cmd === LC_VERSION_MIN_MACOSX && cmdsize >= 16) {
+      const decoded = decodeMachoPackedVersion(readU32(cmdsBuf, cursor + 8, isBe));
+      if (!foundMinos || compareOsVersionTuples(decoded, foundMinos) > 0) {
+        foundMinos = decoded;
+      }
+    }
+
+    cursor += cmdsize;
+  }
+
+  if (!foundMinos) {
+    throw new Error(
+      `Mach-O ${arch} slice is missing LC_BUILD_VERSION/LC_VERSION_MIN_MACOSX macOS minimum version metadata.`,
+    );
+  }
+
+  return {
+    arch,
+    minMacos: foundMinos,
+    minMacosString: formatOsVersionTuple(foundMinos),
+  };
+}
+
+/**
+ * Inspects EVERY Mach-O slice (thin or universal Fat/Fat64) of `binaryPath` and returns
+ * each slice's architecture and minimum macOS version (`LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX`).
+ */
+export async function inspectMachoSlicesMinMacos(binaryPath) {
+  const MAX_FAT_SLICES = 64;
+  const fh = await openFile(binaryPath, "r");
+  try {
+    const st = await fh.stat();
+    const fileLen = BigInt(st.size);
+    if (fileLen < 8n) {
+      throw new Error(`Mach-O binary is truncated or empty: ${binaryPath}`);
+    }
+
+    const fatHdr = await readExactAt(fh, 8, 0n);
+    const magic = fatHdr.readUInt32BE(0);
+    let fatSpec = null;
+    if (magic === 0xcafebabe) fatSpec = { isFat64: false, isBe: true };
+    else if (magic === 0xbebafeca) fatSpec = { isFat64: false, isBe: false };
+    else if (magic === 0xcafebabf) fatSpec = { isFat64: true, isBe: true };
+    else if (magic === 0xbfbafeca) fatSpec = { isFat64: true, isBe: false };
+
+    if (fatSpec) {
+      const nfat = readU32(fatHdr, 4, fatSpec.isBe);
+      if (nfat === 0 || nfat > MAX_FAT_SLICES) {
+        throw new Error(`Invalid Mach-O universal slice count: ${nfat}`);
+      }
+      const entrySize = fatSpec.isFat64 ? 32 : 20;
+      const tableLen = nfat * entrySize;
+      if (8n + BigInt(tableLen) > fileLen) {
+        throw new Error("Mach-O universal slice table exceeds file size.");
+      }
+      const table = await readExactAt(fh, tableLen, 8n);
+      const slices = [];
+      for (let i = 0; i < nfat; i++) {
+        const base = i * entrySize;
+        const offset = fatSpec.isFat64
+          ? readU64(table, base + 8, fatSpec.isBe)
+          : BigInt(readU32(table, base + 8, fatSpec.isBe));
+        const size = fatSpec.isFat64
+          ? readU64(table, base + 16, fatSpec.isBe)
+          : BigInt(readU32(table, base + 12, fatSpec.isBe));
+        if (size === 0n || offset + size > fileLen) {
+          throw new Error("Mach-O universal slice range exceeds file bounds.");
+        }
+        slices.push(await parseThinMachoSlice(fh, offset, size));
+      }
+      return slices;
+    }
+
+    return [await parseThinMachoSlice(fh, 0n, fileLen)];
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * Validates EVERY Mach-O slice's architecture and minimum macOS version (`minos`) against
+ * `arch` (`universal` | `aarch64` | `x86_64`) and optional `declaredMinMacos`.
+ * - If `declaredMinMacos` is omitted/empty, derives `minMacosVersion = max(slice.minMacos)`.
+ * - If `declaredMinMacos` is provided, rejects if ANY slice requires a newer macOS than declared.
+ */
+export async function validateMachoSlicesForRelease(binaryPath, arch, declaredMinMacos = null) {
+  const slices = await inspectMachoSlicesMinMacos(binaryPath);
+  const foundArchs = new Set(slices.map((s) => s.arch));
+
+  if (arch === "universal") {
+    assert.ok(
+      foundArchs.has("arm64") && foundArchs.has("x86_64"),
+      `Universal CLI binary must include both arm64 and x86_64 Mach-O slices (found: ${[...foundArchs].join(", ")}).`,
+    );
+  } else if (arch === "aarch64") {
+    assert.ok(
+      foundArchs.has("arm64"),
+      `aarch64 CLI binary must include an arm64 Mach-O slice (found: ${[...foundArchs].join(", ")}).`,
+    );
+  } else if (arch === "x86_64") {
+    assert.ok(
+      foundArchs.has("x86_64"),
+      `x86_64 CLI binary must include an x86_64 Mach-O slice (found: ${[...foundArchs].join(", ")}).`,
+    );
+  }
+
+  let maxSlice = slices[0];
+  for (const slice of slices.slice(1)) {
+    if (compareOsVersionTuples(slice.minMacos, maxSlice.minMacos) > 0) {
+      maxSlice = slice;
+    }
+  }
+
+  if (declaredMinMacos) {
+    const declaredTuple = parseStrictMacosVersionTuple(declaredMinMacos, "minMacosVersion");
+    for (const slice of slices) {
+      if (compareOsVersionTuples(declaredTuple, slice.minMacos) < 0) {
+        throw new Error(
+          `Declared minMacosVersion '${declaredMinMacos}' is lower than Mach-O ${slice.arch} slice minos '${slice.minMacosString}'.`,
+        );
+      }
+    }
+    return { minMacosVersion: declaredMinMacos, slices };
+  }
+
+  return { minMacosVersion: maxSlice.minMacosString, slices };
 }
 
 function parseArgs(argv) {
@@ -61,7 +326,7 @@ function parseArgs(argv) {
     version: "",
     minAppVersion: "",
     maxAppVersion: "",
-    minMacosVersion: "12.0",
+    minMacosVersion: "",
     repo: process.env.GITHUB_REPOSITORY || "kut7728/alibi-for-ai",
     tag: "",
     baseDownloadUrl: "",
@@ -71,6 +336,7 @@ function parseArgs(argv) {
     pubkey: "",
     verifyOnly: false,
     skipSmokeProbe: false,
+    allowNonMachoTestBin: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -91,6 +357,7 @@ function parseArgs(argv) {
     else if (arg === "--ephemeral-test-key") opts.ephemeralTestKey = true;
     else if (arg === "--verify-only") opts.verifyOnly = true;
     else if (arg === "--skip-smoke-probe") opts.skipSmokeProbe = true;
+    else if (arg === "--allow-non-macho-test-bin") opts.allowNonMachoTestBin = true;
     else if (arg === "-h" || arg === "--help") {
       console.log(`Usage: package-cli-release.mjs --out-dir <dir> [options]
 
@@ -101,7 +368,7 @@ Options:
   --version <semver>          CLI version (default: package.json version)
   --min-app-version <semver>  Minimum compatible Alibai Desktop version (default: tauri.conf.json version)
   --max-app-version <semver>  Optional maximum compatible Alibai Desktop version
-  --min-macos-version <ver>   Minimum supported macOS version (default: 12.0)
+  --min-macos-version <ver>   Minimum supported macOS version (default: derived from Mach-O slice minos)
   --repo <owner/repo>         GitHub repository (default: kut7728/alibi-for-ai)
   --tag <tag>                 Release tag (default: cli-v<version>)
   --base-download-url <url>   Override artifact download base URL (for QA/test feeds)
@@ -110,7 +377,8 @@ Options:
   --pubkey <b64>              Minisign public key for verification (default: tauri.conf.json)
   --ephemeral-test-key        Generate an ephemeral Ed25519 minisign keypair for dry-run/QA
   --verify-only               Verify an existing release directory without rebuilding
-  --skip-smoke-probe          Skip executing bin/alibai --version during verification`);
+  --skip-smoke-probe          Skip executing bin/alibai --version during verification
+  --allow-non-macho-test-bin  Test-only: permit non-Mach-O script binaries when probing --version`);
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -277,7 +545,11 @@ function assertArchiveSafeTarEntries(tarPath) {
   }
 }
 
-export async function verifyCliReleaseDir(outDir, pubkey, { skipSmokeProbe = false } = {}) {
+export async function verifyCliReleaseDir(
+  outDir,
+  pubkey,
+  { skipSmokeProbe = false, allowNonMachoTestBin = false } = {},
+) {
   const manifestPath = join(outDir, "cli-latest.json");
   const manifestSigPath = join(outDir, "cli-latest.json.sig");
   assert.ok(existsSync(manifestPath), `Missing ${manifestPath}`);
@@ -338,6 +610,10 @@ export async function verifyCliReleaseDir(outDir, pubkey, { skipSmokeProbe = fal
       assert.ok(existsSync(join(extractRoot, "resources", "browser", "grouped-evidence.js")), "Missing grouped-evidence.js");
       assert.ok(existsSync(join(extractRoot, "resources", "skills", "alibai", "SKILL.md")), "Missing skills/alibai/SKILL.md");
 
+      if (!allowNonMachoTestBin) {
+        await validateMachoSlicesForRelease(extractedBin, artifact.arch, manifest.minMacosVersion);
+      }
+
       if (!skipSmokeProbe) {
         const cleanEnv = { ...process.env };
         delete cleanEnv.ALIBAI_ASSETS_DIR;
@@ -368,8 +644,11 @@ async function main() {
   if (opts.verifyOnly) {
     const pubkey = opts.pubkey || defaultPubkey;
     assert.ok(pubkey, "Public key is required for --verify-only (pass --pubkey or configure tauri.conf.json).");
-    const manifest = await verifyCliReleaseDir(outDir, pubkey, { skipSmokeProbe: opts.skipSmokeProbe });
-    console.log(`Verified standalone CLI release v${manifest.version} in ${outDir} (manifest + archive signatures, SHA-256, layout OK).`);
+    const manifest = await verifyCliReleaseDir(outDir, pubkey, {
+      skipSmokeProbe: opts.skipSmokeProbe,
+      allowNonMachoTestBin: opts.allowNonMachoTestBin,
+    });
+    console.log(`Verified standalone CLI release v${manifest.version} in ${outDir} (manifest + archive signatures, SHA-256, Mach-O minos, layout OK).`);
     return;
   }
 
@@ -381,15 +660,25 @@ async function main() {
   const maxAppVersion = opts.maxAppVersion
     ? assertStrictStableVersion(opts.maxAppVersion, "maxAppVersion")
     : null;
-  const minMacosVersion = assertStrictMacosVersion(
-    opts.minMacosVersion || "12.0",
-    "minMacosVersion",
-  );
   const tag = opts.tag || `cli-v${version}`;
   const srcBin = resolve(opts.bin || defaultSidecarBin(opts.arch));
   const srcResources = resolve(opts.resourcesDir);
 
   assert.ok(existsSync(srcBin), `CLI binary not found: ${srcBin}`);
+  let minMacosVersion;
+  if (opts.allowNonMachoTestBin) {
+    minMacosVersion = assertStrictMacosVersion(
+      opts.minMacosVersion || "13.0",
+      "minMacosVersion",
+    );
+  } else {
+    const validatedMacho = await validateMachoSlicesForRelease(
+      srcBin,
+      opts.arch,
+      opts.minMacosVersion || null,
+    );
+    minMacosVersion = validatedMacho.minMacosVersion;
+  }
   for (const rel of [
     join("viewer", "index.html"),
     join("browser", "grouped-evidence.js"),
@@ -495,7 +784,10 @@ async function main() {
   );
 
   // Immediately self-verify the generated release artifacts!
-  await verifyCliReleaseDir(outDir, verifyPubkey, { skipSmokeProbe: opts.skipSmokeProbe });
+  await verifyCliReleaseDir(outDir, verifyPubkey, {
+    skipSmokeProbe: opts.skipSmokeProbe,
+    allowNonMachoTestBin: opts.allowNonMachoTestBin,
+  });
 
   console.log(
     `Packaged and verified standalone CLI v${version} (${archiveName}, ${archiveSize} bytes, sha256=${archiveSha256.slice(0, 12)}…) in ${outDir}`,
