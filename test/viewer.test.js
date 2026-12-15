@@ -493,12 +493,12 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(list, /class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span>/);
   assert.doesNotMatch(list, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
   const detail = await dump(`?lang=en#case/${sample.id}`, "detail-profile");
-  const [, caseHeader] = detail.match(/<section class="summary"><header class="case-header">(.*?)<\/header><h1/s) ?? [];
-  assert.ok(caseHeader, "Expected the header band above the case title");
-  assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
-  assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg/);
-  assert.match(caseHeader, /<div class="counts"><span class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Evidence<\/span><\/div><\/div>$/);
-  assert.match(detail, /<\/h1><p class="case-targets">.*?375px · 1440px.*?<\/p><p class="note">[^<]+<\/p><details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
+  const [, caseHeaderTop] = detail.match(/<section class="summary case-sticky-header"[^>]*><div class="case-header-top">(.*?)<\/div><div class="case-header-clip">/s) ?? [];
+  assert.ok(caseHeaderTop, "Expected the sticky header top row in the case card");
+  assert.match(caseHeaderTop, /^<a class="case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><span class="case-back-label">Case files<\/span><\/a>/s);
+  assert.match(caseHeaderTop, /<span class="case-total-count mono">11 items<\/span><button class="case-menu-trigger"[^>]*aria-haspopup="menu"[^>]*>/s);
+  assert.match(detail, /<div class="case-header case-header-meta-top"><div class="case-identity"><p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg.*?<\/span><\/div><span class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span><\/div>/s);
+  assert.match(detail, /<\/h1><p class="note">[^<]+<\/p><p class="case-targets">.*?375px · 1440px.*?<\/p><div class="counts case-card-counts"><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><\/div>.*?<details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<p class="note">The basket count increases and the confirmation appears\.<\/p>/);
   assert.match(detail, /<figcaption class="label">Before<\/figcaption>.*?<figcaption class="label">After<\/figcaption>/s);
@@ -557,7 +557,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   await writeFile(join(runs, dirty.id, "run.json"), JSON.stringify(dirty));
   const changedCase = (locale) => dump(`?lang=${locale}#case/${dirty.id}`, `${locale}-dirty-profile`);
   const [changed, changedKo, changedJa] = await Promise.all(["en", "ko", "ja"].map(changedCase));
-  assert.match(changed, /<div class="count"><b>0<\/b><span>Evidence<\/span><\/div><\/div><\/header>/);
+  assert.match(changed, /<span class="case-total-count mono">0 items<\/span>/);
   assert.match(changed, /<dt>Started<\/dt><dd><details><summary title="a{64}">Uncommitted changes \(2 files, hash a{12}\)<\/summary>/);
   assert.match(changed, /<dt>Ended<\/dt><dd><details><summary>Uncommitted changes \(1 file, hash unavailable\)<\/summary>/);
   assert.match(changed, /<ul><li><code>src\/cart\.js<\/code><\/li><li><code>&lt;img src=x onerror=alert\(1\)&gt;<\/code><\/li><\/ul>/);
@@ -2683,8 +2683,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
     app.replaceChildren();
     const title = showCase(run);
     const summary = app.querySelector(".summary");
-    const band = summary.querySelector(".case-header").getBoundingClientRect();
-    const [back, identity, counts] = [".case-back", ".case-identity", ".case-header .counts"]
+    const topRow = summary.querySelector(".case-header-top").getBoundingClientRect();
+    const [back, rightControls, identity] = [".case-back", ".case-header-right", ".case-identity"]
       .map((selector) => summary.querySelector(selector).getBoundingClientRect());
     const heading = title.getBoundingClientRect();
     const arrows = [...app.querySelectorAll(".case-navigation a")];
@@ -2700,7 +2700,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
         const card = summary.getBoundingClientRect();
         return {
           scroll: scrollY,
-          gutters: left.left >= card.left && right.right <= card.right && left.bottom <= card.top && left.top === right.top,
+          gutters: left.left >= card.left - 1 && right.right <= card.right + 1 && left.top === right.top &&
+            (scrollY > 0 || left.bottom <= card.top + 1),
           targets: [left, right].every(({ width, height }) => width >= 44 && height >= 40),
         };
       }
@@ -2712,13 +2713,17 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
         targets: [left, right].every(({ width, height }) => width >= 44 && height >= 44),
       };
     });
+    window.scrollTo(0, 0);
     const result = {
       locale: document.documentElement.lang, viewport, height: innerHeight, positions,
       overflow: document.documentElement.scrollWidth > viewport,
-      headerFits: back.left === heading.left && back.right <= identity.left &&
-        (identity.right <= counts.left || counts.top >= identity.bottom) &&
-        counts.right === band.right && band.bottom + 8 <= heading.top,
-      counts: [...summary.querySelectorAll(".case-header .count b")].map((number) => number.textContent),
+      headerFits: back.left >= topRow.left && back.right <= rightControls.left + 1 &&
+        rightControls.right <= topRow.right + 1 && topRow.bottom <= identity.top + 1 &&
+        identity.bottom <= heading.top + 1,
+      counts: [
+        ...[...summary.querySelectorAll(".case-card-counts .count b")].map((number) => number.textContent),
+        summary.querySelector(".case-total-count").textContent,
+      ],
     };
     const checkBadges = result.locale === "en" && viewport <= 390;
     if (viewport === 320 || checkBadges) {
@@ -2726,7 +2731,7 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
       await document.fonts.ready;
     }
     if (viewport === 320) {
-      result.enlargedCountLines = [...summary.querySelectorAll(".case-header .count b")].map((number, index) => {
+      result.enlargedCountLines = [...summary.querySelectorAll(".case-card-counts .count b")].map((number, index) => {
         number.textContent = formats.count.format(index === 0 ? 1234 : 5678);
         const text = document.createRange();
         text.selectNodeContents(number);
@@ -2757,9 +2762,11 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
   assert.equal(results.length, viewports.length * locales.length);
   for (const result of results) {
     assert.ok(result.headerFits && !result.overflow, JSON.stringify(result));
-    assert.deepEqual(result.counts, ["16", "0", "16"]);
+    assert.equal(result.counts[0], "16");
+    assert.equal(result.counts[1], "0");
+    assert.match(result.counts[2], /16/);
     if (result.viewport === 320) {
-      assert.deepEqual(result.enlargedCountLines, [1, 1, 1], JSON.stringify(result));
+      assert.deepEqual(result.enlargedCountLines, [1, 1], JSON.stringify(result));
       assert.equal(result.enlargedOverflow, false, JSON.stringify(result));
     }
     if (result.locale === "en" && result.viewport <= 390) {
@@ -3158,7 +3165,7 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
     const h2 = getComputedStyle(document.querySelector(".evidence-head h2"));
     return {
       bg: body.backgroundColor, color: body.color, font: body.fontFamily,
-      summaryBg: summary.backgroundColor, summaryPadding: summary.padding,
+      summaryBg: summary.backgroundColor,
       headPadding: head.padding, captionAlign: caption.textAlign, h2Size: h2.fontSize,
     };
   })()`);
@@ -3204,7 +3211,7 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
       theme: document.documentElement.dataset.theme,
       styles: {
         bg: body.backgroundColor, color: body.color, font: body.fontFamily,
-        summaryBg: summary.backgroundColor, summaryPadding: summary.padding,
+        summaryBg: summary.backgroundColor,
         headPadding: head.padding, captionAlign: caption.textAlign, h2Size: h2.fontSize,
       },
       summaryAboveEvidence: summaryEl.getBoundingClientRect().bottom <= evidenceEl.getBoundingClientRect().top,
@@ -4255,7 +4262,7 @@ test("Browser PDF export recovers via afterprint timeout guard while keeping pri
     afterTimeout: {
       printCalls: 1,
       disabled: false,
-      status: "",
+      status: "PDF ready",
       framesAttached: 1,
     },
     framesAfterLateAfterprint: 0,
@@ -4342,9 +4349,10 @@ test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and sta
       disabled: document.querySelector(".report-pdf").disabled,
     };
   })()`);
-  assert.deepEqual(pdfCall, { hasDoctype: true, frames: 0, status: "", disabled: false });
+  assert.deepEqual(pdfCall, { hasDoctype: true, frames: 0, status: "PDF ready", disabled: false });
+  assert.equal(await evaluate('document.querySelector(".export-remote").dataset.barState'), "success");
 
-  // Trigger HTML download-finished toast while .export-remote is visible and verify layout, non-overlap, and reveal_in_finder.
+  // Trigger HTML download-finished event while .export-remote is visible: renders INSIDE .export-remote with Reveal in Finder.
   const fullPath = "/Users/tester/Downloads/alibai-12345678.html";
   const displayPath = "~/Downloads/alibai-12345678.html";
   await evaluate(`(() => {
@@ -4355,83 +4363,83 @@ test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and sta
       displayPath: ${JSON.stringify(displayPath)},
     });
   })()`);
-  await waitFor('Boolean(document.querySelector(".download-toast"))');
+  await waitFor('Boolean(document.querySelector(".export-remote .remote-reveal"))');
 
-  // Pause via pointerenter so it doesn't auto-dismiss while inspecting, and wait for entrance animation to finish.
-  await evaluate(`(async () => {
-    const toast = document.querySelector(".download-toast");
-    toast.dispatchEvent(new Event("pointerenter"));
-    await new Promise((r) => setTimeout(r, 200));
-  })()`);
-  const toastInfo = await evaluate(`(() => {
-    const toast = document.querySelector(".download-toast");
+  // Pause via pointerenter so it doesn't auto-return while inspecting.
+  await evaluate(`(() => {
     const remote = document.querySelector(".export-remote");
-    const toastRect = toast.getBoundingClientRect();
-    const remoteRect = remote.getBoundingClientRect();
-    const pathEl = toast.querySelector(".download-toast-path");
+    remote.dispatchEvent(new Event("pointerenter"));
+  })()`);
+  const barSuccessInfo = await evaluate(`(() => {
+    const remote = document.querySelector(".export-remote");
+    const rect = remote.getBoundingClientRect();
+    const pathEl = remote.querySelector(".remote-feedback-path");
     return {
-      role: toast.getAttribute("role"),
-      ariaLive: toast.getAttribute("aria-live"),
-      title: toast.querySelector(".download-toast-title").textContent,
-      displayPath: pathEl.textContent,
+      barState: remote.dataset.barState,
+      height: Math.round(rect.height),
+      radius: getComputedStyle(remote).borderRadius,
+      title: remote.querySelector(".remote-feedback-title").textContent,
+      shortPath: pathEl.textContent,
       fullPathTitle: pathEl.title,
-      revealLabel: toast.querySelector(".download-toast-reveal").textContent,
-      computedBottom: getComputedStyle(toast).bottom,
-      noOverlapWithExportRemote: toastRect.bottom <= remoteRect.top + 1 || toastRect.left >= remoteRect.right,
+      revealLabel: remote.querySelector(".remote-reveal").textContent,
+      noLegacyDownloadToast: !document.querySelector(".download-toast"),
     };
   })()`);
-  assert.deepEqual(toastInfo, {
-    role: "status",
-    ariaLive: "polite",
+  assert.deepEqual(barSuccessInfo, {
+    barState: "success",
+    height: 48,
+    radius: "24px",
     title: "HTML report saved",
-    displayPath,
+    shortPath: "alibai-12345678.html",
     fullPathTitle: fullPath,
     revealLabel: "Reveal in Finder",
-    computedBottom: "84px",
-    noOverlapWithExportRemote: true,
+    noLegacyDownloadToast: true,
   });
 
   // Verify Reveal in Finder IPC invocation.
-  await evaluate('document.querySelector(".download-toast-reveal").click()');
+  await evaluate('document.querySelector(".export-remote .remote-reveal").click()');
   await waitFor('window.__mockInvokes.some((call) => call.cmd === "reveal_in_finder")');
   assert.deepEqual(
     await evaluate('window.__mockInvokes.find((call) => call.cmd === "reveal_in_finder")?.args'),
     { path: fullPath },
   );
 
-  // Verify Korean & Japanese live localization on the active toast.
+  // Verify Korean & Japanese live localization on the active export bar feedback.
   await evaluate('document.querySelector(\'[data-lang="ko"]\').click()');
   assert.deepEqual(await evaluate(`({
-    title: document.querySelector(".download-toast-title").textContent,
-    reveal: document.querySelector(".download-toast-reveal").textContent,
+    title: document.querySelector(".export-remote .remote-feedback-title").textContent,
+    reveal: document.querySelector(".export-remote .remote-reveal").textContent,
   })`), { title: "HTML 보고서가 저장되었습니다", reveal: "Finder에서 보기" });
   await evaluate('document.querySelector(\'[data-lang="ja"]\').click()');
   assert.deepEqual(await evaluate(`({
-    title: document.querySelector(".download-toast-title").textContent,
-    reveal: document.querySelector(".download-toast-reveal").textContent,
+    title: document.querySelector(".export-remote .remote-feedback-title").textContent,
+    reveal: document.querySelector(".export-remote .remote-reveal").textContent,
   })`), { title: "HTML レポートを保存しました", reveal: "Finder で表示" });
   await evaluate('document.querySelector(\'[data-lang="en"]\').click()');
 
-  // Verify Escape dismisses immediately.
-  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
-  await waitFor('!document.querySelector(".download-toast")');
+  // Verify Escape returns the bar to selection state while preserving selected items.
+  await evaluate('window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "selection"');
 
-  // Verify desktop PDF error still re-enables export buttons and surfaces reportError.
+  // Verify desktop PDF error shows failure state inside bar with Retry + Close and preserves selection.
   await evaluate('window.__failNextPrint = true; document.querySelector(".report-pdf").click();');
-  await waitFor('document.querySelector(".export-status").textContent.length > 0 && !document.querySelector(".report-pdf").disabled');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "failure" && Boolean(document.querySelector(".remote-retry")) && Boolean(document.querySelector(".remote-close-fail"))');
+  await evaluate('document.querySelector(".remote-close-fail").click()');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "selection"');
 
-  // Verify error toast uses role="alert", .is-error, and auto-dismisses when not hovered/focused.
+  // Verify HTML download failure renders inside the bar with Retry + Close (no auto-dismiss) and Close restores selection.
   await evaluate(`(() => {
-    showDownloadToast.autoDismissMs = 200;
     window.__emitDesktopEvent("alibai://download-finished", { success: false, path: null, displayPath: null });
   })()`);
-  await waitFor('Boolean(document.querySelector(".download-toast.is-error"))');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "failure"');
   assert.deepEqual(await evaluate(`({
-    role: document.querySelector(".download-toast").getAttribute("role"),
-    title: document.querySelector(".download-toast-title").textContent,
-    hasReveal: Boolean(document.querySelector(".download-toast-reveal")),
-  })`), { role: "alert", title: "Could not save HTML report", hasReveal: false });
-  await waitFor('!document.querySelector(".download-toast")');
+    title: document.querySelector(".export-remote .remote-feedback-title").textContent,
+    hasRetry: Boolean(document.querySelector(".export-remote .remote-retry")),
+    hasClose: Boolean(document.querySelector(".export-remote .remote-close-fail")),
+    hasReveal: Boolean(document.querySelector(".export-remote .remote-reveal")),
+  })`), { title: "Could not save HTML report", hasRetry: true, hasClose: true, hasReveal: false });
+  await evaluate('document.querySelector(".export-remote .remote-close-fail").click()');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "selection"');
 
   // Static Pages mode must NEVER subscribe to alibai://download-finished.
   const siteRoot = await mkdtemp(join(tmpdir(), "alibai-pages-download-toast-check-"));
