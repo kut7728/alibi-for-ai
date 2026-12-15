@@ -8050,7 +8050,7 @@ test("Settings language save re-render restores runs-list focus/scroll/selection
   assert.equal(restoredDetail.hash, `#case/${targetRunId}`);
   assert.equal(restoredDetail.detailsOpen, true, "Detail metadata <details> must remain expanded after language save re-render");
   assert.equal(restoredDetail.activeIsSummary, true, `Detail metadata <summary> focus must be restored after language save re-render (got ${restoredDetail.activeTag}#${restoredDetail.activeId})`);
-  assert.equal(restoredDetail.summaryText, "자세히");
+  assert.match(restoredDetail.summaryText, /^자세히.*브랜치/);
 
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });

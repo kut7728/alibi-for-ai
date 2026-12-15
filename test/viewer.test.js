@@ -520,16 +520,16 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   const [, caseHeaderTop] = detail.match(/<section class="summary case-sticky-header"[^>]*><div class="case-header-top">(.*?)<\/div><div class="case-header-clip">/s) ?? [];
   assert.ok(caseHeaderTop, "Expected the sticky header top row in the case card");
   assert.match(caseHeaderTop, /^<a class="case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><span class="case-back-label">Case files<\/span><\/a>/s);
-  assert.match(caseHeaderTop, /<span class="case-total-count mono">11 items<\/span><button class="case-menu-trigger"[^>]*aria-haspopup="menu"[^>]*>/s);
+  assert.match(caseHeaderTop, /<div class="case-header-counts"><span class="case-total-count mono">11 items<\/span><span class="case-collapsed-summary"><span class="mini-pass">Passed 7<\/span><span class="mini-fail">Failed 2<\/span><\/span><\/div><button class="case-menu-trigger"[^>]*aria-haspopup="menu"[^>]*>/s);
   assert.match(detail, /<div class="case-header case-header-meta-top"><div class="case-identity"><p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg.*?<\/span><\/div><span class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span><\/div>/s);
-  assert.match(detail, /<\/h1><p class="note">[^<]+<\/p><p class="case-targets">.*?375px · 1440px.*?<\/p><div class="counts case-card-counts"><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><\/div>.*?<details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
+  assert.match(detail, /<\/h1><p class="note">[^<]+<\/p><details class="case-metadata"><summary class="case-meta-row"><span class="case-meta-chevron"[^>]*><svg.*?<\/svg><\/span><span class="sr-only">Details<\/span>.*?<span class="case-meta-item case-meta-device"><span class="muted">Screen width<\/span> <strong>375px · 1440px<\/strong><\/span><\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<p class="note">The basket count increases and the confirmation appears\.<\/p>/);
   assert.match(detail, /<figcaption class="label">Before<\/figcaption>.*?<figcaption class="label">After<\/figcaption>/s);
   assert.match(detail, /aria-label="Enlarge Before screenshot — [^"]*"[^>]*aria-haspopup="dialog"/);
   assert.doesNotMatch(detail, /<dialog|type="range"|role="slider"/);
   assert.match(detail, /<time class="exhibit-time mono" datetime="2026-11-26T04:05:00.800Z" title="[^"]+">04:05:00<\/time><span class="badge pass">/);
-  assert.match(detail, /class="screenshot-pair capture-stills single"/);
+  assert.match(detail, /class="screenshot-pair capture-stills single\b/);
   assert.equal((detail.match(/class="icon-control compare-toggle"/g) ?? []).length, 5);
   assert.equal((detail.match(/\bshot-open"/g) ?? []).length, 11);
   assert.match(detail, /No screenshot recorded/);
@@ -1492,6 +1492,7 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
     "진행 중 이 보고서를 만들 때는 아직 테스트가 진행 중이었어요.", false,
   ]);
   await evaluate(`window.card = document.querySelector(".timeline .exhibit");
+    card.querySelector(".comment-trigger").click();
     window.draft = card.querySelector("textarea");
     draft.value = "Keep this unfinished comment.";
     draft.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1526,7 +1527,8 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
 
   await evaluate("modal.close()");
   await waitFor("!modal.isConnected");
-  await evaluate(`card.querySelector(".comment-menu-button").click();
+  await evaluate(`card.querySelector(".comment-thread-toggle").click();
+    card.querySelector(".comment-menu-button").click();
     card.querySelector('[data-action="edit"]').click();
     window.editDraft = card.querySelector(".comment-edit-form textarea");
     editDraft.value = "Edit draft";
@@ -1612,7 +1614,8 @@ test("live comment refresh ignores stale reads during a save and after navigatio
   await new Promise((resolve) => setTimeout(resolve, 2200));
   assert.equal(await evaluate("commentReads"), reads);
 
-  await evaluate(`window.field = card.querySelector("textarea");
+  await evaluate(`card.querySelector(".comment-trigger").click();
+    window.field = card.querySelector("textarea");
     field.value = "Saved from the viewer";
     field.dispatchEvent(new Event("input", { bubbles: true }));
     field.focus();
@@ -1627,7 +1630,7 @@ test("live comment refresh ignores stale reads during a save and after navigatio
   ]`), [true, true, true, "Saved from the viewer", ""]);
   await evaluate("releaseSave()");
   await waitFor('card.querySelector(".comment-list").textContent.includes("Saved from the viewer")');
-  assert.deepEqual(await evaluate(`[field.value, field.readOnly, field === document.activeElement]`), ["", false, true]);
+  assert.deepEqual(await evaluate(`[field.value, field.readOnly, card.querySelector(".comment-trigger") === document.activeElement, !card.querySelector(".comment-thread").hidden]`), ["", false, true, true]);
 
   const stored = JSON.parse(await readFile(join(directory, "comments.json"), "utf8"));
   await evaluate("window.holdRead = true; window.releaseRead = undefined;");
@@ -1815,7 +1818,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     const reset = visible();
     const webGroupControl = Boolean(app.querySelector('[aria-label="Group targets by"]'));
     const header = app.querySelector(".exhibit-target").textContent;
-    const used = app.querySelector(".case-targets").textContent;
+    const used = app.querySelector(".case-meta-device").textContent;
 
     app.replaceChildren();
     showCase({ ...run, id: crypto.randomUUID(), preset: undefined, platform: "flutter", checks: [],
@@ -1823,7 +1826,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
         { ...run.steps[0], device: "iPhone SE", os: "iOS 17.5" },
         { ...run.steps[1], device: "iPhone SE", os: "iOS 17.5", viewport: "667x375" },
       ] });
-    const singleTarget = app.querySelector(".case-targets").textContent;
+    const singleTarget = app.querySelector(".case-meta-device").textContent;
     const hidesSingleControls = !app.querySelector(".evidence-controls");
     const go = async (href) => {
       const changed = new Promise((resolve) => addEventListener("hashchange", resolve, { once: true }));
@@ -1959,7 +1962,10 @@ test("static viewer persists comment edits and exports only selected evidence", 
       field.dispatchEvent(new Event("input", { bubbles: true }));
     };
     const composer = (card) => card.querySelector(".comment-composer");
+    const trigger = (card) => card.querySelector(".comment-trigger");
+    const toggle = (card) => card.querySelector(".comment-thread-toggle");
     const add = async (index, text) => {
+      if (composer(cards[index]).hidden) trigger(cards[index]).click();
       typeIn(composer(cards[index]).querySelector("textarea"), text);
       composer(cards[index]).querySelector(".comment-submit").click();
       await tick();
@@ -1982,14 +1988,12 @@ test("static viewer persists comment edits and exports only selected evidence", 
     const form = composer(cards[0]);
     const field = form.querySelector("textarea");
     const submit = form.querySelector(".comment-submit");
-    const composerVisible = cards.every((card) => composer(card).getBoundingClientRect().height > 0);
-    const compactWhenEmpty = form.classList.contains("compact") && field.rows === 1 &&
-      getComputedStyle(form.querySelector(".comment-hint")).display === "none" && submit.disabled &&
-      getComputedStyle(submit).backgroundColor === "rgba(0, 0, 0, 0)";
-    field.focus();
+    const composerVisible = cards.every((card) => !trigger(card).hidden && composer(card).hidden && toggle(card).hidden);
+    trigger(cards[0]).click();
     await tick();
-    const expandsOnFocus = !form.classList.contains("compact") && field.rows === 2 &&
-      getComputedStyle(form.querySelector(".comment-hint")).display !== "none";
+    const compactWhenEmpty = !form.hidden && document.activeElement === field && field.rows === 2 &&
+      submit.disabled && getComputedStyle(submit).backgroundColor === "rgba(0, 0, 0, 0)";
+    const expandsOnFocus = !form.hidden && getComputedStyle(form.querySelector(".comment-hint")).display !== "none";
     const enter = (options) => field.dispatchEvent(new KeyboardEvent("keydown", {
       key: "Enter", bubbles: true, cancelable: true, ...options,
     }));
@@ -2003,9 +2007,11 @@ test("static viewer persists comment edits and exports only selected evidence", 
     const shortcut = !enter({ metaKey: true });
     await tick();
     const first = () => cards[0].querySelector(".comment");
-    const sentWithKeyboard = shortcut && document.activeElement === field && field.value === "" && submit.disabled &&
+    const sentWithKeyboard = shortcut && document.activeElement === trigger(cards[0]) && field.value === "" && submit.disabled &&
+      form.hidden && !cards[0].querySelector(".comment-thread").hidden &&
       first().querySelector(".comment-body").innerHTML === "<p>Draft receipt.<br>Include the total.</p>" &&
-      cards[0].querySelector(".comments-title").textContent === `${t("comments")} · 1`;
+      toggle(cards[0]).textContent === t("hideComments") && toggle(cards[0]).getAttribute("aria-expanded") === "true";
+    trigger(cards[0]).click();
     typeIn(field, "A separate draft.");
     const menu = first().querySelector(".comment-menu");
     menuButton(first()).click();
@@ -2052,7 +2058,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
     doomed.querySelector(".comment-confirm .danger").click();
     await tick();
     const deleted = !cards[3].querySelector(".comment") && confirmCalls === 0 &&
-      composer(cards[3]).classList.contains("compact") === (document.activeElement !== composer(cards[3]).querySelector("textarea"));
+      toggle(cards[3]).hidden && !trigger(cards[3]).hidden && document.activeElement === trigger(cards[3]);
     await document.fonts.ready;
     const stored = JSON.parse(localStorage.getItem(commentStorageKey(run.id)));
     const all = app.querySelector(".select-all input");
@@ -2745,7 +2751,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
         rightControls.right <= topRow.right + 1 && topRow.bottom <= identity.top + 1 &&
         identity.bottom <= heading.top + 1,
       counts: [
-        ...[...summary.querySelectorAll(".case-card-counts .count b")].map((number) => number.textContent),
+        summary.querySelector(".case-collapsed-summary .mini-pass").textContent,
+        summary.querySelector(".case-collapsed-summary .mini-fail").textContent,
         summary.querySelector(".case-total-count").textContent,
       ],
     };
@@ -2755,7 +2762,7 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
       await document.fonts.ready;
     }
     if (viewport === 320) {
-      result.enlargedCountLines = [...summary.querySelectorAll(".case-card-counts .count b")].map((number, index) => {
+      result.enlargedCountLines = [...summary.querySelectorAll(".case-collapsed-summary > span")].map((number, index) => {
         number.textContent = formats.count.format(index === 0 ? 1234 : 5678);
         const text = document.createRange();
         text.selectNodeContents(number);
@@ -2786,8 +2793,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
   assert.equal(results.length, viewports.length * locales.length);
   for (const result of results) {
     assert.ok(result.headerFits && !result.overflow, JSON.stringify(result));
-    assert.equal(result.counts[0], "16");
-    assert.equal(result.counts[1], "0");
+    assert.match(result.counts[0], /16/);
+    assert.match(result.counts[1], /0/);
     assert.match(result.counts[2], /16/);
     if (result.viewport === 320) {
       assert.deepEqual(result.enlargedCountLines, [1, 1], JSON.stringify(result));
@@ -4165,6 +4172,7 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
   await evaluate(`location.hash = "#case/${runLiveDetailId}"`);
   await waitFor('document.querySelector(".case-detail") && document.querySelector(".comment-composer textarea") && !document.querySelector(".comment-composer textarea").disabled && document.querySelector("button.shot-open")');
   await evaluate(`(() => {
+    document.querySelector(".comment-trigger").click();
     const field = document.querySelector(".comment-composer textarea");
     field.value = "Unsaved draft must survive live refresh";
     field.dispatchEvent(new Event("input"));

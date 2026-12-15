@@ -39,8 +39,8 @@ function readDemoCommentChanges(runId) {
 }
 
 function demoCommentThread(seeds, changes) {
-  const thread = new Map(seeds.map(({ id, createdAt, text, translations }) =>
-    [id, { id, createdAt, text: translations[locale] ?? text }]));
+  const thread = new Map(seeds.map(({ id, createdAt, text, author, translations }) =>
+    [id, { id, createdAt, ...(author ? { author } : {}), text: translations[locale] ?? text }]));
   for (const comment of changes) {
     if (comment.deleted) thread.delete(comment.id);
     else thread.set(comment.id, comment);
@@ -218,7 +218,7 @@ function renderReportComments(thread) {
     el("li", "comment", el("div", "comment-head", commentDate(comment, false)), commentBody(comment.text)))));
 }
 
-function commentEditor({ value = "", label, submitLabel, hint, isCompact, onSubmit, onCancel }) {
+function commentEditor({ value = "", label, submitLabel, hint, isCompact, onSubmit, onCancel, onEscape }) {
   const field = el("textarea", "");
   field.rows = 2;
   field.maxLength = 4000;
@@ -248,6 +248,13 @@ function commentEditor({ value = "", label, submitLabel, hint, isCompact, onSubm
       field.style.height = `${field.scrollHeight + 2}px`;
     }
   };
+  const escapeHandler = onEscape ?? onCancel;
+  const handleEscape = (event) => {
+    if (event.isComposing || event.keyCode === 229 || event.key !== "Escape" || !escapeHandler) return;
+    event.preventDefault();
+    event.stopPropagation();
+    escapeHandler();
+  };
   field.addEventListener("input", sync);
   form.addEventListener("focusin", sync);
   form.addEventListener("focusout", () => setTimeout(sync));
@@ -256,10 +263,12 @@ function commentEditor({ value = "", label, submitLabel, hint, isCompact, onSubm
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       form.requestSubmit();
-    } else if (event.key === "Escape" && onCancel) {
-      event.preventDefault();
-      onCancel();
+    } else if (event.key === "Escape") {
+      handleEscape(event);
     }
+  });
+  form.addEventListener("keydown", (event) => {
+    if (event.target !== field) handleEscape(event);
   });
   form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -269,6 +278,9 @@ function commentEditor({ value = "", label, submitLabel, hint, isCompact, onSubm
   sync();
   return {
     form, field, sync,
+    get busy() {
+      return busy;
+    },
     set busy(value) {
       busy = value;
       field.readOnly = value;
@@ -340,29 +352,240 @@ function commentMenu(items) {
 }
 
 function renderCommentThread(runId, exhibitId) {
-  let title = commentsTitle(0);
+  const threadId = `comment-thread-${crypto.randomUUID()}`;
+  const formId = `comment-form-${crypto.randomUUID()}`;
+  const threadToggle = el("button", "comment-thread-toggle");
+  threadToggle.type = "button";
+  threadToggle.setAttribute("aria-controls", threadId);
+  threadToggle.setAttribute("aria-expanded", "false");
+  threadToggle.hidden = true;
+
+  const trigger = el("button", "comment-trigger", t("addComment"));
+  trigger.type = "button";
+  trigger.setAttribute("aria-controls", formId);
+  trigger.setAttribute("aria-expanded", "false");
+  trigger.disabled = true;
+
+  const actionsRow = el("div", "comment-actions", threadToggle, trigger);
+  const olderSummary = el("summary", "comment-older-summary");
+  const olderList = el("ul", "comment-list comment-older-list");
+  const olderDetails = el("details", "comment-older", olderSummary, olderList);
   const list = el("ul", "comment-list");
+  const threadPanel = el("div", "comment-thread", list);
+  threadPanel.id = threadId;
+  threadPanel.hidden = true;
+
   const message = el("p", "comment-status");
   message.setAttribute("role", "status");
   let thread = [];
+  let threadExpanded = false;
+  let composerOpen = false;
+  let loaded = false;
+  let previousAdd;
+  let pointerActive = false;
+  let collapseAfterPointer = false;
+  let listenersAttached = false;
+  const items = new Map();
+  const editing = (item) => item.querySelector(".comment-edit-form, .comment-confirm");
+
+  function isVisibleFocusable(node) {
+    if (!node || !node.isConnected || node.disabled) return false;
+    if (node.closest("[hidden], [inert]")) return false;
+    const closedDetails = node.closest("details:not([open])");
+    if (closedDetails) {
+      const isDirectSummary = node.tagName === "SUMMARY" && node.parentElement === closedDetails;
+      if (!isDirectSummary || closedDetails.parentElement?.closest("details:not([open])")) return false;
+    }
+    const style = getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    if (section.getClientRects().length > 0 && node.getClientRects().length === 0) return false;
+    return true;
+  }
+
+  function focusFirstVisible(candidates) {
+    const listCandidates = Array.isArray(candidates) ? candidates : [candidates];
+    for (const candidate of listCandidates) {
+      if (!isVisibleFocusable(candidate)) continue;
+      candidate.focus({ preventScroll: true });
+      if (document.activeElement === candidate) return true;
+    }
+    return false;
+  }
+
+  function visibleCommentFocusCandidates(preferred = []) {
+    return [
+      ...preferred,
+      ...list.querySelectorAll(".comment-menu-button"),
+      ...olderList.querySelectorAll(".comment-menu-button"),
+      olderSummary,
+      threadToggle,
+      trigger,
+      composer.field,
+    ];
+  }
+
+  function detachComposerListeners() {
+    if (!listenersAttached) return;
+    listenersAttached = false;
+    document.removeEventListener("pointerdown", onDocumentPointerDown, true);
+    document.removeEventListener("focusin", onDocumentFocusIn, true);
+    window.removeEventListener("pointerup", onPointerRelease, true);
+    window.removeEventListener("pointercancel", onPointerRelease, true);
+    pointerActive = false;
+    collapseAfterPointer = false;
+  }
+
+  function attachComposerListeners() {
+    if (listenersAttached) return;
+    listenersAttached = true;
+    document.addEventListener("pointerdown", onDocumentPointerDown, true);
+    document.addEventListener("focusin", onDocumentFocusIn, true);
+    window.addEventListener("pointerup", onPointerRelease, true);
+    window.addEventListener("pointercancel", onPointerRelease, true);
+  }
+
+  function maybeCollapseEmptyComposer() {
+    if (!section.isConnected) {
+      detachComposerListeners();
+      return;
+    }
+    if (!composerOpen || composer.busy || composer.field.value.trim()) return;
+    if (composer.form.contains(document.activeElement)) return;
+    composer.field.value = "";
+    previousAdd = undefined;
+    closeComposer(false);
+  }
+
+  function onDocumentPointerDown(event) {
+    if (!section.isConnected) {
+      detachComposerListeners();
+      return;
+    }
+    if (!composerOpen) return;
+    pointerActive = true;
+    collapseAfterPointer = !composer.form.contains(event.target);
+  }
+
+  function onDocumentFocusIn(event) {
+    if (!section.isConnected) {
+      detachComposerListeners();
+      return;
+    }
+    if (!composerOpen || pointerActive || composer.busy || composer.field.value.trim()) return;
+    if (!composer.form.contains(event.target)) {
+      composer.field.value = "";
+      previousAdd = undefined;
+      closeComposer(false);
+    }
+  }
+
+  function onPointerRelease() {
+    if (!pointerActive) return;
+    const shouldCollapse = collapseAfterPointer;
+    pointerActive = false;
+    collapseAfterPointer = false;
+    if (shouldCollapse) {
+      setTimeout(maybeCollapseEmptyComposer, 0);
+    }
+  }
+
+  function syncControls() {
+    const count = thread.length;
+    if (count === 0) threadExpanded = false;
+    const showThread = count > 0 && threadExpanded;
+    threadToggle.hidden = count === 0;
+    threadToggle.textContent = showThread
+      ? t("hideComments")
+      : t(count === 1 ? "viewCommentsOne" : "viewComments", { count: formats.count.format(count) });
+    threadToggle.setAttribute("aria-expanded", String(showThread));
+    threadPanel.hidden = !showThread;
+
+    trigger.textContent = t("addComment");
+    trigger.hidden = composerOpen;
+    trigger.setAttribute("aria-expanded", String(composerOpen));
+    actionsRow.hidden = threadToggle.hidden && trigger.hidden;
+    composer.form.hidden = !composerOpen;
+    if (!composerOpen) detachComposerListeners();
+    composer.sync();
+  }
+
+  function closeComposer(restoreFocus = false) {
+    composerOpen = false;
+    syncControls();
+    if (restoreFocus) {
+      focusFirstVisible([trigger, threadToggle]);
+    }
+  }
+
   const composer = commentEditor({
-    label: t("commentText"), submitLabel: t("submitComment"), hint: t("commentHint"),
-    isCompact: () => thread.length === 0,
+    label: t("commentText"),
+    submitLabel: t("postComment"),
+    hint: t("commentHint"),
+    onEscape: () => {
+      if (composer.field.value.trim()) {
+        if (document.activeElement !== composer.field) {
+          composer.field.focus({ preventScroll: true });
+        }
+        return;
+      }
+      composer.field.value = "";
+      previousAdd = undefined;
+      closeComposer(true);
+    },
+    onCancel: () => {
+      composer.field.value = "";
+      previousAdd = undefined;
+      closeComposer(true);
+    },
     onSubmit: (text) => {
       if (previousAdd?.text !== text) previousAdd = { id: crypto.randomUUID(), action: "add", text };
       update(previousAdd, () => {
         composer.field.value = "";
         previousAdd = undefined;
-        return composer.field;
+        threadExpanded = true;
+        composerOpen = false;
+        return () => [trigger, threadToggle];
       });
     },
   });
   composer.form.classList.add("comment-composer");
+  composer.form.id = formId;
+  composer.form.hidden = true;
   composer.field.disabled = true;
-  const section = el("section", "comments", title, list, composer.form, message);
-  let previousAdd;
-  const items = new Map();
-  const editing = (item) => item.querySelector(".comment-edit-form, .comment-confirm");
+
+  composer.form.addEventListener("focusout", (event) => {
+    if (!composerOpen || pointerActive || composer.busy || composer.field.value.trim()) return;
+    if (composer.form.contains(event.relatedTarget)) return;
+    queueMicrotask(maybeCollapseEmptyComposer);
+  });
+
+  threadToggle.addEventListener("click", () => {
+    if (thread.length === 0) return;
+    threadExpanded = !threadExpanded;
+    syncControls();
+  });
+
+  trigger.addEventListener("click", () => {
+    if (!loaded || trigger.disabled) return;
+    composerOpen = true;
+    attachComposerListeners();
+    syncControls();
+    composer.field.focus({ preventScroll: true });
+  });
+
+  const section = el("section", "comments", actionsRow, threadPanel, composer.form, message);
+  section.setAttribute("aria-label", t("comments"));
+
+  function syncList(container, entries) {
+    let next = null;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const item = entries[i].item;
+      if (item.parentNode !== container || item.nextSibling !== next) {
+        container.insertBefore(item, next);
+      }
+      next = item;
+    }
+  }
 
   function show(data) {
     thread = data;
@@ -373,36 +596,55 @@ function renderCommentThread(runId, exhibitId) {
         items.delete(id);
       }
     }
-    let next = null;
-    for (const comment of thread.toReversed()) {
+    const orderedEntries = thread.map((comment) => {
       let entry = items.get(comment.id);
       if (!entry || (!editing(entry.item) && !sameData(entry.comment, comment))) {
         entry?.item.remove();
         entry = renderComment(comment);
         items.set(comment.id, entry);
       }
-      if (entry.item.parentNode !== list || entry.item.nextSibling !== next) list.insertBefore(entry.item, next);
-      next = entry.item;
+      return entry;
+    });
+    if (orderedEntries.length <= 3) {
+      for (const node of [...olderList.children]) {
+        if (editing(node)) list.prepend(node);
+        else node.remove();
+      }
+      olderDetails.open = false;
+      olderDetails.remove();
+      syncList(list, orderedEntries);
+    } else {
+      const olderCount = orderedEntries.length - 2;
+      olderSummary.textContent = t(olderCount === 1 ? "viewOlderCommentsOne" : "viewOlderComments", {
+        count: formats.count.format(olderCount),
+      });
+      syncList(olderList, orderedEntries.slice(0, -2));
+      syncList(list, orderedEntries.slice(-2));
+      if (olderDetails.parentNode !== threadPanel || olderDetails.nextSibling !== list) {
+        threadPanel.insertBefore(olderDetails, list);
+      }
     }
-    const fresh = commentsTitle(thread.length);
-    title.replaceWith(fresh);
-    title = fresh;
     list.hidden = !list.childElementCount;
-    composer.sync();
+    syncControls();
   }
 
   function renderComment(comment) {
     const item = el("li", "comment");
     const body = commentBody(comment.text);
+    const authorName = typeof comment.author === "string" && comment.author.trim()
+      ? comment.author.trim()
+      : t("commentAuthorSelf");
+    const author = el("strong", "comment-author", authorName);
     const { wrap, button } = commentMenu([
       { action: "edit", label: t("editComment"), run: () => edit() },
       { action: "delete", label: t("deleteComment"), run: () => confirmDelete() },
     ]);
-    item.append(el("div", "comment-head", commentDate(comment, true), wrap), body);
+    const headEnd = el("span", "comment-head-end", commentDate(comment, true), wrap);
+    item.append(el("div", "comment-head", author, headEnd), body);
     const restoreFocus = () => {
       wrap.hidden = false;
       show(thread);
-      (items.get(comment.id)?.button ?? composer.field).focus({ preventScroll: true });
+      focusFirstVisible(visibleCommentFocusCandidates([items.get(comment.id)?.button]));
     };
     let editor;
     function edit() {
@@ -414,7 +656,7 @@ function renderCommentThread(runId, exhibitId) {
         value: comment.text, label: t("editCommentLabel"), submitLabel: t("saveComment"), hint: t("saveHint"),
         onCancel: restore,
         onSubmit: (text) => update({ id: comment.id, action: "edit", text },
-          () => () => items.get(comment.id)?.button, editor),
+          () => () => visibleCommentFocusCandidates([items.get(comment.id)?.button]), editor),
       });
       editor.form.classList.add("comment-edit-form");
       body.replaceWith(editor.form);
@@ -437,9 +679,25 @@ function renderCommentThread(runId, exhibitId) {
         restoreFocus();
       });
       confirm.addEventListener("keydown", (event) => {
-        if (event.key === "Escape") cancel.click();
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          cancel.click();
+        }
       });
-      remove.addEventListener("click", () => update({ id: comment.id, action: "delete" }, () => composer.field));
+      remove.addEventListener("click", () => {
+        const deletedIndex = thread.findIndex((entry) => entry.id === comment.id);
+        update({ id: comment.id, action: "delete" }, () => () => {
+          if (thread.length === 0) return [trigger, composer.field];
+          const preferred = [];
+          if (deletedIndex >= 0) {
+            const clamped = Math.min(deletedIndex, thread.length - 1);
+            preferred.push(items.get(thread[clamped]?.id)?.button);
+            if (clamped > 0) preferred.push(items.get(thread[clamped - 1]?.id)?.button);
+          }
+          return visibleCommentFocusCandidates(preferred);
+        });
+      });
       cancel.focus();
     }
     return { item, button, comment };
@@ -471,8 +729,9 @@ function renderCommentThread(runId, exhibitId) {
       pendingCommentSaves--;
       for (const button of buttons) button.disabled = false;
       editor.busy = false;
-      if (section.isConnected && (document.activeElement === document.body || section.contains(document.activeElement))) {
-        (typeof focus === "function" ? focus() : focus)?.focus({ preventScroll: true });
+      if (section.isConnected && (!document.activeElement || document.activeElement === document.body || section.contains(document.activeElement))) {
+        const targets = typeof focus === "function" ? focus() : focus;
+        if (targets) focusFirstVisible(targets);
       }
     }
   }
@@ -485,11 +744,15 @@ function renderCommentThread(runId, exhibitId) {
         return;
       }
       const latest = data[exhibitId] ?? [];
-      if (!sameData(thread, latest) || composer.field.disabled) show(latest);
-      if (composer.field.disabled) {
+      if (!loaded) {
+        loaded = true;
         message.textContent = "";
         composer.field.disabled = false;
+        trigger.disabled = false;
+        show(latest);
+        return;
       }
+      if (!sameData(thread, latest)) show(latest);
     },
   };
 }
