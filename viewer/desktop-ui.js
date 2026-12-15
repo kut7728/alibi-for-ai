@@ -2158,6 +2158,7 @@
     function cleanupFailureCodeLabel(code) {
       if (code === "permission_denied") return t("stCleanupFailPerm");
       if (code === "locked") return t("stCleanupFailLocked");
+      if (code === "conflict") return t("stCleanupFailConflict");
       return t("stCleanupFailGeneric");
     }
 
