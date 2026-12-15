@@ -1,4 +1,5 @@
 mod cli_install;
+mod cli_updater;
 mod deeplink;
 mod desktop_prefs;
 mod export;
@@ -11,6 +12,7 @@ mod updater;
 mod watcher;
 
 use cli_install::{CliActionResult, CliInstallOptions, CliStatus, CliUninstallResult};
+use cli_updater::CliUpdaterStatusSnapshot;
 use deeplink::DeepLinkState;
 use desktop_prefs::{
     load_desktop_prefs, normalize_language, update_desktop_prefs, validate_runs_table_columns,
@@ -345,6 +347,7 @@ async fn install_cli_command(
     let options = CliInstallOptions {
         replace_existing,
         repair_only: false,
+        metadata_recovery_only: false,
         elevate: elevate.unwrap_or(false) && !user_scope,
         user_scope,
     };
@@ -362,11 +365,13 @@ async fn repair_cli_command(
     window: WebviewWindow,
     app: AppHandle,
     elevate: Option<bool>,
+    metadata_recovery_only: Option<bool>,
 ) -> Result<CliActionResult, String> {
     require_local_viewer_origin(&window, &app)?;
     let options = CliInstallOptions {
         replace_existing: false,
         repair_only: true,
+        metadata_recovery_only: metadata_recovery_only.unwrap_or(false),
         elevate: elevate.unwrap_or(false),
         user_scope: false,
     };
@@ -380,14 +385,48 @@ async fn repair_cli_command(
 }
 
 #[tauri::command]
-fn uninstall_cli_command(
+async fn uninstall_cli_command(
     window: WebviewWindow,
     app: AppHandle,
+    elevate: Option<bool>,
 ) -> Result<CliUninstallResult, String> {
     require_local_viewer_origin(&window, &app)?;
-    let result = cli_install::uninstall_current_cli();
+    let allow_elevate = elevate.unwrap_or(true);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        cli_install::uninstall_current_cli_with_elevation(allow_elevate)
+    })
+    .await
+    .map_err(|err| format!("CLI uninstall task failed: {err}"))?;
     let _ = tray::refresh_recent_cases(&app);
     Ok(result)
+}
+
+#[tauri::command]
+fn get_cli_updater_status(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<CliUpdaterStatusSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    Ok(cli_updater::current_cli_updater_snapshot(&app))
+}
+
+#[tauri::command]
+fn check_for_cli_updates(
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<CliUpdaterStatusSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    Ok(cli_updater::check_for_cli_updates_via_ipc(&app))
+}
+
+#[tauri::command]
+fn install_available_cli_update(
+    window: WebviewWindow,
+    app: AppHandle,
+    elevate: Option<bool>,
+) -> Result<CliUpdaterStatusSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    cli_updater::install_available_cli_update_via_ipc(&app, elevate.unwrap_or(false))
 }
 
 #[derive(serde::Deserialize)]
@@ -889,6 +928,7 @@ pub fn run() {
         .manage(ExportState::default())
         .manage(DeepLinkState::default())
         .manage(updater::UpdaterState::default())
+        .manage(cli_updater::CliUpdaterState::default())
         .manage(RunsWatcherState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             get_autostart_enabled,
@@ -901,6 +941,9 @@ pub fn run() {
             install_cli_command,
             repair_cli_command,
             uninstall_cli_command,
+            get_cli_updater_status,
+            check_for_cli_updates,
+            install_available_cli_update,
             run_desktop_cleanup_command,
             get_updater_status,
             check_for_updates,
@@ -1160,6 +1203,9 @@ mod origin_tests {
             "get_desktop_state",
             "set_desktop_language",
             "set_runs_table_columns",
+            "get_cli_updater_status",
+            "check_for_cli_updates",
+            "install_available_cli_update",
         ] {
             assert!(
                 app_commands.iter().any(|c| c == required),

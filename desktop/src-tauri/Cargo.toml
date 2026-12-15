@@ -13,17 +13,31 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # Local QA preview builds only: allows elevated CLI install against an isolated
 # /private/tmp/.../alibai path via ALIBAI_CLI_LINK_PATH without touching /usr/local/bin.
 qa-elevated-link-override = []
+# Local QA preview builds only: allows overriding the standalone CLI update feed URL,
+# minisign public key, and ad-hoc codesign policy against an isolated local mock server.
+qa-cli-updater-override = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.23"
+flate2 = "1"
+minisign-verify = "0.3"
 notify = "9"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+tar = "0.4"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-notification = "2"
 url = "2"
+
+[dev-dependencies]
+ring = "0.17"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-autostart = "2"

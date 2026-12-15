@@ -9486,7 +9486,6 @@ test("Updates tab repeated identical manual check failure re-announces fresh rol
   await evaluate('window.__obs?.disconnect?.()');
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
-
 test("Updates tab ignores late checking IPC resolution when terminal updater-status event settles first", { skip: !chromium, timeout: 60000 }, async (t) => {
   const { root, url, desktopSessionToken } = await isolatedFixture(t, {
     agents: ["claude"],
@@ -9855,5 +9854,695 @@ test("Updates tab ignores late checking IPC resolution when terminal updater-sta
   assert.equal(afterNormalTerminal.focusKey, "st-updates-check");
 
   await evaluate('window.__obs?.disconnect?.()');
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
+
+test("Settings CLI tab supports manual standalone CLI check, update, busy guard, failure/incompatible/third-party states, focus preservation, and narrow 640x480 Japanese light/dark layout", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 760, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__eventHandlers = {};
+      window.__cliCheckCalls = 0;
+      window.__cliInstallCalls = 0;
+      window.__holdCliCheck = false;
+      window.__pendingCliCheckResolvers = [];
+      window.__mockCliStatus = {
+        status: "installed_bundled",
+        linkPath: "/Users/test/.local/bin/alibai",
+        targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+        bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+        bundledVersion: "0.10.0",
+        activeVersion: "0.10.0",
+        cliSource: "bundled",
+        cliScope: "user",
+        managedCliPath: null,
+        managedCliVersion: null,
+        existingPath: null,
+        existingVersion: null,
+        existingKind: null,
+        shadowedPath: null,
+        pathConflict: false,
+        canReplaceDirectly: true,
+        isLegacyOutdated: false,
+        requiresAdmin: false,
+        isAdminUser: true,
+        userScopeAvailable: false,
+        userScopeLinkPath: null,
+        manualInstallCommand: "",
+        npmUninstallCommand: "npm uninstall -g alibai",
+        error: null,
+      };
+      window.__mockCliUpdater = {
+        phase: "idle",
+        currentCliVersion: "0.10.0",
+        currentCliSource: "bundled",
+        cliScope: "user",
+        bundledCliVersion: "0.10.0",
+        currentAppVersion: "0.2.1",
+        availableVersion: null,
+        minAppVersion: null,
+        maxAppVersion: null,
+        releaseNotes: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        lastCheckedAt: null,
+        configured: true,
+        canUpdateCli: true,
+        requiresAdmin: false,
+        manualCommand: null,
+        error: null,
+        errorCode: null,
+      };
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            window.__eventHandlers[name] = cb;
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ja",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: { tab: "cli", checkUpdates: false },
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") return { ...window.__mockCliStatus };
+            if (cmd === "get_cli_updater_status") return { ...window.__mockCliUpdater };
+            if (cmd === "check_for_cli_updates") {
+              window.__cliCheckCalls++;
+              if (window.__holdCliCheck) {
+                return await new Promise((resolve) => {
+                  window.__pendingCliCheckResolvers.push(resolve);
+                });
+              }
+              return { ...window.__mockCliUpdater, phase: "checking" };
+            }
+            if (cmd === "install_available_cli_update") {
+              window.__cliInstallCalls++;
+              window.__lastInstallArgs = args ?? null;
+              return { ...window.__mockCliUpdater, phase: "downloading", downloadedBytes: 1024, totalBytes: 2048 };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+                error: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('Boolean(document.querySelector("[data-cli-updater-section=\\"true\\"]"))');
+
+  // 1. Verify initial CLI version & bundled source row + zero inline style (CSP)
+  const initialState = await evaluate(`(() => {
+    const activeRow = document.querySelector('[data-st-cli-active-version="true"]');
+    const inlineStyles = [...document.querySelectorAll('[data-cli-updater-section="true"] [style]')].length;
+    return {
+      activeText: activeRow?.textContent?.trim() || "",
+      inlineStyles,
+      checkDisabled: document.querySelector('button[data-st-cli-update-check="true"]')?.disabled ?? null,
+    };
+  })()`);
+  assert.match(initialState.activeText, /0\.10\.0/);
+  assert.equal(initialState.inlineStyles, 0, "CLI updater UI must have zero inline style attributes for CSP");
+  assert.equal(initialState.checkDisabled, false);
+
+  // 2. Duplicate/busy guard on manual check + focus preservation after available result
+  await evaluate(`(() => {
+    window.__holdCliCheck = true;
+    const btn = document.querySelector('button[data-st-cli-update-check="true"]');
+    btn.focus({ preventScroll: true });
+    btn.click();
+    btn.click(); // duplicate click while in-flight must be ignored
+  })()`);
+  await waitFor('window.__pendingCliCheckResolvers.length === 1');
+  assert.equal(await evaluate('window.__cliCheckCalls'), 1, "duplicate check clicks must be ignored while in-flight");
+  assert.equal(
+    await evaluate('document.querySelector(\'button[data-st-cli-update-check="true"]\')?.disabled'),
+    true,
+    "check button must be disabled while checking",
+  );
+
+  await evaluate(`(() => {
+    const resolveCheck = window.__pendingCliCheckResolvers.shift();
+    resolveCheck({ ...window.__mockCliUpdater, phase: "checking" });
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "available",
+        availableVersion: "0.11.0",
+        minAppVersion: "0.2.1",
+        releaseNotes: "Standalone CLI 0.11.0 improvements",
+        lastCheckedAt: "2026-12-15T00:05:00Z",
+      },
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'button[data-st-cli-update-install="true"]\'))');
+
+  const afterAvail = await evaluate(`(() => ({
+    focusKey: document.activeElement?.dataset?.focusKey ?? null,
+    hasVersion: document.querySelector('[data-cli-updater-section="true"]').textContent.includes("0.11.0"),
+    installDisabled: document.querySelector('button[data-st-cli-update-install="true"]')?.disabled ?? null,
+  }))()`);
+  assert.equal(afterAvail.focusKey, "st-cli-update-check", "focus must stay on Check button after check settles");
+  assert.equal(afterAvail.hasVersion, true);
+  assert.equal(afterAvail.installDisabled, false);
+
+  // 3. User-scope Update CLI click -> NO elevation args -> downloading progress -> updated
+  await evaluate(`(() => {
+    const btn = document.querySelector('button[data-st-cli-update-install="true"]');
+    btn.click();
+    btn.click(); // duplicate update click must be ignored
+  })()`);
+  await waitFor('window.__cliInstallCalls === 1');
+  assert.equal(await evaluate('window.__cliInstallCalls'), 1, "duplicate update clicks must be blocked");
+  assert.deepEqual(await evaluate('window.__lastInstallArgs'), {}, "user-scope update must not pass elevate=true");
+  assert.equal(
+    await evaluate('Boolean(document.querySelector(\'[data-cli-updater-section="true"] progress.al-progress\'))'),
+    true,
+    "downloading progress bar must render",
+  );
+
+  await evaluate(`(() => {
+    window.__mockCliStatus = {
+      ...window.__mockCliStatus,
+      status: "installed_standalone",
+      targetPath: "/Users/test/Library/Application Support/dev.alibai.desktop/cli/current",
+      activeVersion: "0.11.0",
+      cliSource: "standalone",
+      cliScope: "user",
+      managedCliPath: "/Users/test/Library/Application Support/dev.alibai.desktop/cli/current",
+      managedCliVersion: "0.11.0",
+    };
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "updated",
+        currentCliVersion: "0.11.0",
+        currentCliSource: "standalone",
+        cliScope: "user",
+        requiresAdmin: false,
+        availableVersion: null,
+        lastCheckedAt: "2026-12-15T00:06:00Z",
+      },
+    });
+  })()`);
+  await waitFor('document.querySelector(\'[data-st-cli-active-version="true"]\')?.textContent?.includes("0.11.0")');
+  const afterUpdated = await evaluate(`(() => ({
+    activeText: document.querySelector('[data-st-cli-active-version="true"]')?.textContent?.trim() || "",
+    hasOkBadge: Boolean(document.querySelector('[data-cli-updater-section="true"] .al-st-status--ok')),
+  }))()`);
+  assert.match(afterUpdated.activeText, /0\.11\.0/);
+  assert.equal(afterUpdated.hasOkBadge, true);
+
+  // 3b. Global-scope standalone update requires admin elevation on EVERY update and shows clear auth_canceled notice
+  await evaluate(`(() => {
+    window.__mockCliStatus = {
+      ...window.__mockCliStatus,
+      status: "installed_standalone",
+      linkPath: "/usr/local/bin/alibai",
+      targetPath: "/Library/Application Support/dev.alibai.desktop/cli/current",
+      activeVersion: "0.11.0",
+      cliSource: "standalone",
+      cliScope: "global",
+      requiresAdmin: true,
+      managedCliPath: "/Library/Application Support/dev.alibai.desktop/cli/current",
+      managedCliVersion: "0.11.0",
+    };
+    window.__mockCliUpdater = {
+      ...window.__mockCliUpdater,
+      phase: "available",
+      currentCliVersion: "0.11.0",
+      currentCliSource: "standalone",
+      cliScope: "global",
+      requiresAdmin: true,
+      availableVersion: "0.12.0",
+      minAppVersion: "0.2.1",
+      canUpdateCli: true,
+    };
+    document.querySelector('button[data-st-cli-recheck="true"]').click();
+    window.__eventHandlers["alibai://cli-updater-status"]({ payload: { ...window.__mockCliUpdater } });
+  })()`);
+  await waitFor('document.querySelector(\'button[data-st-cli-update-install="true"]\')?.textContent?.includes("管理者")');
+  await evaluate(`document.querySelector('button[data-st-cli-update-install="true"]').click()`);
+  await waitFor('window.__cliInstallCalls === 2');
+  assert.deepEqual(
+    await evaluate('window.__lastInstallArgs'),
+    { elevate: true },
+    "global standalone update must ALWAYS pass elevate=true",
+  );
+  await evaluate(`(() => {
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "auth_canceled",
+        error: "Administrator authorization was canceled. Your existing global CLI was left unchanged.",
+        errorCode: "auth_canceled",
+      },
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'[data-cli-updater-auth-canceled="true"]\'))');
+
+  // 4. Incompatible minAppVersion displays alert + jump to Updates tab button
+  await evaluate(`(() => {
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "incompatible",
+        availableVersion: "0.15.0",
+        minAppVersion: "0.3.0",
+        error: "Alibai CLI v0.15.0 requires Alibai Desktop v0.3.0 or newer.",
+        errorCode: "incompatible_app_version",
+      },
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'[data-cli-updater-incompatible="true"][role="alert"]\'))');
+  assert.equal(
+    await evaluate('Boolean(document.querySelector(\'button[data-st-cli-open-app-updates="true"]\'))'),
+    true,
+  );
+
+  // 5. Error state renders role="alert" with Retry button
+  await evaluate(`(() => {
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "error",
+        error: "Cryptographic signature verification failed.",
+        errorCode: "signature_invalid",
+      },
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'[data-cli-updater-alert="true"][role="alert"]\'))');
+
+  // 6. Third-party npm CLI disables Update CLI button cleanly
+  await evaluate(`(() => {
+    window.__mockCliStatus = {
+      ...window.__mockCliStatus,
+      status: "existing_npm",
+      existingPath: "/opt/homebrew/bin/alibai",
+      existingVersion: "0.9.5",
+      existingKind: "npm",
+      activeVersion: "0.9.5",
+      cliSource: null,
+    };
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "available",
+        availableVersion: "0.12.0",
+        canUpdateCli: false,
+      },
+    });
+    document.querySelector('button[data-st-cli-recheck="true"]').click();
+  })()`);
+  await waitFor('document.querySelector(\'button[data-st-cli-update-install="true"]\')?.disabled === true');
+
+  // 7. Narrow 640x480 Japanese layout in Light AND Dark themes: zero horizontal overflow, zero inline styles
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+    const layout = await evaluate(`(() => {
+      const pane = document.querySelector(".al-settings-pane-body");
+      const sec = document.querySelector('[data-cli-updater-section="true"]');
+      return {
+        overflowX: pane.scrollWidth - pane.clientWidth,
+        inlineStyles: sec ? sec.querySelectorAll("[style]").length : -1,
+        sectionVisible: Boolean(sec && sec.getBoundingClientRect().height > 40),
+      };
+    })()`);
+    assert.ok(layout.overflowX <= 1, `640x480 ${theme} Japanese CLI tab should not horizontally overflow (got ${layout.overflowX}px)`);
+    assert.equal(layout.inlineStyles, 0, `640x480 ${theme} must have zero inline style attributes`);
+    assert.equal(layout.sectionVisible, true);
+  }
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
+
+test("Settings CLI tab exposes global mirror-missing admin recovery wired to repair_only across offline and same-version feeds without confusing bundled reinstall", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 760, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__eventHandlers = {};
+      window.__cliInvokes = [];
+      window.__feedMode = "offline";
+      window.__mockCliStatus = {
+        status: "installed_standalone",
+        linkPath: "/usr/local/bin/alibai",
+        targetPath: "/Library/Application Support/dev.alibai.desktop/cli/current",
+        bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+        bundledVersion: "0.10.0",
+        activeVersion: "0.11.0",
+        cliSource: "standalone",
+        cliScope: "global",
+        managedCliPath: "/Library/Application Support/dev.alibai.desktop/cli/current",
+        managedCliVersion: "0.11.0",
+        metadataNeedsRecovery: true,
+        existingPath: null,
+        existingVersion: null,
+        existingKind: null,
+        shadowedPath: null,
+        pathConflict: false,
+        canReplaceDirectly: true,
+        isLegacyOutdated: false,
+        requiresAdmin: true,
+        isAdminUser: true,
+        userScopeAvailable: false,
+        userScopeLinkPath: null,
+        manualInstallCommand: "sudo ln -sf /Applications/Alibai.app/Contents/MacOS/alibai-sidecar /usr/local/bin/alibai",
+        npmUninstallCommand: "npm uninstall -g alibai",
+        error: null,
+      };
+      window.__mockCliUpdater = {
+        phase: "error",
+        currentCliVersion: "0.11.0",
+        currentCliSource: "standalone",
+        cliScope: "global",
+        bundledCliVersion: "0.10.0",
+        currentAppVersion: "0.2.1",
+        availableVersion: null,
+        minAppVersion: null,
+        maxAppVersion: null,
+        releaseNotes: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        lastCheckedAt: null,
+        configured: true,
+        canUpdateCli: true,
+        metadataNeedsRecovery: true,
+        requiresAdmin: true,
+        manualCommand: null,
+        error: "Remote feed unreachable (offline).",
+        errorCode: "network_error",
+      };
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            window.__eventHandlers[name] = cb;
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd, args) => {
+            window.__cliInvokes.push({ cmd, args: args ?? null });
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ko",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: { tab: "cli", checkUpdates: false },
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") return { ...window.__mockCliStatus };
+            if (cmd === "get_cli_updater_status") return { ...window.__mockCliUpdater };
+            if (cmd === "check_for_cli_updates") {
+              if (window.__feedMode === "same_version") {
+                window.__mockCliUpdater = {
+                  ...window.__mockCliUpdater,
+                  phase: "up_to_date",
+                  availableVersion: null,
+                  error: null,
+                  errorCode: null,
+                  metadataNeedsRecovery: window.__mockCliStatus.metadataNeedsRecovery,
+                };
+              } else {
+                window.__mockCliUpdater = {
+                  ...window.__mockCliUpdater,
+                  phase: "error",
+                  availableVersion: null,
+                  error: "Remote feed unreachable (offline).",
+                  errorCode: "network_error",
+                  metadataNeedsRecovery: window.__mockCliStatus.metadataNeedsRecovery,
+                };
+              }
+              return { ...window.__mockCliUpdater };
+            }
+            if (cmd === "repair_cli_command") {
+              if (!args?.metadataRecoveryOnly) {
+                throw new Error("Settings metadata recovery MUST pass explicit metadataRecoveryOnly: true");
+              }
+              if (!window.__mockCliStatus.metadataNeedsRecovery) {
+                return {
+                  outcome: "already_installed",
+                  status: { ...window.__mockCliStatus },
+                  manualCommand: null,
+                  message: null,
+                };
+              }
+              if (!args?.elevate) {
+                return {
+                  outcome: "permission_denied",
+                  status: { ...window.__mockCliStatus },
+                  manualCommand: null,
+                  message: "Administrator permission is required to recover global standalone CLI metadata.",
+                };
+              }
+              window.__mockCliStatus = {
+                ...window.__mockCliStatus,
+                metadataNeedsRecovery: false,
+              };
+              window.__mockCliUpdater = {
+                ...window.__mockCliUpdater,
+                metadataNeedsRecovery: false,
+              };
+              return {
+                outcome: "repaired",
+                status: { ...window.__mockCliStatus },
+                manualCommand: null,
+                message: null,
+              };
+            }
+            if (cmd === "install_cli_command") {
+              if (!window.__allowExplicitBundledReinstall) {
+                throw new Error("install_cli_command must NEVER be called by standalone metadata recovery");
+              }
+              window.__mockCliStatus = {
+                ...window.__mockCliStatus,
+                status: "installed_bundled",
+                targetPath: window.__mockCliStatus.bundledPath,
+                activeVersion: window.__mockCliStatus.bundledVersion,
+                cliSource: "bundled",
+                metadataNeedsRecovery: false,
+              };
+              return {
+                outcome: "installed",
+                status: { ...window.__mockCliStatus },
+                manualCommand: null,
+                message: null,
+              };
+            }
+            if (cmd === "install_available_cli_update") {
+              throw new Error("install_available_cli_update must NEVER be called by local metadata recovery");
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+                error: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('Boolean(document.querySelector(\'button[data-st-cli-recover-metadata="true"]\'))');
+
+  // 1. Offline / unreachable remote feed: recovery state & button MUST still be visible and
+  //    clearly distinguished from forced bundled reinstall!
+  const offlineUi = await evaluate(`(() => {
+    const recoverBtn = document.querySelector('button[data-st-cli-recover-metadata="true"]');
+    const notice = document.querySelector('[data-st-cli-metadata-recovery-notice="true"]');
+    const reinstallBtn = document.querySelector('button[data-st-cli-manage-reinstall-bundled="true"]');
+    const activeVer = document.querySelector('[data-st-cli-active-version="true"]');
+    const updateInstallBtn = document.querySelector('button[data-st-cli-update-install="true"]');
+    return {
+      recoverLabel: recoverBtn?.textContent?.trim() || "",
+      recoverDisabled: recoverBtn?.disabled ?? null,
+      noticeText: notice?.textContent?.trim() || "",
+      reinstallLabel: reinstallBtn?.textContent?.trim() || "",
+      activeText: activeVer?.textContent?.trim() || "",
+      hasUpdateInstallBtn: Boolean(updateInstallBtn),
+      inlineStyles: document.querySelectorAll('.al-settings-pane-body [style]').length,
+    };
+  })()`);
+  assert.equal(offlineUi.recoverLabel, "CLI 메타데이터 복구 (관리자)");
+  assert.equal(offlineUi.recoverDisabled, false);
+  assert.match(offlineUi.noticeText, /0\.11\.0/);
+  assert.match(offlineUi.noticeText, /앱 내장 CLI로 되돌리지 않습니다/);
+  assert.equal(offlineUi.reinstallLabel, "앱 내장 CLI로 재설치");
+  assert.notEqual(offlineUi.recoverLabel, offlineUi.reinstallLabel);
+  assert.match(offlineUi.activeText, /0\.11\.0/);
+  assert.equal(offlineUi.hasUpdateInstallBtn, false);
+  assert.equal(offlineUi.inlineStyles, 0);
+
+  // Click the Settings -> CLI admin recovery button (feed unreachable / offline).
+  await evaluate('document.querySelector(\'button[data-st-cli-recover-metadata="true"]\').click()');
+  await waitFor('!document.querySelector(\'button[data-st-cli-recover-metadata="true"]\')');
+
+  const afterOfflineRecovery = await evaluate(`(() => ({
+    repairCalls: window.__cliInvokes.filter((c) => c.cmd === "repair_cli_command"),
+    installCalls: window.__cliInvokes.filter((c) => c.cmd === "install_cli_command" || c.cmd === "install_available_cli_update"),
+    activeText: document.querySelector('[data-st-cli-active-version="true"]')?.textContent?.trim() || "",
+    linkText: document.querySelector('.al-st-row__val--mono')?.title || "",
+  }))()`);
+  assert.deepEqual(afterOfflineRecovery.repairCalls, [
+    { cmd: "repair_cli_command", args: { elevate: true, metadataRecoveryOnly: true } },
+  ]);
+  assert.deepEqual(afterOfflineRecovery.installCalls, []);
+  assert.match(afterOfflineRecovery.activeText, /0\.11\.0/);
+  assert.equal(afterOfflineRecovery.linkText, "/usr/local/bin/alibai");
+
+  // 2. Same-version remote feed (`UpToDate`): updater has NO update-install CTA, yet Settings -> CLI
+  //    STILL surfaces admin metadata recovery wired directly to
+  //    `repair_cli_command({ elevate: true, metadataRecoveryOnly: true })`!
+  await evaluate(`(() => {
+    window.__cliInvokes = [];
+    window.__feedMode = "same_version";
+    window.__mockCliStatus = { ...window.__mockCliStatus, metadataNeedsRecovery: true };
+    window.__mockCliUpdater = { ...window.__mockCliUpdater, phase: "up_to_date", error: null, errorCode: null, metadataNeedsRecovery: true };
+    document.querySelector('button[data-st-cli-recheck="true"]').click();
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'button[data-st-cli-recover-metadata="true"]\'))');
+  await evaluate('document.querySelector(\'button[data-st-cli-update-check="true"]\').click()');
+  await waitFor('document.querySelector(\'[data-cli-updater-section="true"]\')?.textContent?.includes("최신")');
+
+  const sameVerBefore = await evaluate(`(() => ({
+    hasUpdateInstallBtn: Boolean(document.querySelector('button[data-st-cli-update-install="true"]')),
+    hasRecoverBtn: Boolean(document.querySelector('button[data-st-cli-recover-metadata="true"]')),
+  }))()`);
+  assert.equal(sameVerBefore.hasUpdateInstallBtn, false, "same-version feed shows UpToDate with no update-install button");
+  assert.equal(sameVerBefore.hasRecoverBtn, true, "admin metadata recovery button MUST remain reachable on same-version feed");
+
+  // Simulate stale UI: backend ALREADY recovered (`metadataNeedsRecovery: false`) before the user clicks
+  // the stale recovery button -> backend returns idempotent `already_installed`, keeping standalone 0.11.0 intact!
+  await evaluate(`(() => {
+    window.__mockCliStatus = { ...window.__mockCliStatus, metadataNeedsRecovery: false };
+    window.__mockCliUpdater = { ...window.__mockCliUpdater, metadataNeedsRecovery: false };
+    document.querySelector('button[data-st-cli-recover-metadata="true"]').click();
+  })()`);
+  await waitFor('!document.querySelector(\'button[data-st-cli-recover-metadata="true"]\')');
+
+  const afterSameVerRecovery = await evaluate(`(() => ({
+    repairCalls: window.__cliInvokes.filter((c) => c.cmd === "repair_cli_command"),
+    installCalls: window.__cliInvokes.filter((c) => c.cmd === "install_cli_command" || c.cmd === "install_available_cli_update"),
+    activeText: document.querySelector('[data-st-cli-active-version="true"]')?.textContent?.trim() || "",
+    linkText: document.querySelector('.al-st-row__val--mono')?.title || "",
+  }))()`);
+  assert.deepEqual(afterSameVerRecovery.repairCalls, [
+    { cmd: "repair_cli_command", args: { elevate: true, metadataRecoveryOnly: true } },
+  ]);
+  assert.deepEqual(afterSameVerRecovery.installCalls, []);
+  assert.match(afterSameVerRecovery.activeText, /0\.11\.0/);
+  assert.equal(afterSameVerRecovery.linkText, "/usr/local/bin/alibai");
+
+  // 3. Non-admin global user: admin recovery CTA is hidden and clear non-admin notice is shown.
+  await evaluate(`(() => {
+    window.__mockCliStatus = { ...window.__mockCliStatus, metadataNeedsRecovery: true, isAdminUser: false };
+    window.__mockCliUpdater = { ...window.__mockCliUpdater, metadataNeedsRecovery: true };
+    document.querySelector('button[data-st-cli-recheck="true"]').click();
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'[data-st-cli-metadata-recovery-notice="true"]\'))');
+  const nonAdminUi = await evaluate(`(() => ({
+    hasRecoverBtn: Boolean(document.querySelector('button[data-st-cli-recover-metadata="true"]')),
+    privNotice: document.querySelector('[data-cli-privilege-notice="true"]')?.textContent?.trim() || "",
+    activeText: document.querySelector('[data-st-cli-active-version="true"]')?.textContent?.trim() || "",
+  }))()`);
+  assert.equal(nonAdminUi.hasRecoverBtn, false);
+  assert.match(nonAdminUi.privNotice, /관리자 권한이 없습니다/);
+  assert.match(nonAdminUi.activeText, /0\.11\.0/);
+
+  // 4. Explicit bundled reinstall button (`data-st-cli-manage-reinstall-bundled="true"`) still
+  //    works cleanly when intentionally clicked by the user!
+  await evaluate(`(() => {
+    window.__cliInvokes = [];
+    window.__allowExplicitBundledReinstall = true;
+    document.querySelector('button[data-st-cli-manage-reinstall-bundled="true"]').click();
+  })()`);
+  await waitFor('!document.querySelector(\'button[data-st-cli-manage-reinstall-bundled="true"]\')');
+  const afterExplicitBundled = await evaluate(`(() => ({
+    installCalls: window.__cliInvokes.filter((c) => c.cmd === "install_cli_command"),
+    repairCalls: window.__cliInvokes.filter((c) => c.cmd === "repair_cli_command"),
+    activeText: document.querySelector('[data-st-cli-active-version="true"]')?.textContent?.trim() || "",
+  }))()`);
+  assert.deepEqual(afterExplicitBundled.installCalls, [
+    { cmd: "install_cli_command", args: { replaceExisting: true } },
+  ]);
+  assert.deepEqual(afterExplicitBundled.repairCalls, []);
+  assert.match(afterExplicitBundled.activeText, /0\.10\.0/);
+
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
