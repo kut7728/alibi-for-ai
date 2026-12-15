@@ -2510,96 +2510,151 @@ pub(crate) fn reconcile_user_managed_scope(managed_root: &Path, active_link: &Pa
 type PreSwapTestHook = Box<dyn FnOnce(&Path) + Send>;
 
 #[cfg(test)]
-static TEST_PRE_SWAP_HOOK: std::sync::OnceLock<Mutex<Option<PreSwapTestHook>>> =
-    std::sync::OnceLock::new();
+static TEST_PRE_SWAP_HOOKS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<PathBuf, PreSwapTestHook>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(test)]
-static TEST_FORCE_SWAP_UNSUPPORTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static TEST_FORCE_SWAP_UNSUPPORTED_PATHS: std::sync::OnceLock<
+    Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(test)]
-static TEST_SIMULATE_POST_SWAP_CRASH: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static TEST_SIMULATE_POST_SWAP_CRASH_PATHS: std::sync::OnceLock<
+    Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(test)]
-struct PreSwapHookGuard;
+struct PreSwapHookGuard(PathBuf);
 
 #[cfg(test)]
 impl Drop for PreSwapHookGuard {
     fn drop(&mut self) {
-        if let Some(lock) = TEST_PRE_SWAP_HOOK.get() {
-            if let Ok(mut guard) = lock.lock() {
-                *guard = None;
+        if let Some(lock) = TEST_PRE_SWAP_HOOKS.get() {
+            if let Ok(mut map) = lock.lock() {
+                map.remove(&self.0);
             }
         }
     }
 }
 
 #[cfg(test)]
-struct ForceSwapUnsupportedGuard;
+struct ForceSwapUnsupportedGuard(PathBuf);
 
 #[cfg(test)]
 impl Drop for ForceSwapUnsupportedGuard {
     fn drop(&mut self) {
-        TEST_FORCE_SWAP_UNSUPPORTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(lock) = TEST_FORCE_SWAP_UNSUPPORTED_PATHS.get() {
+            if let Ok(mut set) = lock.lock() {
+                set.remove(&self.0);
+            }
+        }
     }
 }
 
 #[cfg(test)]
-struct SimulatePostSwapCrashGuard;
+struct SimulatePostSwapCrashGuard(PathBuf);
 
 #[cfg(test)]
 impl Drop for SimulatePostSwapCrashGuard {
     fn drop(&mut self) {
-        TEST_SIMULATE_POST_SWAP_CRASH.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(lock) = TEST_SIMULATE_POST_SWAP_CRASH_PATHS.get() {
+            if let Ok(mut set) = lock.lock() {
+                set.remove(&self.0);
+            }
+        }
     }
 }
 
 #[cfg(test)]
-fn set_test_pre_swap_hook(hook: PreSwapTestHook) -> PreSwapHookGuard {
-    let lock = TEST_PRE_SWAP_HOOK.get_or_init(|| Mutex::new(None));
-    *lock.lock().unwrap() = Some(hook);
-    PreSwapHookGuard
+fn set_test_pre_swap_hook(dest_link: &Path, hook: PreSwapTestHook) -> PreSwapHookGuard {
+    let key = dest_link.to_path_buf();
+    let lock = TEST_PRE_SWAP_HOOKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    lock.lock().unwrap().insert(key.clone(), hook);
+    PreSwapHookGuard(key)
 }
 
 #[cfg(test)]
-fn set_test_force_swap_unsupported() -> ForceSwapUnsupportedGuard {
-    TEST_FORCE_SWAP_UNSUPPORTED.store(true, std::sync::atomic::Ordering::SeqCst);
-    ForceSwapUnsupportedGuard
+fn set_test_force_swap_unsupported(dest_link: &Path) -> ForceSwapUnsupportedGuard {
+    let key = dest_link.to_path_buf();
+    let lock = TEST_FORCE_SWAP_UNSUPPORTED_PATHS
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    lock.lock().unwrap().insert(key.clone());
+    ForceSwapUnsupportedGuard(key)
 }
 
 #[cfg(test)]
-fn set_test_simulate_post_swap_crash() -> SimulatePostSwapCrashGuard {
-    TEST_SIMULATE_POST_SWAP_CRASH.store(true, std::sync::atomic::Ordering::SeqCst);
-    SimulatePostSwapCrashGuard
+fn set_test_simulate_post_swap_crash(dest_link: &Path) -> SimulatePostSwapCrashGuard {
+    let key = dest_link.to_path_buf();
+    let lock = TEST_SIMULATE_POST_SWAP_CRASH_PATHS
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    lock.lock().unwrap().insert(key.clone());
+    SimulatePostSwapCrashGuard(key)
 }
 
 #[cfg(test)]
 fn run_test_pre_swap_hook(dest_link: &Path) {
-    if let Some(lock) = TEST_PRE_SWAP_HOOK.get() {
-        if let Some(hook) = lock.lock().unwrap().take() {
+    if let Some(lock) = TEST_PRE_SWAP_HOOKS.get() {
+        if let Some(hook) = lock.lock().unwrap().remove(dest_link) {
             hook(dest_link);
         }
     }
 }
 
 #[cfg(test)]
+fn take_test_force_swap_unsupported(dest_link: &Path) -> bool {
+    TEST_FORCE_SWAP_UNSUPPORTED_PATHS
+        .get()
+        .map(|lock| lock.lock().unwrap().remove(dest_link))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+fn take_test_simulate_post_swap_crash(dest_link: &Path) -> bool {
+    TEST_SIMULATE_POST_SWAP_CRASH_PATHS
+        .get()
+        .map(|lock| lock.lock().unwrap().remove(dest_link))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
 type PrePostVerifyHook = Box<dyn FnOnce(&Path, &Path) + Send>;
 
 #[cfg(test)]
-static TEST_PRE_POST_VERIFY_HOOK: std::sync::OnceLock<Mutex<Option<PrePostVerifyHook>>> =
-    std::sync::OnceLock::new();
+static TEST_PRE_POST_VERIFY_HOOKS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<PathBuf, PrePostVerifyHook>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(test)]
-fn set_test_pre_post_verify_hook(hook: PrePostVerifyHook) {
-    let lock = TEST_PRE_POST_VERIFY_HOOK.get_or_init(|| Mutex::new(None));
-    *lock.lock().unwrap() = Some(hook);
+struct PrePostVerifyHookGuard(PathBuf);
+
+#[cfg(test)]
+impl Drop for PrePostVerifyHookGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = TEST_PRE_POST_VERIFY_HOOKS.get() {
+            if let Ok(mut map) = lock.lock() {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn set_test_pre_post_verify_hook(
+    active_link: &Path,
+    hook: PrePostVerifyHook,
+) -> PrePostVerifyHookGuard {
+    let key = active_link.to_path_buf();
+    let lock =
+        TEST_PRE_POST_VERIFY_HOOKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    lock.lock().unwrap().insert(key.clone(), hook);
+    PrePostVerifyHookGuard(key)
 }
 
 #[cfg(test)]
 fn run_test_pre_post_verify_hook(active_link: &Path, managed_current: &Path) {
-    if let Some(lock) = TEST_PRE_POST_VERIFY_HOOK.get() {
-        if let Some(hook) = lock.lock().unwrap().take() {
+    if let Some(lock) = TEST_PRE_POST_VERIFY_HOOKS.get() {
+        if let Some(hook) = lock.lock().unwrap().remove(active_link) {
             hook(active_link, managed_current);
         }
     }
@@ -2745,7 +2800,7 @@ fn swap_verified_symlink_lossless(
     let swap_res: std::io::Result<()> = {
         #[cfg(test)]
         {
-            if TEST_FORCE_SWAP_UNSUPPORTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if take_test_force_swap_unsupported(dest_link) {
                 Err(std::io::Error::from_raw_os_error(45)) // ENOTSUP on macOS
             } else {
                 renamex_swap_atomic(tmp_link, dest_link)
@@ -2790,7 +2845,7 @@ fn swap_verified_symlink_lossless(
     }
 
     #[cfg(test)]
-    if TEST_SIMULATE_POST_SWAP_CRASH.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    if take_test_simulate_post_swap_crash(dest_link) {
         // Intentionally leave `tmp_link` and `.pending-swap.json` on disk right after `renamex_np`
         // to simulate a hard crash before post-swap verification/rollback/cleanup!
         return Err(CliUpdaterError::new(
@@ -4311,216 +4366,245 @@ where
         .map(|d| d.as_nanos())
         .unwrap_or(0);
 
-    let (published_dev, published_ino) = if !commitment.already_points_to_managed_current {
-        // Initial user-scope transition (bundled -> standalone):
-        // Step U1: point `managed_current` -> `final_bin` (`active_link` STILL points to bundled sidecar!)
-        if let Err(err) = replace_symlink_atomic(&final_bin, &managed_current) {
-            rollback_user_unpublished(true);
-            return Err(CliUpdaterError::new(
-                "install_failed",
-                format!(
-                    "Failed to update managed CLI pointer {}: {err}",
-                    managed_current.display()
-                ),
-            ));
-        }
-
-        // Step U2: stage temp symlink next to `active_link`.
-        let link_parent = match active_link.parent() {
-            Some(p) => p,
-            None => {
+    let (published_dev, published_ino, initial_current_id) =
+        if !commitment.already_points_to_managed_current {
+            // Initial user-scope transition (bundled -> standalone):
+            // Step U1: point `managed_current` -> `final_bin` (`active_link` STILL points to bundled sidecar!)
+            if let Err(err) = replace_symlink_atomic(&final_bin, &managed_current) {
                 rollback_user_unpublished(true);
                 return Err(CliUpdaterError::new(
                     "install_failed",
-                    "Active CLI link has no parent directory.",
+                    format!(
+                        "Failed to update managed CLI pointer {}: {err}",
+                        managed_current.display()
+                    ),
                 ));
             }
-        };
-        let tmp_link = link_parent.join(format!(
-            ".alibai-link-tmp-{}-{swap_nanos}",
-            std::process::id()
-        ));
-        #[cfg(unix)]
-        let tmp_link_res = std::os::unix::fs::symlink(&managed_current, &tmp_link);
-        #[cfg(not(unix))]
-        let tmp_link_res: std::io::Result<()> = Err(std::io::Error::new(
-            ErrorKind::Unsupported,
-            "Symlinks are only supported on Unix",
-        ));
-        if let Err(err) = tmp_link_res {
-            rollback_user_unpublished(true);
-            return Err(CliUpdaterError::new(
-                "install_failed",
-                format!("Failed to stage link {}: {err}", active_link.display()),
-            ));
-        }
+            let staged_cur_id: Option<(u64, u64)> =
+                fs::symlink_metadata(&managed_current).ok().and_then(|meta| {
+                    if meta.file_type().is_symlink()
+                        && fs::read_link(&managed_current).ok().as_deref()
+                            == Some(final_bin.as_path())
+                    {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            Some((meta.dev(), meta.ino()))
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            Some((0, 0))
+                        }
+                    } else {
+                        None
+                    }
+                });
 
-        // Step U3: final pre-publish verification (slot + provenance + untouched receipt WITH
-        //          check_receipt=true + monotonic version) immediately before lossless atomic swap!
-        if let Err(err) = verify_commitment_matches(
-            &commitment,
-            ctx.user_managed_root,
-            &ctx.global_ownership_policy,
-            true,
-        ) {
-            let _ = fs::remove_file(&tmp_link);
-            rollback_user_unpublished(true);
-            return Err(err);
-        }
-        if let Err(err) = enforce_monotonic_upgrade_under_lock(
-            &active_link,
-            ctx.user_managed_root,
-            effective_committed_active_version,
-            &version_dir_name,
-            false,
-        ) {
-            let _ = fs::remove_file(&tmp_link);
-            rollback_user_unpublished(true);
-            return Err(err);
-        }
-
-        // Step U4: SINGLE ATOMIC PUBLISH POINT using lossless macOS `renamex_np(..., RENAME_SWAP)`
-        //          with pre-swap journal recovery (ZERO plain `rename()` fallback!).
-        match swap_verified_symlink_lossless(
-            ctx.user_managed_root,
-            &tmp_link,
-            &active_link,
-            &managed_current,
-            commitment.lstat_dev,
-            commitment.lstat_ino,
-            &commitment.raw_target,
-            prev_current_target.as_deref(),
-        ) {
-            Ok(id) => id,
-            Err(err) => {
-                let has_unresolved_journal =
-                    fs::symlink_metadata(managed_cli_pending_swap_path(ctx.user_managed_root))
-                        .is_ok();
-                if err.code != "simulated_post_swap_crash" && !has_unresolved_journal {
+            // Step U2: stage temp symlink next to `active_link`.
+            let link_parent = match active_link.parent() {
+                Some(p) => p,
+                None => {
                     rollback_user_unpublished(true);
-                } else {
-                    cleanup_staged_mirrors();
+                    return Err(CliUpdaterError::new(
+                        "install_failed",
+                        "Active CLI link has no parent directory.",
+                    ));
                 }
+            };
+            let tmp_link = link_parent.join(format!(
+                ".alibai-link-tmp-{}-{swap_nanos}",
+                std::process::id()
+            ));
+            #[cfg(unix)]
+            let tmp_link_res = std::os::unix::fs::symlink(&managed_current, &tmp_link);
+            #[cfg(not(unix))]
+            let tmp_link_res: std::io::Result<()> = Err(std::io::Error::new(
+                ErrorKind::Unsupported,
+                "Symlinks are only supported on Unix",
+            ));
+            if let Err(err) = tmp_link_res {
+                rollback_user_unpublished(true);
+                return Err(CliUpdaterError::new(
+                    "install_failed",
+                    format!("Failed to stage link {}: {err}", active_link.display()),
+                ));
+            }
+
+            // Step U3: final pre-publish verification (slot + provenance + untouched receipt WITH
+            //          check_receipt=true + monotonic version) immediately before lossless atomic swap!
+            if let Err(err) = verify_commitment_matches(
+                &commitment,
+                ctx.user_managed_root,
+                &ctx.global_ownership_policy,
+                true,
+            ) {
+                let _ = fs::remove_file(&tmp_link);
+                rollback_user_unpublished(true);
                 return Err(err);
             }
-        }
-    } else {
-        // Existing user-scope standalone upgrade (v1 -> v2):
-        // Step S1: stage temp symlink next to `managed_current`.
-        let tmp_current = ctx.user_managed_root.join(format!(
-            ".current-tmp-{}-{swap_nanos}",
-            std::process::id()
-        ));
-        #[cfg(unix)]
-        let tmp_cur_res = std::os::unix::fs::symlink(&final_bin, &tmp_current);
-        #[cfg(not(unix))]
-        let tmp_cur_res: std::io::Result<()> = Err(std::io::Error::new(
-            ErrorKind::Unsupported,
-            "Symlinks are only supported on Unix",
-        ));
-        if let Err(err) = tmp_cur_res {
-            rollback_user_unpublished(false);
-            return Err(CliUpdaterError::new(
-                "install_failed",
-                format!(
-                    "Failed to stage managed CLI pointer {}: {err}",
-                    managed_current.display()
-                ),
-            ));
-        }
-
-        // Step S2: final pre-publish verification (slot + current + untouched receipt WITH
-        //          check_receipt=true + monotonic version) immediately before atomic swap!
-        if let Err(err) = verify_commitment_matches(
-            &commitment,
-            ctx.user_managed_root,
-            &ctx.global_ownership_policy,
-            true,
-        ) {
-            let _ = fs::remove_file(&tmp_current);
-            rollback_user_unpublished(false);
-            return Err(err);
-        }
-        if let Err(err) = enforce_monotonic_upgrade_under_lock(
-            &active_link,
-            ctx.user_managed_root,
-            effective_committed_active_version,
-            &version_dir_name,
-            true,
-        ) {
-            let _ = fs::remove_file(&tmp_current);
-            rollback_user_unpublished(false);
-            return Err(err);
-        }
-
-        // Step S3: SINGLE ATOMIC PUBLISH POINT flipping `current` -> `versions/<new>/bin/alibai`
-        //          (which already carries immutable `versions/<new>/metadata.json`!).
-        let expected_cur_raw = commitment
-            .managed_current_raw_target
-            .as_deref()
-            .unwrap_or_else(|| Path::new(""));
-        match swap_verified_symlink_lossless(
-            ctx.user_managed_root,
-            &tmp_current,
-            &managed_current,
-            &final_bin,
-            commitment.managed_current_dev.unwrap_or(0),
-            commitment.managed_current_ino.unwrap_or(0),
-            expected_cur_raw,
-            prev_current_target.as_deref(),
-        ) {
-            Ok(id) => id,
-            Err(err) => {
-                let has_unresolved_journal =
-                    fs::symlink_metadata(managed_cli_pending_swap_path(ctx.user_managed_root))
-                        .is_ok();
-                if err.code != "simulated_post_swap_crash" && !has_unresolved_journal {
-                    rollback_user_unpublished(false);
-                } else {
-                    cleanup_staged_mirrors();
-                }
+            if let Err(err) = enforce_monotonic_upgrade_under_lock(
+                &active_link,
+                ctx.user_managed_root,
+                effective_committed_active_version,
+                &version_dir_name,
+                false,
+            ) {
+                let _ = fs::remove_file(&tmp_link);
+                rollback_user_unpublished(true);
                 return Err(err);
             }
-        }
-    };
 
-    // 9. Post-publish derived mirror updates (`state.json` & `receipt.json`).
-    //    Even if interrupted right before this step, `current` + immutable `versions/<new>/metadata.json`
-    //    are ALREADY live and consistent, and the very next entry reconciles cleanly!
-    if let Err(err) = fs::rename(&staged_state_tmp, &state_path) {
-        let _ = fs::remove_file(&staged_state_tmp);
-        if let Some(ref rtmp) = staged_receipt_tmp {
-            let _ = fs::remove_file(rtmp);
-        }
-        return Err(CliUpdaterError::new(
-            "state_write_failed",
-            format!("Failed to finalize managed CLI state: {err}"),
-        ));
-    }
-    if let (Some(ref rtmp), Some(ref rpath)) = (&staged_receipt_tmp, &effective_receipt_path) {
-        if let Err(err) = fs::rename(rtmp, rpath) {
-            let _ = fs::remove_file(rtmp);
-            return Err(CliUpdaterError::new(
-                "receipt_write_failed",
-                format!("Failed to finalize CLI install receipt: {err}"),
+            // Step U4: SINGLE ATOMIC PUBLISH POINT using lossless macOS `renamex_np(..., RENAME_SWAP)`
+            //          with pre-swap journal recovery (ZERO plain `rename()` fallback!).
+            match swap_verified_symlink_lossless(
+                ctx.user_managed_root,
+                &tmp_link,
+                &active_link,
+                &managed_current,
+                commitment.lstat_dev,
+                commitment.lstat_ino,
+                &commitment.raw_target,
+                prev_current_target.as_deref(),
+            ) {
+                Ok((dev, ino)) => (dev, ino, staged_cur_id),
+                Err(err) => {
+                    let has_unresolved_journal =
+                        fs::symlink_metadata(managed_cli_pending_swap_path(ctx.user_managed_root))
+                            .is_ok();
+                    if err.code != "simulated_post_swap_crash" && !has_unresolved_journal {
+                        rollback_user_unpublished(true);
+                    } else {
+                        cleanup_staged_mirrors();
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            // Existing user-scope standalone upgrade (v1 -> v2):
+            // Step S1: stage temp symlink next to `managed_current`.
+            let tmp_current = ctx.user_managed_root.join(format!(
+                ".current-tmp-{}-{swap_nanos}",
+                std::process::id()
             ));
-        }
-    }
+            #[cfg(unix)]
+            let tmp_cur_res = std::os::unix::fs::symlink(&final_bin, &tmp_current);
+            #[cfg(not(unix))]
+            let tmp_cur_res: std::io::Result<()> = Err(std::io::Error::new(
+                ErrorKind::Unsupported,
+                "Symlinks are only supported on Unix",
+            ));
+            if let Err(err) = tmp_cur_res {
+                rollback_user_unpublished(false);
+                return Err(CliUpdaterError::new(
+                    "install_failed",
+                    format!(
+                        "Failed to stage managed CLI pointer {}: {err}",
+                        managed_current.display()
+                    ),
+                ));
+            }
 
-    // 10. Post-swap verification on the live active link (NO risky bulk version pruning!).
+            // Step S2: final pre-publish verification (slot + current + untouched receipt WITH
+            //          check_receipt=true + monotonic version) immediately before atomic swap!
+            if let Err(err) = verify_commitment_matches(
+                &commitment,
+                ctx.user_managed_root,
+                &ctx.global_ownership_policy,
+                true,
+            ) {
+                let _ = fs::remove_file(&tmp_current);
+                rollback_user_unpublished(false);
+                return Err(err);
+            }
+            if let Err(err) = enforce_monotonic_upgrade_under_lock(
+                &active_link,
+                ctx.user_managed_root,
+                effective_committed_active_version,
+                &version_dir_name,
+                true,
+            ) {
+                let _ = fs::remove_file(&tmp_current);
+                rollback_user_unpublished(false);
+                return Err(err);
+            }
+
+            // Step S3: SINGLE ATOMIC PUBLISH POINT flipping `current` -> `versions/<new>/bin/alibai`
+            //          (which already carries immutable `versions/<new>/metadata.json`!).
+            let expected_cur_raw = commitment
+                .managed_current_raw_target
+                .as_deref()
+                .unwrap_or_else(|| Path::new(""));
+            match swap_verified_symlink_lossless(
+                ctx.user_managed_root,
+                &tmp_current,
+                &managed_current,
+                &final_bin,
+                commitment.managed_current_dev.unwrap_or(0),
+                commitment.managed_current_ino.unwrap_or(0),
+                expected_cur_raw,
+                prev_current_target.as_deref(),
+            ) {
+                Ok((dev, ino)) => (dev, ino, None),
+                Err(err) => {
+                    let has_unresolved_journal =
+                        fs::symlink_metadata(managed_cli_pending_swap_path(ctx.user_managed_root))
+                            .is_ok();
+                    if err.code != "simulated_post_swap_crash" && !has_unresolved_journal {
+                        rollback_user_unpublished(false);
+                    } else {
+                        cleanup_staged_mirrors();
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+    // 9. Post-swap verification on the live active link BEFORE finalizing derived mirrors!
+    //    Any executable resolution failure, invalid/non-executable binary, or active-link
+    //    mismatch routes through the EXACT SAME identity-proven lossless rollback path, while
+    //    deferring `state.json` & `receipt.json` writes until verification succeeds!
     #[cfg(test)]
     run_test_pre_post_verify_hook(&active_link, &managed_current);
 
-    let final_bin_canon = fs::canonicalize(&final_bin).map_err(|err| {
-        CliUpdaterError::new(
-            "verification_failed",
-            format!("Failed to canonicalize activated CLI binary: {err}"),
-        )
-    })?;
-    if !points_to_canonical_target(&active_link, &final_bin_canon) {
+    let post_verify_error: Option<String> = match fs::symlink_metadata(&final_bin) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            match fs::canonicalize(&final_bin) {
+                Ok(final_bin_canon) => {
+                    if !final_bin_canon.is_file() || !is_executable_file(&final_bin_canon) {
+                        Some(format!(
+                            "Activated CLI binary at {} is not a valid executable file.",
+                            final_bin.display()
+                        ))
+                    } else if !points_to_canonical_target(&active_link, &final_bin_canon) {
+                        Some(format!(
+                            "Activated CLI at {} did not resolve to the newly installed binary.",
+                            active_link.display()
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                Err(err) => Some(format!(
+                    "Failed to canonicalize activated CLI binary: {err}"
+                )),
+            }
+        }
+        Ok(_) => Some(format!(
+            "Activated CLI binary at {} is not a regular file.",
+            final_bin.display()
+        )),
+        Err(err) => Some(format!(
+            "Failed to inspect activated CLI binary {}: {err}",
+            final_bin.display()
+        )),
+    };
+
+    if let Some(verify_err_msg) = post_verify_error {
+        cleanup_staged_mirrors();
         // NEVER overwrite or delete anything if an unresolved `.pending-swap.json` exists,
-        // and NEVER roll back a slot unless its exact `(dev, ino, target)` identity is positively
-        // proven AND rollback uses lossless `swap_verified_symlink_lossless` (ZERO plain rename)!
+        // and NEVER roll back a slot (external OR internal `current`) unless its exact
+        // `(dev, ino, target)` identity is positively proven AND rollback uses lossless
+        // `swap_verified_symlink_lossless` (ZERO plain rename)!
         let has_unresolved_journal =
             fs::symlink_metadata(managed_cli_pending_swap_path(ctx.user_managed_root)).is_ok();
         if !has_unresolved_journal {
@@ -4566,20 +4650,52 @@ where
                                     &commitment.canonical_target,
                                 )
                             {
-                                if fs::read_link(&managed_current).ok().as_deref()
-                                    == Some(final_bin.as_path())
-                                {
-                                    if let Some(ref prev) = prev_current_target {
-                                        let _ = replace_symlink_atomic(prev, &managed_current);
-                                    } else {
-                                        let _ = fs::remove_file(&managed_current);
+                                if let Some((cur_dev, cur_ino)) = initial_current_id {
+                                    if symlink_matches_identity(
+                                        &managed_current,
+                                        cur_dev,
+                                        cur_ino,
+                                        &final_bin,
+                                    ) {
+                                        if let Some(ref prev) = prev_current_target {
+                                            let cur_rb_tmp = ctx.user_managed_root.join(format!(
+                                                ".current-tmp-rb-{}-{rb_nanos}",
+                                                std::process::id()
+                                            ));
+                                            #[cfg(unix)]
+                                            let cur_rb_stage_ok =
+                                                std::os::unix::fs::symlink(prev, &cur_rb_tmp)
+                                                    .is_ok();
+                                            #[cfg(not(unix))]
+                                            let cur_rb_stage_ok = false;
+                                            if cur_rb_stage_ok {
+                                                let _ = swap_verified_symlink_lossless(
+                                                    ctx.user_managed_root,
+                                                    &cur_rb_tmp,
+                                                    &managed_current,
+                                                    prev,
+                                                    cur_dev,
+                                                    cur_ino,
+                                                    &final_bin,
+                                                    None,
+                                                );
+                                            }
+                                        } else {
+                                            let _ = fs::remove_file(&managed_current);
+                                        }
                                     }
                                 }
-                                remove_version_dir_if_unreferenced(
-                                    &final_version_dir,
-                                    &managed_current,
-                                    &active_link,
-                                );
+                                if fs::symlink_metadata(managed_cli_pending_swap_path(
+                                    ctx.user_managed_root,
+                                ))
+                                .is_err()
+                                {
+                                    remove_version_dir_if_unreferenced(
+                                        &final_version_dir,
+                                        &managed_current,
+                                        &active_link,
+                                    );
+                                }
                             }
                         }
                     }
@@ -4619,8 +4735,8 @@ where
                             reconcile_user_managed_scope_full(
                                 ctx.user_managed_root,
                                 Some(&active_link),
-                                None,
-                                false,
+                                effective_receipt_path.as_deref(),
+                                effective_receipt_path.is_some(),
                                 true,
                             );
                             remove_version_dir_if_unreferenced(
@@ -4633,13 +4749,30 @@ where
                 }
             }
         }
+        return Err(CliUpdaterError::new("verification_failed", verify_err_msg));
+    }
+
+    // 10. Post-verification derived mirror updates (`state.json` & `receipt.json`).
+    //     Only published AFTER post-swap verification succeeds, so failed activations never leave
+    //     stale/inconsistent `state.json` or `receipt.json` claiming the failed version is active!
+    if let Err(err) = fs::rename(&staged_state_tmp, &state_path) {
+        let _ = fs::remove_file(&staged_state_tmp);
+        if let Some(ref rtmp) = staged_receipt_tmp {
+            let _ = fs::remove_file(rtmp);
+        }
         return Err(CliUpdaterError::new(
-            "verification_failed",
-            format!(
-                "Activated CLI at {} did not resolve to the newly installed binary.",
-                active_link.display()
-            ),
+            "state_write_failed",
+            format!("Failed to finalize managed CLI state: {err}"),
         ));
+    }
+    if let (Some(ref rtmp), Some(ref rpath)) = (&staged_receipt_tmp, &effective_receipt_path) {
+        if let Err(err) = fs::rename(rtmp, rpath) {
+            let _ = fs::remove_file(rtmp);
+            return Err(CliUpdaterError::new(
+                "receipt_write_failed",
+                format!("Failed to finalize CLI install receipt: {err}"),
+            ));
+        }
     }
 
     let updated_receipt = CliInstallReceipt {
@@ -9653,7 +9786,7 @@ mod tests {
 
             // Inject a third-party binary right AFTER the final pre-swap check and RIGHT BEFORE
             // `swap_verified_symlink_lossless` (`renamex_np(..., RENAME_SWAP)` on macOS)!
-            let _hook_guard = set_test_pre_swap_hook(Box::new(move |dest_link: &Path| {
+            let _hook_guard = set_test_pre_swap_hook(&active_link, Box::new(move |dest_link: &Path| {
                 let tmp_tp = dest_link.parent().unwrap().join(".third-party-race");
                 fs::write(&tmp_tp, third_party_body).unwrap();
                 fs::set_permissions(&tmp_tp, fs::Permissions::from_mode(0o755)).unwrap();
@@ -11232,7 +11365,7 @@ mod tests {
             let receipt_file = root.join("config/cli-install-receipt.json");
             save_cli_install_receipt_to_path(&receipt_file, &active_link, &sidecar_canon).unwrap();
 
-            let _guard = set_test_force_swap_unsupported();
+            let _guard = set_test_force_swap_unsupported(&active_link);
             let ctx = StandaloneInstallContext {
                 target_link: &active_link,
                 sidecar_bin: Some(&sidecar),
@@ -11298,7 +11431,7 @@ mod tests {
             let receipt_file = root.join("config/cli-install-receipt.json");
             save_cli_install_receipt_to_path(&receipt_file, &active_link, &sidecar_canon).unwrap();
 
-            let _crash_guard = set_test_simulate_post_swap_crash();
+            let _crash_guard = set_test_simulate_post_swap_crash(&active_link);
             let ctx = StandaloneInstallContext {
                 target_link: &active_link,
                 sidecar_bin: Some(&sidecar),
@@ -11396,14 +11529,14 @@ mod tests {
             let raced_ino_cell = Arc::new(Mutex::new(None::<(u64, u64)>));
             let raced_ino_cb = Arc::clone(&raced_ino_cell);
             let raced_payload_cb = raced_payload.clone();
-            let _pre_swap_guard = set_test_pre_swap_hook(Box::new(move |dest| {
+            let _pre_swap_guard = set_test_pre_swap_hook(&active_link, Box::new(move |dest| {
                 fs::remove_file(dest).unwrap();
                 fs::write(dest, &raced_payload_cb).unwrap();
                 fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).unwrap();
                 let m = fs::symlink_metadata(dest).unwrap();
                 *raced_ino_cb.lock().unwrap() = Some((m.dev(), m.ino()));
             }));
-            let _crash_guard = set_test_simulate_post_swap_crash();
+            let _crash_guard = set_test_simulate_post_swap_crash(&active_link);
 
             let ctx = StandaloneInstallContext {
                 target_link: &active_link,
@@ -11910,9 +12043,45 @@ mod tests {
         );
         assert!(fs::symlink_metadata(&global_current).is_ok());
 
-        // Case 2: Removing a PROVEN standalone reference (`active_link -> global_current`) permits
-        // cleanup of `global_managed` contents while preserving `.lock`!
+        // Case 2a: Removing an UNAUTHENTICATED dangling link (`active_link -> global_current`
+        // WITHOUT a matching safe `receipt.json`) MUST STILL protect valid version 0.11.0 (exit 79)!
         std::os::unix::fs::symlink(&global_current, &active_link).unwrap();
+        let cmd_unauth = build_elevated_uninstall_shell_command_with_policy_and_lock(
+            &[(active_link.clone(), global_current.clone())],
+            std::slice::from_ref(&active_link),
+            Some(&global_managed),
+            true,
+            &policy,
+            true,
+        )
+        .unwrap();
+        let out_unauth = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd_unauth)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_unauth.status.code(),
+            Some(79),
+            "unauthenticated dangling standalone link without receipt MUST exit 79 and protect valid versions (stderr: {})",
+            String::from_utf8_lossy(&out_unauth.stderr)
+        );
+        assert!(v11_bin.is_file(), "valid 0.11.0 must remain preserved without authenticated receipt");
+
+        // Case 2b: Removing an AUTHENTICATED standalone round-trip link (`active_link -> global_current`
+        // matching safe `receipt.json`) permits cleanup of `global_managed` contents while preserving `.lock`!
+        std::os::unix::fs::symlink(&global_current, &active_link).unwrap();
+        crate::cli_install::save_cli_install_receipt_to_path(
+            &managed_cli_receipt_path(&global_managed),
+            &active_link,
+            &global_current,
+        )
+        .unwrap();
+        fs::set_permissions(
+            managed_cli_receipt_path(&global_managed),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
         let cmd_standalone = build_elevated_uninstall_shell_command_with_policy_and_lock(
             &[(active_link.clone(), global_current.clone())],
             std::slice::from_ref(&active_link),
@@ -11929,11 +12098,11 @@ mod tests {
             .unwrap();
         assert!(
             out_standalone.status.success(),
-            "proven standalone reference removal should permit pruning global managed contents (stderr: {})",
+            "authenticated standalone reference removal should permit pruning global managed contents (stderr: {})",
             String::from_utf8_lossy(&out_standalone.stderr)
         );
         assert!(fs::symlink_metadata(&active_link).is_err());
-        assert!(!v11_bin.exists(), "versions dir should be removed after proven standalone link removal");
+        assert!(!v11_bin.exists(), "versions dir should be removed after authenticated standalone link removal");
         assert!(managed_cli_lock_path(&global_managed).is_file(), ".lock must be preserved");
 
         let _ = fs::remove_dir_all(&sandbox);
@@ -12127,7 +12296,7 @@ mod tests {
             let raced_payload = b"#!/bin/sh\necho third-party-post-verify\n";
             let raced_id = Arc::new(Mutex::new(None::<(u64, u64)>));
             let raced_id_cb = Arc::clone(&raced_id);
-            set_test_pre_post_verify_hook(Box::new(move |al, _cur| {
+            let _pv_guard1 = set_test_pre_post_verify_hook(&active_link, Box::new(move |al, _cur| {
                 // Replace `active_link` right before post-swap verification -> triggers failure
                 // AND changes slot identity so rollback MUST refuse to overwrite!
                 let tmp = al.with_extension("raced-file");
@@ -12172,7 +12341,7 @@ mod tests {
             let alt_cur_id = Arc::new(Mutex::new(None::<(u64, u64)>));
             let alt_cur_id_cb = Arc::clone(&alt_cur_id);
             let alt_target_cb = alt_target.clone();
-            set_test_pre_post_verify_hook(Box::new(move |_al, cur| {
+            let _pv_guard2 = set_test_pre_post_verify_hook(&active_link, Box::new(move |_al, cur| {
                 replace_symlink_atomic(&alt_target_cb, cur).unwrap();
                 let m = fs::symlink_metadata(cur).unwrap();
                 *alt_cur_id_cb.lock().unwrap() = Some((m.dev(), m.ino()));
@@ -12201,5 +12370,738 @@ mod tests {
 
             let _ = fs::remove_dir_all(&root);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_metadata_recovery_ipc_is_idempotent_and_never_reverts_to_bundled() {
+        use crate::cli_install::{
+            install_cli_with_roots_receipt_path_and_runner, CliActionOutcomeKind, CliInstallOptions,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox = make_private_tmp_sandbox("metadata-recovery-idempotent");
+        let uid = current_test_uid();
+        let policy = GlobalRootOwnershipPolicy::for_isolated_test(uid, sandbox.clone());
+        let sidecar = create_fake_binary(
+            &sandbox.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "0.10.0",
+        );
+        let global_bin = sandbox.join("global-bin");
+        fs::create_dir_all(&global_bin).unwrap();
+        fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let active_link = global_bin.join("alibai");
+        let home_dir = sandbox.join("home");
+        let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+        let global_managed = sandbox.join("global-root/dev.alibai.desktop/cli");
+        fs::create_dir_all(managed_cli_versions_dir(&global_managed)).unwrap();
+        fs::set_permissions(sandbox.join("global-root"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(global_managed.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&global_managed, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let v11_dir = managed_cli_versions_dir(&global_managed).join("0.11.0");
+        let v11_bin = create_fake_binary(&v11_dir.join("bin/alibai"), "0.11.0");
+        fs::set_permissions(&v11_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(v11_dir.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
+        let bin_sha = compute_sha256_hex(&fs::read(&v11_bin).unwrap());
+        let archive_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+        write_immutable_version_metadata(
+            &v11_dir,
+            "0.11.0",
+            archive_sha,
+            &bin_sha,
+            "2026-12-15T00:00:00Z",
+        )
+        .unwrap();
+        fs::set_permissions(
+            managed_cli_version_metadata_path(&v11_dir),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        let global_current = managed_cli_current_link(&global_managed);
+        std::os::unix::fs::symlink(&v11_bin, &global_current).unwrap();
+        std::os::unix::fs::symlink(&global_current, &active_link).unwrap();
+
+        let run_mock_sh = |shell_cmd: &str| {
+            let out = Command::new("/bin/sh").arg("-c").arg(shell_cmd).output().unwrap();
+            if out.status.success() {
+                ElevatedExecResult::Succeeded
+            } else {
+                ElevatedExecResult::Failed(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+            }
+        };
+
+        // 1. First explicit metadata-recovery call recovers BOTH mirrors and keeps standalone 0.11.0.
+        let first = install_cli_with_roots_receipt_path_and_runner(
+            &active_link,
+            Some(&sidecar),
+            std::slice::from_ref(&global_bin),
+            &[],
+            Some(&home_dir),
+            Some(&user_managed),
+            Some(&global_managed),
+            &policy,
+            None,
+            None,
+            None,
+            true,
+            CliInstallOptions {
+                repair_only: true,
+                metadata_recovery_only: true,
+                elevate: true,
+                ..Default::default()
+            },
+            true,
+            run_mock_sh,
+        );
+        assert_eq!(first.outcome, CliActionOutcomeKind::Repaired);
+        assert_eq!(first.status.status, CliStatusKind::InstalledStandalone);
+        assert_eq!(first.status.active_version.as_deref(), Some("0.11.0"));
+        assert!(!first.status.metadata_needs_recovery);
+        assert_eq!(fs::read_link(&active_link).unwrap(), global_current);
+        assert!(managed_cli_state_path(&global_managed).is_file());
+        assert!(managed_cli_receipt_path(&global_managed).is_file());
+
+        // 2. Repeated / stale explicit metadata-recovery call MUST be a pure idempotent no-op:
+        //    MUST NOT elevate, MUST keep verified standalone v0.11.0 & link intact, and
+        //    MUST NEVER fall through to bundled CLI v0.10.0!
+        let repeated = install_cli_with_roots_receipt_path_and_runner(
+            &active_link,
+            Some(&sidecar),
+            std::slice::from_ref(&global_bin),
+            &[],
+            Some(&home_dir),
+            Some(&user_managed),
+            Some(&global_managed),
+            &policy,
+            None,
+            None,
+            None,
+            true,
+            CliInstallOptions {
+                repair_only: true,
+                metadata_recovery_only: true,
+                elevate: true,
+                ..Default::default()
+            },
+            true,
+            |_| panic!("idempotent metadata recovery MUST NOT invoke elevation when already healthy"),
+        );
+        assert_eq!(repeated.outcome, CliActionOutcomeKind::AlreadyInstalled);
+        assert_eq!(repeated.status.status, CliStatusKind::InstalledStandalone);
+        assert_eq!(repeated.status.active_version.as_deref(), Some("0.11.0"));
+        assert!(!repeated.status.metadata_needs_recovery);
+        assert_eq!(fs::read_link(&active_link).unwrap(), global_current);
+
+        // 3. Explicit bundled reinstall (`replace_existing: true, metadata_recovery_only: false`)
+        //    MUST STILL work cleanly when the user intentionally requests switching back to bundled!
+        let bundled_reinstall = install_cli_with_roots_receipt_path_and_runner(
+            &active_link,
+            Some(&sidecar),
+            std::slice::from_ref(&global_bin),
+            &[],
+            Some(&home_dir),
+            Some(&user_managed),
+            Some(&global_managed),
+            &policy,
+            None,
+            None,
+            None,
+            true,
+            CliInstallOptions {
+                replace_existing: true,
+                repair_only: false,
+                metadata_recovery_only: false,
+                elevate: true,
+                user_scope: false,
+            },
+            true,
+            run_mock_sh,
+        );
+        assert_eq!(bundled_reinstall.outcome, CliActionOutcomeKind::Installed);
+        assert_eq!(bundled_reinstall.status.status, CliStatusKind::InstalledBundled);
+        assert_eq!(bundled_reinstall.status.active_version.as_deref(), Some("0.10.0"));
+        assert_eq!(
+            fs::canonicalize(&active_link).unwrap(),
+            fs::canonicalize(&sidecar).unwrap()
+        );
+
+        // 4. Stale metadata-recovery call when active CLI is NOT standalone (e.g. bundled or missing)
+        //    MUST fail safely without rewriting the link or elevating!
+        let stale_non_standalone = install_cli_with_roots_receipt_path_and_runner(
+            &active_link,
+            Some(&sidecar),
+            std::slice::from_ref(&global_bin),
+            &[],
+            Some(&home_dir),
+            Some(&user_managed),
+            Some(&global_managed),
+            &policy,
+            None,
+            None,
+            None,
+            true,
+            CliInstallOptions {
+                repair_only: true,
+                metadata_recovery_only: true,
+                elevate: true,
+                ..Default::default()
+            },
+            true,
+            |_| panic!("stale metadata recovery on non-standalone CLI must not elevate"),
+        );
+        assert_eq!(stale_non_standalone.outcome, CliActionOutcomeKind::Failed);
+        assert_eq!(
+            stale_non_standalone.status.status,
+            CliStatusKind::InstalledBundled
+        );
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_user_transition_post_verify_resolution_failure_rolls_back_with_deferred_mirrors() {
+        use crate::cli_install::{
+            inspect_cli_status_with_roots_and_receipt_path, load_cli_install_receipt_from_path,
+            save_cli_install_receipt_to_path,
+        };
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let kp = TestMinisignKeypair::generate();
+        let server_v11 = start_version_mock_server(&kp, "0.11.0");
+        let feed_v11 = make_test_feed(&server_v11, &kp);
+
+        // Part A: Missing new binary right before post-verify on first user-scope transition ->
+        // MUST route into common rollback (NOT return early!), restore working bundled CLI v0.10.0,
+        // clean up `current`, and keep deferred mirrors (`state.json` absent, `receipt.json` matching bundled)!
+        tauri::async_runtime::block_on(async {
+            let root = make_temp_dir("post-verify-missing-bin-rollback");
+            let home_dir = root.join("home");
+            let user_bin = home_dir.join(".local/bin");
+            fs::create_dir_all(&user_bin).unwrap();
+            let sidecar = create_fake_binary(&root.join("bundled/alibai-sidecar"), "0.10.0");
+            let sidecar_canon = fs::canonicalize(&sidecar).unwrap();
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let global_managed = root.join("global-managed");
+            let receipt_file = home_dir.join("cli-install-receipt.json");
+            let active_link = user_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar_canon, &active_link).unwrap();
+            save_cli_install_receipt_to_path(&receipt_file, &active_link, &sidecar_canon).unwrap();
+
+            let v11_bin = managed_cli_versions_dir(&user_managed).join("0.11.0/bin/alibai");
+            let v11_bin_cb = v11_bin.clone();
+            let _pv_guard = set_test_pre_post_verify_hook(
+                &active_link,
+                Box::new(move |_al, _cur| {
+                    // Delete newly activated binary right before post-verify -> canonicalize fails!
+                    fs::remove_file(&v11_bin_cb).unwrap();
+                }),
+            );
+
+            let ctx = StandaloneInstallContext {
+                target_link: &active_link,
+                sidecar_bin: Some(&sidecar),
+                path_dirs: std::slice::from_ref(&user_bin),
+                extra_dirs: &[],
+                home: Some(&home_dir),
+                user_managed_root: &user_managed,
+                global_managed_root: &global_managed,
+                global_ownership_policy: GlobalRootOwnershipPolicy::strict_root(),
+                receipt: None,
+                global_receipt: None,
+                current_app_version: "0.2.1",
+                host_macos_version: Some("15.0"),
+                is_admin_user: false,
+                elevate: false,
+                allow_elevated_override_for_qa: false,
+                verification_mode: BinaryVerificationMode::TestScript,
+                save_receipt_to_config: false,
+                receipt_path_override: Some(&receipt_file),
+            };
+
+            let err = perform_standalone_cli_install(
+                &ctx,
+                &feed_v11,
+                None,
+                "darwin",
+                "aarch64",
+                |_, _, _| {},
+                |_| panic!("must not elevate"),
+            )
+            .await
+            .expect_err("missing activated binary must fail post-verify");
+            assert_eq!(err.code, "verification_failed");
+
+            // External link MUST be rolled back to working bundled CLI v0.10.0!
+            assert_eq!(fs::canonicalize(&active_link).unwrap(), sidecar_canon);
+            assert!(
+                fs::symlink_metadata(managed_cli_current_link(&user_managed)).is_err(),
+                "newly created managed current link must be rolled back when identity proven"
+            );
+            assert!(
+                !managed_cli_state_path(&user_managed).exists(),
+                "deferred state.json MUST NOT be published when post-verify fails"
+            );
+            let rec_after = load_cli_install_receipt_from_path(&receipt_file).unwrap();
+            assert_eq!(
+                PathBuf::from(&rec_after.target_path),
+                sidecar_canon,
+                "deferred receipt.json MUST still point to live bundled sidecar"
+            );
+            let status_after = inspect_cli_status_with_roots_and_receipt_path(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&user_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                None,
+                &GlobalRootOwnershipPolicy::strict_root(),
+                None,
+                None,
+                Some(&receipt_file),
+                false,
+                true,
+            );
+            assert_eq!(status_after.status, CliStatusKind::InstalledBundled);
+            assert_eq!(status_after.active_version.as_deref(), Some("0.10.0"));
+
+            let _ = fs::remove_dir_all(&root);
+        });
+
+        // Part B: Non-executable new binary with pre-existing `managed_current` -> MUST roll back
+        // BOTH `active_link` -> bundled v0.10.0 AND `managed_current` -> prior `0.10.5` losslessly!
+        tauri::async_runtime::block_on(async {
+            let root = make_temp_dir("post-verify-nonexec-rollback");
+            let home_dir = root.join("home");
+            let user_bin = home_dir.join(".local/bin");
+            fs::create_dir_all(&user_bin).unwrap();
+            let sidecar = create_fake_binary(&root.join("bundled/alibai-sidecar"), "0.10.0");
+            let sidecar_canon = fs::canonicalize(&sidecar).unwrap();
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let global_managed = root.join("global-managed");
+            let receipt_file = home_dir.join("cli-install-receipt.json");
+            let active_link = user_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar_canon, &active_link).unwrap();
+            save_cli_install_receipt_to_path(&receipt_file, &active_link, &sidecar_canon).unwrap();
+
+            let prev_v105_bin = create_fake_binary(
+                &managed_cli_versions_dir(&user_managed).join("0.10.5/bin/alibai"),
+                "0.10.5",
+            );
+            let managed_current = managed_cli_current_link(&user_managed);
+            std::os::unix::fs::symlink(&prev_v105_bin, &managed_current).unwrap();
+
+            let v11_bin = managed_cli_versions_dir(&user_managed).join("0.11.0/bin/alibai");
+            let v11_bin_cb = v11_bin.clone();
+            let _pv_guard = set_test_pre_post_verify_hook(
+                &active_link,
+                Box::new(move |_al, _cur| {
+                    // Strip execute bit right before post-verify -> invalid executable!
+                    fs::set_permissions(&v11_bin_cb, fs::Permissions::from_mode(0o644)).unwrap();
+                }),
+            );
+
+            let ctx = StandaloneInstallContext {
+                target_link: &active_link,
+                sidecar_bin: Some(&sidecar),
+                path_dirs: std::slice::from_ref(&user_bin),
+                extra_dirs: &[],
+                home: Some(&home_dir),
+                user_managed_root: &user_managed,
+                global_managed_root: &global_managed,
+                global_ownership_policy: GlobalRootOwnershipPolicy::strict_root(),
+                receipt: None,
+                global_receipt: None,
+                current_app_version: "0.2.1",
+                host_macos_version: Some("15.0"),
+                is_admin_user: false,
+                elevate: false,
+                allow_elevated_override_for_qa: false,
+                verification_mode: BinaryVerificationMode::TestScript,
+                save_receipt_to_config: false,
+                receipt_path_override: Some(&receipt_file),
+            };
+
+            let err = perform_standalone_cli_install(
+                &ctx,
+                &feed_v11,
+                None,
+                "darwin",
+                "aarch64",
+                |_, _, _| {},
+                |_| panic!("must not elevate"),
+            )
+            .await
+            .expect_err("non-executable activated binary must fail post-verify");
+            assert_eq!(err.code, "verification_failed");
+
+            assert_eq!(fs::canonicalize(&active_link).unwrap(), sidecar_canon);
+            assert_eq!(
+                fs::read_link(&managed_current).unwrap(),
+                prev_v105_bin,
+                "pre-existing managed_current MUST be restored losslessly on proven rollback"
+            );
+            assert!(!managed_cli_state_path(&user_managed).exists());
+            assert_eq!(
+                PathBuf::from(load_cli_install_receipt_from_path(&receipt_file).unwrap().target_path),
+                sidecar_canon
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        });
+
+        // Part C: Uncertain internal `managed_current` identity during first-transition rollback ->
+        // external `active_link` (proven) rolls back to bundled v0.10.0, while raced-in
+        // `managed_current` (different inode!) is preserved untouched and mirrors stay clean!
+        tauri::async_runtime::block_on(async {
+            let root = make_temp_dir("post-verify-uncertain-current-id");
+            let home_dir = root.join("home");
+            let user_bin = home_dir.join(".local/bin");
+            fs::create_dir_all(&user_bin).unwrap();
+            let sidecar = create_fake_binary(&root.join("bundled/alibai-sidecar"), "0.10.0");
+            let sidecar_canon = fs::canonicalize(&sidecar).unwrap();
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let global_managed = root.join("global-managed");
+            let receipt_file = home_dir.join("cli-install-receipt.json");
+            let active_link = user_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar_canon, &active_link).unwrap();
+            save_cli_install_receipt_to_path(&receipt_file, &active_link, &sidecar_canon).unwrap();
+
+            let v11_bin = managed_cli_versions_dir(&user_managed).join("0.11.0/bin/alibai");
+            let v11_bin_cb = v11_bin.clone();
+            let raced_cur_id = Arc::new(Mutex::new(None::<(u64, u64)>));
+            let raced_cur_id_cb = Arc::clone(&raced_cur_id);
+            let _pv_guard = set_test_pre_post_verify_hook(
+                &active_link,
+                Box::new(move |_al, cur| {
+                    // Delete v11_bin AND replace `managed_current` with a NEW symlink inode
+                    // pointing to the exact same target string -> inode identity mismatch!
+                    fs::remove_file(&v11_bin_cb).unwrap();
+                    replace_symlink_atomic(&v11_bin_cb, cur).unwrap();
+                    let m = fs::symlink_metadata(cur).unwrap();
+                    *raced_cur_id_cb.lock().unwrap() = Some((m.dev(), m.ino()));
+                }),
+            );
+
+            let ctx = StandaloneInstallContext {
+                target_link: &active_link,
+                sidecar_bin: Some(&sidecar),
+                path_dirs: std::slice::from_ref(&user_bin),
+                extra_dirs: &[],
+                home: Some(&home_dir),
+                user_managed_root: &user_managed,
+                global_managed_root: &global_managed,
+                global_ownership_policy: GlobalRootOwnershipPolicy::strict_root(),
+                receipt: None,
+                global_receipt: None,
+                current_app_version: "0.2.1",
+                host_macos_version: Some("15.0"),
+                is_admin_user: false,
+                elevate: false,
+                allow_elevated_override_for_qa: false,
+                verification_mode: BinaryVerificationMode::TestScript,
+                save_receipt_to_config: false,
+                receipt_path_override: Some(&receipt_file),
+            };
+
+            let err = perform_standalone_cli_install(
+                &ctx,
+                &feed_v11,
+                None,
+                "darwin",
+                "aarch64",
+                |_, _, _| {},
+                |_| panic!("must not elevate"),
+            )
+            .await
+            .expect_err("must fail post-verify");
+            assert_eq!(err.code, "verification_failed");
+
+            // External `active_link` rolled back to bundled v0.10.0, deferred mirrors untouched,
+            // AND `managed_current` with changed inode preserved untouched!
+            assert_eq!(fs::canonicalize(&active_link).unwrap(), sidecar_canon);
+            let cur_after = fs::symlink_metadata(managed_cli_current_link(&user_managed)).unwrap();
+            assert_eq!(
+                (cur_after.dev(), cur_after.ino()),
+                raced_cur_id.lock().unwrap().unwrap(),
+                "rollback MUST NOT remove/overwrite managed_current when its (dev, ino) changed"
+            );
+            assert!(!managed_cli_state_path(&user_managed).exists());
+            assert_eq!(
+                PathBuf::from(load_cli_install_receipt_from_path(&receipt_file).unwrap().target_path),
+                sidecar_canon
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_and_perl_global_uninstall_parity_rejects_prefix_and_exec_tricks() {
+        use crate::cli_install::{
+            build_elevated_uninstall_shell_command_with_policy_and_lock, managed_cli_lock_path,
+            save_cli_install_receipt_to_path, uninstall_cli_with_roots_receipt_path_and_runner,
+            validate_global_managed_cli, CliCleanupItemReason,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox = make_private_tmp_sandbox("uninstall-rust-perl-parity");
+        let uid = current_test_uid();
+        let policy = GlobalRootOwnershipPolicy::for_isolated_test(uid, sandbox.clone());
+        let sidecar = create_fake_binary(
+            &sandbox.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "0.10.0",
+        );
+        let global_bin = sandbox.join("global-bin");
+        fs::create_dir_all(&global_bin).unwrap();
+        fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let active_link = global_bin.join("alibai");
+        let home_dir = sandbox.join("home");
+        let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+        let global_managed = sandbox.join("global-root/dev.alibai.desktop/cli");
+        fs::create_dir_all(managed_cli_versions_dir(&global_managed)).unwrap();
+        for d in [
+            sandbox.join("global-root"),
+            global_managed.parent().unwrap().to_path_buf(),
+            global_managed.clone(),
+            managed_cli_versions_dir(&global_managed),
+        ] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let v11_dir = managed_cli_versions_dir(&global_managed).join("0.11.0");
+        let v11_bin = create_fake_binary(&v11_dir.join("bin/alibai"), "0.11.0");
+        fs::set_permissions(&v11_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(v11_dir.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
+        let global_current = managed_cli_current_link(&global_managed);
+        // Broken `current` while valid 0.11.0 exists!
+        std::os::unix::fs::symlink(
+            managed_cli_versions_dir(&global_managed).join("0.99.0/bin/alibai"),
+            &global_current,
+        )
+        .unwrap();
+
+        let run_mock_sh = |shell_cmd: &str| {
+            let out = Command::new("/bin/sh").arg("-c").arg(shell_cmd).output().unwrap();
+            if out.status.success() {
+                ElevatedExecResult::Succeeded
+            } else {
+                ElevatedExecResult::Failed(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+            }
+        };
+
+        // 1. Path-prefix traversal trick: raw target starts with `<global_managed>/` yet
+        //    traverses `../../..` to resolve live to bundled sidecar!
+        //    BOTH Rust AND Perl MUST reject it as a standalone slot reference and preserve 0.11.0!
+        let prefix_trick_target = global_managed.join("../../../Alibai.app/Contents/MacOS/alibai-sidecar");
+        assert!(prefix_trick_target.starts_with(&global_managed));
+        assert_eq!(
+            fs::canonicalize(&prefix_trick_target).unwrap(),
+            fs::canonicalize(&sidecar).unwrap()
+        );
+        std::os::unix::fs::symlink(&prefix_trick_target, &active_link).unwrap();
+
+        // 1A. Rust uninstall with elevated Perl runner:
+        let rust_prefix_res = uninstall_cli_with_roots_receipt_path_and_runner(
+            &active_link,
+            Some(&sidecar),
+            std::slice::from_ref(&global_bin),
+            &[],
+            Some(&home_dir),
+            Some(&user_managed),
+            Some(&global_managed),
+            &policy,
+            None,
+            None,
+            None,
+            true,
+            true,
+            true,
+            true,
+            run_mock_sh,
+        );
+        assert!(rust_prefix_res.failed.is_empty(), "failed={:?}", rust_prefix_res.failed);
+        assert!(
+            v11_bin.is_file(),
+            "Rust uninstall MUST NOT treat path-prefix-only bundled link as standalone slot; 0.11.0 must be preserved"
+        );
+        assert!(
+            rust_prefix_res.skipped.iter().any(|s| {
+                s.path == global_managed.display().to_string()
+                    && s.reason == CliCleanupItemReason::OwnershipUncertain
+            }),
+            "protected global root should be recorded as skipped"
+        );
+
+        // 1B. Direct elevated Perl script with the exact same path-prefix traversal link:
+        std::os::unix::fs::symlink(&prefix_trick_target, &active_link).unwrap();
+        let perl_prefix_cmd = build_elevated_uninstall_shell_command_with_policy_and_lock(
+            &[(active_link.clone(), prefix_trick_target.clone())],
+            std::slice::from_ref(&active_link),
+            Some(&global_managed),
+            true,
+            &policy,
+            true,
+        )
+        .unwrap();
+        let perl_prefix_out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&perl_prefix_cmd)
+            .output()
+            .unwrap();
+        assert_eq!(
+            perl_prefix_out.status.code(),
+            Some(79),
+            "Perl uninstall MUST reject path-prefix traversal trick (exit 79) and preserve 0.11.0 (stderr: {})",
+            String::from_utf8_lossy(&perl_prefix_out.stderr)
+        );
+        assert!(v11_bin.is_file());
+
+        // 2. Raw-parent-inside-root dangling trick (`<global_managed>/bogus-nonexistent`):
+        //    Perl MUST reject it (exit 79) and preserve 0.11.0!
+        let bogus_inside_root = global_managed.join("bogus-nonexistent");
+        std::os::unix::fs::symlink(&bogus_inside_root, &active_link).unwrap();
+        let perl_bogus_cmd = build_elevated_uninstall_shell_command_with_policy_and_lock(
+            &[(active_link.clone(), bogus_inside_root.clone())],
+            std::slice::from_ref(&active_link),
+            Some(&global_managed),
+            true,
+            &policy,
+            true,
+        )
+        .unwrap();
+        let perl_bogus_out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&perl_bogus_cmd)
+            .output()
+            .unwrap();
+        assert_eq!(
+            perl_bogus_out.status.code(),
+            Some(79),
+            "Perl uninstall MUST reject raw-parent-inside-root non-current link (stderr: {})",
+            String::from_utf8_lossy(&perl_bogus_out.stderr)
+        );
+        assert!(v11_bin.is_file());
+
+        // 3. Execute-bit-only trick on `current`: point `current` to `versions/0.11.0/bin/alibai`
+        //    with execute bit set BUT group/world-writable POSIX mode `0o777`!
+        //    BOTH Rust `validate_global_managed_cli` AND Perl `validate_global_managed_current_bin`
+        //    MUST reject it and preserve 0.11.0!
+        fs::remove_file(&global_current).unwrap();
+        std::os::unix::fs::symlink(&v11_bin, &global_current).unwrap();
+        fs::set_permissions(&v11_bin, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            validate_global_managed_cli(Some(&global_managed), &policy, false).is_none(),
+            "Rust validate_global_managed_cli MUST reject world-writable 0o777 executable"
+        );
+        let perl_world_writable_cmd = build_elevated_uninstall_shell_command_with_policy_and_lock(
+            &[],
+            std::slice::from_ref(&active_link),
+            Some(&global_managed),
+            true,
+            &policy,
+            true,
+        )
+        .unwrap();
+        let perl_ww_out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&perl_world_writable_cmd)
+            .output()
+            .unwrap();
+        assert_eq!(
+            perl_ww_out.status.code(),
+            Some(79),
+            "Perl uninstall MUST reject world-writable 0o777 current binary (exit 79) in parity with Rust (stderr: {})",
+            String::from_utf8_lossy(&perl_ww_out.stderr)
+        );
+        assert!(v11_bin.is_file());
+
+        // Restore POSIX 0o755 and also test unsafe macOS write ACL parity on `versions/0.11.0/bin/alibai`!
+        fs::set_permissions(&v11_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let acl_add = Command::new("/bin/chmod")
+                .args(["+a", "everyone allow write"])
+                .arg(&v11_bin)
+                .output();
+            if acl_add.as_ref().is_ok_and(|o| o.status.success()) {
+                assert!(
+                    validate_global_managed_cli(Some(&global_managed), &policy, false).is_none(),
+                    "Rust validate_global_managed_cli MUST reject unsafe macOS write ACL"
+                );
+                let perl_acl_cmd = build_elevated_uninstall_shell_command_with_policy_and_lock(
+                    &[],
+                    std::slice::from_ref(&active_link),
+                    Some(&global_managed),
+                    true,
+                    &policy,
+                    true,
+                )
+                .unwrap();
+                let perl_acl_out = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&perl_acl_cmd)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    perl_acl_out.status.code(),
+                    Some(79),
+                    "Perl uninstall MUST reject unsafe macOS write ACL on current target (exit 79) (stderr: {})",
+                    String::from_utf8_lossy(&perl_acl_out.stderr)
+                );
+                assert!(v11_bin.is_file());
+                let _ = Command::new("/bin/chmod").args(["-N"]).arg(&v11_bin).output();
+            }
+        }
+
+        // 4. Valid live authenticated standalone installation uninstall MUST succeed cleanly
+        //    through BOTH Rust and elevated Perl while preserving `.lock`!
+        std::os::unix::fs::symlink(&global_current, &active_link).unwrap();
+        save_cli_install_receipt_to_path(
+            &managed_cli_receipt_path(&global_managed),
+            &active_link,
+            &global_current,
+        )
+        .unwrap();
+        fs::set_permissions(
+            managed_cli_receipt_path(&global_managed),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            validate_global_managed_cli(Some(&global_managed), &policy, false).is_some(),
+            "valid safe standalone installation must pass Rust validation"
+        );
+        let valid_uninstall = uninstall_cli_with_roots_receipt_path_and_runner(
+            &active_link,
+            Some(&sidecar),
+            std::slice::from_ref(&global_bin),
+            &[],
+            Some(&home_dir),
+            Some(&user_managed),
+            Some(&global_managed),
+            &policy,
+            None,
+            None,
+            None,
+            true,
+            true,
+            true,
+            true,
+            run_mock_sh,
+        );
+        assert!(valid_uninstall.failed.is_empty(), "failed={:?}", valid_uninstall.failed);
+        assert!(fs::symlink_metadata(&active_link).is_err());
+        assert!(!v11_bin.exists(), "valid standalone installation versions must uninstall cleanly");
+        assert!(
+            managed_cli_lock_path(&global_managed).is_file(),
+            ".lock must remain preserved after clean global uninstall"
+        );
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

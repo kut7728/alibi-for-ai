@@ -699,22 +699,31 @@
       }
     }
 
-    async function runCliRepair({ elevate = false } = {}) {
+    async function runCliRepair({ elevate = false, metadataRecoveryOnly = false } = {}) {
       const seq = ++cliActionSeq;
       const navToken = state.obNavToken;
       const startMode = state.mode;
       const isElevated = Boolean(elevate);
+      const isMetadataRecoveryOnly = Boolean(metadataRecoveryOnly);
       const wasStandaloneMetadataRecovery =
-        state.cliStatus?.status === "installed_standalone" &&
-        Boolean(state.cliStatus?.metadataNeedsRecovery || state.cliUpdaterStatus?.metadataNeedsRecovery);
-      state.cliPendingAction = { kind: "repair", elevate: isElevated };
+        isMetadataRecoveryOnly ||
+        (state.cliStatus?.status === "installed_standalone" &&
+          Boolean(state.cliStatus?.metadataNeedsRecovery || state.cliUpdaterStatus?.metadataNeedsRecovery));
+      state.cliPendingAction = {
+        kind: "repair",
+        elevate: isElevated,
+        metadataRecoveryOnly: isMetadataRecoveryOnly,
+      };
       state.cliBusy = true;
       state.cliActionError = null;
       if (!isElevated) state.cliPermissionManualCmd = null;
       renderForSettingsTabs(["cli"]);
       try {
-        const res = isElevated
-          ? await host.desktopInvoke("repair_cli_command", { elevate: true })
+        const invokeArgs = {};
+        if (isElevated) invokeArgs.elevate = true;
+        if (isMetadataRecoveryOnly) invokeArgs.metadataRecoveryOnly = true;
+        const res = Object.keys(invokeArgs).length > 0
+          ? await host.desktopInvoke("repair_cli_command", invokeArgs)
           : await host.desktopInvoke("repair_cli_command");
         if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
           return;
@@ -759,13 +768,23 @@
     async function runCliElevatedAction() {
       const pending = state.cliPendingAction;
       const status = state.cliStatus?.status ?? "not_installed";
-      if (pending?.kind === "repair" || status === "broken_symlink" || Boolean(state.cliStatus?.metadataNeedsRecovery)) {
-        await runCliRepair({ elevate: true });
+      if (pending?.kind === "repair") {
+        await runCliRepair({
+          elevate: true,
+          metadataRecoveryOnly: Boolean(pending.metadataRecoveryOnly),
+        });
       } else if (
         pending?.kind === "switch" ||
         ((status === "existing_npm" || status === "existing_other") && state.cliConfirmSwitch)
       ) {
         await runCliInstall(true, { elevate: true });
+      } else if (status === "broken_symlink") {
+        await runCliRepair({ elevate: true });
+      } else if (
+        status === "installed_standalone" &&
+        Boolean(state.cliStatus?.metadataNeedsRecovery || state.cliUpdaterStatus?.metadataNeedsRecovery)
+      ) {
+        await runCliRepair({ elevate: true, metadataRecoveryOnly: true });
       } else {
         await runCliInstall(false, { elevate: true });
       }
@@ -774,7 +793,10 @@
     async function retryPendingCliAction() {
       const pending = state.cliPendingAction;
       if (pending?.kind === "repair") {
-        await runCliRepair({ elevate: Boolean(pending.elevate) });
+        await runCliRepair({
+          elevate: Boolean(pending.elevate),
+          metadataRecoveryOnly: Boolean(pending.metadataRecoveryOnly),
+        });
       } else if (pending?.kind === "switch") {
         await runCliInstall(true, { elevate: Boolean(pending.elevate) });
       } else if (pending?.kind === "user") {
@@ -5622,7 +5644,10 @@
               recoverBtn.disabled = state.cliBusy || state.cleanupBusy;
               recoverBtn.dataset.stCliRecoverMetadata = "true";
               recoverBtn.dataset.focusKey = "st-cli-recover-metadata";
-              recoverBtn.addEventListener("click", () => void runCliRepair({ elevate: recoveryNeedsAdmin }));
+              recoverBtn.addEventListener("click", () => void runCliRepair({
+                elevate: recoveryNeedsAdmin,
+                metadataRecoveryOnly: true,
+              }));
               cmdCtl.append(recoverBtn);
             }
             const extraNodes = [];

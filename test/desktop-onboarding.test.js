@@ -10341,6 +10341,17 @@ test("Settings CLI tab exposes global mirror-missing admin recovery wired to rep
               return { ...window.__mockCliUpdater };
             }
             if (cmd === "repair_cli_command") {
+              if (!args?.metadataRecoveryOnly) {
+                throw new Error("Settings metadata recovery MUST pass explicit metadataRecoveryOnly: true");
+              }
+              if (!window.__mockCliStatus.metadataNeedsRecovery) {
+                return {
+                  outcome: "already_installed",
+                  status: { ...window.__mockCliStatus },
+                  manualCommand: null,
+                  message: null,
+                };
+              }
               if (!args?.elevate) {
                 return {
                   outcome: "permission_denied",
@@ -10365,7 +10376,23 @@ test("Settings CLI tab exposes global mirror-missing admin recovery wired to rep
               };
             }
             if (cmd === "install_cli_command") {
-              throw new Error("install_cli_command must NEVER be called by standalone metadata recovery");
+              if (!window.__allowExplicitBundledReinstall) {
+                throw new Error("install_cli_command must NEVER be called by standalone metadata recovery");
+              }
+              window.__mockCliStatus = {
+                ...window.__mockCliStatus,
+                status: "installed_bundled",
+                targetPath: window.__mockCliStatus.bundledPath,
+                activeVersion: window.__mockCliStatus.bundledVersion,
+                cliSource: "bundled",
+                metadataNeedsRecovery: false,
+              };
+              return {
+                outcome: "installed",
+                status: { ...window.__mockCliStatus },
+                manualCommand: null,
+                message: null,
+              };
             }
             if (cmd === "install_available_cli_update") {
               throw new Error("install_available_cli_update must NEVER be called by local metadata recovery");
@@ -10433,14 +10460,15 @@ test("Settings CLI tab exposes global mirror-missing admin recovery wired to rep
     linkText: document.querySelector('.al-st-row__val--mono')?.title || "",
   }))()`);
   assert.deepEqual(afterOfflineRecovery.repairCalls, [
-    { cmd: "repair_cli_command", args: { elevate: true } },
+    { cmd: "repair_cli_command", args: { elevate: true, metadataRecoveryOnly: true } },
   ]);
   assert.deepEqual(afterOfflineRecovery.installCalls, []);
   assert.match(afterOfflineRecovery.activeText, /0\.11\.0/);
   assert.equal(afterOfflineRecovery.linkText, "/usr/local/bin/alibai");
 
   // 2. Same-version remote feed (`UpToDate`): updater has NO update-install CTA, yet Settings -> CLI
-  //    STILL surfaces admin metadata recovery wired directly to `repair_cli_command({ elevate: true })`!
+  //    STILL surfaces admin metadata recovery wired directly to
+  //    `repair_cli_command({ elevate: true, metadataRecoveryOnly: true })`!
   await evaluate(`(() => {
     window.__cliInvokes = [];
     window.__feedMode = "same_version";
@@ -10459,19 +10487,27 @@ test("Settings CLI tab exposes global mirror-missing admin recovery wired to rep
   assert.equal(sameVerBefore.hasUpdateInstallBtn, false, "same-version feed shows UpToDate with no update-install button");
   assert.equal(sameVerBefore.hasRecoverBtn, true, "admin metadata recovery button MUST remain reachable on same-version feed");
 
-  await evaluate('document.querySelector(\'button[data-st-cli-recover-metadata="true"]\').click()');
+  // Simulate stale UI: backend ALREADY recovered (`metadataNeedsRecovery: false`) before the user clicks
+  // the stale recovery button -> backend returns idempotent `already_installed`, keeping standalone 0.11.0 intact!
+  await evaluate(`(() => {
+    window.__mockCliStatus = { ...window.__mockCliStatus, metadataNeedsRecovery: false };
+    window.__mockCliUpdater = { ...window.__mockCliUpdater, metadataNeedsRecovery: false };
+    document.querySelector('button[data-st-cli-recover-metadata="true"]').click();
+  })()`);
   await waitFor('!document.querySelector(\'button[data-st-cli-recover-metadata="true"]\')');
 
   const afterSameVerRecovery = await evaluate(`(() => ({
     repairCalls: window.__cliInvokes.filter((c) => c.cmd === "repair_cli_command"),
     installCalls: window.__cliInvokes.filter((c) => c.cmd === "install_cli_command" || c.cmd === "install_available_cli_update"),
     activeText: document.querySelector('[data-st-cli-active-version="true"]')?.textContent?.trim() || "",
+    linkText: document.querySelector('.al-st-row__val--mono')?.title || "",
   }))()`);
   assert.deepEqual(afterSameVerRecovery.repairCalls, [
-    { cmd: "repair_cli_command", args: { elevate: true } },
+    { cmd: "repair_cli_command", args: { elevate: true, metadataRecoveryOnly: true } },
   ]);
   assert.deepEqual(afterSameVerRecovery.installCalls, []);
   assert.match(afterSameVerRecovery.activeText, /0\.11\.0/);
+  assert.equal(afterSameVerRecovery.linkText, "/usr/local/bin/alibai");
 
   // 3. Non-admin global user: admin recovery CTA is hidden and clear non-admin notice is shown.
   await evaluate(`(() => {
@@ -10488,6 +10524,25 @@ test("Settings CLI tab exposes global mirror-missing admin recovery wired to rep
   assert.equal(nonAdminUi.hasRecoverBtn, false);
   assert.match(nonAdminUi.privNotice, /관리자 권한이 없습니다/);
   assert.match(nonAdminUi.activeText, /0\.11\.0/);
+
+  // 4. Explicit bundled reinstall button (`data-st-cli-manage-reinstall-bundled="true"`) still
+  //    works cleanly when intentionally clicked by the user!
+  await evaluate(`(() => {
+    window.__cliInvokes = [];
+    window.__allowExplicitBundledReinstall = true;
+    document.querySelector('button[data-st-cli-manage-reinstall-bundled="true"]').click();
+  })()`);
+  await waitFor('!document.querySelector(\'button[data-st-cli-manage-reinstall-bundled="true"]\')');
+  const afterExplicitBundled = await evaluate(`(() => ({
+    installCalls: window.__cliInvokes.filter((c) => c.cmd === "install_cli_command"),
+    repairCalls: window.__cliInvokes.filter((c) => c.cmd === "repair_cli_command"),
+    activeText: document.querySelector('[data-st-cli-active-version="true"]')?.textContent?.trim() || "",
+  }))()`);
+  assert.deepEqual(afterExplicitBundled.installCalls, [
+    { cmd: "install_cli_command", args: { replaceExisting: true } },
+  ]);
+  assert.deepEqual(afterExplicitBundled.repairCalls, []);
+  assert.match(afterExplicitBundled.activeText, /0\.10\.0/);
 
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });

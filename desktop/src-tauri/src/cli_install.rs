@@ -3026,6 +3026,166 @@ fn matches_recorded_receipt(
         && raw_target == Path::new(&rec.target_path)
 }
 
+fn current_raw_target_is_managed_version_bin(
+    cur_raw: &Path,
+    managed_root: &Path,
+    root_canon: &Path,
+) -> bool {
+    let Some(raw_str) = cur_raw.to_str() else {
+        return false;
+    };
+    if raw_str.is_empty() || raw_str.ends_with('/') {
+        return false;
+    }
+    let check_rel = |rel: &str| -> bool {
+        let mut parts = rel.split('/');
+        let Some(ver) = parts.next() else {
+            return false;
+        };
+        let Some(bin) = parts.next() else {
+            return false;
+        };
+        let Some(exe) = parts.next() else {
+            return false;
+        };
+        parts.next().is_none()
+            && !ver.is_empty()
+            && ver != "."
+            && ver != ".."
+            && bin == "bin"
+            && exe == "alibai"
+    };
+    for prefix in [managed_root, root_canon] {
+        if let Some(prefix_str) = prefix.to_str() {
+            if !prefix_str.is_empty() {
+                let versions_prefix = format!("{prefix_str}/versions/");
+                if let Some(rel) = raw_str.strip_prefix(&versions_prefix) {
+                    if check_rel(rel) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    raw_str
+        .strip_prefix("versions/")
+        .is_some_and(check_rel)
+}
+
+/// Strictly proves whether a symlink at `link_path` (with `raw_target`) is an authenticated
+/// standalone CLI slot reference for `managed_root`, with exact 1:1 parity against
+/// `ELEVATED_GLOBAL_CLI_UNINSTALL_PERL::is_proven_standalone_slot_link`.
+///
+/// NEVER grants deletion exceptions from path-prefix-only or raw-parent-only matches:
+/// - Live link: MUST resolve canonically to `validated_managed_bin` (already verified for
+///   ownership, POSIX mode, macOS ACLs, containment, and execute bits).
+/// - Dangling link: MUST single-hop directly to the exact `<managed_root>/current` symlink inode
+///   (`lstat` `(dev, ino)` match + safe ownership/POSIX/ACLs), whose own target strictly points
+///   to `<managed_root>/versions/<ver>/bin/alibai`, AND MUST match the authenticated install
+///   receipt (`<global_root>/receipt.json` for global scope or `user_receipt` for user scope).
+fn is_proven_standalone_slot_link(
+    link_path: &Path,
+    raw_target: &Path,
+    managed_root: &Path,
+    validated_managed_bin: Option<&Path>,
+    global_policy: Option<&GlobalRootOwnershipPolicy>,
+    user_receipt: Option<&CliInstallReceipt>,
+) -> bool {
+    if let Some(policy) = global_policy {
+        if verify_global_managed_root_safe(managed_root, policy).is_err() {
+            return false;
+        }
+        if verify_global_link_path_safe(link_path, policy).is_err() {
+            return false;
+        }
+    }
+
+    match fs::canonicalize(link_path) {
+        Ok(resolved) => validated_managed_bin.is_some_and(|expected| resolved == expected),
+        Err(err)
+            if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory =>
+        {
+            let Some(raw_str) = raw_target.to_str() else {
+                return false;
+            };
+            if raw_str.is_empty() || raw_str.ends_with('/') {
+                return false;
+            }
+            let Ok(root_canon) = fs::canonicalize(managed_root) else {
+                return false;
+            };
+            let hop = if raw_target.is_absolute() {
+                raw_target.to_path_buf()
+            } else {
+                let Some(link_parent) = link_path.parent() else {
+                    return false;
+                };
+                link_parent.join(raw_target)
+            };
+            if hop.file_name().and_then(|n| n.to_str()) != Some(MANAGED_CLI_CURRENT_NAME) {
+                return false;
+            }
+            let Some(hop_parent_canon) = hop.parent().and_then(|p| fs::canonicalize(p).ok())
+            else {
+                return false;
+            };
+            if hop_parent_canon != root_canon {
+                return false;
+            }
+
+            let cur_path = managed_cli_current_link(managed_root);
+            let Ok(cur_meta) = fs::symlink_metadata(&cur_path) else {
+                return false;
+            };
+            if !cur_meta.file_type().is_symlink() {
+                return false;
+            }
+            if let Some(policy) = global_policy {
+                if check_unix_root_owned_and_not_group_world_writable(
+                    &cur_path, &cur_meta, policy, true,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+            }
+
+            let Ok(hop_meta) = fs::symlink_metadata(&hop) else {
+                return false;
+            };
+            if !hop_meta.file_type().is_symlink() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if hop_meta.dev() != cur_meta.dev() || hop_meta.ino() != cur_meta.ino() {
+                    return false;
+                }
+            }
+
+            let Ok(cur_raw) = fs::read_link(&cur_path) else {
+                return false;
+            };
+            if !current_raw_target_is_managed_version_bin(&cur_raw, managed_root, &root_canon) {
+                return false;
+            }
+
+            if let Some(policy) = global_policy {
+                let Ok(Some(global_rec)) =
+                    load_global_cli_install_receipt_with_policy(managed_root, policy)
+                else {
+                    return false;
+                };
+                matches_recorded_receipt(link_path, raw_target, Some(&global_rec))
+            } else {
+                matches_recorded_receipt(link_path, raw_target, user_receipt)
+            }
+        }
+        Err(_) => false,
+    }
+}
+
 /// Strictly proves whether a symlink at `candidate` is owned by THIS Alibai desktop app
 /// (either pointing live to the bundled sidecar or scope-appropriate validated standalone CLI,
 /// or matching an exact recorded install receipt when dangling).
@@ -3837,6 +3997,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
 pub struct CliInstallOptions {
     pub replace_existing: bool,
     pub repair_only: bool,
+    pub metadata_recovery_only: bool,
     pub elevate: bool,
     pub user_scope: bool,
 }
@@ -4458,8 +4619,139 @@ where
         };
     }
 
-    // ALWAYS require a valid executable bundled sidecar + version probe before writing any symlink.
+    // ALWAYS require a valid executable bundled sidecar + version probe before writing any symlink,
+    // EXCEPT for explicit standalone metadata-recovery-only requests, which MUST NEVER fall through
+    // to bundled CLI installation or overwrite the currently verified standalone CLI & link!
     let initial = refresh_status();
+
+    if options.metadata_recovery_only {
+        if initial.status != CliStatusKind::InstalledStandalone {
+            return CliActionResult {
+                outcome: CliActionOutcomeKind::Failed,
+                status: initial,
+                manual_command: None,
+                message: Some(
+                    "No active standalone CLI installation is available for metadata recovery."
+                        .to_owned(),
+                ),
+            };
+        }
+
+        let link_to_update = PathBuf::from(&initial.link_path);
+        let link_scope = classify_cli_link_scope(&link_to_update, home, global_managed_root);
+        if link_scope == CliInstallScope::Global {
+            let Some(gmr) = global_managed_root else {
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::Failed,
+                    status: initial,
+                    manual_command: None,
+                    message: Some(
+                        "Global standalone CLI directory is unavailable for metadata recovery."
+                            .to_owned(),
+                    ),
+                };
+            };
+            if !global_managed_metadata_needs_recovery(
+                gmr,
+                &link_to_update,
+                global_ownership_policy,
+            ) {
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::AlreadyInstalled,
+                    status: initial,
+                    manual_command: None,
+                    message: None,
+                };
+            }
+            if !is_admin_user {
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::PermissionDenied,
+                    status: initial,
+                    manual_command: None,
+                    message: Some(
+                        "This macOS account does not have administrator privileges to recover global standalone CLI metadata."
+                            .to_owned(),
+                    ),
+                };
+            }
+            if !options.elevate {
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::PermissionDenied,
+                    status: initial,
+                    manual_command: None,
+                    message: Some(
+                        "Administrator permission is required to recover global standalone CLI metadata."
+                            .to_owned(),
+                    ),
+                };
+            }
+            return perform_elevated_global_reconcile(
+                &link_to_update,
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                user_managed_root,
+                gmr,
+                global_ownership_policy,
+                receipt,
+                global_receipt,
+                is_admin_user,
+                allow_override_for_qa,
+                run_elevated,
+            );
+        }
+
+        let Some(umr) = user_managed_root else {
+            return CliActionResult {
+                outcome: CliActionOutcomeKind::Failed,
+                status: initial,
+                manual_command: None,
+                message: Some(
+                    "User standalone CLI directory is unavailable for metadata recovery."
+                        .to_owned(),
+                ),
+            };
+        };
+        if !user_managed_metadata_needs_recovery(
+            umr,
+            &link_to_update,
+            user_receipt_path_to_save,
+        ) {
+            return CliActionResult {
+                outcome: CliActionOutcomeKind::AlreadyInstalled,
+                status: initial,
+                manual_command: None,
+                message: None,
+            };
+        }
+        let _scope_lock = match acquire_scope_lock_fail_closed(CliInstallScope::User) {
+            Ok(lock) => lock,
+            Err(err) => {
+                return lock_failure_result(err, &link_to_update, None, true, initial);
+            }
+        };
+        let updated = refresh_status();
+        if updated.status == CliStatusKind::InstalledStandalone && !updated.metadata_needs_recovery
+        {
+            return CliActionResult {
+                outcome: CliActionOutcomeKind::Repaired,
+                status: updated,
+                manual_command: None,
+                message: None,
+            };
+        }
+        return CliActionResult {
+            outcome: CliActionOutcomeKind::Failed,
+            status: updated,
+            manual_command: None,
+            message: Some(format!(
+                "Could not verify recovered standalone CLI metadata for {}.",
+                link_to_update.display()
+            )),
+        };
+    }
 
     let Some(bundled_str) = initial.bundled_path.clone() else {
         return CliActionResult {
@@ -4942,6 +5234,7 @@ pub fn install_or_switch_cli(
         CliInstallOptions {
             replace_existing,
             repair_only,
+            metadata_recovery_only: false,
             elevate: false,
             user_scope: false,
         },
@@ -6881,9 +7174,10 @@ use strict;
 use warnings;
 use Errno qw(ENOENT ENOTDIR);
 use Fcntl qw(:DEFAULT :flock :mode);
-use File::Basename qw(dirname);
+use File::Basename qw(basename dirname);
 use File::Path qw(remove_tree);
 use Cwd qw(abs_path);
+use JSON::PP qw(decode_json);
 
 umask 022;
 
@@ -6942,62 +7236,95 @@ sub collect_prefixes {
     return @out;
 }
 
-sub check_macos_acl_safe {
+sub inspect_macos_acl_safe {
     my ($path) = @_;
-    return unless $is_macos eq "1";
+    return (1, "") unless $is_macos eq "1";
     open(my $fh, "-|", "/bin/ls", "-ld", "-e", "--", $path)
-        or fail(73, "Unsafe global managed CLI directory: failed to inspect macOS ACLs for $path");
+        or return (0, "Unsafe global managed CLI directory: failed to inspect macOS ACLs for $path");
     my @raw_lines = <$fh>;
     close($fh)
-        or fail(73, "Unsafe global managed CLI directory: macOS ACL inspection failed for $path");
+        or return (0, "Unsafe global managed CLI directory: macOS ACL inspection failed for $path");
     my @lines = grep { length($_) > 0 } map { s/^\s+|\s+$//gr } @raw_lines;
-    fail(73, "Unsafe global managed CLI directory: empty macOS ACL output for $path")
+    return (0, "Unsafe global managed CLI directory: empty macOS ACL output for $path")
         unless @lines > 0;
     for my $i (1 .. $#lines) {
         my $line = $lines[$i];
         $line =~ /^(\d+):\s+(.+)$/
-            or fail(73, "Unsafe global managed CLI directory: unrecognized macOS ACL format on $path");
+            or return (0, "Unsafe global managed CLI directory: unrecognized macOS ACL format on $path");
         my @toks = split(/\s+/, $2);
-        fail(73, "Unsafe global managed CLI directory: malformed macOS ACL entry on $path")
+        return (0, "Unsafe global managed CLI directory: malformed macOS ACL entry on $path")
             if @toks < 3;
         my $perms_str = pop @toks;
         my $action = pop @toks;
-        fail(73, "Unsafe global managed CLI directory: unrecognized macOS ACL action on $path")
+        return (0, "Unsafe global managed CLI directory: unrecognized macOS ACL action on $path")
             unless ($action eq "allow" || $action eq "deny");
         next if $action eq "deny";
         pop @toks if (@toks > 0 && $toks[-1] eq "inherited");
         my $principal = join(" ", @toks);
-        fail(73, "Unsafe global managed CLI directory: missing macOS ACL principal on $path")
+        return (0, "Unsafe global managed CLI directory: missing macOS ACL principal on $path")
             if $principal eq "";
         next if ($expected_uid == 0 && $principal eq "user:root");
         my @perms = split(/,/, $perms_str);
-        fail(73, "Unsafe global managed CLI directory: empty macOS ACL permissions on $path")
+        return (0, "Unsafe global managed CLI directory: empty macOS ACL permissions on $path")
             unless @perms > 0;
         for my $p (@perms) {
             if (!$SAFE_RO_ACL_PERMS{$p}) {
-                fail(73, "Unsafe global managed CLI directory macOS ACL on $path ($principal allow $perms_str)");
+                return (0, "Unsafe global managed CLI directory macOS ACL on $path ($principal allow $perms_str)");
             }
         }
     }
+    return (1, "");
+}
+
+sub inspect_posix_and_acl_safe {
+    my ($path, $symlink_ok) = @_;
+    my @st = lstat($path);
+    return (0, "Unsafe global managed CLI directory: failed to lstat $path") unless @st;
+    my ($mode, $uid) = ($st[2], $st[4]);
+    my $is_link = S_ISLNK($mode);
+    return (0, "Unsafe global managed CLI directory: symlink component at $path")
+        if (!$symlink_ok && $is_link);
+    if (starts_with_ancestor($path, $enforce_from)) {
+        if ($uid != $expected_uid) {
+            return (0, "Unsafe global managed CLI directory ownership on $path (uid $uid != $expected_uid)");
+        }
+        if (!$is_link && (($mode & 022) != 0)) {
+            return (0, "Unsafe global managed CLI directory permissions on $path");
+        }
+        my ($acl_ok, $acl_err) = inspect_macos_acl_safe($path);
+        return (0, $acl_err) unless $acl_ok;
+    }
+    return (1, "");
+}
+
+sub is_posix_and_acl_safe {
+    my ($path, $symlink_ok) = @_;
+    my ($ok, undef) = inspect_posix_and_acl_safe($path, $symlink_ok);
+    return $ok;
 }
 
 sub check_posix_and_acl {
     my ($path, $symlink_ok) = @_;
-    my @st = lstat($path)
-        or fail(73, "Unsafe global managed CLI directory: failed to lstat $path");
-    my ($mode, $uid) = ($st[2], $st[4]);
-    my $is_link = S_ISLNK($mode);
-    fail(73, "Unsafe global managed CLI directory: symlink component at $path")
-        if (!$symlink_ok && $is_link);
-    if (starts_with_ancestor($path, $enforce_from)) {
-        if ($uid != $expected_uid) {
-            fail(73, "Unsafe global managed CLI directory ownership on $path (uid $uid != $expected_uid)");
+    my ($ok, $err) = inspect_posix_and_acl_safe($path, $symlink_ok);
+    fail(73, $err) unless $ok;
+}
+
+sub is_dir_chain_safe {
+    my ($dir, $check_security) = @_;
+    for my $prefix (collect_prefixes($dir)) {
+        my @st = lstat($prefix);
+        if (@st) {
+            return 0 if (S_ISLNK($st[2]) || !S_ISDIR($st[2]));
+            if ($check_security && !is_posix_and_acl_safe($prefix, 0)) {
+                return 0;
+            }
+        } elsif ($!{ENOENT}) {
+            last;
+        } else {
+            return 0;
         }
-        if (!$is_link && (($mode & 022) != 0)) {
-            fail(73, "Unsafe global managed CLI directory permissions on $path");
-        }
-        check_macos_acl_safe($path);
     }
+    return 1;
 }
 
 sub verify_dir_chain_safe {
@@ -7040,7 +7367,7 @@ sub has_valid_version_dir {
         next unless (@vst && !S_ISLNK($vst[2]) && S_ISDIR($vst[2]));
         my $bin = "$vp/bin/alibai";
         my @bst = lstat($bin);
-        if (@bst && !S_ISLNK($bst[2]) && S_ISREG($bst[2]) && -x $bin) {
+        if (@bst && !S_ISLNK($bst[2]) && S_ISREG($bst[2]) && (($bst[2] & 0111) != 0)) {
             closedir($vdh);
             return 1;
         }
@@ -7049,19 +7376,150 @@ sub has_valid_version_dir {
     return 0;
 }
 
-sub current_is_valid_managed {
+# Strict 1:1 parity with Rust `validate_global_managed_cli(..., probe_versions = false)`:
+# requires safe real-directory ancestor chain, safe `current` symlink, safe `versions` /
+# `versions/<ver>` / `versions/<ver>/bin` / `versions/<ver>/bin/alibai` (non-symlink,
+# expected_uid, mode & 0o022 == 0, safe macOS ACLs, execute bit mode & 0o111 != 0), and
+# safe `versions/<ver>/metadata.json` when present. Returns canonical binary path or undef.
+sub validate_global_managed_current_bin {
     my ($root) = @_;
+    return undef unless is_dir_chain_safe($root, 1);
+    my @rst = lstat($root);
+    return undef unless (@rst && !S_ISLNK($rst[2]) && S_ISDIR($rst[2]));
+
     my $cur = "$root/current";
     my @cst = lstat($cur);
-    return 0 unless (@cst && S_ISLNK($cst[2]));
-    my $vc = abs_path("$root/versions");
+    return undef unless (@cst && S_ISLNK($cst[2]));
+    return undef unless is_posix_and_acl_safe($cur, 1);
+
+    my $vdir = "$root/versions";
+    my @vst = lstat($vdir);
+    return undef unless (@vst && !S_ISLNK($vst[2]) && S_ISDIR($vst[2]));
+    return undef unless is_posix_and_acl_safe($vdir, 0);
+
+    my $vc = abs_path($vdir);
     my $bin = abs_path($cur);
-    return 0 unless (defined($vc) && defined($bin));
-    return 0 unless index($bin, "$vc/") == 0;
+    return undef unless (defined($vc) && defined($bin));
+    return undef unless index($bin, "$vc/") == 0;
     my $rel = substr($bin, length("$vc/"));
-    return 0 unless $rel =~ /^[^\/]+\/bin\/alibai$/;
-    my @bst = lstat($bin);
-    return (@bst && !S_ISLNK($bst[2]) && S_ISREG($bst[2]) && -x $bin) ? 1 : 0;
+    return undef unless $rel =~ /^([^\/]+)\/bin\/alibai$/;
+    my $ver = $1;
+    return undef if ($ver eq "" || $ver eq "." || $ver eq "..");
+
+    my $ver_dir = "$vdir/$ver";
+    my $bin_dir = "$ver_dir/bin";
+    my $exe_path = "$bin_dir/alibai";
+    for my $d ($ver_dir, $bin_dir) {
+        my @dst = lstat($d);
+        return undef unless (@dst && !S_ISLNK($dst[2]) && S_ISDIR($dst[2]));
+        return undef unless is_posix_and_acl_safe($d, 0);
+    }
+    my @bst = lstat($exe_path);
+    return undef unless (@bst && !S_ISLNK($bst[2]) && S_ISREG($bst[2]) && (($bst[2] & 0111) != 0));
+    return undef unless is_posix_and_acl_safe($exe_path, 0);
+    my $exe_abs = abs_path($exe_path);
+    return undef unless (defined($exe_abs) && $exe_abs eq $bin);
+
+    my $vmeta_path = "$ver_dir/metadata.json";
+    if (my @mst = lstat($vmeta_path)) {
+        return undef unless (!S_ISLNK($mst[2]) && S_ISREG($mst[2]));
+        return undef unless is_posix_and_acl_safe($vmeta_path, 0);
+    }
+    return $bin;
+}
+
+sub current_raw_target_is_managed_version_bin {
+    my ($cur_raw, $root, $root_abs) = @_;
+    return 0 unless (defined($cur_raw) && $cur_raw ne "" && $cur_raw !~ m{/$});
+    for my $prefix ($root, $root_abs) {
+        next unless (defined($prefix) && $prefix ne "");
+        if ($cur_raw =~ /^\Q$prefix\E\/versions\/([^\/]+)\/bin\/alibai$/) {
+            my $ver = $1;
+            return 1 if ($ver ne "" && $ver ne "." && $ver ne "..");
+        }
+    }
+    if ($cur_raw =~ /^versions\/([^\/]+)\/bin\/alibai$/) {
+        my $ver = $1;
+        return 1 if ($ver ne "" && $ver ne "." && $ver ne "..");
+    }
+    return 0;
+}
+
+sub slots_refer_to_same_path {
+    my ($a, $b) = @_;
+    return 0 unless (defined($a) && defined($b) && $a ne "" && $b ne "");
+    return 1 if $a eq $b;
+    my $ba = basename($a);
+    my $bb = basename($b);
+    return 0 unless ($ba eq $bb);
+    my $pa = abs_path(dirname($a));
+    my $pb = abs_path(dirname($b));
+    return (defined($pa) && defined($pb) && $pa eq $pb) ? 1 : 0;
+}
+
+sub global_receipt_matches_link {
+    my ($root, $link_path, $actual_raw) = @_;
+    my $rpath = "$root/receipt.json";
+    my @rst = lstat($rpath);
+    return 0 unless (@rst && !S_ISLNK($rst[2]) && S_ISREG($rst[2]) && $rst[7] <= 65536);
+    return 0 unless is_posix_and_acl_safe($rpath, 0);
+    sysopen(my $rfh, $rpath, O_RDONLY | O_NOFOLLOW) or return 0;
+    my @fst = stat($rfh);
+    if (!@fst || !S_ISREG($fst[2]) || $fst[0] != $rst[0] || $fst[1] != $rst[1] || $fst[7] > 65536) {
+        close($rfh);
+        return 0;
+    }
+    binmode($rfh);
+    my $raw = "";
+    my $n = read($rfh, $raw, 65537);
+    close($rfh);
+    return 0 unless (defined($n) && $n <= 65536);
+    my $parsed = eval { decode_json($raw) };
+    return 0 unless (defined($parsed) && ref($parsed) eq "HASH");
+    my $rec_link = $parsed->{linkPath};
+    my $rec_target = $parsed->{targetPath};
+    return 0 unless (defined($rec_link) && !ref($rec_link) && defined($rec_target) && !ref($rec_target));
+    return (slots_refer_to_same_path($link_path, $rec_link) && $rec_target eq $actual_raw) ? 1 : 0;
+}
+
+# Strict 1:1 parity with Rust `is_proven_standalone_slot_link`:
+# NEVER accepts path-prefix-only or raw-parent-only matches!
+# - Live link: MUST resolve to the strictly validated global standalone binary.
+# - Dangling link: MUST single-hop directly to the exact `<global_root>/current` symlink inode
+#   (verified via `lstat` `(dev, ino)` + safe ownership/POSIX/ACL), whose own target strictly
+#   points to `<global_root>/versions/<ver>/bin/alibai`, AND MUST match the authenticated
+#   root-owned/POSIX/ACL-safe `<global_root>/receipt.json`.
+sub is_proven_standalone_slot_link {
+    my ($link_path, $actual_raw, $root, $root_abs) = @_;
+    return 0 unless is_dir_chain_safe($root, 1);
+    return 0 unless is_posix_and_acl_safe($link_path, 1);
+
+    my $valid_bin = validate_global_managed_current_bin($root);
+    my $resolved_link = abs_path($link_path);
+    if (defined($resolved_link)) {
+        return (defined($valid_bin) && $resolved_link eq $valid_bin) ? 1 : 0;
+    }
+
+    return 0 unless (defined($actual_raw) && $actual_raw ne "" && $actual_raw !~ m{/$} && defined($root_abs));
+    my $hop = ($actual_raw =~ m{^/}) ? $actual_raw : (dirname($link_path) . "/" . $actual_raw);
+    my ($hop_parent, $hop_base) = ($hop =~ m{^(.*)/([^/]+)$});
+    return 0 unless (defined($hop_base) && $hop_base eq "current");
+    $hop_parent = "/" if (!defined($hop_parent) || $hop_parent eq "");
+    my $hop_parent_abs = abs_path($hop_parent);
+    return 0 unless (defined($hop_parent_abs) && $hop_parent_abs eq $root_abs);
+
+    my $cur_path = "$root/current";
+    my @cst = lstat($cur_path);
+    return 0 unless (@cst && S_ISLNK($cst[2]));
+    return 0 unless is_posix_and_acl_safe($cur_path, 1);
+
+    my @hst = lstat($hop);
+    return 0 unless (@hst && S_ISLNK($hst[2]) && $hst[0] == $cst[0] && $hst[1] == $cst[1]);
+
+    my $cur_raw = readlink($cur_path);
+    return 0 unless current_raw_target_is_managed_version_bin($cur_raw, $root, $root_abs);
+
+    return global_receipt_matches_link($root, $link_path, $actual_raw);
 }
 
 # Acquire the shared stable global scope flock with identical POSIX + macOS ACL + lock identity checks!
@@ -7145,20 +7603,12 @@ while ($i + 1 < scalar(@link_args)) {
     }
     my $is_standalone_ref = 0;
     if ($enforce_global_security) {
-        if (path_inside_root($actual_raw, $global_root, $root_abs_for_links)) {
-            $is_standalone_ref = 1;
-        } else {
-            my $resolved_link = abs_path($link_path);
-            if (defined($resolved_link) && path_inside_root($resolved_link, $global_root, $root_abs_for_links)) {
-                $is_standalone_ref = 1;
-            } else {
-                my $raw_parent = dirname($actual_raw =~ m{^/} ? $actual_raw : dirname($link_path) . "/" . $actual_raw);
-                my $raw_parent_abs = abs_path($raw_parent);
-                if (defined($raw_parent_abs) && path_inside_root($raw_parent_abs, $global_root, $root_abs_for_links)) {
-                    $is_standalone_ref = 1;
-                }
-            }
-        }
+        $is_standalone_ref = is_proven_standalone_slot_link(
+            $link_path,
+            $actual_raw,
+            $global_root,
+            $root_abs_for_links,
+        );
     }
     unlink($link_path) or fail(1, "Failed to remove CLI symlink $link_path: $!");
     $removed_links_count++;
@@ -7203,8 +7653,11 @@ if ($remove_contents eq "1" && $enforce_global_security) {
                 }
             }
         }
-        if (has_valid_version_dir($global_root) && !current_is_valid_managed($global_root) && $removed_standalone_links_count == 0) {
-            fail(79, "Protected global CLI managed directory because current pointer is broken while valid versions exist without removing a standalone CLI reference");
+        if (lstat("$global_root/.pending-swap.json")) {
+            fail(79, "Protected global CLI managed directory because an unresolved pending swap journal exists");
+        }
+        if (has_valid_version_dir($global_root) && !defined(validate_global_managed_current_bin($global_root)) && $removed_standalone_links_count == 0) {
+            fail(79, "Protected global CLI managed directory because current pointer is broken or unsafe while valid versions exist without removing a proven standalone CLI slot");
         }
 
         opendir(my $dh, $global_root)
@@ -8182,7 +8635,8 @@ where
                         });
                         continue;
                     }
-                    let target_is_user_managed = user_managed_canonical
+                    // Conservative dependency check (protects managed roots on removal failure).
+                    let may_depend_on_user_managed = user_managed_canonical
                         .as_deref()
                         .is_some_and(|mc| proven_target == mc)
                         || user_managed_root.is_some_and(|mr| {
@@ -8191,7 +8645,7 @@ where
                         || user_managed_root_canon.as_deref().is_some_and(|mrc| {
                             proven_target.starts_with(mrc) || raw_target.starts_with(mrc)
                         });
-                    let target_is_global_managed = global_managed_canonical
+                    let may_depend_on_global_managed = global_managed_canonical
                         .as_deref()
                         .is_some_and(|mc| proven_target == mc)
                         || global_managed_root.is_some_and(|mr| {
@@ -8200,6 +8654,28 @@ where
                         || global_managed_root_canon.as_deref().is_some_and(|mrc| {
                             proven_target.starts_with(mrc) || raw_target.starts_with(mrc)
                         });
+                    // Strict deletion-exception proof (1:1 parity with elevated Perl uninstall):
+                    // NEVER unlocks broken-`current` pruning from path-prefix-only matches!
+                    let proven_user_standalone_slot = user_managed_root.is_some_and(|mr| {
+                        is_proven_standalone_slot_link(
+                            candidate,
+                            &raw_target,
+                            mr,
+                            user_managed_canonical.as_deref(),
+                            None,
+                            effective_user_receipt,
+                        )
+                    });
+                    let proven_global_standalone_slot = global_managed_root.is_some_and(|mr| {
+                        is_proven_standalone_slot_link(
+                            candidate,
+                            &raw_target,
+                            mr,
+                            global_managed_canonical.as_deref(),
+                            Some(global_ownership_policy),
+                            None,
+                        )
+                    });
 
                     // NEVER remove a global link unprivileged when we do not hold the global lock!
                     if candidate_scope == CliInstallScope::Global && global_elevated_only {
@@ -8211,7 +8687,7 @@ where
                             )
                             .is_ok()
                         {
-                            if target_is_global_managed {
+                            if proven_global_standalone_slot {
                                 removed_global_standalone_link = true;
                             }
                             pending_elevated_links.push((
@@ -8220,7 +8696,7 @@ where
                                 proven_target,
                             ));
                         } else {
-                            if target_is_global_managed {
+                            if may_depend_on_global_managed {
                                 failed_depends_on_global_managed = true;
                             }
                             failed.push(CliCleanupFailedItem {
@@ -8238,10 +8714,10 @@ where
 
                     match fs::remove_file(candidate) {
                         Ok(()) => {
-                            if target_is_user_managed {
+                            if proven_user_standalone_slot {
                                 removed_user_standalone_link = true;
                             }
-                            if target_is_global_managed {
+                            if proven_global_standalone_slot {
                                 removed_global_standalone_link = true;
                             }
                             removed.push(CliCleanupRemovedItem {
@@ -8259,7 +8735,7 @@ where
                                 )
                                 .is_ok()
                             {
-                                if target_is_global_managed {
+                                if proven_global_standalone_slot {
                                     removed_global_standalone_link = true;
                                 }
                                 pending_elevated_links.push((
@@ -8268,10 +8744,10 @@ where
                                     proven_target,
                                 ));
                             } else {
-                                if target_is_user_managed {
+                                if may_depend_on_user_managed {
                                     failed_depends_on_user_managed = true;
                                 }
-                                if target_is_global_managed {
+                                if may_depend_on_global_managed {
                                     failed_depends_on_global_managed = true;
                                 }
                                 failed.push(CliCleanupFailedItem {
@@ -8288,10 +8764,10 @@ where
                             }
                         }
                         Err(err) => {
-                            if target_is_user_managed {
+                            if may_depend_on_user_managed {
                                 failed_depends_on_user_managed = true;
                             }
-                            if target_is_global_managed {
+                            if may_depend_on_global_managed {
                                 failed_depends_on_global_managed = true;
                             }
                             failed.push(CliCleanupFailedItem {

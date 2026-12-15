@@ -347,6 +347,7 @@ async fn install_cli_command(
     let options = CliInstallOptions {
         replace_existing,
         repair_only: false,
+        metadata_recovery_only: false,
         elevate: elevate.unwrap_or(false) && !user_scope,
         user_scope,
     };
@@ -364,11 +365,13 @@ async fn repair_cli_command(
     window: WebviewWindow,
     app: AppHandle,
     elevate: Option<bool>,
+    metadata_recovery_only: Option<bool>,
 ) -> Result<CliActionResult, String> {
     require_local_viewer_origin(&window, &app)?;
     let options = CliInstallOptions {
         replace_existing: false,
         repair_only: true,
+        metadata_recovery_only: metadata_recovery_only.unwrap_or(false),
         elevate: elevate.unwrap_or(false),
         user_scope: false,
     };
