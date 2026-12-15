@@ -3174,3 +3174,473 @@ test("Chromium E2E: case summary layout, matched Before/After shot pairs, and ti
 
   assert.deepEqual(await evaluate("window.__cspViolations"), []);
 });
+
+test("Chromium E2E regression: mixed shot-pair centering, composer Escape/focus-out behavior, and comment delete focus restoration", {
+  skip: !chromium,
+  timeout: 45000,
+}, async (t) => {
+  const RUN_REG = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const S_MIXED_PL = "11000000-0000-4000-8000-000000000001";
+  const S_MIXED_LP = "11000000-0000-4000-8000-000000000002";
+  const S_PORTRAIT_ONLY = "11000000-0000-4000-8000-000000000003";
+  const S_LANDSCAPE_ONLY = "11000000-0000-4000-8000-000000000004";
+
+  const portraitPng = makeSolidPng(375, 667, [233, 178, 11]);
+  const landscapePng = makeSolidPng(800, 450, [62, 132, 224]);
+
+  const run = {
+    formatVersion: 1,
+    id: RUN_REG,
+    title: "Regression check for mixed shot pairs, composer UX, and delete focus",
+    summary: "Verifies mixed portrait/landscape centering, composer Escape and blur semantics, and visible focus after deleting comments.",
+    createdAt: "2026-12-16T01:00:00.000Z",
+    endedAt: "2026-12-16T01:10:00.000Z",
+    verdict: "pass",
+    git: {
+      branch: "feat/viewer-case-detail-summary-comments",
+      baseSha: "a".repeat(40),
+      headSha: "b".repeat(40),
+      dirty: false,
+    },
+    agent: "QA Agent",
+    platform: "ios",
+    steps: [
+      {
+        id: S_MIXED_PL,
+        order: 1,
+        action: "Mixed Portrait Before + Landscape After (5 comments)",
+        createdAt: "2026-12-16T01:01:00.000Z",
+        before: "screenshots/pl-before.png",
+        after: "screenshots/pl-after.png",
+        device: "iPhone SE",
+        os: "iOS 18",
+        result: "pass",
+        note: "Portrait before, landscape after.",
+      },
+      {
+        id: S_MIXED_LP,
+        order: 2,
+        action: "Mixed Landscape Before + Portrait After (1 comment)",
+        createdAt: "2026-12-16T01:02:00.000Z",
+        before: "screenshots/lp-before.png",
+        after: "screenshots/lp-after.png",
+        device: "iPhone SE",
+        os: "iOS 18",
+        result: "pass",
+        note: "Landscape before, portrait after.",
+      },
+      {
+        id: S_PORTRAIT_ONLY,
+        order: 3,
+        action: "Portrait Before-only (2 comments)",
+        createdAt: "2026-12-16T01:03:00.000Z",
+        before: "screenshots/p-only.png",
+        device: "iPhone SE",
+        os: "iOS 18",
+        result: "pass",
+        note: "Single portrait capture.",
+      },
+      {
+        id: S_LANDSCAPE_ONLY,
+        order: 4,
+        action: "Landscape After-only (0 comments)",
+        createdAt: "2026-12-16T01:04:00.000Z",
+        after: "screenshots/l-only.png",
+        device: "iPhone SE",
+        os: "iOS 18",
+        result: "pass",
+        note: "Single landscape capture.",
+      },
+    ],
+    checks: [],
+  };
+
+  const comments = {
+    [S_MIXED_PL]: [
+      { id: "41000000-0000-4000-8000-000000000001", text: "Comment 1 (older)", createdAt: "2026-12-16T01:01:00.000Z" },
+      { id: "41000000-0000-4000-8000-000000000002", text: "Comment 2 (older)", createdAt: "2026-12-16T01:02:00.000Z" },
+      { id: "41000000-0000-4000-8000-000000000003", text: "Comment 3 (older)", createdAt: "2026-12-16T01:03:00.000Z" },
+      { id: "41000000-0000-4000-8000-000000000004", text: "Comment 4 (recent)", createdAt: "2026-12-16T01:04:00.000Z" },
+      { id: "41000000-0000-4000-8000-000000000005", text: "Comment 5 (latest)", createdAt: "2026-12-16T01:05:00.000Z" },
+    ],
+    [S_MIXED_LP]: [
+      { id: "42000000-0000-4000-8000-000000000001", text: "Only comment on reversed mixed card", createdAt: "2026-12-16T01:06:00.000Z" },
+    ],
+    [S_PORTRAIT_ONLY]: [
+      { id: "43000000-0000-4000-8000-000000000001", text: "First note", createdAt: "2026-12-16T01:07:00.000Z" },
+      { id: "43000000-0000-4000-8000-000000000002", text: "Second note", createdAt: "2026-12-16T01:08:00.000Z" },
+    ],
+  };
+
+  const { root, dataDir, url } = await createIsolatedViewer(t, [{ run, comments }]);
+  const shotsDir = join(dataDir, "runs", RUN_REG, "screenshots");
+  await Promise.all([
+    writeFile(join(shotsDir, "pl-before.png"), portraitPng),
+    writeFile(join(shotsDir, "pl-after.png"), landscapePng),
+    writeFile(join(shotsDir, "lp-before.png"), landscapePng),
+    writeFile(join(shotsDir, "lp-after.png"), portraitPng),
+    writeFile(join(shotsDir, "p-only.png"), portraitPng),
+    writeFile(join(shotsDir, "l-only.png"), landscapePng),
+  ]);
+
+  const { send, evaluate, waitFor, press } = await connectChromium(t, root);
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `window.__cspViolations = [];
+      window.addEventListener("securitypolicyviolation", (e) => {
+        window.__cspViolations.push({ directive: e.violatedDirective, blocked: e.blockedURI });
+      });`,
+  });
+
+  const mouseClick = async (selectorExpr) => {
+    const pt = await evaluate(`(() => {
+      const target = ${selectorExpr};
+      target.scrollIntoView({ block: "center", inline: "nearest" });
+      const r = target.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+  };
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${RUN_REG}` });
+  await waitFor('document.querySelectorAll(".exhibit").length === 4 && [...document.querySelectorAll(".exhibit img.shot")].length === 6 && [...document.querySelectorAll(".exhibit img.shot")].every((img) => img.complete && img.naturalWidth > 0) && document.querySelector(".comment-trigger:not(:disabled)")');
+
+  // ── Must-Fix 1: Mixed portrait + landscape AND reversed landscape + portrait outer-frame centering + one-sided empty frames ──
+  const verifyPairsAtViewport = async (width, height) => {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    await evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    const metrics = await evaluate(`(() => {
+      const cards = [...document.querySelectorAll(".timeline .exhibit")];
+      const measure = (index) => {
+        const card = cards[index];
+        const body = card.querySelector(".exhibit-body");
+        const pair = card.querySelector(".screenshot-pair");
+        const figs = [...pair.querySelectorAll("figure")];
+        const bodyR = body.getBoundingClientRect();
+        const t0 = figs[0].querySelector(".thumb").getBoundingClientRect();
+        const t1 = figs[1].querySelector(".thumb").getBoundingClientRect();
+        const c0 = figs[0].querySelector("figcaption").getBoundingClientRect();
+        const c1 = figs[1].querySelector("figcaption").getBoundingClientRect();
+        const minLeft = Math.min(t0.left, t1.left);
+        const maxRight = Math.max(t0.right, t1.right);
+        const outerMid = (minLeft + maxRight) / 2;
+        const cardCenter = bodyR.left + bodyR.width / 2;
+        return {
+          centerDiff: Math.abs(outerMid - cardCenter),
+          inBounds: minLeft >= bodyR.left - 1 && maxRight <= bodyR.right + 1,
+          sameTop: Math.abs(t0.top - t1.top) <= 1,
+          captionsAligned: Math.abs(c0.top - c1.top) <= 1,
+          w0: Math.round(t0.width),
+          h0: Math.round(t0.height),
+          imgH0: Math.round(figs[0].querySelector("img.shot")?.getBoundingClientRect().height ?? 0),
+          w1: Math.round(t1.width),
+          h1: Math.round(t1.height),
+          imgH1: Math.round(figs[1].querySelector("img.shot")?.getBoundingClientRect().height ?? 0),
+          classes: [...pair.classList],
+        };
+      };
+      return {
+        mixedPL: measure(0),
+        mixedLP: measure(1),
+        portraitOnly: measure(2),
+        landscapeOnly: measure(3),
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        inlineStyles: document.querySelectorAll(".screenshot-pair [style], .comments [style]").length,
+      };
+    })()`);
+
+    assert.equal(metrics.overflow, false, `${width}x${height}: zero horizontal overflow`);
+    assert.equal(metrics.inlineStyles, 0, `${width}x${height}: zero inline styles`);
+    for (const key of ["mixedPL", "mixedLP", "portraitOnly", "landscapeOnly"]) {
+      const m = metrics[key];
+      assert.ok(m.centerDiff <= 2, `${width}x${height} ${key}: outer frame center diff ${m.centerDiff}px > 2px`);
+      assert.equal(m.inBounds, true, `${width}x${height} ${key}: frames clipped or out of card bounds`);
+      assert.equal(m.sameTop, true, `${width}x${height} ${key}: frame tops misaligned`);
+      assert.equal(m.captionsAligned, true, `${width}x${height} ${key}: caption tops misaligned`);
+      if (m.imgH0 > 0) assert.ok(Math.abs(m.h0 - m.imgH0) <= 4, `${width}x${height} ${key}: thumb0 height ${m.h0} vs img0 ${m.imgH0}`);
+      if (m.imgH1 > 0) assert.ok(Math.abs(m.h1 - m.imgH1) <= 4, `${width}x${height} ${key}: thumb1 height ${m.h1} vs img1 ${m.imgH1}`);
+    }
+    assert.ok(metrics.mixedPL.classes.includes("is-mixed-portrait-first"), `${width}x${height}: mixedPL class`);
+    assert.ok(metrics.mixedLP.classes.includes("is-mixed-portrait-last"), `${width}x${height}: mixedLP class`);
+    assert.ok(metrics.mixedPL.w0 < metrics.mixedPL.w1, `${width}x${height}: portrait narrower than landscape in PL`);
+    assert.ok(metrics.mixedLP.w0 > metrics.mixedLP.w1, `${width}x${height}: landscape wider than portrait in LP`);
+    for (const key of ["portraitOnly", "landscapeOnly"]) {
+      const m = metrics[key];
+      assert.ok(Math.abs(m.w0 - m.w1) <= 1, `${width}x${height} ${key}: empty frame width mismatch ${m.w0} vs ${m.w1}`);
+      assert.ok(Math.abs(m.h0 - m.h1) <= 1, `${width}x${height} ${key}: empty frame height mismatch ${m.h0} vs ${m.h1}`);
+    }
+  };
+
+  await verifyPairsAtViewport(1280, 840);
+  await verifyPairsAtViewport(640, 480);
+  await verifyPairsAtViewport(320, 640);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+
+  // ── Must-Fix 2: Comment composer Escape & focus-out (blur) semantics, plus Submit & explicit Cancel ──
+  // 2A. Open composer on card 2 (S_PORTRAIT_ONLY, 2 comments), type draft -> Escape MUST keep open, keep draft & textarea focus
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-trigger")');
+  await evaluate(`(() => {
+    const field = document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-composer textarea");
+    field.value = "Draft must stay on Escape";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.focus();
+  })()`);
+  await press("Escape", "Escape", 27);
+  const escapeWithDraft = await evaluate(`(() => {
+    const card = document.querySelectorAll(".timeline .exhibit")[2];
+    const form = card.querySelector(".comment-composer");
+    const field = form.querySelector("textarea");
+    return {
+      open: !form.hidden,
+      draft: field.value,
+      focusedOnTextarea: document.activeElement === field,
+    };
+  })()`);
+  assert.deepEqual(escapeWithDraft, {
+    open: true,
+    draft: "Draft must stay on Escape",
+    focusedOnTextarea: true,
+  });
+
+  // 2B. Click explicit Cancel with draft present -> closes composer, clears draft, restores focus to 댓글 달기
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-composer .comment-cancel")');
+  const afterExplicitCancel = await evaluate(`(() => {
+    const card = document.querySelectorAll(".timeline .exhibit")[2];
+    return {
+      closed: card.querySelector(".comment-composer").hidden,
+      draft: card.querySelector(".comment-composer textarea").value,
+      focusedOnTrigger: document.activeElement === card.querySelector(".comment-trigger"),
+    };
+  })()`);
+  assert.deepEqual(afterExplicitCancel, {
+    closed: true,
+    draft: "",
+    focusedOnTrigger: true,
+  });
+
+  // 2C. Whitespace-only + Escape -> collapses and returns focus to 댓글 달기
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-trigger")');
+  await evaluate(`(() => {
+    const field = document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-composer textarea");
+    field.value = "   \\n  ";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.focus();
+  })()`);
+  await press("Escape", "Escape", 27);
+  const escapeWhitespace = await evaluate(`(() => {
+    const card = document.querySelectorAll(".timeline .exhibit")[2];
+    return {
+      closed: card.querySelector(".comment-composer").hidden,
+      draft: card.querySelector(".comment-composer textarea").value,
+      focusedOnTrigger: document.activeElement === card.querySelector(".comment-trigger"),
+    };
+  })()`);
+  assert.deepEqual(escapeWhitespace, {
+    closed: true,
+    draft: "",
+    focusedOnTrigger: true,
+  });
+
+  // 2D. Empty input + Escape -> collapses and returns focus to 댓글 달기
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-trigger")');
+  await press("Escape", "Escape", 27);
+  const escapeEmpty = await evaluate(`(() => {
+    const card = document.querySelectorAll(".timeline .exhibit")[2];
+    return {
+      closed: card.querySelector(".comment-composer").hidden,
+      focusedOnTrigger: document.activeElement === card.querySelector(".comment-trigger"),
+    };
+  })()`);
+  assert.deepEqual(escapeEmpty, {
+    closed: true,
+    focusedOnTrigger: true,
+  });
+
+  // 2E. Clicking inside composer chrome (hint/footer) while empty must NOT prematurely collapse before actions
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-trigger")');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-composer .comment-hint")');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(await evaluate('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-composer").hidden'), false);
+  // Explicit Cancel click while empty still closes & restores focus to 댓글 달기
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-composer .comment-cancel")');
+  assert.deepEqual(await evaluate(`(() => {
+    const card = document.querySelectorAll(".timeline .exhibit")[2];
+    return {
+      closed: card.querySelector(".comment-composer").hidden,
+      focusedOnTrigger: document.activeElement === card.querySelector(".comment-trigger"),
+    };
+  })()`), { closed: true, focusedOnTrigger: true });
+
+  // 2F. Empty composer + moving focus to another button (댓글 2개 보기 via mouse click) -> collapses & preserves focus on toggle!
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-trigger")');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-thread-toggle")');
+  await new Promise((r) => setTimeout(r, 40));
+  const blurToToggle = await evaluate(`(() => {
+    const card = document.querySelectorAll(".timeline .exhibit")[2];
+    return {
+      closed: card.querySelector(".comment-composer").hidden,
+      threadExpanded: !card.querySelector(".comment-thread").hidden,
+      focusedOnToggle: document.activeElement === card.querySelector(".comment-thread-toggle"),
+    };
+  })()`);
+  assert.deepEqual(blurToToggle, {
+    closed: true,
+    threadExpanded: true,
+    focusedOnToggle: true,
+  });
+
+  // 2G. Empty composer + keyboard Tab (textarea -> Cancel stays open -> Tab past Cancel collapses & preserves focus on next control!)
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-trigger")');
+  await press("Tab", "Tab", 9);
+  assert.deepEqual(await evaluate(`(() => {
+    const c2 = document.querySelectorAll(".timeline .exhibit")[2];
+    return {
+      stillOpenOnCancel: !c2.querySelector(".comment-composer").hidden,
+      focusedOnCancel: document.activeElement === c2.querySelector(".comment-composer .comment-cancel"),
+    };
+  })()`), { stillOpenOnCancel: true, focusedOnCancel: true });
+  await press("Tab", "Tab", 9);
+  await new Promise((r) => setTimeout(r, 20));
+  const tabPastComposer = await evaluate(`(() => {
+    const c2 = document.querySelectorAll(".timeline .exhibit")[2];
+    const active = document.activeElement;
+    return {
+      c2Closed: c2.querySelector(".comment-composer").hidden,
+      notStolenToC2Trigger: active !== c2.querySelector(".comment-trigger"),
+      movedOutsideC2: Boolean(active && active !== document.body && !c2.querySelector(".comment-composer").contains(active)),
+    };
+  })()`);
+  assert.deepEqual(tabPastComposer, {
+    c2Closed: true,
+    notStolenToC2Trigger: true,
+    movedOutsideC2: true,
+  });
+
+  // 2G2. Empty composer + moving focus directly to another card's control via mouse click (below the card!)
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-trigger")');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[3].querySelector(".comment-trigger")');
+  await new Promise((r) => setTimeout(r, 40));
+  const clickOtherCardBelow = await evaluate(`(() => {
+    const c2 = document.querySelectorAll(".timeline .exhibit")[2];
+    const c3 = document.querySelectorAll(".timeline .exhibit")[3];
+    return {
+      c2Closed: c2.querySelector(".comment-composer").hidden,
+      c3Open: !c3.querySelector(".comment-composer").hidden,
+      focusedOnC3Textarea: document.activeElement === c3.querySelector(".comment-composer textarea"),
+    };
+  })()`);
+  assert.deepEqual(clickOtherCardBelow, {
+    c2Closed: true,
+    c3Open: true,
+    focusedOnC3Textarea: true,
+  });
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[3].querySelector(".comment-composer .comment-cancel")');
+
+  // 2G3. Empty composer + programmatic focus move to another card's control -> collapses & preserves focus on target control!
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[2].querySelector(".comment-trigger")');
+  await evaluate(`document.querySelectorAll(".timeline .exhibit")[3].querySelector(".comment-trigger").focus()`);
+  await new Promise((r) => setTimeout(r, 20));
+  const blurToOtherCard = await evaluate(`(() => {
+    const c2 = document.querySelectorAll(".timeline .exhibit")[2];
+    const c3 = document.querySelectorAll(".timeline .exhibit")[3];
+    return {
+      c2Closed: c2.querySelector(".comment-composer").hidden,
+      focusedOnC3Trigger: document.activeElement === c3.querySelector(".comment-trigger"),
+    };
+  })()`);
+  assert.deepEqual(blurToOtherCard, {
+    c2Closed: true,
+    focusedOnC3Trigger: true,
+  });
+
+  // 2H. Explicit Submit on card 3 (0 comments) -> saves, clears draft, auto-expands thread, restores sensible focus
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[3].querySelector(".comment-trigger")');
+  await evaluate(`(() => {
+    const field = document.querySelectorAll(".timeline .exhibit")[3].querySelector(".comment-composer textarea");
+    field.value = "Submitted comment check";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[3].querySelector(".comment-composer .comment-submit")');
+  await waitFor('document.querySelectorAll(".timeline .exhibit")[3].querySelectorAll(".comment").length === 1');
+  const submitState = await evaluate(`(() => {
+    const card = document.querySelectorAll(".timeline .exhibit")[3];
+    return {
+      composerClosed: card.querySelector(".comment-composer").hidden,
+      draft: card.querySelector(".comment-composer textarea").value,
+      threadExpanded: !card.querySelector(".comment-thread").hidden,
+      text: card.querySelector(".comment-body").textContent,
+      focusedOnTrigger: document.activeElement === card.querySelector(".comment-trigger"),
+    };
+  })()`);
+  assert.deepEqual(submitState, {
+    composerClosed: true,
+    draft: "",
+    threadExpanded: true,
+    text: "Submitted comment check",
+    focusedOnTrigger: true,
+  });
+
+  // ── Must-Fix 3: Comment delete focus restoration (5→4 with older collapsed, 4→3, 1→0) ──
+  const inspectActiveElement = () => evaluate(`(() => {
+    const el = document.activeElement;
+    const closedDetails = el?.closest?.("details:not([open])");
+    const insideClosedDetails = Boolean(closedDetails && !(el.tagName === "SUMMARY" && el.parentElement === closedDetails));
+    return {
+      tag: el?.tagName ?? null,
+      className: el?.className ?? "",
+      ariaLabel: el?.getAttribute?.("aria-label") ?? null,
+      isBody: !el || el === document.body,
+      rectCount: el ? el.getClientRects().length : 0,
+      insideHidden: Boolean(el?.closest?.("[hidden], [inert]")),
+      insideClosedDetails,
+    };
+  })()`);
+
+  // 3A. 5 → 4 (older comments collapsed inside <details class="comment-older">)
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[0].querySelector(".comment-thread-toggle")');
+  await waitFor('!document.querySelectorAll(".timeline .exhibit")[0].querySelector(".comment-thread").hidden');
+  assert.equal(await evaluate('document.querySelectorAll(".timeline .exhibit")[0].querySelector("details.comment-older").open'), false);
+  // Delete the 5th (latest visible) comment
+  await mouseClick('[...document.querySelectorAll(".timeline .exhibit")[0].querySelectorAll(".comment-thread > .comment-list > .comment .comment-menu-button")].at(-1)');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[0].querySelector(".comment-menu:not([hidden]) [data-action=\\"delete\\"]")');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[0].querySelector(".comment-confirm .danger")');
+  await waitFor('document.querySelectorAll(".timeline .exhibit")[0].querySelectorAll(".comment").length === 4');
+  const focus5to4 = await inspectActiveElement();
+  assert.equal(focus5to4.isBody, false, `5->4 focus fell to BODY: ${JSON.stringify(focus5to4)}`);
+  assert.ok(focus5to4.rectCount > 0, `5->4 activeElement not visible: ${JSON.stringify(focus5to4)}`);
+  assert.equal(focus5to4.insideHidden, false, `5->4 activeElement inside [hidden]: ${JSON.stringify(focus5to4)}`);
+  assert.equal(focus5to4.insideClosedDetails, false, `5->4 activeElement inside closed details: ${JSON.stringify(focus5to4)}`);
+  assert.match(focus5to4.className, /comment-menu-button/);
+  assert.equal(await evaluate('document.querySelectorAll(".timeline .exhibit")[0].querySelector("details.comment-older").open'), false);
+
+  // 3B. 4 → 3 (older collapse control disappears, all 3 comments become visible)
+  await mouseClick('[...document.querySelectorAll(".timeline .exhibit")[0].querySelectorAll(".comment-thread > .comment-list > .comment .comment-menu-button")].at(-1)');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[0].querySelector(".comment-menu:not([hidden]) [data-action=\\"delete\\"]")');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[0].querySelector(".comment-confirm .danger")');
+  await waitFor('document.querySelectorAll(".timeline .exhibit")[0].querySelectorAll(".comment").length === 3');
+  const focus4to3 = await inspectActiveElement();
+  assert.equal(await evaluate('!document.querySelectorAll(".timeline .exhibit")[0].querySelector("details.comment-older")'), true);
+  assert.equal(focus4to3.isBody, false, `4->3 focus fell to BODY: ${JSON.stringify(focus4to3)}`);
+  assert.ok(focus4to3.rectCount > 0, `4->3 activeElement not visible: ${JSON.stringify(focus4to3)}`);
+  assert.equal(focus4to3.insideHidden, false, `4->3 activeElement inside [hidden]: ${JSON.stringify(focus4to3)}`);
+  assert.equal(focus4to3.insideClosedDetails, false, `4->3 activeElement inside closed details: ${JSON.stringify(focus4to3)}`);
+  assert.match(focus4to3.className, /comment-menu-button/);
+
+  // 3C. 1 → 0 (deleting the last remaining comment returns focus to visible 댓글 달기 button)
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[1].querySelector(".comment-thread-toggle")');
+  await waitFor('!document.querySelectorAll(".timeline .exhibit")[1].querySelector(".comment-thread").hidden');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[1].querySelector(".comment-menu-button")');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[1].querySelector(".comment-menu:not([hidden]) [data-action=\\"delete\\"]")');
+  await mouseClick('document.querySelectorAll(".timeline .exhibit")[1].querySelector(".comment-confirm .danger")');
+  await waitFor('document.querySelectorAll(".timeline .exhibit")[1].querySelectorAll(".comment").length === 0');
+  const focus1to0 = await inspectActiveElement();
+  assert.equal(focus1to0.isBody, false, `1->0 focus fell to BODY: ${JSON.stringify(focus1to0)}`);
+  assert.ok(focus1to0.rectCount > 0, `1->0 activeElement not visible: ${JSON.stringify(focus1to0)}`);
+  assert.equal(focus1to0.insideHidden, false, `1->0 activeElement inside [hidden]: ${JSON.stringify(focus1to0)}`);
+  assert.equal(await evaluate('document.activeElement === document.querySelectorAll(".timeline .exhibit")[1].querySelector(".comment-trigger")'), true);
+
+  assert.deepEqual(await evaluate("window.__cspViolations"), []);
+});
