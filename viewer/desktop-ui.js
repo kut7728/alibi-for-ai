@@ -704,6 +704,9 @@
       const navToken = state.obNavToken;
       const startMode = state.mode;
       const isElevated = Boolean(elevate);
+      const wasStandaloneMetadataRecovery =
+        state.cliStatus?.status === "installed_standalone" &&
+        Boolean(state.cliStatus?.metadataNeedsRecovery || state.cliUpdaterStatus?.metadataNeedsRecovery);
       state.cliPendingAction = { kind: "repair", elevate: isElevated };
       state.cliBusy = true;
       state.cliActionError = null;
@@ -717,16 +720,26 @@
           return;
         }
         if (res?.status) state.cliStatus = res.status;
-        if (res?.outcome === "repaired" || res?.outcome === "installed") {
+        if (res?.outcome === "repaired" || res?.outcome === "installed" || res?.outcome === "already_installed") {
           state.cliPendingAction = null;
           state.cliPermissionManualCmd = null;
           state.cliManualExpanded = false;
           void loadCliUpdaterStatus();
-          showToast(t("obCliToastRepaired"));
+          if (wasStandaloneMetadataRecovery) {
+            showToast(t("stCliRecoverMetadataToast", {
+              version: res.status?.activeVersion || state.cliStatus?.activeVersion || "",
+            }));
+          } else {
+            showToast(t("obCliToastRepaired"));
+          }
         } else if (res?.outcome === "auth_canceled") {
           state.cliActionError = null;
         } else if (res?.outcome === "permission_denied") {
-          state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
+          if (wasStandaloneMetadataRecovery && !res.manualCommand) {
+            state.cliActionError = res.message || t("stCliRecoverMetadataPermError");
+          } else {
+            state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
+          }
         } else if (res?.outcome === "failed" || res?.outcome === "sidecar_missing") {
           state.cliActionError = res.message || res.status?.error || "Failed to repair CLI.";
         }
@@ -746,7 +759,7 @@
     async function runCliElevatedAction() {
       const pending = state.cliPendingAction;
       const status = state.cliStatus?.status ?? "not_installed";
-      if (pending?.kind === "repair" || status === "broken_symlink") {
+      if (pending?.kind === "repair" || status === "broken_symlink" || Boolean(state.cliStatus?.metadataNeedsRecovery)) {
         await runCliRepair({ elevate: true });
       } else if (
         pending?.kind === "switch" ||
@@ -5591,9 +5604,49 @@
           privNote.dataset.cliPrivilegeNotice = "true";
           cmdExtra = node("div", "al-st-row__extra", privNote, buildManualTerminalDisclosure(cli, "al-st-cli-manual-panel"));
         } else if (isAppManagedCliStatus(status)) {
-          cmdCtl.append(buildSettingsStatus("ok", t("obCliStatusConnected")));
-          if (cli?.shadowedPath) {
-            cmdExtra = node("div", "al-st-row__extra", node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+          const metadataNeedsRecovery =
+            status === "installed_standalone" &&
+            Boolean(cli?.metadataNeedsRecovery || state.cliUpdaterStatus?.metadataNeedsRecovery);
+          if (metadataNeedsRecovery) {
+            const recoveryNeedsAdmin = cli?.cliScope === "global" || Boolean(cli?.requiresAdmin);
+            const isAdmin = cliIsAdminUser(cli);
+            const activeVer = cli?.activeVersion || cli?.managedCliVersion || "";
+            cmdCtl.append(buildSettingsStatus("new", t("stCliMetadataRecoveryBadge")));
+            if (!recoveryNeedsAdmin || isAdmin) {
+              const recoverBtn = node(
+                "button",
+                "al-btn al-btn--prominent",
+                recoveryNeedsAdmin ? t("stCliRecoverMetadataAdminCta") : t("stCliRecoverMetadataCta"),
+              );
+              recoverBtn.type = "button";
+              recoverBtn.disabled = state.cliBusy || state.cleanupBusy;
+              recoverBtn.dataset.stCliRecoverMetadata = "true";
+              recoverBtn.dataset.focusKey = "st-cli-recover-metadata";
+              recoverBtn.addEventListener("click", () => void runCliRepair({ elevate: recoveryNeedsAdmin }));
+              cmdCtl.append(recoverBtn);
+            }
+            const extraNodes = [];
+            const recoveryDesc = node(
+              "div",
+              "al-st-row__sub",
+              t("stCliRecoverMetadataDesc", { version: activeVer }),
+            );
+            recoveryDesc.dataset.stCliMetadataRecoveryNotice = "true";
+            extraNodes.push(recoveryDesc);
+            if (recoveryNeedsAdmin && !isAdmin) {
+              const nonAdminNote = node("div", "al-st-row__sub", t("stCliRecoverMetadataNonAdminNote"));
+              nonAdminNote.dataset.cliPrivilegeNotice = "true";
+              extraNodes.push(nonAdminNote);
+            }
+            if (cli?.shadowedPath) {
+              extraNodes.push(node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+            }
+            cmdExtra = node("div", "al-st-row__extra", ...extraNodes);
+          } else {
+            cmdCtl.append(buildSettingsStatus("ok", t("obCliStatusConnected")));
+            if (cli?.shadowedPath) {
+              cmdExtra = node("div", "al-st-row__extra", node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+            }
           }
         } else if (status === "broken_symlink") {
           cmdCtl.append(buildSettingsStatus("bad", t("obCliStatusBroken")));
@@ -5741,6 +5794,7 @@
           lastCheckedAt: null,
           configured: true,
           canUpdateCli: isAppManagedCliStatus(status),
+          metadataNeedsRecovery: Boolean(cli?.metadataNeedsRecovery),
           requiresAdmin: cli?.cliScope === "global" || Boolean(cli?.requiresAdmin),
           manualCommand: null,
           error: null,
@@ -5928,12 +5982,23 @@
         checkBtn.disabled = state.cliBusy;
         checkBtn.addEventListener("click", () => void loadCliStatus());
 
-        const manageLabel = status === "not_installed" ? t("obCliInstallCta") : t("stCliReinstallCta");
+        const isStandaloneInstalled = status === "installed_standalone";
+        const manageLabel = status === "not_installed"
+          ? t("obCliInstallCta")
+          : isStandaloneInstalled
+            ? t("stCliReinstallBundledCta")
+            : t("stCliReinstallCta");
+        const manageSubText = isStandaloneInstalled
+          ? t("stCliReinstallBundledSub", { bundled: formatVersion(cli?.bundledVersion || "0.10.0") })
+          : t("stCliReinstallSub");
         let manageAction = null;
         if (!needsPriv && !hasFail) {
           manageAction = node("button", `al-btn${status === "not_installed" ? " al-btn--prominent" : ""}`, manageLabel);
           manageAction.type = "button";
           manageAction.dataset.focusKey = "st-cli-manage";
+          if (isStandaloneInstalled) {
+            manageAction.dataset.stCliManageReinstallBundled = "true";
+          }
           manageAction.disabled = state.cliBusy;
           manageAction.addEventListener("click", () => {
             if (status === "broken_symlink") void runCliRepair();
@@ -5950,7 +6015,7 @@
           node("div", "al-st-row",
             node("div", "al-st-row__main",
               node("div", "al-st-row__title", t("stCliReinstallTitle")),
-              node("div", "al-st-row__sub", t("stCliReinstallSub")),
+              node("div", "al-st-row__sub", manageSubText),
             ),
             node("div", "al-st-row__ctl", checkBtn, manageAction),
           ),
