@@ -628,19 +628,26 @@ test("Chromium E2E: all 4 next-update UI pillars (toasts, export bar stability, 
   await waitFor('!document.querySelector(".export-remote").hidden');
 
   // Show a general toast while export bar is visible -> verify bottom-center & strictly ABOVE export bar with zero overlap!
-  const toastAboveBar = await evaluate(`(() => {
+  const toastAboveBar = await evaluate(`(async () => {
     showToast({ message: "테스트 알림", tone: "success", timeoutMs: 10000 });
     const toast = document.querySelector(".viewer-toast");
     const bar = document.querySelector(".export-remote");
     const tr = toast.getBoundingClientRect();
     const br = bar.getBoundingClientRect();
     const centerDiff = Math.abs((tr.left + tr.width / 2) - (document.documentElement.clientWidth / 2));
+    const expandedShowsCounts = getComputedStyle(document.querySelector(".case-collapsed-summary")).display !== "none";
+    window.scrollTo(0, 600);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const narrowCollapsedHidesMiniSummary = getComputedStyle(document.querySelector(".case-collapsed-summary")).display === "none";
+    window.scrollTo(0, 0);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     return {
       centered: centerDiff <= 2,
       strictlyAboveBar: tr.bottom <= br.top - 2,
       barHeight: Math.round(br.height),
       barRadius: getComputedStyle(bar).borderRadius,
-      narrowHeaderHidesMiniSummary: getComputedStyle(document.querySelector(".case-collapsed-summary")).display === "none",
+      expandedShowsCounts,
+      narrowCollapsedHidesMiniSummary,
     };
   })()`);
   assert.deepEqual(toastAboveBar, {
@@ -648,7 +655,8 @@ test("Chromium E2E: all 4 next-update UI pillars (toasts, export bar stability, 
     strictlyAboveBar: true,
     barHeight: 48,
     barRadius: "24px",
-    narrowHeaderHidesMiniSummary: true,
+    expandedShowsCounts: true,
+    narrowCollapsedHidesMiniSummary: true,
   });
   await evaluate("dismissToast()");
 
@@ -2631,4 +2639,538 @@ test("Initial rollback on pre-check failure never overwrites an occupying file, 
   assert.equal(listedFinal.pendingLeftovers.length, 0);
   assert.equal(listedFinal.runs.some((r) => r.id === RUN_A), true);
   assert.equal(listedFinal.runs.some((r) => r.id === RUN_B), true);
+});
+
+test("Chromium E2E: case summary layout, matched Before/After shot pairs, and timeline comments across ko/en/ja, Light/Dark, 1280x840 & 640x480", {
+  skip: !chromium,
+  timeout: 45000,
+}, async (t) => {
+  const RUN_DETAIL = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const S_AFTER_PORTRAIT = "10000000-0000-4000-8000-000000000001";
+  const S_BEFORE_PORTRAIT = "10000000-0000-4000-8000-000000000002";
+  const S_BOTH_PORTRAIT = "10000000-0000-4000-8000-000000000003";
+  const S_AFTER_LANDSCAPE = "10000000-0000-4000-8000-000000000004";
+  const S_BEFORE_LANDSCAPE = "10000000-0000-4000-8000-000000000005";
+  const S_TRIO = "10000000-0000-4000-8000-000000000006";
+
+  const portraitPng = makeSolidPng(375, 667, [233, 178, 11]);
+  const portraitPng2 = makeSolidPng(375, 667, [39, 174, 159]);
+  const landscapePng = makeSolidPng(800, 450, [62, 132, 224]);
+  const landscapePng2 = makeSolidPng(800, 450, [215, 76, 110]);
+
+  const run = {
+    formatVersion: 1,
+    id: RUN_DETAIL,
+    title: "Case detail summary, shot pair alignment, and comments verification",
+    summary: "Verifies top-right counts, leftmost details toggle, rightmost device info, matched empty frames, centered pairs, and collapsible comments.",
+    createdAt: "2026-12-15T06:00:00.000Z",
+    endedAt: "2026-12-15T06:10:00.000Z",
+    verdict: "fail",
+    git: {
+      branch: "feat/case-detail-summary-comments-check",
+      baseSha: "a".repeat(40),
+      headSha: "b".repeat(40),
+      dirty: false,
+    },
+    agent: "QA Agent",
+    platform: "ios",
+    steps: [
+      {
+        id: S_AFTER_PORTRAIT,
+        order: 1,
+        action: "After-only portrait capture (0 comments)",
+        createdAt: "2026-12-15T06:01:00.000Z",
+        after: "screenshots/after-portrait.png",
+        device: "iPhone SE",
+        os: "iOS 18",
+        result: "pass",
+        note: "Single portrait image on right.",
+      },
+      {
+        id: S_BEFORE_PORTRAIT,
+        order: 2,
+        action: "Before-only portrait capture (2 comments)",
+        createdAt: "2026-12-15T06:02:00.000Z",
+        before: "screenshots/before-portrait.png",
+        device: "iPhone SE",
+        os: "iOS 18",
+        result: "pass",
+        note: "Single portrait image on left.",
+      },
+      {
+        id: S_BOTH_PORTRAIT,
+        order: 3,
+        action: "Both portrait photos (4 comments)",
+        createdAt: "2026-12-15T06:03:00.000Z",
+        before: "screenshots/both-before.png",
+        after: "screenshots/both-after.png",
+        device: "iPhone SE",
+        os: "iOS 18",
+        result: "fail",
+        note: "Both portrait images present.",
+      },
+      {
+        id: S_AFTER_LANDSCAPE,
+        order: 4,
+        action: "After-only landscape capture",
+        createdAt: "2026-12-15T06:04:00.000Z",
+        after: "screenshots/after-landscape.png",
+        device: "iPhone SE",
+        os: "iOS 18",
+        result: "pass",
+        note: "Single landscape image on right.",
+      },
+      {
+        id: S_BEFORE_LANDSCAPE,
+        order: 5,
+        action: "Before-only landscape capture",
+        createdAt: "2026-12-15T06:05:00.000Z",
+        before: "screenshots/before-landscape.png",
+        device: "iPhone SE",
+        os: "iOS 18",
+        result: "pass",
+        note: "Single landscape image on left.",
+      },
+      {
+        id: S_TRIO,
+        order: 6,
+        action: "Three-shot design + before + after",
+        createdAt: "2026-12-15T06:06:00.000Z",
+        checkpoint: "trio-check",
+        design: { image: "screenshots/trio-design.png" },
+        before: "screenshots/trio-before.png",
+        after: "screenshots/trio-after.png",
+        capture: {
+          adapter: "ios-simulator",
+          appId: "dev.example.app",
+          targetId: "00000000-0000-4000-8000-000000000001",
+          osBuild: "iOS 18",
+          base: {
+            id: "99999999-9999-4999-8999-999999999981",
+            capturedAt: "2026-12-15T06:05:30.000Z",
+            sha: "a".repeat(40),
+            dirty: false,
+            artifactSha256: "a".repeat(64),
+            sessionId: "99999999-9999-4999-8999-999999999983",
+          },
+          final: {
+            id: "99999999-9999-4999-8999-999999999982",
+            capturedAt: "2026-12-15T06:05:45.000Z",
+            sha: "b".repeat(40),
+            dirty: false,
+            artifactSha256: "b".repeat(64),
+            sessionId: "99999999-9999-4999-8999-999999999983",
+          },
+        },
+        device: "iPhone SE",
+        os: "iOS 18",
+        viewport: "375x667",
+        formFactor: "small-phone",
+        result: "pass",
+        note: "Trio capture check.",
+      },
+    ],
+    checks: [],
+  };
+
+  const comments = {
+    [S_BEFORE_PORTRAIT]: [
+      { id: "20000000-0000-4000-8000-000000000001", text: "First comment on before-only step.", createdAt: "2026-12-15T06:05:00.000Z" },
+      { id: "20000000-0000-4000-8000-000000000002", text: "Second comment confirming frame alignment.", createdAt: "2026-12-15T06:06:00.000Z" },
+    ],
+    [S_BOTH_PORTRAIT]: [
+      { id: "30000000-0000-4000-8000-000000000001", text: "Older comment #1", createdAt: "2026-12-15T06:01:00.000Z" },
+      { id: "30000000-0000-4000-8000-000000000002", text: "Older comment #2", createdAt: "2026-12-15T06:02:00.000Z" },
+      { id: "30000000-0000-4000-8000-000000000003", text: "Recent comment #3", createdAt: "2026-12-15T06:03:00.000Z" },
+      { id: "30000000-0000-4000-8000-000000000004", text: "Recent comment #4", createdAt: "2026-12-15T06:04:00.000Z" },
+    ],
+  };
+
+  const { root, dataDir, url } = await createIsolatedViewer(t, [{ run, comments }]);
+  const shotsDir = join(dataDir, "runs", RUN_DETAIL, "screenshots");
+  await Promise.all([
+    writeFile(join(shotsDir, "after-portrait.png"), portraitPng),
+    writeFile(join(shotsDir, "before-portrait.png"), portraitPng2),
+    writeFile(join(shotsDir, "both-before.png"), portraitPng),
+    writeFile(join(shotsDir, "both-after.png"), portraitPng2),
+    writeFile(join(shotsDir, "after-landscape.png"), landscapePng),
+    writeFile(join(shotsDir, "before-landscape.png"), landscapePng2),
+    writeFile(join(shotsDir, "trio-design.png"), portraitPng),
+    writeFile(join(shotsDir, "trio-before.png"), portraitPng2),
+    writeFile(join(shotsDir, "trio-after.png"), portraitPng),
+  ]);
+
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `window.__cspViolations = [];
+      window.addEventListener("securitypolicyviolation", (e) => {
+        window.__cspViolations.push({ directive: e.violatedDirective, blocked: e.blockedURI });
+      });`,
+  });
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${RUN_DETAIL}` });
+  await waitFor('document.querySelector(".case-sticky-header") && document.querySelectorAll(".exhibit").length === 6 && [...document.querySelectorAll(".exhibit img.shot")].length === 9 && [...document.querySelectorAll(".exhibit img.shot")].every((img) => img.complete && img.naturalWidth > 0) && document.querySelector(".comment-trigger:not(:disabled)")');
+
+  // ── Requirements 1, 2, 3: Case summary top-right counts on one line, leftmost details arrow, rightmost device info ──
+  const summaryAudit = await evaluate(`(async () => {
+    const hdr = document.querySelector(".case-sticky-header");
+    const total = hdr.querySelector(".case-total-count");
+    const pass = hdr.querySelector(".case-collapsed-summary .mini-pass");
+    const fail = hdr.querySelector(".case-collapsed-summary .mini-fail");
+    const menu = hdr.querySelector(".case-menu-trigger");
+    const [tr, pr, fr, mr] = [total, pass, fail, menu].map((el) => el.getBoundingClientRect());
+    const oneLineCounts =
+      Math.abs(tr.top + tr.height / 2 - (pr.top + pr.height / 2)) <= 2 &&
+      Math.abs(pr.top + pr.height / 2 - (fr.top + fr.height / 2)) <= 2 &&
+      Math.abs(fr.top + fr.height / 2 - (mr.top + mr.height / 2)) <= 2 &&
+      tr.right <= pr.left + 1 && pr.right <= fr.left + 1 && fr.right <= mr.left + 1;
+
+    const details = hdr.querySelector("details.case-metadata");
+    const summaryEl = details.querySelector(":scope > summary.case-meta-row");
+    const chevron = summaryEl.querySelector(".case-meta-chevron");
+    const device = summaryEl.querySelector(".case-meta-device");
+    const items = [...summaryEl.querySelectorAll(".case-meta-item")];
+    const sr = summaryEl.getBoundingClientRect();
+    const cr = chevron.getBoundingClientRect();
+    const dr = device.getBoundingClientRect();
+    const chevronFirst = items.every((item) => cr.left < item.getBoundingClientRect().left);
+    const deviceRightmost = Math.abs(dr.right - sr.right) <= 2 &&
+      items.filter((i) => i !== device).every((i) => i.getBoundingClientRect().right <= dr.left + 1);
+
+    // Toggle details open & close while preserving focus on summary, then test inert safety when collapsed.
+    summaryEl.focus();
+    const openBefore = details.open;
+    summaryEl.click();
+    const openAfterClick = details.open;
+    const focusedOnSummary = document.activeElement === summaryEl;
+    window.scrollTo(0, 600);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const clip = hdr.querySelector(".case-header-clip");
+    const inertWhenCollapsed = Boolean(clip.inert) && !clip.contains(document.activeElement);
+    window.scrollTo(0, 0);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    summaryEl.click();
+    const closedAfterSecondClick = !details.open;
+
+    return {
+      totalText: total.textContent,
+      passText: pass.textContent,
+      failText: fail.textContent,
+      noLegacyCountsRow: !hdr.querySelector(".case-card-counts"),
+      oneLineCounts,
+      chevronFirst,
+      deviceRightmost,
+      deviceText: device.textContent,
+      openBefore,
+      openAfterClick,
+      focusedOnSummary,
+      inertWhenCollapsed,
+      closedAfterSecondClick,
+    };
+  })()`);
+  assert.deepEqual(summaryAudit, {
+    totalText: "총 6건",
+    passText: "통과 5",
+    failText: "실패 1",
+    noLegacyCountsRow: true,
+    oneLineCounts: true,
+    chevronFirst: true,
+    deviceRightmost: true,
+    deviceText: "기기 iPhone SE · iOS 18",
+    openBefore: false,
+    openAfterClick: true,
+    focusedOnSummary: true,
+    inertWhenCollapsed: true,
+    closedAfterSecondClick: true,
+  });
+
+  // ── Requirements 4 & 5: Empty frame exact width & height match (Before-only & After-only, Portrait & Landscape) + centered pair geometry ──
+  const inspectShotPairs = async (label) => {
+    const data = await evaluate(`(() => {
+      const cards = [...document.querySelectorAll(".timeline .exhibit")];
+      const checkPair = (cardIndex) => {
+        const card = cards[cardIndex];
+        const body = card.querySelector(".exhibit-body");
+        const pair = card.querySelector(".screenshot-pair");
+        const figs = [...pair.querySelectorAll("figure")];
+        const bodyR = body.getBoundingClientRect();
+        const pairR = pair.getBoundingClientRect();
+        const t0 = figs[0].querySelector(".thumb").getBoundingClientRect();
+        const t1 = figs[1].querySelector(".thumb").getBoundingClientRect();
+        const c0 = figs[0].querySelector("figcaption").getBoundingClientRect();
+        const c1 = figs[1].querySelector("figcaption").getBoundingClientRect();
+        const pairCenterDiff = Math.abs((pairR.left + pairR.width / 2) - (bodyR.left + bodyR.width / 2));
+        return {
+          figCount: figs.length,
+          sameWidth: Math.abs(t0.width - t1.width) <= 1,
+          sameHeight: Math.abs(t0.height - t1.height) <= 1,
+          sameTop: Math.abs(t0.top - t1.top) <= 1,
+          captionsAligned: Math.abs(c0.top - c1.top) <= 1,
+          centeredInCard: pairCenterDiff <= 2,
+          inBounds: pairR.left >= bodyR.left - 1 && pairR.right <= bodyR.right + 1,
+          w0: Math.round(t0.width),
+          h0: Math.round(t0.height),
+          w1: Math.round(t1.width),
+          h1: Math.round(t1.height),
+        };
+      };
+      const trioCard = cards[5];
+      const trioFigs = [...trioCard.querySelectorAll(".screenshot-pair figure")];
+      return {
+        afterPortrait: checkPair(0),
+        beforePortrait: checkPair(1),
+        bothPortrait: checkPair(2),
+        afterLandscape: checkPair(3),
+        beforeLandscape: checkPair(4),
+        trioCount: trioFigs.length,
+        trioCompareBtn: Boolean(trioCard.querySelector(".compare-toggle")),
+        bothPortraitCompareBtn: Boolean(cards[2].querySelector(".compare-toggle")),
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      };
+    })()`);
+    for (const key of ["afterPortrait", "beforePortrait", "bothPortrait", "afterLandscape", "beforeLandscape"]) {
+      const m = data[key];
+      assert.equal(m.figCount, 2, `${label} ${key}: figCount`);
+      assert.equal(m.sameWidth, true, `${label} ${key}: width mismatch ${m.w0} vs ${m.w1}`);
+      assert.equal(m.sameHeight, true, `${label} ${key}: height mismatch ${m.h0} vs ${m.h1}`);
+      assert.equal(m.sameTop, true, `${label} ${key}: top misaligned`);
+      assert.equal(m.captionsAligned, true, `${label} ${key}: captions misaligned`);
+      assert.equal(m.centeredInCard, true, `${label} ${key}: pair not centered`);
+      assert.equal(m.inBounds, true, `${label} ${key}: out of card bounds`);
+    }
+    assert.equal(data.trioCount, 3, `${label}: 3-shot trio preserved`);
+    assert.equal(data.trioCompareBtn, true, `${label}: trio compare slider preserved`);
+    assert.equal(data.bothPortraitCompareBtn, true, `${label}: pair compare slider preserved`);
+    assert.equal(data.overflow, false, `${label}: zero horizontal overflow`);
+  };
+
+  await inspectShotPairs("1280x840 dark");
+
+  // Resize to narrow 640x480 and verify BOTH metadata wrapping AND shot pair resize equality!
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 1, mobile: false });
+  await evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+  const narrowSummary = await evaluate(`(() => {
+    const hdr = document.querySelector(".case-sticky-header");
+    const summaryEl = hdr.querySelector("summary.case-meta-row");
+    const sr = summaryEl.getBoundingClientRect();
+    const hdrR = hdr.getBoundingClientRect();
+    const deviceR = summaryEl.querySelector(".case-meta-device").getBoundingClientRect();
+    return {
+      overflow: document.documentElement.scrollWidth > 640,
+      deviceInsideCard: deviceR.left >= hdrR.left && deviceR.right <= hdrR.right + 1,
+      summaryInsideCard: sr.right <= hdrR.right + 1,
+      countsVisibleExpanded: getComputedStyle(hdr.querySelector(".case-collapsed-summary")).display !== "none",
+    };
+  })()`);
+  assert.deepEqual(narrowSummary, {
+    overflow: false,
+    deviceInsideCard: true,
+    summaryInsideCard: true,
+    countsVisibleExpanded: true,
+  });
+  await inspectShotPairs("640x480 dark");
+
+  // Resize back to 1280x840 and test Light theme + full Requirement 6 (Timeline Comments UI)
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+  await evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+  await inspectShotPairs("1280x840 light");
+
+  const commentsCheck = await evaluate(`(async () => {
+    const cards = [...document.querySelectorAll(".timeline .exhibit")];
+    const [c0, c2, c4] = [cards[0], cards[1], cards[2]];
+
+    // No comment icon SVG inside action buttons across all cards
+    const anyCommentActionIcon = [...document.querySelectorAll(".comment-actions svg")].length > 0;
+
+    // 0 comments card: ONLY left-aligned "댓글 달기", thread toggle hidden
+    const c0Actions = c0.querySelector(".comment-actions");
+    const c0Trigger = c0.querySelector(".comment-trigger");
+    const c0Toggle = c0.querySelector(".comment-thread-toggle");
+    const c0ZeroState = {
+      toggleHidden: c0Toggle.hidden,
+      triggerVisible: !c0Trigger.hidden,
+      triggerText: c0Trigger.textContent,
+      triggerOnLeft: Math.abs(c0Trigger.getBoundingClientRect().left - c0Actions.getBoundingClientRect().left) <= 2,
+      composerHidden: c0.querySelector(".comment-composer").hidden,
+      threadHidden: c0.querySelector(".comment-thread").hidden,
+    };
+
+    // 2 comments card: collapsed by default, left "댓글 2개 보기" + right "댓글 달기" on same row
+    const c2Actions = c2.querySelector(".comment-actions");
+    const c2Toggle = c2.querySelector(".comment-thread-toggle");
+    const c2Trigger = c2.querySelector(".comment-trigger");
+    const c2ToggleR = c2Toggle.getBoundingClientRect();
+    const c2TriggerR = c2Trigger.getBoundingClientRect();
+    const c2ActionsR = c2Actions.getBoundingClientRect();
+    const c2CollapsedState = {
+      toggleText: c2Toggle.textContent,
+      toggleAriaExpanded: c2Toggle.getAttribute("aria-expanded"),
+      triggerText: c2Trigger.textContent,
+      sameRow: Math.abs(c2ToggleR.top - c2TriggerR.top) <= 2,
+      toggleOnLeft: Math.abs(c2ToggleR.left - c2ActionsR.left) <= 2,
+      triggerOnRight: Math.abs(c2TriggerR.right - c2ActionsR.right) <= 2,
+      threadHidden: c2.querySelector(".comment-thread").hidden,
+    };
+
+    // Toggle 2 comments open & closed
+    c2Toggle.click();
+    const c2ExpandedState = {
+      toggleText: c2Toggle.textContent,
+      toggleAriaExpanded: c2Toggle.getAttribute("aria-expanded"),
+      threadVisible: !c2.querySelector(".comment-thread").hidden,
+      itemCount: c2.querySelectorAll(".comment").length,
+      hasAuthorAndTime: Boolean(c2.querySelector(".comment-author")?.textContent && c2.querySelector(".comment time")),
+      noOlderDetails: !c2.querySelector("details.comment-older"),
+    };
+    c2Toggle.click();
+    const c2ReCollapsed = c2.querySelector(".comment-thread").hidden && c2Toggle.getAttribute("aria-expanded") === "false";
+
+    // Click "댓글 달기" on 0-comment card -> opens composer & focuses textarea; submit -> auto-expands thread!
+    c0Trigger.click();
+    const c0Field = c0.querySelector(".comment-composer textarea");
+    const composerFocused = !c0.querySelector(".comment-composer").hidden && document.activeElement === c0Field;
+    c0Field.value = "Newly posted timeline comment";
+    c0Field.dispatchEvent(new Event("input", { bubbles: true }));
+    c0.querySelector(".comment-composer .comment-submit").click();
+    await new Promise((resolve) => {
+      const check = () => {
+        if (c0.querySelectorAll(".comment").length === 1 && !c0.querySelector(".comment-thread").hidden) resolve();
+        else setTimeout(check, 20);
+      };
+      check();
+    });
+    const postSubmitState = {
+      threadAutoExpanded: !c0.querySelector(".comment-thread").hidden,
+      toggleAriaExpanded: c0Toggle.getAttribute("aria-expanded"),
+      toggleText: c0Toggle.textContent,
+      composerClosed: c0.querySelector(".comment-composer").hidden,
+      bodyText: c0.querySelector(".comment-body").textContent,
+      authorText: c0.querySelector(".comment-author").textContent,
+    };
+
+    // 4+ comments card: collapsed by default -> expand -> shows "이전 댓글 2개 보기" + 2 recent comments -> open older shows all 4!
+    const c4Toggle = c4.querySelector(".comment-thread-toggle");
+    const c4InitialToggle = c4Toggle.textContent;
+    c4Toggle.click();
+    const olderDetails = c4.querySelector("details.comment-older");
+    const olderSummaryText = olderDetails?.querySelector("summary")?.textContent ?? null;
+    const olderInitiallyClosed = olderDetails ? !olderDetails.open : false;
+    const recentCount = c4.querySelectorAll(".comment-thread > .comment-list > .comment").length;
+    const olderCount = c4.querySelectorAll(".comment-older-list > .comment").length;
+    olderDetails?.querySelector("summary")?.click();
+    const olderOpened = Boolean(olderDetails?.open);
+
+    // Edit & Delete permissions preserved on newly posted comment
+    c0.querySelector(".comment-menu-button").click();
+    c0.querySelector('[data-action="edit"]').click();
+    const editInput = c0.querySelector(".comment-edit-form textarea");
+    editInput.value = "Edited timeline comment";
+    editInput.dispatchEvent(new Event("input", { bubbles: true }));
+    c0.querySelector(".comment-edit-form .comment-submit").click();
+    await new Promise((resolve) => {
+      const check = () => {
+        if (c0.querySelector(".comment-body")?.textContent === "Edited timeline comment") resolve();
+        else setTimeout(check, 20);
+      };
+      check();
+    });
+    const editedVisible = c0.querySelector(".comment-body").textContent === "Edited timeline comment";
+
+    // Zero inline style attributes on comment & shot-pair DOM nodes
+    const inlineStyleCount = document.querySelectorAll(".comments [style], .screenshot-pair [style], .case-metadata [style]").length;
+
+    return {
+      anyCommentActionIcon,
+      c0ZeroState,
+      c2CollapsedState,
+      c2ExpandedState,
+      c2ReCollapsed,
+      composerFocused,
+      postSubmitState,
+      c4InitialToggle,
+      olderSummaryText,
+      olderInitiallyClosed,
+      recentCount,
+      olderCount,
+      olderOpened,
+      editedVisible,
+      inlineStyleCount,
+    };
+  })()`);
+
+  assert.deepEqual(commentsCheck, {
+    anyCommentActionIcon: false,
+    c0ZeroState: {
+      toggleHidden: true,
+      triggerVisible: true,
+      triggerText: "댓글 달기",
+      triggerOnLeft: true,
+      composerHidden: true,
+      threadHidden: true,
+    },
+    c2CollapsedState: {
+      toggleText: "댓글 2개 보기",
+      toggleAriaExpanded: "false",
+      triggerText: "댓글 달기",
+      sameRow: true,
+      toggleOnLeft: true,
+      triggerOnRight: true,
+      threadHidden: true,
+    },
+    c2ExpandedState: {
+      toggleText: "댓글 접기",
+      toggleAriaExpanded: "true",
+      threadVisible: true,
+      itemCount: 2,
+      hasAuthorAndTime: true,
+      noOlderDetails: true,
+    },
+    c2ReCollapsed: true,
+    composerFocused: true,
+    postSubmitState: {
+      threadAutoExpanded: true,
+      toggleAriaExpanded: "true",
+      toggleText: "댓글 접기",
+      composerClosed: true,
+      bodyText: "Newly posted timeline comment",
+      authorText: "나",
+    },
+    c4InitialToggle: "댓글 4개 보기",
+    olderSummaryText: "이전 댓글 2개 보기",
+    olderInitiallyClosed: true,
+    recentCount: 2,
+    olderCount: 2,
+    olderOpened: true,
+    editedVisible: true,
+    inlineStyleCount: 0,
+  });
+
+  // Verify en and ja localizations of the new comment buttons & older summary
+  for (const [lang, expected] of [
+    ["en", { add: "Add comment", toggle2: "View 2 comments", toggle4: "View 4 comments", older: "View 2 older comments" }],
+    ["ja", { add: "コメントを追加", toggle2: "コメント2件を見る", toggle4: "コメント4件を見る", older: "以前のコメント2件を見る" }],
+  ]) {
+    await send("Page.navigate", { url: `${url}?lang=${lang}#case/${RUN_DETAIL}` });
+    await waitFor('document.querySelectorAll(".exhibit").length === 6 && document.querySelector(".comment-trigger:not(:disabled)")');
+    const locData = await evaluate(`(() => {
+      const cards = [...document.querySelectorAll(".timeline .exhibit")];
+      const toggle4 = cards[2].querySelector(".comment-thread-toggle").textContent;
+      cards[2].querySelector(".comment-thread-toggle").click();
+      return {
+        add: cards[0].querySelector(".comment-trigger").textContent,
+        toggle2: cards[1].querySelector(".comment-thread-toggle").textContent,
+        toggle4,
+        older: cards[2].querySelector("details.comment-older summary").textContent,
+      };
+    })()`);
+    assert.equal(locData.add, expected.add, `${lang} addComment`);
+    assert.equal(locData.toggle2, expected.toggle2, `${lang} viewComments (2)`);
+    assert.equal(locData.toggle4, expected.toggle4, `${lang} viewComments (4)`);
+    assert.equal(locData.older, expected.older, `${lang} viewOlderComments`);
+  }
+
+  assert.deepEqual(await evaluate("window.__cspViolations"), []);
 });
