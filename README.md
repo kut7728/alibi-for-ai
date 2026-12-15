@@ -12,25 +12,34 @@
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/README.ja.md">日本語</a>
 </p>
 
-<p align="center"><strong>Record and share test evidence from your AI coding agent.</strong></p>
+<p align="center"><strong>Alibai is a macOS desktop app that collects and reviews AI coding agent test captures and before/after visual proof from all your projects, repositories, and Git worktrees on this Mac — all in one place.</strong></p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/alibai"><img alt="Latest npm version" src="https://img.shields.io/npm/v/alibai?color=F2C230&amp;labelColor=14171D&amp;label=npm%20version"></a>
-  <a href="https://github.com/kut7728/alibi-for-ai/releases"><img alt="Latest GitHub release" src="https://img.shields.io/github/v/release/kut7728/alibi-for-ai?color=F2C230&amp;labelColor=14171D&amp;label=GitHub%20release"></a>
+  <a href="https://github.com/kut7728/alibi-for-ai/releases/download/desktop-v0.2.1/Alibai_0.2.1_universal.dmg">
+    <img alt="Download Alibai for macOS (Universal DMG)" src="https://img.shields.io/badge/Download_for_macOS-Universal_DMG-B8431C?style=for-the-badge&amp;logo=apple&amp;logoColor=white&amp;labelColor=14171D">
+  </a>
+</p>
+
+<p align="center">
+  macOS 12+ · Apple Silicon &amp; Intel (Universal) · Signed &amp; Notarized ·
+  <a href="https://github.com/kut7728/alibi-for-ai/releases">All releases</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/kut7728/alibi-for-ai/releases"><img alt="Latest macOS app version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fkut7728%2Falibi-for-ai%2Freleases%2Fdownload%2Fdesktop-latest%2Flatest.json&amp;query=%24.version&amp;prefix=v&amp;color=F2C230&amp;labelColor=14171D&amp;label=macOS%20app"></a>
   <a href="https://github.com/kut7728/alibi-for-ai/actions/workflows/ci.yml"><img alt="GitHub Actions CI status" src="https://github.com/kut7728/alibi-for-ai/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <img alt="Requires Node.js 22 or later" src="https://img.shields.io/badge/node-%E2%89%A522-4A5161?labelColor=14171D&amp;label=Node.js">
-  <img alt="Viewer languages are English, Korean, and Japanese" src="https://img.shields.io/badge/viewer-EN%20%C2%B7%20%ED%95%9C%20%C2%B7%20%E6%97%A5-4A5161?labelColor=14171D&amp;label=Viewer">
+  <img alt="App languages are English, Korean, and Japanese" src="https://img.shields.io/badge/app-EN%20%C2%B7%20%ED%95%9C%20%C2%B7%20%E6%97%A5-4A5161?labelColor=14171D&amp;label=App">
   <a href="https://github.com/kut7728/alibi-for-ai/blob/main/LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-4A5161?labelColor=14171D&amp;label=License"></a>
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Sample Flutter notifications screen review in Alibai: the timeline shows a supplied Figma frame alongside Before and After screenshots, then opens a full-screen view with the Figma frame on the left and a Before/After slider on the right." width="1120" height="960">
+  <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/hero.gif" alt="Alibai macOS desktop app collecting test captures from multiple local projects in one window and comparing before-and-after UI screenshots with an interactive slider." width="1120">
 </p>
 
 <p align="center">
-  Sample recording above ·
-  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en">Explore public demo cases</a> ·
-  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">Earlier evidence walkthrough (MP4)</a>
+  Alibai macOS desktop app reviewing captures across projects ·
+  <a href="https://kut7728.github.io/alibi-for-ai/?lang=en">Explore interactive web demo</a> ·
+  <a href="https://github.com/kut7728/alibi-for-ai/blob/main/docs/assets/hero.mp4?raw=true">Watch walkthrough (MP4)</a>
 </p>
 
 <details>
@@ -43,20 +52,49 @@
 
 </details>
 
+<a name="quick-start"></a>
+
+## Install & set up
+
+1. **Download the macOS installer.** Download **[Alibai for macOS (Universal DMG)](https://github.com/kut7728/alibi-for-ai/releases/download/desktop-v0.2.1/Alibai_0.2.1_universal.dmg)** (or choose a release from [GitHub Releases](https://github.com/kut7728/alibi-for-ai/releases)). Requires **macOS 12.0 or later** (Universal binary for Apple Silicon and Intel, Developer ID signed and Apple notarized).
+2. **Drag to Applications and launch.** Open the `.dmg`, drag **Alibai.app** into **Applications**, and open **Alibai**.
+3. **Install the CLI and agent skills from inside the app.** First-run onboarding (and **Settings** anytime via `⌘,` or the menubar tray) sets everything up in one flow:
+   - **Install the `alibai` CLI** (`Settings → CLI`): links the bundled `alibai` command for your terminals and AI coding agents, and lets you check for and install signed CLI updates directly inside the app.
+   - **Install AI agent skills** (`Settings → Agents`): installs the Alibai skill to the shared `~/.agents/skills` path or dedicated paths across supported agents (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, GitHub Copilot CLI, OpenCode, Cline, Kiro, and more).
+   - **Save shared test device presets** (`Settings → Test Devices`): pick iOS simulators, Android emulators, and web viewport widths once on this Mac (`~/.config/alibai/config.json`) so every repository and Git worktree reuses them.
+   - **Run your first review**: copy the starter prompt to your AI coding agent and watch new cases appear live in the desktop app.
+
+<a name="try-the-example"></a>
+
+### Try a quick case from the terminal
+
+After installing the `alibai` CLI from the Alibai desktop app, you can ask your AI agent to *"test this with alibai"*—or record a sample logic check from any Git working tree:
+
+```sh
+alibai run start --title "Cart total rounding"
+alibai check --target calcTotal --input '[0.1,0.2]' --before 0.30000000000000004 --after 0.3 --expected 0.3 --result pass
+alibai run end --verdict pass --summary "The cart total rounds to 0.30."
+alibai open
+```
+
+The recorded case appears automatically in the Alibai desktop app (`alibai open` brings the app forward via `alibai://`). For a case with screenshots, see the [cart example](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#try-the-cart-example).
+
 ## Why Alibai?
 
-AI agents now write and test more code, faster, than a person can check. The bottleneck is no longer the work but the human review of it. When your agent says "Tests passed!", Alibai has it capture each step and compare before and after where it matters, so you can confirm the result is what you wanted by looking at the comparisons alone.
+AI coding agents now write and test more code, faster, than a person can manually check—often across multiple repositories, branches, and Git worktrees at once. The bottleneck is no longer generating changes, but reviewing whether they actually work. When your agent says *"Tests passed!"*, Alibai has it capture each step and compare before and after where it matters, then brings every case into one macOS desktop app so you can verify results visually at a glance.
 
-- Compare before-and-after UI screenshots with a slider. Review logic checks alongside their inputs, results, and expected values.
-- Review each test run as a case in a local-only browser viewer with English, Korean, and Japanese interfaces. Its summary groups the verdict and counts above the evidence timeline.
-- Comment on individual exhibits and send managers or clients a report containing the evidence they need.
+- **One desktop app for every project on your Mac:** Every test run recorded with Alibai across different projects, repositories, and linked Git worktrees lands in centralized local storage (`~/.local/share/alibai/runs/`) and refreshes live in one native macOS window, with a menubar tray for recent cases and click-to-open macOS notifications.
+- **Strictly local on this Mac:** Alibai collects only the captures and checks recorded through Alibai on your machine—there is no cloud upload, no remote auto-sync across devices, and no background capture of arbitrary OS screenshots.
+- **Before/after visual proof & logic checks:** Inspect UI screenshots with a before-and-after slider, compare against Figma frames, group captures across devices/OS versions/viewport widths, and review logic check inputs, results, and expected values side by side.
+- **Comment and export shareable reports:** Comment on individual exhibits and export selected evidence as a self-contained HTML report or native macOS PDF. Available in English, Korean, and Japanese.
 
 ## Use cases
 
 | When | What you get | Ask your agent |
 | --- | --- | --- |
+| Working across multiple repos or worktrees | Every agent's captures and verdicts collected in one macOS desktop app, filterable by project | "Test this branch's changes with alibai." |
 | Your agent says "fixed it" | Before-and-after screenshots and check results from reproducing the change, not just a claim | "Reproduce the bug and test the fix with alibai." |
-| Reporting a fix to a manager or client | Selected exhibits with your comments, saved as one PDF or HTML file | "Test the login fix with alibai." |
+| Reporting a fix to a manager or client | Selected exhibits with your comments, exported as one PDF or HTML file | "Test the login fix with alibai." |
 | Reviewing a UI pull request | A PDF report of the changed screens to attach to the pull request | "Test the screens changed in this branch with alibai." |
 | Checking a Flutter app for regressions | The same scenario captured on the base and current code on an iOS simulator or Android emulator | "Test the checkout flow on the iOS simulator with alibai." |
 | Changing calculation or validation logic | Return values or errors for the same inputs before and after, next to the expected value | "Test the discount calculation with alibai, including invalid input." |
@@ -70,61 +108,21 @@ Real example: a design refresh of an iOS app, with 7 screens in light and dark m
   <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/example-ios-design.png" alt="Before-and-after slider for a word detail screen: the light screen before the change and the dark mode screen after it" width="450">
 </p>
 
-## Quick start
-
-### macOS Desktop App (recommended on macOS)
-
-Download the latest signed macOS app from [GitHub Releases](https://github.com/kut7728/alibi-for-ai/releases), move `Alibai.app` into `/Applications`, and launch it. First-run onboarding guides you through:
-
-1. **Linking the bundled `alibai` CLI** (automatically synced with app updates; detects existing npm CLI installs without overwriting them).
-2. **Installing the bundled agent skill** for Claude Code, Codex, Cursor, and Antigravity.
-3. **Choosing shared test device presets** stored in `~/.config/alibai/config.json` across every repository and worktree.
-4. **Running your first review** with a copyable agent prompt and live result arrival.
-
-You can reopen settings anytime with `⌘,` or from the menubar tray (**Settings…**).
-
-### Cross-platform CLI (Node.js / npm)
-
-On Linux, Windows, CI, or if you prefer npm on macOS, you’ll need Node.js 22 or later and Git.
-
-1. **Install the CLI and the agent skill.**
-
-   ```sh
-   npm i -g alibai
-   alibai skill install
-   ```
-
-2. **Record a sample logic check.** From any Git working tree, run the following commands.
-
-   ```sh
-   alibai run start --title "Cart total rounding"
-   alibai check --target calcTotal --input '[0.1,0.2]' --before 0.30000000000000004 --after 0.3 --expected 0.3 --result pass
-   alibai run end --verdict pass --summary "The cart total rounds to 0.30."
-   ```
-
-3. **Open the viewer.** Select **Cart total rounding** to see the verdict and the recorded check.
-
-   ```sh
-   alibai open
-   ```
-
-<a name="try-the-example"></a>
-
-To open recorded cases without a global install, run `npx alibai open` from any directory (or inside a Git working tree to focus that repository first). For a case with screenshots or a local build, see the [cart example](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#try-the-cart-example) and [source installation](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#install-from-source).
-
 ## Set up the agent skill
 
-The installer sets up the skill for detected Claude Code, Codex, Cursor, and Antigravity installations. Use `alibai skill install --agent codex` to select an agent (`claude`, `codex`, `cursor`, or `antigravity`) or add `--project` to install in the current Git work tree. Then ask your agent to “test this with alibai.” Claude Code also accepts `/alibai`. The bundled skill guides the agent to choose the evidence that fits the change—before-and-after UI captures, Figma design comparisons, logic or API checks, and multi-target runs—within a single case.
+Open **Settings → Agents** in the Alibai desktop app to install and keep the bundled Alibai skill up to date—either through the shared `~/.agents/skills` path or agent-specific directories across supported agents (including Claude Code, Codex, Cursor, Antigravity, Gemini CLI, GitHub Copilot CLI, OpenCode, Cline, Kiro, and more).
 
-For manual setup, use `alibai skill path` to locate `SKILL.md` and copy its enclosing `alibai` directory to your agent’s skills directory. If discovery is unavailable, [reference the bundled file in your project instructions](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks).
+Once installed, ask your agent to *"test this with alibai."* Claude Code also accepts `/alibai`. The bundled skill guides the agent to choose the evidence that fits the change—before-and-after UI captures, Figma design comparisons, logic or API checks, and multi-target runs—within a single case.
+
+From the terminal (using the CLI installed by the app), you can also manage skills per agent or per project with `alibai skill install --agent codex` or `--project`. For manual setup, use `alibai skill path` to locate `SKILL.md` or [reference the bundled file in your project instructions](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#agent-skill-fallbacks).
 
 <a name="review-evidence-in-the-browser"></a>
 
 ## Pick test targets
 
-Open **Test targets** in `alibai open`. Use **App devices** for iOS and Android device and OS combinations, or **Web widths** for browser viewport widths. Save your picks as a preset and choose a default for each tab. Presets are saved in a user-scoped shared config so every repository and Git worktree shares the same list. In the terminal, use `alibai devices` to list targets, `alibai devices pick` to select them interactively, `alibai devices save` to save from a script, or `alibai devices import` to import an existing `alibai.config.json`. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
+Open **Settings → Test Devices** (or **Test targets**) in the Alibai desktop app. Use **App devices** for iOS and Android device and OS combinations, or **Web widths** for browser viewport widths. Save your picks as a preset and choose a default for each tab. Presets are stored in a user-scoped shared config (`~/.config/alibai/config.json`) so every repository and Git worktree on this Mac shares the same list. In the terminal, use `alibai devices` to list targets, `alibai devices pick` to select them interactively, `alibai devices save` to save from a script, or `alibai devices import` to import an existing `alibai.config.json`. [Test target commands](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#discover-and-save-test-targets)
 
-If you ask the agent to test without saved presets or specified targets, it shows the available options and saves your selection as the default. After recording the result, it opens or reuses the project's local viewer and shares the URL. You can opt out of opening the viewer.
+If you ask the agent to test without saved presets or specified targets, it shows the available options and saves your selection as the default. After recording the result, the case appears live in Alibai (and `alibai open` focuses the desktop app).
 
 <img src="https://raw.githubusercontent.com/kut7728/alibi-for-ai/main/docs/assets/targets-1280-light.png" alt="App devices tab with iOS and Android device and OS grids" width="860">
 
@@ -150,13 +148,15 @@ For physical devices, split APKs, and web apps served by a local or hosted serve
 
 1. **Comment on an exhibit.** Use **Comment** or **⌘/Ctrl+Enter** to post. The **⋯** menu lets you edit or delete comments. Comments support **bold**, code, and links.
 2. **Choose what to share.** Check individual exhibits or use **Select all** above the timeline. The sticky toolbar at the bottom shows the selection count and lets you clear it.
-3. **Export the report.** Choose **HTML report** to download a self-contained file with the case summary, selected screenshots, logic checks, and comments. Choose **PDF**, then **Save as PDF** in the browser’s print dialog.
+3. **Export the report.** Choose **HTML report** to save a self-contained file (with **Reveal in Finder** in the desktop app) containing the case summary, selected screenshots, logic checks, and comments. Choose **PDF** to open the native macOS print dialog and save as PDF.
 
-Runs are stored centrally in `~/.local/share/alibai/runs/<run-id>/` (following `XDG_DATA_HOME`, `%LOCALAPPDATA%\alibai\runs` on Windows, or an absolute `ALIBAI_DATA_DIR`), so one `alibai open` viewer can browse and switch across every repository and linked Git worktree. To share a case itself, copy its `<run-id>/` folder (`run.json`, `screenshots/`, and any `comments.json`); the recipient can import it with `alibai runs import --from <path>` and open it with `alibai open`. Existing per-worktree `.alibai/runs/` folders can be imported explicitly without touching the originals using `alibai runs import`. Comments you write in the live demo stay in your browser.
+All runs recorded on this Mac are stored locally in `~/.local/share/alibai/runs/<run-id>/` (following `XDG_DATA_HOME` or an absolute `ALIBAI_DATA_DIR`), so the Alibai desktop app automatically collects and filters cases across every repository and linked Git worktree on your machine. To share a case itself with another person, copy its `<run-id>/` folder (`run.json`, `screenshots/`, and any `comments.json`); the recipient can import it with `alibai runs import --from <path>` and view it in Alibai. Existing per-worktree `.alibai/runs/` folders can be imported explicitly without touching the originals using `alibai runs import`. Comments you write in the live web demo stay in your browser.
 
 <a name="record-test-evidence"></a>
 
 ## Commands
+
+Once you install the `alibai` CLI from the Alibai desktop app (**Settings → CLI**), both your AI coding agents and terminal workflows can use these commands:
 
 | Command | Purpose |
 | --- | --- |
@@ -170,12 +170,17 @@ Runs are stored centrally in `~/.local/share/alibai/runs/<run-id>/` (following `
 | `alibai run end` | Save the verdict and summary. |
 | `alibai list` | List recorded cases (current repo by default, `--all` for all projects). |
 | `alibai runs import` | Import legacy `.alibai/runs/` or a shared run directory into central storage. |
-| `alibai open` | Open the viewer from any directory (hands off to the macOS desktop app via `alibai://` / `alibai://run/<id>` when installed; pass `--browser` to force the browser viewer). |
+| `alibai open` | Focus the Alibai desktop app via `alibai://` / `alibai://run/<id>` (pass `--browser` to open the local browser viewer instead). |
 | `alibai prune` | Preview or delete completed records by age or retention count (`--all` for all projects). |
 
-In the local viewer, delete completed records individually or select several from the case list. **Settings** shows the record count and storage used locally. Use `alibai prune --keep 25 --older-than 30d --dry-run` to preview deleting records older than 30 days while protecting the 25 newest completed records. [Local cleanup options](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)
+In Alibai, delete completed records individually or select several from the case list. **Settings** shows the local record count and storage used. Use `alibai prune --keep 25 --older-than 30d --dry-run` to preview deleting records older than 30 days while protecting the 25 newest completed records. [Local cleanup options](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md#clean-up-local-records)
 
 <a name="evidence-format-and-git-baseline"></a>
 <a name="development-and-testing"></a>
 
-See the [CLI reference](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md) for examples, options, and development setup. See the [run format](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md) for the [run schema (versions 1 and 2)](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json), Git snapshots, hashing, and locking. Changes by version are in the [changelog](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md).
+## Documentation & development
+
+- **CLI usage & options:** [CLI reference](https://github.com/kut7728/alibi-for-ai/blob/main/docs/cli.md)
+- **Run schema & Git snapshots:** [Run format](https://github.com/kut7728/alibi-for-ai/blob/main/docs/format.md) ([schema v1 & v2](https://github.com/kut7728/alibi-for-ai/blob/main/src/run.schema.json))
+- **Release history:** [Changelog](https://github.com/kut7728/alibi-for-ai/blob/main/CHANGELOG.md)
+- **Contributing & building from source:** [CONTRIBUTING.md](https://github.com/kut7728/alibi-for-ai/blob/main/CONTRIBUTING.md) · [Desktop build guide](https://github.com/kut7728/alibi-for-ai/blob/main/desktop/README.md)
