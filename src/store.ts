@@ -1,8 +1,8 @@
 import { constants, type BigIntStats, type Dirent } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { hasCode, readOptionalFile, readOptionalJson, saveJson, withDirectoryLock } from "./files";
 import { assertRun, parseJson, runId, stepScreenshots, type Run } from "./report";
 import { imageDimensions, screenshotDimensions, type ImageDimensions, type ImageFile } from "./screenshot";
@@ -59,6 +59,7 @@ export type RunItemsDeleteResult = {
   failedScreenshots: string[];
   failedScreenshotDetails: FailedScreenshotCleanup[];
   partialCleanupFailure: boolean;
+  pendingLeftovers: PendingCleanupLeftover[];
   warning?: string;
 };
 
@@ -117,8 +118,17 @@ export type RunCleanupSkipReason =
   | "symlink_boundary"
   | "pending_dir_replaced"
   | "modified_pending_artifact"
-  | "unexpected_pending_entry";
+  | "unexpected_pending_entry"
+  | "still_referenced";
 export type RunCleanupRemoved = { id: string; title: string; path: string; bytes: number };
+export type RunCleanupRestored = {
+  id: string;
+  runId: string;
+  title: string;
+  stagedPath: string;
+  originalPath: string;
+  relPath: string;
+};
 export type RunCleanupSkipped = { id: string; title?: string; path: string; reason: RunCleanupSkipReason };
 export type RunCleanupFailed = {
   id: string;
@@ -127,13 +137,26 @@ export type RunCleanupFailed = {
   code: "permission_denied" | "locked" | "failed";
   error: string;
 };
+export type PendingDisplacedFileInfo = {
+  relPath: string;
+  stagedPath: string;
+  originalPath: string;
+  restoreError: string;
+};
 export type PendingCleanupLeftover = {
   id: string;
   title: string;
   path: string;
+  kind?: "run" | "screenshot" | "displaced_recovery";
+  runId?: string;
+  relPath?: string;
+  stagedPath?: string;
+  originalPath?: string;
+  files?: PendingDisplacedFileInfo[];
 };
 export type RunCleanupResult = {
   removed: RunCleanupRemoved[];
+  restored: RunCleanupRestored[];
   skipped: RunCleanupSkipped[];
   failed: RunCleanupFailed[];
   pendingLeftovers: PendingCleanupLeftover[];
@@ -143,6 +166,7 @@ export type RunCleanupResult = {
 const PENDING_MANIFEST_FILE = "manifest.json";
 const PENDING_MANIFEST_LOCK = ".manifest.lock";
 const PENDING_MANIFEST_TMP_PATTERN = /^\.manifest\.json-[0-9a-f-]+\.tmp$/;
+const DELETE_CHECK_DIR_PATTERN = /^\.delete-check-[A-Za-z0-9._-]+$/;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const UINT_STRING_PATTERN = /^\d+$/;
 
@@ -163,9 +187,38 @@ type PendingCleanupManifestEntry = {
   files: Record<string, PendingManifestFileEntry>;
 };
 
+type PendingScreenshotManifestEntry = {
+  runId: string;
+  title: string;
+  relPath: string;
+  recordedAt: string;
+};
+
+type PendingDisplacedFileEntry = {
+  relPath: string;
+  stagedRelPath: string;
+  originalRelPath: string;
+  kind: "file" | "symlink";
+  sha256?: string;
+  size?: number;
+  restoreError: string;
+};
+
+type PendingDisplacedRecoveryEntry = {
+  id: string;
+  runId: string;
+  title: string;
+  stageDirRel: string;
+  recordedAt: string;
+  triggerError: string;
+  files: PendingDisplacedFileEntry[];
+};
+
 type PendingCleanupManifest = {
   version: 2;
   entries: Record<string, PendingCleanupManifestEntry>;
+  screenshots?: Record<string, PendingScreenshotManifestEntry>;
+  displaced?: Record<string, PendingDisplacedRecoveryEntry>;
 };
 
 function isSafeRelativeInventoryPath(rel: string): boolean {
@@ -219,6 +272,68 @@ function isPendingManifestEntry(id: string, value: unknown): value is PendingCle
   return true;
 }
 
+function isPendingScreenshotEntry(key: string, value: unknown): value is PendingScreenshotManifestEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entry = value as Partial<PendingScreenshotManifestEntry>;
+  return (
+    typeof entry.runId === "string" &&
+    entry.runId.length === 36 &&
+    runId.test(entry.runId) &&
+    typeof entry.title === "string" &&
+    typeof entry.relPath === "string" &&
+    SAFE_SCREENSHOT_REL_PATTERN.test(entry.relPath) &&
+    key === `${entry.runId}/${entry.relPath}` &&
+    typeof entry.recordedAt === "string"
+  );
+}
+
+function isPendingDisplacedFileEntry(
+  stageDirRel: string,
+  targetRunId: string,
+  value: unknown,
+): value is PendingDisplacedFileEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entry = value as Partial<PendingDisplacedFileEntry>;
+  if (
+    typeof entry.relPath !== "string" ||
+    !isSafeRelativeInventoryPath(entry.relPath) ||
+    entry.stagedRelPath !== `${stageDirRel}/${entry.relPath}` ||
+    entry.originalRelPath !== `${targetRunId}/${entry.relPath}` ||
+    (entry.kind !== "file" && entry.kind !== "symlink") ||
+    typeof entry.restoreError !== "string"
+  ) {
+    return false;
+  }
+  if (entry.sha256 !== undefined && (typeof entry.sha256 !== "string" || !SHA256_HEX_PATTERN.test(entry.sha256))) {
+    return false;
+  }
+  if (entry.size !== undefined && (typeof entry.size !== "number" || !Number.isInteger(entry.size) || entry.size < 0)) {
+    return false;
+  }
+  return true;
+}
+
+function isPendingDisplacedRecoveryEntry(id: string, value: unknown): value is PendingDisplacedRecoveryEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entry = value as Partial<PendingDisplacedRecoveryEntry>;
+  if (
+    entry.id !== id ||
+    typeof entry.runId !== "string" ||
+    entry.runId.length !== 36 ||
+    !runId.test(entry.runId) ||
+    typeof entry.title !== "string" ||
+    typeof entry.stageDirRel !== "string" ||
+    !DELETE_CHECK_DIR_PATTERN.test(entry.stageDirRel) ||
+    typeof entry.recordedAt !== "string" ||
+    typeof entry.triggerError !== "string" ||
+    !Array.isArray(entry.files) ||
+    entry.files.length === 0
+  ) {
+    return false;
+  }
+  return entry.files.every((file) => isPendingDisplacedFileEntry(entry.stageDirRel!, entry.runId!, file));
+}
+
 async function readPendingManifest(
   pendingRoot: string,
 ): Promise<
@@ -263,7 +378,42 @@ async function readPendingManifest(
     }
     entries[id] = entry;
   }
-  return { status: "ok", manifest: { version: 2, entries }, exists: true };
+  let screenshots: Record<string, PendingScreenshotManifestEntry> | undefined;
+  if (record.screenshots !== undefined) {
+    if (!record.screenshots || typeof record.screenshots !== "object" || Array.isArray(record.screenshots)) {
+      return { status: "invalid", path: manifestPath };
+    }
+    screenshots = {};
+    for (const [key, entry] of Object.entries(record.screenshots as Record<string, unknown>)) {
+      if (!isPendingScreenshotEntry(key, entry)) {
+        return { status: "invalid", path: manifestPath };
+      }
+      screenshots[key] = entry;
+    }
+  }
+  let displaced: Record<string, PendingDisplacedRecoveryEntry> | undefined;
+  if (record.displaced !== undefined) {
+    if (!record.displaced || typeof record.displaced !== "object" || Array.isArray(record.displaced)) {
+      return { status: "invalid", path: manifestPath };
+    }
+    displaced = {};
+    for (const [id, entry] of Object.entries(record.displaced as Record<string, unknown>)) {
+      if (id.length !== 36 || !runId.test(id) || !isPendingDisplacedRecoveryEntry(id, entry)) {
+        return { status: "invalid", path: manifestPath };
+      }
+      displaced[id] = entry;
+    }
+  }
+  return {
+    status: "ok",
+    manifest: {
+      version: 2,
+      entries,
+      ...(screenshots && Object.keys(screenshots).length > 0 ? { screenshots } : {}),
+      ...(displaced && Object.keys(displaced).length > 0 ? { displaced } : {}),
+    },
+    exists: true,
+  };
 }
 
 async function updatePendingManifest(
@@ -281,7 +431,16 @@ async function updatePendingManifest(
       }
       const changed = mutate(current.manifest);
       if (!changed) return;
-      if (Object.keys(current.manifest.entries).length === 0) {
+      if (current.manifest.screenshots && Object.keys(current.manifest.screenshots).length === 0) {
+        delete current.manifest.screenshots;
+      }
+      if (current.manifest.displaced && Object.keys(current.manifest.displaced).length === 0) {
+        delete current.manifest.displaced;
+      }
+      const hasEntries = Object.keys(current.manifest.entries).length > 0;
+      const hasScreenshots = Boolean(current.manifest.screenshots && Object.keys(current.manifest.screenshots).length > 0);
+      const hasDisplaced = Boolean(current.manifest.displaced && Object.keys(current.manifest.displaced).length > 0);
+      if (!hasEntries && !hasScreenshots && !hasDisplaced) {
         await rm(join(pendingRoot, PENDING_MANIFEST_FILE), { force: true });
       } else {
         await saveJson(pendingRoot, PENDING_MANIFEST_FILE, current.manifest);
@@ -522,6 +681,10 @@ export class RunStore {
     await rm(path, { force: false });
   }
 
+  protected async renamePath(from: string, to: string): Promise<void> {
+    await rename(from, to);
+  }
+
   constructor(dataDir: string = sharedDataDir()) {
     this.home = resolve(dataDir);
     this.runs = join(this.home, "runs");
@@ -595,10 +758,61 @@ export class RunStore {
         try {
           const st = await lstat(pendingRecord);
           if (!st.isSymbolicLink() && st.isDirectory()) {
-            leftovers.push({ id, title: entry.title, path: pendingRecord });
+            leftovers.push({ id, title: entry.title, path: pendingRecord, kind: "run", runId: id });
           }
         } catch {
           // Already absent on disk; omit from active leftovers.
+        }
+      }
+      for (const [key, entry] of Object.entries(manifestRead.manifest.screenshots ?? {})) {
+        const match = SAFE_SCREENSHOT_REL_PATTERN.exec(entry.relPath);
+        if (!match) continue;
+        const fullPath = join(this.runs, entry.runId, "screenshots", match[1]);
+        try {
+          const st = await lstat(fullPath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            leftovers.push({
+              id: key,
+              title: `${entry.title} (${basename(entry.relPath)})`,
+              path: fullPath,
+              kind: "screenshot",
+              runId: entry.runId,
+              relPath: entry.relPath,
+            });
+          }
+        } catch {
+          // Already absent on disk; omit from active leftovers.
+        }
+      }
+      for (const [id, entry] of Object.entries(manifestRead.manifest.displaced ?? {})) {
+        const presentFiles: PendingDisplacedFileInfo[] = [];
+        for (const file of entry.files) {
+          const stagedPath = join(this.runs, file.stagedRelPath);
+          const originalPath = join(this.runs, file.originalRelPath);
+          try {
+            await lstat(stagedPath);
+            presentFiles.push({
+              relPath: file.relPath,
+              stagedPath,
+              originalPath,
+              restoreError: file.restoreError,
+            });
+          } catch {
+            // Already moved/restored on disk.
+          }
+        }
+        if (presentFiles.length > 0) {
+          const stageDir = join(this.runs, entry.stageDirRel);
+          leftovers.push({
+            id,
+            title: entry.title,
+            path: stageDir,
+            kind: "displaced_recovery",
+            runId: entry.runId,
+            stagedPath: presentFiles[0].stagedPath,
+            originalPath: presentFiles[0].originalPath,
+            files: presentFiles,
+          });
         }
       }
       leftovers.sort((a, b) => a.id.localeCompare(b.id));
@@ -847,8 +1061,46 @@ export class RunStore {
       }
 
       const partialCleanupFailure = failedScreenshots.length > 0;
+      const pendingLeftovers: PendingCleanupLeftover[] = [];
+      if (partialCleanupFailure) {
+        const pendingRoot = join(this.runs, ".cleanup-pending");
+        const recordedAt = new Date().toISOString();
+        try {
+          await ensureDirectory(pendingRoot);
+          await updatePendingManifest(pendingRoot, (current) => {
+            if (!current.screenshots) current.screenshots = {};
+            for (const rel of failedScreenshots) {
+              const key = `${id}/${rel}`;
+              current.screenshots[key] = {
+                runId: id,
+                title: run.title,
+                relPath: rel,
+                recordedAt,
+              };
+            }
+            return true;
+          });
+          for (const rel of failedScreenshots) {
+            const match = SAFE_SCREENSHOT_REL_PATTERN.exec(rel);
+            if (!match) continue;
+            const full = join(verifiedDir, "screenshots", match[1]);
+            pendingLeftovers.push({
+              id: `${id}/${rel}`,
+              title: `${run.title} (${basename(rel)})`,
+              path: full,
+              kind: "screenshot",
+              runId: id,
+              relPath: rel,
+            });
+          }
+        } catch {
+          // Still return explicit partialCleanupFailure and failedScreenshotDetails even if manifest write fails.
+        }
+        this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
+      }
+
       const warning = partialCleanupFailure
-        ? `Removed ${itemIds.length} timeline item(s), but ${failedScreenshots.length} exclusive screenshot file(s) could not be deleted: ${failedScreenshots.join(", ")}.`
+        ? `Removed ${itemIds.length} timeline item(s), but ${failedScreenshots.length} exclusive screenshot file(s) could not be deleted: ${failedScreenshots.join(", ")}. Retry pending cleanup after unlocking permissions.`
         : undefined;
 
       return {
@@ -861,20 +1113,81 @@ export class RunStore {
         failedScreenshots,
         failedScreenshotDetails,
         partialCleanupFailure,
+        pendingLeftovers,
         ...(warning ? { warning } : {}),
       };
     }, false);
   }
 
   /**
+   * Re-scans ALL current runs and their timeline items on disk to verify whether
+   * a pending leftover screenshot file is still referenced by ANY item or run
+   * (same-run relative path match OR cross-run resolved path / device+inode match).
+   */
+  private async inspectScreenshotReferences(
+    targetRunId: string,
+    targetRelPath: string,
+    targetFullPath: string,
+    targetStat: BigIntStats,
+  ): Promise<"referenced" | "unreferenced" | "unverifiable"> {
+    const resolvedTarget = resolve(targetFullPath);
+    const ids = await this.recordIds();
+
+    // If the owning run directory still exists on disk, its run.json MUST be readable and valid
+    // before we ever unlink a screenshot inside it.
+    if (ids.includes(targetRunId)) {
+      const targetDir = join(this.runs, targetRunId);
+      try {
+        const { run } = await this.read(targetDir, targetRunId);
+        if (run.steps.some((step) => stepScreenshots(step).includes(targetRelPath))) {
+          return "referenced";
+        }
+      } catch (error) {
+        if (!hasCode(error, "ENOENT")) return "unverifiable";
+      }
+    }
+
+    for (const otherId of ids) {
+      const otherDir = join(this.runs, otherId);
+      let otherRun: Run;
+      try {
+        ({ run: otherRun } = await this.read(otherDir, otherId));
+      } catch {
+        continue;
+      }
+      for (const step of otherRun.steps) {
+        for (const ref of stepScreenshots(step)) {
+          if (otherId === targetRunId && ref === targetRelPath) {
+            return "referenced";
+          }
+          const refFull = resolve(otherDir, ref);
+          if (refFull === resolvedTarget) {
+            return "referenced";
+          }
+          try {
+            const refStat = await stat(refFull, { bigint: true });
+            if (refStat.dev === targetStat.dev && refStat.ino === targetStat.ino) {
+              return "referenced";
+            }
+          } catch {
+            // Missing or unreadable reference in another run cannot alias this file.
+          }
+        }
+      }
+    }
+    return "unreferenced";
+  }
+
+  /**
    * Tests moving every non-metadata entry (screenshots, subdirs' files, symlinks) out of `directory`
    * into a temporary sibling directory and back WITHOUT deleting any file.
-   * If any exclusive file cannot be moved (e.g. unwritable screenshots/ directory or immutable file),
-   * every already-moved entry is restored to its exact original path so the run remains 100% intact.
+   * If any exclusive file cannot be moved, every already-moved entry is restored to its exact original path.
+   * If restoring ANY moved file back to its original path fails, the staged copy is NEVER deleted:
+   * it is preserved intact on disk and recorded in `.cleanup-pending/manifest.json` for tracked recovery.
    */
-  private async verifyNonMetadataMovable(directory: string): Promise<string[]> {
+  private async verifyNonMetadataMovable(directory: string, id: string, title: string): Promise<string[]> {
     const symlinks: string[] = [];
-    const nonMetaRelPaths: string[] = [];
+    const nonMetaRelPaths: Array<{ rel: string; isSymlink: boolean }> = [];
 
     const collect = async (dir: string, relPrefix: string): Promise<void> => {
       const entries = await readdir(dir, { withFileTypes: true });
@@ -888,11 +1201,11 @@ export class RunStore {
         const st = await lstat(full);
         if (st.isSymbolicLink()) {
           symlinks.push(rel);
-          nonMetaRelPaths.push(rel);
+          nonMetaRelPaths.push({ rel, isSymlink: true });
         } else if (st.isDirectory()) {
           await collect(full, rel);
         } else {
-          nonMetaRelPaths.push(rel);
+          nonMetaRelPaths.push({ rel, isSymlink: false });
         }
       }
     };
@@ -901,25 +1214,112 @@ export class RunStore {
     if (!nonMetaRelPaths.length) return symlinks;
 
     const stageDir = await mkdtemp(join(this.runs, ".delete-check-"));
-    const moved: Array<{ from: string; to: string }> = [];
-    const restoreMoved = async () => {
+    const stageDirRel = basename(stageDir);
+    const moved: Array<{ rel: string; from: string; to: string; isSymlink: boolean }> = [];
+
+    const restoreMoved = async (triggerError?: unknown): Promise<void> => {
+      const unrestored: PendingDisplacedFileEntry[] = [];
       for (let i = moved.length - 1; i >= 0; i--) {
-        const { from, to } = moved[i];
-        await rename(to, from).catch(() => {});
+        const { rel, from, to, isSymlink } = moved[i];
+        try {
+          await this.renamePath(to, from);
+        } catch (restoreErr) {
+          // NEVER delete `to` or `stageDir` when rollback restore fails!
+          let sha256: string | undefined;
+          let size: number | undefined;
+          if (!isSymlink) {
+            const content = await readOptionalFile(to).catch(() => undefined);
+            if (content !== undefined) {
+              sha256 = createHash("sha256").update(content).digest("hex");
+              size = content.length;
+            }
+          }
+          unrestored.push({
+            relPath: rel,
+            stagedRelPath: `${stageDirRel}/${rel}`,
+            originalRelPath: `${id}/${rel}`,
+            kind: isSymlink ? "symlink" : "file",
+            ...(sha256 !== undefined ? { sha256 } : {}),
+            ...(size !== undefined ? { size } : {}),
+            restoreError: (restoreErr as Error).message,
+          });
+        }
       }
-      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+
+      if (unrestored.length === 0) {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+        return;
+      }
+
+      // Preserve every unrestored file on disk and record a tracked recovery entry in `.cleanup-pending/manifest.json`.
+      const recoveryId = randomUUID();
+      const recordedAt = new Date().toISOString();
+      const triggerMessage = triggerError instanceof Error ? triggerError.message : String(triggerError ?? "Rollback restore failed");
+      const recoveryEntry: PendingDisplacedRecoveryEntry = {
+        id: recoveryId,
+        runId: id,
+        title,
+        stageDirRel,
+        recordedAt,
+        triggerError: triggerMessage,
+        files: unrestored,
+      };
+      const pendingRoot = join(this.runs, ".cleanup-pending");
+      let manifestPersisted = false;
+      try {
+        await ensureDirectory(pendingRoot);
+        await updatePendingManifest(pendingRoot, (current) => {
+          if (!current.displaced) current.displaced = {};
+          current.displaced[recoveryId] = recoveryEntry;
+          return true;
+        });
+        manifestPersisted = true;
+      } catch {
+        // Even if persisting the manifest fails, NEVER delete the staged copies; report their exact location!
+      }
+
+      this.runCache.delete(id);
+      this.commentCache.delete(id);
+      this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
+
+      const displacedFiles: PendingDisplacedFileInfo[] = unrestored.map((file) => ({
+        relPath: file.relPath,
+        stagedPath: join(this.runs, file.stagedRelPath),
+        originalPath: join(this.runs, file.originalRelPath),
+        restoreError: file.restoreError,
+      }));
+      const pendingLeftover: PendingCleanupLeftover = {
+        id: recoveryId,
+        title,
+        path: stageDir,
+        kind: "displaced_recovery",
+        runId: id,
+        stagedPath: displacedFiles[0].stagedPath,
+        originalPath: displacedFiles[0].originalPath,
+        files: displacedFiles,
+      };
+      const fileSummary = displacedFiles.map((file) => `${file.relPath} (preserved at ${file.stagedPath})`).join(", ");
+      const recoveryNote = manifestPersisted
+        ? "Run pending cleanup recovery after restoring permissions to move the file(s) back to their original path."
+        : `Manual recovery needed from ${stageDir} (pending manifest could not be written).`;
+      throw new RunMutationError(
+        "pending_leftover",
+        500,
+        `Deletion of run ${id} failed and rollback could not restore ${unrestored.length} moved file(s): ${fileSummary}. The case is NOT intact while files remain displaced. ${recoveryNote}`,
+        pendingLeftover,
+      );
     };
 
     try {
-      for (const rel of nonMetaRelPaths) {
+      for (const { rel, isSymlink } of nonMetaRelPaths) {
         const from = join(directory, rel);
         const to = join(stageDir, rel);
         await mkdir(dirname(to), { recursive: true });
-        await rename(from, to);
-        moved.push({ from, to });
+        await this.renamePath(from, to);
+        moved.push({ rel, from, to, isSymlink });
       }
     } catch (error) {
-      await restoreMoved();
+      await restoreMoved(error);
       throw error;
     }
 
@@ -951,16 +1351,29 @@ export class RunStore {
           "pending_leftover",
           500,
           `A previous deletion attempt for run ${id} left pending files that must be retried first.`,
-          { id, title: run.title, path: pendingRecord },
+          { id, title: run.title, path: pendingRecord, kind: "run", runId: id },
+        );
+      }
+      const existingLeftovers = await this.listPendingLeftovers();
+      const existingDisplaced = existingLeftovers.find((item) => item.kind === "displaced_recovery" && item.runId === id);
+      if (existingDisplaced) {
+        throw new RunMutationError(
+          "pending_leftover",
+          500,
+          `Run ${id} has displaced files tracked for recovery at ${existingDisplaced.path}. Retry pending cleanup to restore them before deleting again.`,
+          existingDisplaced,
         );
       }
 
       // Phase 1: Reversible check while run.json & comments.json remain live and untouched.
-      // If any screenshot or non-metadata asset cannot be moved/deleted, everything is restored intact.
+      // If any file cannot be moved and all moved files restore cleanly, the case remains intact.
+      // If rollback restore fails for any moved file, verifyNonMetadataMovable preserves the staged file
+      // and throws an honest RunMutationError("pending_leftover") with tracked recovery metadata.
       let symlinks: string[];
       try {
-        symlinks = await this.verifyNonMetadataMovable(directory);
+        symlinks = await this.verifyNonMetadataMovable(directory, id, run.title);
       } catch (error) {
+        if (error instanceof RunMutationError) throw error;
         throw new RunMutationError(
           "failed",
           500,
@@ -987,12 +1400,15 @@ export class RunStore {
           if (st.isSymbolicLink()) await this.unlinkFile(linkPath);
         } catch (error) {
           if (!hasCode(error, "ENOENT")) {
-            await rename(pendingRecord, directory).catch(() => {});
+            const restored = await this.renamePath(pendingRecord, directory).then(() => true, () => false);
             await rmdir(pendingRoot).catch(() => {});
             throw new RunMutationError(
-              "failed",
+              restored ? "failed" : "pending_leftover",
               500,
-              `Could not remove link inside run ${id}; the case record was preserved intact: ${(error as Error).message}`,
+              restored
+                ? `Could not remove link inside run ${id}; the case record was preserved intact: ${(error as Error).message}`
+                : `Could not remove link inside run ${id} and could not restore the staged directory from ${pendingRecord}: ${(error as Error).message}`,
+              restored ? undefined : { id, title: run.title, path: pendingRecord, kind: "run", runId: id },
             );
           }
         }
@@ -1013,12 +1429,15 @@ export class RunStore {
       }
 
       if (inventory.status === "unsafe") {
-        await rename(pendingRecord, directory).catch(() => {});
+        const restored = await this.renamePath(pendingRecord, directory).then(() => true, () => false);
         await rmdir(pendingRoot).catch(() => {});
         throw new RunMutationError(
-          "failed",
+          restored ? "failed" : "pending_leftover",
           500,
-          `Could not safely verify files for run ${id} (${inventory.reason}); the case record was preserved intact.`,
+          restored
+            ? `Could not safely verify files for run ${id} (${inventory.reason}); the case record was preserved intact.`
+            : `Could not safely verify files for run ${id} (${inventory.reason}) and could not restore the staged directory from ${pendingRecord}.`,
+          restored ? undefined : { id, title: run.title, path: pendingRecord, kind: "run", runId: id },
         );
       }
 
@@ -1119,9 +1538,28 @@ export class RunStore {
     await rmdir(pendingRecord);
   }
 
+  private async removeEmptyDirsBottomUp(rootDir: string): Promise<void> {
+    const pruneDir = async (dir: string): Promise<void> => {
+      let entries: Dirent[];
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory() && !entry.isSymbolicLink()) {
+          await pruneDir(join(dir, entry.name));
+        }
+      }
+      await rmdir(dir).catch(() => {});
+    };
+    await pruneDir(rootDir);
+  }
+
   private async sweepPendingRuns(
     pendingRoot: string,
     removed: RunCleanupRemoved[],
+    restored: RunCleanupRestored[],
     skipped: RunCleanupSkipped[],
     failed: RunCleanupFailed[],
     pendingLeftovers: PendingCleanupLeftover[],
@@ -1198,7 +1636,7 @@ export class RunStore {
             code: isPerm ? "permission_denied" : "failed",
             error: (error as Error).message,
           });
-          pendingLeftovers.push({ id: name, title: manifestEntry.title, path: pendingRecord });
+          pendingLeftovers.push({ id: name, title: manifestEntry.title, path: pendingRecord, kind: "run", runId: name });
           blockedPendingIds.add(name);
           continue;
         }
@@ -1250,7 +1688,7 @@ export class RunStore {
             code: isPerm ? "permission_denied" : "failed",
             error: message,
           });
-          pendingLeftovers.push({ id: name, title: manifestEntry.title, path: pendingRecord });
+          pendingLeftovers.push({ id: name, title: manifestEntry.title, path: pendingRecord, kind: "run", runId: name });
           blockedPendingIds.add(name);
         }
       }
@@ -1271,6 +1709,375 @@ export class RunStore {
           }).catch(() => {});
         }
       }
+
+      // Sweep pending leftover exclusive screenshots from partial timeline deletion.
+      // Re-scans ALL current runs and timeline items BEFORE deleting each file so any
+      // newly-referenced screenshot is preserved untouched and cleared from pending.
+      const pendingScreenshots = Object.entries(manifest.screenshots ?? {}).sort(([a], [b]) => a.localeCompare(b));
+      for (const [key, entry] of pendingScreenshots) {
+        const match = SAFE_SCREENSHOT_REL_PATTERN.exec(entry.relPath);
+        if (!match) {
+          await updatePendingManifest(pendingRoot, (current) => {
+            if (!current.screenshots || !Object.hasOwn(current.screenshots, key)) return false;
+            delete current.screenshots[key];
+            return true;
+          }).catch(() => {});
+          continue;
+        }
+        const fullPath = join(this.runs, entry.runId, "screenshots", match[1]);
+        const titleLabel = `${entry.title} (${basename(entry.relPath)})`;
+        const runDir = await this.existingDirectory(entry.runId).catch(() => undefined);
+
+        const processScreenshot = async (): Promise<void> => {
+          let targetStat: BigIntStats;
+          try {
+            targetStat = await lstat(fullPath, { bigint: true });
+          } catch (error) {
+            if (hasCode(error, "ENOENT")) {
+              await updatePendingManifest(pendingRoot, (current) => {
+                if (!current.screenshots || !Object.hasOwn(current.screenshots, key)) return false;
+                delete current.screenshots[key];
+                return true;
+              }).catch(() => {});
+              return;
+            }
+            const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+            failed.push({
+              id: key,
+              title: titleLabel,
+              path: fullPath,
+              code: isPerm ? "permission_denied" : "failed",
+              error: (error as Error).message,
+            });
+            pendingLeftovers.push({
+              id: key,
+              title: titleLabel,
+              path: fullPath,
+              kind: "screenshot",
+              runId: entry.runId,
+              relPath: entry.relPath,
+            });
+            return;
+          }
+
+          if (targetStat.isSymbolicLink()) {
+            skipped.push({ id: key, title: titleLabel, path: fullPath, reason: "symlink_boundary" });
+            return;
+          }
+          if (!targetStat.isFile()) {
+            skipped.push({ id: key, title: titleLabel, path: fullPath, reason: "ownership_uncertain" });
+            return;
+          }
+
+          const refStatus = await this.inspectScreenshotReferences(entry.runId, entry.relPath, fullPath, targetStat);
+          if (refStatus === "unverifiable") {
+            skipped.push({ id: key, title: titleLabel, path: fullPath, reason: "invalid_run" });
+            return;
+          }
+          if (refStatus === "referenced") {
+            // Preserve the now-referenced file untouched and clear it from the pending list.
+            await updatePendingManifest(pendingRoot, (current) => {
+              if (!current.screenshots || !Object.hasOwn(current.screenshots, key)) return false;
+              delete current.screenshots[key];
+              return true;
+            });
+            skipped.push({ id: key, title: titleLabel, path: fullPath, reason: "still_referenced" });
+            return;
+          }
+
+          try {
+            await this.unlinkFile(fullPath);
+            await updatePendingManifest(pendingRoot, (current) => {
+              if (!current.screenshots || !Object.hasOwn(current.screenshots, key)) return false;
+              delete current.screenshots[key];
+              return true;
+            });
+            removed.push({ id: key, title: titleLabel, path: fullPath, bytes: Number(targetStat.size) });
+          } catch (error) {
+            if (hasCode(error, "ENOENT")) {
+              await updatePendingManifest(pendingRoot, (current) => {
+                if (!current.screenshots || !Object.hasOwn(current.screenshots, key)) return false;
+                delete current.screenshots[key];
+                return true;
+              }).catch(() => {});
+              return;
+            }
+            const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+            failed.push({
+              id: key,
+              title: titleLabel,
+              path: fullPath,
+              code: isPerm ? "permission_denied" : "failed",
+              error: (error as Error).message,
+            });
+            pendingLeftovers.push({
+              id: key,
+              title: titleLabel,
+              path: fullPath,
+              kind: "screenshot",
+              runId: entry.runId,
+              relPath: entry.relPath,
+            });
+          }
+        };
+
+        try {
+          if (runDir) {
+            await this.withRunLock(runDir, entry.runId, async () => {
+              await processScreenshot();
+            }, false);
+          } else {
+            await processScreenshot();
+          }
+        } catch (error) {
+          const message = (error as Error).message;
+          const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+          const isLocked = /locked|another process|busy/i.test(message);
+          failed.push({
+            id: key,
+            title: titleLabel,
+            path: fullPath,
+            code: isPerm ? "permission_denied" : isLocked ? "locked" : "failed",
+            error: message,
+          });
+          pendingLeftovers.push({
+            id: key,
+            title: titleLabel,
+            path: fullPath,
+            kind: "screenshot",
+            runId: entry.runId,
+            relPath: entry.relPath,
+          });
+        }
+      }
+
+      // Sweep displaced files tracked after a full-case deletion pre-check rollback failure.
+      // Restores displaced files back to their original paths while the run still exists
+      // (or safely cleans them up if the run is already gone). NEVER deletes an unrestored file!
+      const pendingDisplaced = Object.entries(manifest.displaced ?? {}).sort(([a], [b]) => a.localeCompare(b));
+      for (const [recoveryId, entry] of pendingDisplaced) {
+        const stageDir = join(this.runs, entry.stageDirRel);
+        const runDir = await this.existingDirectory(entry.runId).catch(() => undefined);
+
+        const processDisplaced = async (): Promise<void> => {
+          const remainingFiles: PendingDisplacedFileEntry[] = [];
+          const runStillLive = Boolean(
+            runDir &&
+            await lstat(join(runDir, "run.json")).then((st) => !st.isSymbolicLink() && st.isFile(), () => false),
+          );
+
+          for (const file of entry.files) {
+            const stagedFull = join(this.runs, file.stagedRelPath);
+            const originalFull = join(this.runs, file.originalRelPath);
+
+            let stagedStat: BigIntStats;
+            try {
+              stagedStat = await lstat(stagedFull, { bigint: true });
+            } catch (error) {
+              if (hasCode(error, "ENOENT")) {
+                // Already restored or removed earlier.
+                continue;
+              }
+              const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+              failed.push({
+                id: recoveryId,
+                title: entry.title,
+                path: stagedFull,
+                code: isPerm ? "permission_denied" : "failed",
+                error: (error as Error).message,
+              });
+              remainingFiles.push(file);
+              continue;
+            }
+
+            if (runStillLive) {
+              let origExists = false;
+              try {
+                await lstat(originalFull);
+                origExists = true;
+              } catch (error) {
+                if (!hasCode(error, "ENOENT")) {
+                  const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+                  failed.push({
+                    id: recoveryId,
+                    title: entry.title,
+                    path: originalFull,
+                    code: isPerm ? "permission_denied" : "failed",
+                    error: (error as Error).message,
+                  });
+                  remainingFiles.push(file);
+                  continue;
+                }
+              }
+
+              if (!origExists) {
+                try {
+                  await mkdir(dirname(originalFull), { recursive: true });
+                  await this.renamePath(stagedFull, originalFull);
+                  restored.push({
+                    id: recoveryId,
+                    runId: entry.runId,
+                    title: entry.title,
+                    stagedPath: stagedFull,
+                    originalPath: originalFull,
+                    relPath: file.relPath,
+                  });
+                } catch (error) {
+                  // NEVER delete `stagedFull` if restoring still fails!
+                  const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+                  failed.push({
+                    id: recoveryId,
+                    title: entry.title,
+                    path: stagedFull,
+                    code: isPerm ? "permission_denied" : "failed",
+                    error: (error as Error).message,
+                  });
+                  remainingFiles.push({ ...file, restoreError: (error as Error).message });
+                }
+              } else {
+                // Original path already exists: only remove staged copy if both are regular files with identical bytes.
+                let identical = false;
+                if (file.kind === "file" && stagedStat.isFile()) {
+                  const [stagedBytes, origBytes] = await Promise.all([
+                    readOptionalFile(stagedFull).catch(() => undefined),
+                    readOptionalFile(originalFull).catch(() => undefined),
+                  ]);
+                  if (stagedBytes && origBytes && stagedBytes.equals(origBytes)) {
+                    identical = true;
+                  }
+                }
+                if (identical) {
+                  try {
+                    await this.unlinkFile(stagedFull);
+                    removed.push({ id: recoveryId, title: entry.title, path: stagedFull, bytes: Number(stagedStat.size) });
+                  } catch (error) {
+                    const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+                    failed.push({
+                      id: recoveryId,
+                      title: entry.title,
+                      path: stagedFull,
+                      code: isPerm ? "permission_denied" : "failed",
+                      error: (error as Error).message,
+                    });
+                    remainingFiles.push(file);
+                  }
+                } else {
+                  skipped.push({ id: recoveryId, title: entry.title, path: stagedFull, reason: "modified_pending_artifact" });
+                  blockedPendingIds.add(entry.runId);
+                }
+              }
+            } else {
+              // The owning run no longer exists on disk: verify staged file before unlinking.
+              if (file.kind === "symlink") {
+                if (!stagedStat.isSymbolicLink()) {
+                  skipped.push({ id: recoveryId, title: entry.title, path: stagedFull, reason: "modified_pending_artifact" });
+                  continue;
+                }
+              } else {
+                if (stagedStat.isSymbolicLink() || !stagedStat.isFile()) {
+                  skipped.push({ id: recoveryId, title: entry.title, path: stagedFull, reason: "modified_pending_artifact" });
+                  continue;
+                }
+                if (file.sha256 !== undefined) {
+                  const content = await readOptionalFile(stagedFull).catch(() => undefined);
+                  if (!content || createHash("sha256").update(content).digest("hex") !== file.sha256) {
+                    skipped.push({ id: recoveryId, title: entry.title, path: stagedFull, reason: "modified_pending_artifact" });
+                    continue;
+                  }
+                }
+              }
+              try {
+                await this.unlinkFile(stagedFull);
+                removed.push({ id: recoveryId, title: entry.title, path: stagedFull, bytes: Number(stagedStat.size) });
+              } catch (error) {
+                if (!hasCode(error, "ENOENT")) {
+                  const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+                  failed.push({
+                    id: recoveryId,
+                    title: entry.title,
+                    path: stagedFull,
+                    code: isPerm ? "permission_denied" : "failed",
+                    error: (error as Error).message,
+                  });
+                  remainingFiles.push(file);
+                }
+              }
+            }
+          }
+
+          if (remainingFiles.length === 0) {
+            await this.removeEmptyDirsBottomUp(stageDir);
+            await updatePendingManifest(pendingRoot, (current) => {
+              if (!current.displaced || !Object.hasOwn(current.displaced, recoveryId)) return false;
+              delete current.displaced[recoveryId];
+              return true;
+            });
+            this.runCache.delete(entry.runId);
+            this.commentCache.delete(entry.runId);
+          } else {
+            await updatePendingManifest(pendingRoot, (current) => {
+              if (!current.displaced || !Object.hasOwn(current.displaced, recoveryId)) return false;
+              current.displaced[recoveryId] = { ...entry, files: remainingFiles };
+              return true;
+            }).catch(() => {});
+            const displacedInfos: PendingDisplacedFileInfo[] = remainingFiles.map((file) => ({
+              relPath: file.relPath,
+              stagedPath: join(this.runs, file.stagedRelPath),
+              originalPath: join(this.runs, file.originalRelPath),
+              restoreError: file.restoreError,
+            }));
+            pendingLeftovers.push({
+              id: recoveryId,
+              title: entry.title,
+              path: stageDir,
+              kind: "displaced_recovery",
+              runId: entry.runId,
+              stagedPath: displacedInfos[0].stagedPath,
+              originalPath: displacedInfos[0].originalPath,
+              files: displacedInfos,
+            });
+            blockedPendingIds.add(entry.runId);
+          }
+        };
+
+        try {
+          if (runDir) {
+            await this.withRunLock(runDir, entry.runId, async () => {
+              await processDisplaced();
+            }, false);
+          } else {
+            await processDisplaced();
+          }
+        } catch (error) {
+          const message = (error as Error).message;
+          const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+          const isLocked = /locked|another process|busy/i.test(message);
+          failed.push({
+            id: recoveryId,
+            title: entry.title,
+            path: stageDir,
+            code: isPerm ? "permission_denied" : isLocked ? "locked" : "failed",
+            error: message,
+          });
+          const displacedInfos: PendingDisplacedFileInfo[] = entry.files.map((file) => ({
+            relPath: file.relPath,
+            stagedPath: join(this.runs, file.stagedRelPath),
+            originalPath: join(this.runs, file.originalRelPath),
+            restoreError: file.restoreError,
+          }));
+          pendingLeftovers.push({
+            id: recoveryId,
+            title: entry.title,
+            path: stageDir,
+            kind: "displaced_recovery",
+            runId: entry.runId,
+            stagedPath: displacedInfos[0]?.stagedPath,
+            originalPath: displacedInfos[0]?.originalPath,
+            files: displacedInfos,
+          });
+          blockedPendingIds.add(entry.runId);
+        }
+      }
     } catch (error) {
       if (!hasCode(error, "ENOENT")) {
         const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
@@ -1286,11 +2093,13 @@ export class RunStore {
   }
 
   /**
-   * Deletes ONLY app-verified `.cleanup-pending/<id>` leftovers from an earlier failed cleanup.
-   * Never inspects or modifies live runs, skills, CLI links, or shared presets.
+   * Finishes ONLY app-verified `.cleanup-pending` leftovers (staged runs, leftover exclusive
+   * screenshots, and displaced rollback recovery files) from earlier failed operations.
+   * Never modifies unrelated live runs, skills, CLI links, or shared presets.
    */
   async cleanupPendingRuns(): Promise<RunCleanupResult> {
     const removed: RunCleanupRemoved[] = [];
+    const restored: RunCleanupRestored[] = [];
     const skipped: RunCleanupSkipped[] = [];
     const failed: RunCleanupFailed[] = [];
     const pendingLeftovers: PendingCleanupLeftover[] = [];
@@ -1301,15 +2110,15 @@ export class RunStore {
         const st = await lstat(dir);
         if (st.isSymbolicLink()) {
           skipped.push({ id: "*", path: dir, reason: "symlink_boundary" });
-          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+          return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: false };
         }
         if (!st.isDirectory()) {
           skipped.push({ id: "*", path: dir, reason: "ownership_uncertain" });
-          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+          return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: false };
         }
       } catch (error) {
         if (hasCode(error, "ENOENT")) {
-          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: true };
+          return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: true };
         }
         const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
         failed.push({
@@ -1318,7 +2127,7 @@ export class RunStore {
           code: isPerm ? "permission_denied" : "failed",
           error: (error as Error).message,
         });
-        return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+        return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: false };
       }
     }
 
@@ -1326,6 +2135,7 @@ export class RunStore {
     const pendingRootExists = await this.sweepPendingRuns(
       pendingRoot,
       removed,
+      restored,
       skipped,
       failed,
       pendingLeftovers,
@@ -1338,10 +2148,11 @@ export class RunStore {
     this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
     return {
       removed,
+      restored,
       skipped,
       failed,
       pendingLeftovers,
-      alreadyAbsent: removed.length === 0 && skipped.length === 0 && failed.length === 0,
+      alreadyAbsent: removed.length === 0 && restored.length === 0 && skipped.length === 0 && failed.length === 0,
     };
   }
 
@@ -1353,6 +2164,7 @@ export class RunStore {
    */
   async cleanupCompletedRuns(): Promise<RunCleanupResult> {
     const removed: RunCleanupRemoved[] = [];
+    const restored: RunCleanupRestored[] = [];
     const skipped: RunCleanupSkipped[] = [];
     const failed: RunCleanupFailed[] = [];
     const pendingLeftovers: PendingCleanupLeftover[] = [];
@@ -1363,15 +2175,15 @@ export class RunStore {
         const st = await lstat(dir);
         if (st.isSymbolicLink()) {
           skipped.push({ id: "*", path: dir, reason: "symlink_boundary" });
-          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+          return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: false };
         }
         if (!st.isDirectory()) {
           skipped.push({ id: "*", path: dir, reason: "ownership_uncertain" });
-          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+          return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: false };
         }
       } catch (error) {
         if (hasCode(error, "ENOENT")) {
-          return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: true };
+          return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: true };
         }
         const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
         failed.push({
@@ -1380,7 +2192,7 @@ export class RunStore {
           code: isPerm ? "permission_denied" : "failed",
           error: (error as Error).message,
         });
-        return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+        return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: false };
       }
     }
 
@@ -1389,7 +2201,7 @@ export class RunStore {
       entries = await readdir(this.runs, { withFileTypes: true });
     } catch (error) {
       if (hasCode(error, "ENOENT")) {
-        return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: true };
+        return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: true };
       }
       const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
       failed.push({
@@ -1398,7 +2210,7 @@ export class RunStore {
         code: isPerm ? "permission_denied" : "failed",
         error: (error as Error).message,
       });
-      return { removed, skipped, failed, pendingLeftovers, alreadyAbsent: false };
+      return { removed, restored, skipped, failed, pendingLeftovers, alreadyAbsent: false };
     }
 
     const blockedPendingIds = new Set<string>();
@@ -1407,6 +2219,7 @@ export class RunStore {
     let pendingRootExists = await this.sweepPendingRuns(
       pendingRoot,
       removed,
+      restored,
       skipped,
       failed,
       pendingLeftovers,
@@ -1558,7 +2371,7 @@ export class RunStore {
           error: message,
         });
         if (manifestRecorded && detachedPendingPath) {
-          pendingLeftovers.push({ id, title: detachedTitle, path: detachedPendingPath });
+          pendingLeftovers.push({ id, title: detachedTitle, path: detachedPendingPath, kind: "run", runId: id });
         }
       }
     }
@@ -1570,10 +2383,11 @@ export class RunStore {
     this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
     return {
       removed,
+      restored,
       skipped,
       failed,
       pendingLeftovers,
-      alreadyAbsent: removed.length === 0 && skipped.length === 0 && failed.length === 0,
+      alreadyAbsent: removed.length === 0 && restored.length === 0 && skipped.length === 0 && failed.length === 0,
     };
   }
 
