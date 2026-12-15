@@ -714,22 +714,24 @@ async function buildReport(run, exhibits, selected, groupBy) {
 }
 
 const AFTERPRINT_TIMEOUT_MS = 10_000;
+const DESKTOP_DOWNLOAD_TIMEOUT_MS = 8_000;
 let activePrintFrame = null;
 
 async function exportReport(run, exhibits, selected, print, groupBy) {
   const report = await buildReport(run, exhibits, selected, groupBy);
   if (!print) {
+    const filename = `alibai-${run.id.slice(0, 8)}.html`;
     const href = URL.createObjectURL(new Blob([report], { type: "text/html;charset=utf-8" }));
     const download = link("", href);
-    download.download = `alibai-${run.id.slice(0, 8)}.html`;
+    download.download = filename;
     download.click();
     setTimeout(() => URL.revokeObjectURL(href), 30_000);
-    return;
+    return { filename };
   }
 
   if (typeof desktopInvoke === "function") {
     await desktopInvoke("print_report_html", { html: report });
-    return;
+    return { printed: true };
   }
 
   if (activePrintFrame) {
@@ -791,3 +793,4 @@ async function exportReport(run, exhibits, selected, print, groupBy) {
   }
 }
 exportReport.afterprintTimeoutMs = AFTERPRINT_TIMEOUT_MS;
+exportReport.desktopDownloadTimeoutMs = DESKTOP_DOWNLOAD_TIMEOUT_MS;
