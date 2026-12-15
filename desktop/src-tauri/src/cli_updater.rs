@@ -11177,12 +11177,53 @@ mod tests {
                 "managed root protection must be reported in skipped"
             );
 
+            // Even with a matching user install receipt for the dangling terminal symlink,
+            // removing `~/.local/bin/alibai` succeeds cleanly while valid `versions/0.11.0`
+            // behind broken `current` is still preserved by default!
+            let user_receipt = crate::cli_install::CliInstallReceipt {
+                link_path: active_link.display().to_string(),
+                target_path: managed_current.display().to_string(),
+            };
+            let res_with_receipt = uninstall_cli_with_roots_receipt_path_and_runner(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&user_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                None,
+                &GlobalRootOwnershipPolicy::strict_root(),
+                Some(&user_receipt),
+                None,
+                None,
+                false,
+                false,
+                false,
+                true,
+                |_| panic!("no elevation"),
+            );
+            assert!(res_with_receipt.failed.is_empty());
+            assert!(
+                fs::symlink_metadata(&active_link).is_err(),
+                "receipt-backed user terminal symlink must be cleanly removable"
+            );
+            assert!(
+                v11_bin.is_file(),
+                "valid version 0.11.0 must remain preserved by default when current is broken"
+            );
+            assert!(
+                res_with_receipt.skipped.iter().any(|s| {
+                    s.path == user_managed.display().to_string()
+                        && s.reason == CliCleanupItemReason::OwnershipUncertain
+                }),
+                "preserved user managed root must be reported in skipped"
+            );
+
             // Also test direct external link into `versions/0.11.0/bin/alibai` while `current` points to `0.12.0`!
             let v12_bin = create_fake_binary(
                 &managed_cli_versions_dir(&user_managed).join("0.12.0/bin/alibai"),
                 "0.12.0",
             );
-            fs::remove_file(&active_link).unwrap();
             std::os::unix::fs::symlink(&v11_bin, &active_link).unwrap();
 
             let res2 = uninstall_cli_with_roots_receipt_path_and_runner(
@@ -11977,9 +12018,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn elevated_global_perl_uninstall_requires_proven_standalone_ref_for_broken_current_pruning() {
+    fn elevated_global_perl_uninstall_preserves_versions_behind_broken_current() {
         use crate::cli_install::{
             build_elevated_uninstall_shell_command_with_policy_and_lock, managed_cli_lock_path,
+            uninstall_cli_with_roots_receipt_path_and_runner, CliCleanupItemReason,
         };
         use std::os::unix::fs::PermissionsExt;
 
@@ -11990,6 +12032,8 @@ mod tests {
             &sandbox.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
             "0.10.0",
         );
+        let home_dir = sandbox.join("home");
+        let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
         let global_bin = sandbox.join("global-bin");
         fs::create_dir_all(&global_bin).unwrap();
         fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -12001,10 +12045,10 @@ mod tests {
         fs::set_permissions(global_managed.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&global_managed, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let v11_bin = create_fake_binary(
-            &managed_cli_versions_dir(&global_managed).join("0.11.0/bin/alibai"),
-            "0.11.0",
-        );
+        let v11_dir = managed_cli_versions_dir(&global_managed).join("0.11.0");
+        let v11_bin = create_fake_binary(&v11_dir.join("bin/alibai"), "0.11.0");
+        fs::set_permissions(&v11_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(v11_dir.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
         let global_current = managed_cli_current_link(&global_managed);
         // Broken `current` symlink while valid version 0.11.0 still exists!
         std::os::unix::fs::symlink(
@@ -12043,8 +12087,8 @@ mod tests {
         );
         assert!(fs::symlink_metadata(&global_current).is_ok());
 
-        // Case 2a: Removing an UNAUTHENTICATED dangling link (`active_link -> global_current`
-        // WITHOUT a matching safe `receipt.json`) MUST STILL protect valid version 0.11.0 (exit 79)!
+        // Case 2a: Removing an unauthenticated dangling link (`active_link -> global_current`
+        // without receipt) MUST STILL protect valid version 0.11.0 (exit 79)!
         std::os::unix::fs::symlink(&global_current, &active_link).unwrap();
         let cmd_unauth = build_elevated_uninstall_shell_command_with_policy_and_lock(
             &[(active_link.clone(), global_current.clone())],
@@ -12063,13 +12107,15 @@ mod tests {
         assert_eq!(
             out_unauth.status.code(),
             Some(79),
-            "unauthenticated dangling standalone link without receipt MUST exit 79 and protect valid versions (stderr: {})",
+            "unauthenticated dangling standalone link MUST exit 79 and protect valid versions (stderr: {})",
             String::from_utf8_lossy(&out_unauth.stderr)
         );
-        assert!(v11_bin.is_file(), "valid 0.11.0 must remain preserved without authenticated receipt");
+        assert!(fs::symlink_metadata(&active_link).is_err(), "expected dangling link itself was removed");
+        assert!(v11_bin.is_file(), "valid 0.11.0 must remain preserved when current is broken");
 
-        // Case 2b: Removing an AUTHENTICATED standalone round-trip link (`active_link -> global_current`
-        // matching safe `receipt.json`) permits cleanup of `global_managed` contents while preserving `.lock`!
+        // Case 2b: Preserve-by-default rule — EVEN with a matching safe `receipt.json`,
+        // when `current` is broken while valid versions exist, BOTH Perl AND Rust MUST remove
+        // only the owned terminal symlink and preserve `versions/0.11.0` untouched!
         std::os::unix::fs::symlink(&global_current, &active_link).unwrap();
         crate::cli_install::save_cli_install_receipt_to_path(
             &managed_cli_receipt_path(&global_managed),
@@ -12082,7 +12128,7 @@ mod tests {
             fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        let cmd_standalone = build_elevated_uninstall_shell_command_with_policy_and_lock(
+        let cmd_broken_with_receipt = build_elevated_uninstall_shell_command_with_policy_and_lock(
             &[(active_link.clone(), global_current.clone())],
             std::slice::from_ref(&active_link),
             Some(&global_managed),
@@ -12091,18 +12137,107 @@ mod tests {
             true,
         )
         .unwrap();
-        let out_standalone = Command::new("/bin/sh")
+        let out_broken_with_receipt = Command::new("/bin/sh")
             .arg("-c")
-            .arg(&cmd_standalone)
+            .arg(&cmd_broken_with_receipt)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_broken_with_receipt.status.code(),
+            Some(79),
+            "elevated Perl MUST preserve valid versions behind broken current even when receipt matches (stderr: {})",
+            String::from_utf8_lossy(&out_broken_with_receipt.stderr)
+        );
+        assert!(
+            fs::symlink_metadata(&active_link).is_err(),
+            "owned terminal symlink must still be cleanly removable"
+        );
+        assert!(
+            v11_bin.is_file(),
+            "valid version 0.11.0 must be preserved by default whenever current is broken"
+        );
+
+        // Same scenario through full Rust uninstall (receipt-backed dangling owned link + broken current):
+        std::os::unix::fs::symlink(&global_current, &active_link).unwrap();
+        let rust_broken_res = uninstall_cli_with_roots_receipt_path_and_runner(
+            &active_link,
+            Some(&sidecar),
+            std::slice::from_ref(&global_bin),
+            &[],
+            Some(&home_dir),
+            Some(&user_managed),
+            Some(&global_managed),
+            &policy,
+            None,
+            None,
+            None,
+            true,
+            true,
+            true,
+            true,
+            |shell_cmd| {
+                let out = Command::new("/bin/sh").arg("-c").arg(shell_cmd).output().unwrap();
+                if out.status.success() {
+                    ElevatedExecResult::Succeeded
+                } else {
+                    ElevatedExecResult::Failed(
+                        String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                    )
+                }
+            },
+        );
+        assert!(rust_broken_res.failed.is_empty(), "failed={:?}", rust_broken_res.failed);
+        assert!(
+            fs::symlink_metadata(&active_link).is_err(),
+            "Rust uninstall must cleanly remove receipt-backed owned terminal symlink"
+        );
+        assert!(
+            rust_broken_res
+                .removed
+                .iter()
+                .any(|item| item.path == active_link.display().to_string()),
+            "removed symlink must be reported in removed"
+        );
+        assert!(
+            v11_bin.is_file(),
+            "Rust uninstall must preserve valid version 0.11.0 when current is broken"
+        );
+        assert!(
+            rust_broken_res.skipped.iter().any(|s| {
+                s.path == global_managed.display().to_string()
+                    && s.reason == CliCleanupItemReason::OwnershipUncertain
+            }),
+            "preserved global managed root must be reported as skipped (OwnershipUncertain); skipped={:?}",
+            rust_broken_res.skipped
+        );
+
+        // Case 3: When `current` IS valid and confirmed (`global_current -> v11_bin`), normal
+        // uninstall cleanly removes BOTH the owned symlink AND `global_managed` versions while
+        // preserving `.lock`!
+        fs::remove_file(&global_current).unwrap();
+        std::os::unix::fs::symlink(&v11_bin, &global_current).unwrap();
+        std::os::unix::fs::symlink(&global_current, &active_link).unwrap();
+        let cmd_valid = build_elevated_uninstall_shell_command_with_policy_and_lock(
+            &[(active_link.clone(), global_current.clone())],
+            std::slice::from_ref(&active_link),
+            Some(&global_managed),
+            true,
+            &policy,
+            true,
+        )
+        .unwrap();
+        let out_valid = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd_valid)
             .output()
             .unwrap();
         assert!(
-            out_standalone.status.success(),
-            "authenticated standalone reference removal should permit pruning global managed contents (stderr: {})",
-            String::from_utf8_lossy(&out_standalone.stderr)
+            out_valid.status.success(),
+            "valid confirmed current with no remaining external references must uninstall cleanly (stderr: {})",
+            String::from_utf8_lossy(&out_valid.stderr)
         );
         assert!(fs::symlink_metadata(&active_link).is_err());
-        assert!(!v11_bin.exists(), "versions dir should be removed after authenticated standalone link removal");
+        assert!(!v11_bin.exists(), "versions dir should be removed when current is valid and confirmed");
         assert!(managed_cli_lock_path(&global_managed).is_file(), ".lock must be preserved");
 
         let _ = fs::remove_dir_all(&sandbox);

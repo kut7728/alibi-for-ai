@@ -3026,166 +3026,6 @@ fn matches_recorded_receipt(
         && raw_target == Path::new(&rec.target_path)
 }
 
-fn current_raw_target_is_managed_version_bin(
-    cur_raw: &Path,
-    managed_root: &Path,
-    root_canon: &Path,
-) -> bool {
-    let Some(raw_str) = cur_raw.to_str() else {
-        return false;
-    };
-    if raw_str.is_empty() || raw_str.ends_with('/') {
-        return false;
-    }
-    let check_rel = |rel: &str| -> bool {
-        let mut parts = rel.split('/');
-        let Some(ver) = parts.next() else {
-            return false;
-        };
-        let Some(bin) = parts.next() else {
-            return false;
-        };
-        let Some(exe) = parts.next() else {
-            return false;
-        };
-        parts.next().is_none()
-            && !ver.is_empty()
-            && ver != "."
-            && ver != ".."
-            && bin == "bin"
-            && exe == "alibai"
-    };
-    for prefix in [managed_root, root_canon] {
-        if let Some(prefix_str) = prefix.to_str() {
-            if !prefix_str.is_empty() {
-                let versions_prefix = format!("{prefix_str}/versions/");
-                if let Some(rel) = raw_str.strip_prefix(&versions_prefix) {
-                    if check_rel(rel) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    raw_str
-        .strip_prefix("versions/")
-        .is_some_and(check_rel)
-}
-
-/// Strictly proves whether a symlink at `link_path` (with `raw_target`) is an authenticated
-/// standalone CLI slot reference for `managed_root`, with exact 1:1 parity against
-/// `ELEVATED_GLOBAL_CLI_UNINSTALL_PERL::is_proven_standalone_slot_link`.
-///
-/// NEVER grants deletion exceptions from path-prefix-only or raw-parent-only matches:
-/// - Live link: MUST resolve canonically to `validated_managed_bin` (already verified for
-///   ownership, POSIX mode, macOS ACLs, containment, and execute bits).
-/// - Dangling link: MUST single-hop directly to the exact `<managed_root>/current` symlink inode
-///   (`lstat` `(dev, ino)` match + safe ownership/POSIX/ACLs), whose own target strictly points
-///   to `<managed_root>/versions/<ver>/bin/alibai`, AND MUST match the authenticated install
-///   receipt (`<global_root>/receipt.json` for global scope or `user_receipt` for user scope).
-fn is_proven_standalone_slot_link(
-    link_path: &Path,
-    raw_target: &Path,
-    managed_root: &Path,
-    validated_managed_bin: Option<&Path>,
-    global_policy: Option<&GlobalRootOwnershipPolicy>,
-    user_receipt: Option<&CliInstallReceipt>,
-) -> bool {
-    if let Some(policy) = global_policy {
-        if verify_global_managed_root_safe(managed_root, policy).is_err() {
-            return false;
-        }
-        if verify_global_link_path_safe(link_path, policy).is_err() {
-            return false;
-        }
-    }
-
-    match fs::canonicalize(link_path) {
-        Ok(resolved) => validated_managed_bin.is_some_and(|expected| resolved == expected),
-        Err(err)
-            if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory =>
-        {
-            let Some(raw_str) = raw_target.to_str() else {
-                return false;
-            };
-            if raw_str.is_empty() || raw_str.ends_with('/') {
-                return false;
-            }
-            let Ok(root_canon) = fs::canonicalize(managed_root) else {
-                return false;
-            };
-            let hop = if raw_target.is_absolute() {
-                raw_target.to_path_buf()
-            } else {
-                let Some(link_parent) = link_path.parent() else {
-                    return false;
-                };
-                link_parent.join(raw_target)
-            };
-            if hop.file_name().and_then(|n| n.to_str()) != Some(MANAGED_CLI_CURRENT_NAME) {
-                return false;
-            }
-            let Some(hop_parent_canon) = hop.parent().and_then(|p| fs::canonicalize(p).ok())
-            else {
-                return false;
-            };
-            if hop_parent_canon != root_canon {
-                return false;
-            }
-
-            let cur_path = managed_cli_current_link(managed_root);
-            let Ok(cur_meta) = fs::symlink_metadata(&cur_path) else {
-                return false;
-            };
-            if !cur_meta.file_type().is_symlink() {
-                return false;
-            }
-            if let Some(policy) = global_policy {
-                if check_unix_root_owned_and_not_group_world_writable(
-                    &cur_path, &cur_meta, policy, true,
-                )
-                .is_err()
-                {
-                    return false;
-                }
-            }
-
-            let Ok(hop_meta) = fs::symlink_metadata(&hop) else {
-                return false;
-            };
-            if !hop_meta.file_type().is_symlink() {
-                return false;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if hop_meta.dev() != cur_meta.dev() || hop_meta.ino() != cur_meta.ino() {
-                    return false;
-                }
-            }
-
-            let Ok(cur_raw) = fs::read_link(&cur_path) else {
-                return false;
-            };
-            if !current_raw_target_is_managed_version_bin(&cur_raw, managed_root, &root_canon) {
-                return false;
-            }
-
-            if let Some(policy) = global_policy {
-                let Ok(Some(global_rec)) =
-                    load_global_cli_install_receipt_with_policy(managed_root, policy)
-                else {
-                    return false;
-                };
-                matches_recorded_receipt(link_path, raw_target, Some(&global_rec))
-            } else {
-                matches_recorded_receipt(link_path, raw_target, user_receipt)
-            }
-        }
-        Err(_) => false,
-    }
-}
-
 /// Strictly proves whether a symlink at `candidate` is owned by THIS Alibai desktop app
 /// (either pointing live to the bundled sidecar or scope-appropriate validated standalone CLI,
 /// or matching an exact recorded install receipt when dangling).
@@ -7174,10 +7014,9 @@ use strict;
 use warnings;
 use Errno qw(ENOENT ENOTDIR);
 use Fcntl qw(:DEFAULT :flock :mode);
-use File::Basename qw(basename dirname);
+use File::Basename qw(dirname);
 use File::Path qw(remove_tree);
 use Cwd qw(abs_path);
-use JSON::PP qw(decode_json);
 
 umask 022;
 
@@ -7428,100 +7267,6 @@ sub validate_global_managed_current_bin {
     return $bin;
 }
 
-sub current_raw_target_is_managed_version_bin {
-    my ($cur_raw, $root, $root_abs) = @_;
-    return 0 unless (defined($cur_raw) && $cur_raw ne "" && $cur_raw !~ m{/$});
-    for my $prefix ($root, $root_abs) {
-        next unless (defined($prefix) && $prefix ne "");
-        if ($cur_raw =~ /^\Q$prefix\E\/versions\/([^\/]+)\/bin\/alibai$/) {
-            my $ver = $1;
-            return 1 if ($ver ne "" && $ver ne "." && $ver ne "..");
-        }
-    }
-    if ($cur_raw =~ /^versions\/([^\/]+)\/bin\/alibai$/) {
-        my $ver = $1;
-        return 1 if ($ver ne "" && $ver ne "." && $ver ne "..");
-    }
-    return 0;
-}
-
-sub slots_refer_to_same_path {
-    my ($a, $b) = @_;
-    return 0 unless (defined($a) && defined($b) && $a ne "" && $b ne "");
-    return 1 if $a eq $b;
-    my $ba = basename($a);
-    my $bb = basename($b);
-    return 0 unless ($ba eq $bb);
-    my $pa = abs_path(dirname($a));
-    my $pb = abs_path(dirname($b));
-    return (defined($pa) && defined($pb) && $pa eq $pb) ? 1 : 0;
-}
-
-sub global_receipt_matches_link {
-    my ($root, $link_path, $actual_raw) = @_;
-    my $rpath = "$root/receipt.json";
-    my @rst = lstat($rpath);
-    return 0 unless (@rst && !S_ISLNK($rst[2]) && S_ISREG($rst[2]) && $rst[7] <= 65536);
-    return 0 unless is_posix_and_acl_safe($rpath, 0);
-    sysopen(my $rfh, $rpath, O_RDONLY | O_NOFOLLOW) or return 0;
-    my @fst = stat($rfh);
-    if (!@fst || !S_ISREG($fst[2]) || $fst[0] != $rst[0] || $fst[1] != $rst[1] || $fst[7] > 65536) {
-        close($rfh);
-        return 0;
-    }
-    binmode($rfh);
-    my $raw = "";
-    my $n = read($rfh, $raw, 65537);
-    close($rfh);
-    return 0 unless (defined($n) && $n <= 65536);
-    my $parsed = eval { decode_json($raw) };
-    return 0 unless (defined($parsed) && ref($parsed) eq "HASH");
-    my $rec_link = $parsed->{linkPath};
-    my $rec_target = $parsed->{targetPath};
-    return 0 unless (defined($rec_link) && !ref($rec_link) && defined($rec_target) && !ref($rec_target));
-    return (slots_refer_to_same_path($link_path, $rec_link) && $rec_target eq $actual_raw) ? 1 : 0;
-}
-
-# Strict 1:1 parity with Rust `is_proven_standalone_slot_link`:
-# NEVER accepts path-prefix-only or raw-parent-only matches!
-# - Live link: MUST resolve to the strictly validated global standalone binary.
-# - Dangling link: MUST single-hop directly to the exact `<global_root>/current` symlink inode
-#   (verified via `lstat` `(dev, ino)` + safe ownership/POSIX/ACL), whose own target strictly
-#   points to `<global_root>/versions/<ver>/bin/alibai`, AND MUST match the authenticated
-#   root-owned/POSIX/ACL-safe `<global_root>/receipt.json`.
-sub is_proven_standalone_slot_link {
-    my ($link_path, $actual_raw, $root, $root_abs) = @_;
-    return 0 unless is_dir_chain_safe($root, 1);
-    return 0 unless is_posix_and_acl_safe($link_path, 1);
-
-    my $valid_bin = validate_global_managed_current_bin($root);
-    my $resolved_link = abs_path($link_path);
-    if (defined($resolved_link)) {
-        return (defined($valid_bin) && $resolved_link eq $valid_bin) ? 1 : 0;
-    }
-
-    return 0 unless (defined($actual_raw) && $actual_raw ne "" && $actual_raw !~ m{/$} && defined($root_abs));
-    my $hop = ($actual_raw =~ m{^/}) ? $actual_raw : (dirname($link_path) . "/" . $actual_raw);
-    my ($hop_parent, $hop_base) = ($hop =~ m{^(.*)/([^/]+)$});
-    return 0 unless (defined($hop_base) && $hop_base eq "current");
-    $hop_parent = "/" if (!defined($hop_parent) || $hop_parent eq "");
-    my $hop_parent_abs = abs_path($hop_parent);
-    return 0 unless (defined($hop_parent_abs) && $hop_parent_abs eq $root_abs);
-
-    my $cur_path = "$root/current";
-    my @cst = lstat($cur_path);
-    return 0 unless (@cst && S_ISLNK($cst[2]));
-    return 0 unless is_posix_and_acl_safe($cur_path, 1);
-
-    my @hst = lstat($hop);
-    return 0 unless (@hst && S_ISLNK($hst[2]) && $hst[0] == $cst[0] && $hst[1] == $cst[1]);
-
-    my $cur_raw = readlink($cur_path);
-    return 0 unless current_raw_target_is_managed_version_bin($cur_raw, $root, $root_abs);
-
-    return global_receipt_matches_link($root, $link_path, $actual_raw);
-}
-
 # Acquire the shared stable global scope flock with identical POSIX + macOS ACL + lock identity checks!
 # NEVER unlink `<global_root>/.lock` and NEVER delete `<global_root>` itself!
 my $enforce_global_security = (defined($global_root) && $global_root ne "") ? 1 : 0;
@@ -7578,11 +7323,6 @@ if ($enforce_global_security) {
 }
 
 # Remove each proven app-owned symlink ONLY if its target still matches inside the lock.
-# Track proven standalone-CLI reference removals separately from bundled-CLI symlink removals so
-# removing a bundled symlink alone NEVER unlocks pruning valid versions behind a broken `current`!
-my $root_abs_for_links = ($enforce_global_security && lstat($global_root)) ? abs_path($global_root) : undef;
-my $removed_links_count = 0;
-my $removed_standalone_links_count = 0;
 my $i = 0;
 while ($i + 1 < scalar(@link_args)) {
     my $link_path = $link_args[$i];
@@ -7601,24 +7341,14 @@ while ($i + 1 < scalar(@link_args)) {
     if (!defined($actual_raw) || $actual_raw ne $expected_raw) {
         fail(75, "Target CLI link changed before uninstall; refusing to remove");
     }
-    my $is_standalone_ref = 0;
-    if ($enforce_global_security) {
-        $is_standalone_ref = is_proven_standalone_slot_link(
-            $link_path,
-            $actual_raw,
-            $global_root,
-            $root_abs_for_links,
-        );
-    }
     unlink($link_path) or fail(1, "Failed to remove CLI symlink $link_path: $!");
-    $removed_links_count++;
-    $removed_standalone_links_count++ if $is_standalone_ref;
 }
 
 # Before clearing standalone CLI contents inside global_root, RE-VERIFY INSIDE THE LOCK that:
 # 1. ZERO remaining external candidate links reference global_root (or fail inspection)
-# 2. `current` is NOT broken while valid versions exist without a proven STANDALONE reference removal
-# Protect valid versions & managed files whenever external references cannot be safely ruled out!
+# 2. No unresolved pending swap journal exists
+# 3. Whenever valid versions exist, `current` is strictly valid/confirmed (preserve by default!)
+# Protect valid versions & managed files whenever external references or active state are uncertain!
 if ($remove_contents eq "1" && $enforce_global_security) {
     my @rst = lstat($global_root);
     if (@rst) {
@@ -7656,8 +7386,8 @@ if ($remove_contents eq "1" && $enforce_global_security) {
         if (lstat("$global_root/.pending-swap.json")) {
             fail(79, "Protected global CLI managed directory because an unresolved pending swap journal exists");
         }
-        if (has_valid_version_dir($global_root) && !defined(validate_global_managed_current_bin($global_root)) && $removed_standalone_links_count == 0) {
-            fail(79, "Protected global CLI managed directory because current pointer is broken or unsafe while valid versions exist without removing a proven standalone CLI slot");
+        if (has_valid_version_dir($global_root) && !defined(validate_global_managed_current_bin($global_root))) {
+            fail(79, "Protected global CLI managed directory because current pointer is broken or unsafe while valid versions exist");
         }
 
         opendir(my $dh, $global_root)
@@ -8508,8 +8238,6 @@ where
     let mut failed_depends_on_global_managed = false;
     let mut uncertain_user_skipped = user_pending_swap_unresolved;
     let mut uncertain_global_skipped = false;
-    let mut removed_user_standalone_link = false;
-    let mut removed_global_standalone_link = false;
     let mut pending_elevated_links: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
 
     for candidate in &candidates {
@@ -8654,28 +8382,6 @@ where
                         || global_managed_root_canon.as_deref().is_some_and(|mrc| {
                             proven_target.starts_with(mrc) || raw_target.starts_with(mrc)
                         });
-                    // Strict deletion-exception proof (1:1 parity with elevated Perl uninstall):
-                    // NEVER unlocks broken-`current` pruning from path-prefix-only matches!
-                    let proven_user_standalone_slot = user_managed_root.is_some_and(|mr| {
-                        is_proven_standalone_slot_link(
-                            candidate,
-                            &raw_target,
-                            mr,
-                            user_managed_canonical.as_deref(),
-                            None,
-                            effective_user_receipt,
-                        )
-                    });
-                    let proven_global_standalone_slot = global_managed_root.is_some_and(|mr| {
-                        is_proven_standalone_slot_link(
-                            candidate,
-                            &raw_target,
-                            mr,
-                            global_managed_canonical.as_deref(),
-                            Some(global_ownership_policy),
-                            None,
-                        )
-                    });
 
                     // NEVER remove a global link unprivileged when we do not hold the global lock!
                     if candidate_scope == CliInstallScope::Global && global_elevated_only {
@@ -8687,9 +8393,6 @@ where
                             )
                             .is_ok()
                         {
-                            if proven_global_standalone_slot {
-                                removed_global_standalone_link = true;
-                            }
                             pending_elevated_links.push((
                                 candidate.clone(),
                                 raw_target,
@@ -8714,12 +8417,6 @@ where
 
                     match fs::remove_file(candidate) {
                         Ok(()) => {
-                            if proven_user_standalone_slot {
-                                removed_user_standalone_link = true;
-                            }
-                            if proven_global_standalone_slot {
-                                removed_global_standalone_link = true;
-                            }
                             removed.push(CliCleanupRemovedItem {
                                 path: candidate.display().to_string(),
                                 target: Some(proven_target.display().to_string()),
@@ -8735,9 +8432,6 @@ where
                                 )
                                 .is_ok()
                             {
-                                if proven_global_standalone_slot {
-                                    removed_global_standalone_link = true;
-                                }
                                 pending_elevated_links.push((
                                     candidate.clone(),
                                     raw_target,
@@ -8852,14 +8546,13 @@ where
         });
     }
 
-    // Conservative protection check: NEVER clear a managed root if ANY remaining external link
-    // could still reference it, if any uncertain link in its scope was skipped, OR if `current`
-    // is broken while valid versions still exist and no proven standalone link was removed!
+    // Preserve-by-default protection check: NEVER clear a managed root if ANY remaining external
+    // link could still reference it, if any uncertain link in its scope was skipped, if a pending
+    // swap journal exists, OR if `current` is broken/missing/unsafe while valid versions exist!
     let managed_root_must_be_protected = |root: &Path,
                                           is_global: bool,
                                           failed_dep: bool,
                                           uncertain_skipped: bool,
-                                          removed_standalone: bool,
                                           pending_links: &[(PathBuf, PathBuf, PathBuf)]|
      -> bool {
         if failed_dep || uncertain_skipped {
@@ -8922,7 +8615,7 @@ where
         } else {
             validate_managed_cli(Some(root), false).is_some()
         };
-        if managed_root_has_valid_version(root) && !current_valid && !removed_standalone {
+        if managed_root_has_valid_version(root) && !current_valid {
             return true;
         }
         false
@@ -8938,7 +8631,6 @@ where
                     false,
                     failed_depends_on_user_managed,
                     uncertain_user_skipped,
-                    removed_user_standalone_link,
                     &[],
                 ) {
                     skipped.push(CliCleanupSkippedItem {
@@ -8988,7 +8680,6 @@ where
                     true,
                     failed_depends_on_global_managed,
                     uncertain_global_skipped,
-                    removed_global_standalone_link,
                     &pending_elevated_links,
                 ) {
                     skipped.push(CliCleanupSkippedItem {
