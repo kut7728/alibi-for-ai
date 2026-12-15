@@ -1588,15 +1588,16 @@
       if (state.cliUpdaterBusyLocal || isCliUpdaterBusyPhase(state.cliUpdaterStatus?.phase) || state.cliBusy || state.cleanupBusy) {
         return;
       }
-      const needsOneTimeElevation = Boolean(
-        state.cliUpdaterStatus?.requiresOneTimeAdmin ||
-        (state.cliStatus?.status === "installed_bundled" && state.cliStatus?.requiresAdmin),
+      const needsAdminElevation = Boolean(
+        state.cliUpdaterStatus?.requiresAdmin ||
+        state.cliStatus?.cliScope === "global" ||
+        state.cliStatus?.requiresAdmin,
       );
       state.cliUpdaterBusyLocal = true;
       renderForSettingsTabs(["cli"]);
       let nextStatus = null;
       try {
-        const args = needsOneTimeElevation ? { elevate: true } : {};
+        const args = needsAdminElevation ? { elevate: true } : {};
         nextStatus = await host.desktopInvoke("install_available_cli_update", args);
       } catch (err) {
         nextStatus = {
@@ -5690,7 +5691,16 @@
         if (isAppManagedCliStatus(status)) {
           const activeVer = cli?.activeVersion || (status === "installed_standalone" ? cli?.managedCliVersion : cli?.bundledVersion) || "0.10.0";
           const sourceLabel = status === "installed_standalone" ? t("stCliSourceStandalone") : t("stCliSourceBundled");
-          const activeVal = node("span", "al-st-row__val", `${formatVersion(activeVer)} · ${sourceLabel}`);
+          const scopeLabel = cli?.cliScope === "global"
+            ? t("stCliScopeGlobal")
+            : cli?.cliScope === "user"
+              ? t("stCliScopeUser")
+              : "";
+          const activeVal = node("span", "al-st-row__val",
+            scopeLabel
+              ? `${formatVersion(activeVer)} · ${sourceLabel} · ${scopeLabel}`
+              : `${formatVersion(activeVer)} · ${sourceLabel}`,
+          );
           activeVal.dataset.stCliActiveVersion = "true";
           cliStateRows.append(
             node("div", "al-st-row al-st-row--keep",
@@ -5719,6 +5729,7 @@
           phase: "idle",
           currentCliVersion: cli?.activeVersion || cli?.bundledVersion || null,
           currentCliSource: cli?.cliSource || (status === "installed_standalone" ? "standalone" : status === "installed_bundled" ? "bundled" : null),
+          cliScope: cli?.cliScope || null,
           bundledCliVersion: cli?.bundledVersion || null,
           currentAppVersion: state.appVersion,
           availableVersion: null,
@@ -5730,7 +5741,7 @@
           lastCheckedAt: null,
           configured: true,
           canUpdateCli: isAppManagedCliStatus(status),
-          requiresOneTimeAdmin: status === "installed_bundled" && Boolean(cli?.requiresAdmin),
+          requiresAdmin: cli?.cliScope === "global" || Boolean(cli?.requiresAdmin),
           manualCommand: null,
           error: null,
           errorCode: null,
@@ -5743,8 +5754,8 @@
         const canUpdateCli = typeof cliUp.canUpdateCli === "boolean"
           ? cliUp.canUpdateCli && isAppManagedCliStatus(status)
           : isAppManagedCliStatus(status);
-        const needsOneTimeAdmin = Boolean(
-          cliUp.requiresOneTimeAdmin || (status === "installed_bundled" && cli?.requiresAdmin),
+        const needsAdminElevation = Boolean(
+          cliUp.requiresAdmin || cli?.cliScope === "global" || cli?.requiresAdmin,
         );
 
         const cliUpCheckBtn = node("button", "al-btn",
@@ -5771,7 +5782,12 @@
         cliUpCtl.append(cliUpCheckBtn);
 
         let cliUpErr = null;
-        if (cliUpPhase === "error" || cliUpPhase === "permission_denied" || cliUpPhase === "unconfigured") {
+        if (cliUpPhase === "auth_canceled") {
+          cliUpErr = node("div", "al-st-row__extra",
+            node("div", "al-st-row__sub", cliUp.error || t("stCliUpdateAuthCanceled")),
+          );
+          cliUpErr.dataset.cliUpdaterAuthCanceled = "true";
+        } else if (cliUpPhase === "error" || cliUpPhase === "permission_denied" || cliUpPhase === "unconfigured") {
           const errChildren = [
             node("div", "al-st-row__err",
               createIcon("alert"),
@@ -5836,13 +5852,13 @@
               subText = t("stCliUpdateBlockedNotInstalled");
             }
           } else {
-            subText = needsOneTimeAdmin
-              ? `${t("stCliUpdateAvailableSub", { current: currentVerLabel })} ${t("stCliUpdateOneTimeAdminNote")}`
-              : t("stCliUpdateAvailableSub", { current: currentVerLabel });
+            subText = needsAdminElevation
+              ? `${t("stCliUpdateAvailableSub", { current: currentVerLabel })} ${t("stCliUpdateGlobalAdminNote")}`
+              : `${t("stCliUpdateAvailableSub", { current: currentVerLabel })} ${t("stCliUpdateUserScopeNote")}`;
           }
 
           const updateBtn = node("button", "al-btn al-btn--prominent",
-            needsOneTimeAdmin ? t("stCliUpdateAdminCta") : t("stCliUpdateCta"),
+            needsAdminElevation ? t("stCliUpdateAdminCta") : t("stCliUpdateCta"),
           );
           updateBtn.type = "button";
           updateBtn.dataset.stCliUpdateInstall = "true";

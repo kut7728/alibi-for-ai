@@ -9884,12 +9884,13 @@ test("Settings CLI tab supports manual standalone CLI check, update, busy guard,
       window.__pendingCliCheckResolvers = [];
       window.__mockCliStatus = {
         status: "installed_bundled",
-        linkPath: "/usr/local/bin/alibai",
+        linkPath: "/Users/test/.local/bin/alibai",
         targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
         bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
         bundledVersion: "0.10.0",
         activeVersion: "0.10.0",
         cliSource: "bundled",
+        cliScope: "user",
         managedCliPath: null,
         managedCliVersion: null,
         existingPath: null,
@@ -9911,6 +9912,7 @@ test("Settings CLI tab supports manual standalone CLI check, update, busy guard,
         phase: "idle",
         currentCliVersion: "0.10.0",
         currentCliSource: "bundled",
+        cliScope: "user",
         bundledCliVersion: "0.10.0",
         currentAppVersion: "0.2.1",
         availableVersion: null,
@@ -9922,7 +9924,7 @@ test("Settings CLI tab supports manual standalone CLI check, update, busy guard,
         lastCheckedAt: null,
         configured: true,
         canUpdateCli: true,
-        requiresOneTimeAdmin: false,
+        requiresAdmin: false,
         manualCommand: null,
         error: null,
         errorCode: null,
@@ -10046,7 +10048,7 @@ test("Settings CLI tab supports manual standalone CLI check, update, busy guard,
   assert.equal(afterAvail.hasVersion, true);
   assert.equal(afterAvail.installDisabled, false);
 
-  // 3. Manual Update CLI click -> downloading progress -> updated -> active version flips to Standalone updated
+  // 3. User-scope Update CLI click -> NO elevation args -> downloading progress -> updated
   await evaluate(`(() => {
     const btn = document.querySelector('button[data-st-cli-update-install="true"]');
     btn.click();
@@ -10054,6 +10056,7 @@ test("Settings CLI tab supports manual standalone CLI check, update, busy guard,
   })()`);
   await waitFor('window.__cliInstallCalls === 1');
   assert.equal(await evaluate('window.__cliInstallCalls'), 1, "duplicate update clicks must be blocked");
+  assert.deepEqual(await evaluate('window.__lastInstallArgs'), {}, "user-scope update must not pass elevate=true");
   assert.equal(
     await evaluate('Boolean(document.querySelector(\'[data-cli-updater-section="true"] progress.al-progress\'))'),
     true,
@@ -10067,6 +10070,7 @@ test("Settings CLI tab supports manual standalone CLI check, update, busy guard,
       targetPath: "/Users/test/Library/Application Support/dev.alibai.desktop/cli/current",
       activeVersion: "0.11.0",
       cliSource: "standalone",
+      cliScope: "user",
       managedCliPath: "/Users/test/Library/Application Support/dev.alibai.desktop/cli/current",
       managedCliVersion: "0.11.0",
     };
@@ -10076,6 +10080,8 @@ test("Settings CLI tab supports manual standalone CLI check, update, busy guard,
         phase: "updated",
         currentCliVersion: "0.11.0",
         currentCliSource: "standalone",
+        cliScope: "user",
+        requiresAdmin: false,
         availableVersion: null,
         lastCheckedAt: "2026-12-15T00:06:00Z",
       },
@@ -10088,6 +10094,54 @@ test("Settings CLI tab supports manual standalone CLI check, update, busy guard,
   }))()`);
   assert.match(afterUpdated.activeText, /0\.11\.0/);
   assert.equal(afterUpdated.hasOkBadge, true);
+
+  // 3b. Global-scope standalone update requires admin elevation on EVERY update and shows clear auth_canceled notice
+  await evaluate(`(() => {
+    window.__mockCliStatus = {
+      ...window.__mockCliStatus,
+      status: "installed_standalone",
+      linkPath: "/usr/local/bin/alibai",
+      targetPath: "/Library/Application Support/dev.alibai.desktop/cli/current",
+      activeVersion: "0.11.0",
+      cliSource: "standalone",
+      cliScope: "global",
+      requiresAdmin: true,
+      managedCliPath: "/Library/Application Support/dev.alibai.desktop/cli/current",
+      managedCliVersion: "0.11.0",
+    };
+    window.__mockCliUpdater = {
+      ...window.__mockCliUpdater,
+      phase: "available",
+      currentCliVersion: "0.11.0",
+      currentCliSource: "standalone",
+      cliScope: "global",
+      requiresAdmin: true,
+      availableVersion: "0.12.0",
+      minAppVersion: "0.2.1",
+      canUpdateCli: true,
+    };
+    document.querySelector('button[data-st-cli-recheck="true"]').click();
+    window.__eventHandlers["alibai://cli-updater-status"]({ payload: { ...window.__mockCliUpdater } });
+  })()`);
+  await waitFor('document.querySelector(\'button[data-st-cli-update-install="true"]\')?.textContent?.includes("管理者")');
+  await evaluate(`document.querySelector('button[data-st-cli-update-install="true"]').click()`);
+  await waitFor('window.__cliInstallCalls === 2');
+  assert.deepEqual(
+    await evaluate('window.__lastInstallArgs'),
+    { elevate: true },
+    "global standalone update must ALWAYS pass elevate=true",
+  );
+  await evaluate(`(() => {
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "auth_canceled",
+        error: "Administrator authorization was canceled. Your existing global CLI was left unchanged.",
+        errorCode: "auth_canceled",
+      },
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'[data-cli-updater-auth-canceled="true"]\'))');
 
   // 4. Incompatible minAppVersion displays alert + jump to Updates tab button
   await evaluate(`(() => {
