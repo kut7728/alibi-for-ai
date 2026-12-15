@@ -9486,7 +9486,6 @@ test("Updates tab repeated identical manual check failure re-announces fresh rol
   await evaluate('window.__obs?.disconnect?.()');
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
-
 test("Updates tab ignores late checking IPC resolution when terminal updater-status event settles first", { skip: !chromium, timeout: 60000 }, async (t) => {
   const { root, url, desktopSessionToken } = await isolatedFixture(t, {
     agents: ["claude"],
@@ -9855,5 +9854,313 @@ test("Updates tab ignores late checking IPC resolution when terminal updater-sta
   assert.equal(afterNormalTerminal.focusKey, "st-updates-check");
 
   await evaluate('window.__obs?.disconnect?.()');
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
+
+test("Settings CLI tab supports manual standalone CLI check, update, busy guard, failure/incompatible/third-party states, focus preservation, and narrow 640x480 Japanese light/dark layout", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 760, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__eventHandlers = {};
+      window.__cliCheckCalls = 0;
+      window.__cliInstallCalls = 0;
+      window.__holdCliCheck = false;
+      window.__pendingCliCheckResolvers = [];
+      window.__mockCliStatus = {
+        status: "installed_bundled",
+        linkPath: "/usr/local/bin/alibai",
+        targetPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+        bundledPath: "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar",
+        bundledVersion: "0.10.0",
+        activeVersion: "0.10.0",
+        cliSource: "bundled",
+        managedCliPath: null,
+        managedCliVersion: null,
+        existingPath: null,
+        existingVersion: null,
+        existingKind: null,
+        shadowedPath: null,
+        pathConflict: false,
+        canReplaceDirectly: true,
+        isLegacyOutdated: false,
+        requiresAdmin: false,
+        isAdminUser: true,
+        userScopeAvailable: false,
+        userScopeLinkPath: null,
+        manualInstallCommand: "",
+        npmUninstallCommand: "npm uninstall -g alibai",
+        error: null,
+      };
+      window.__mockCliUpdater = {
+        phase: "idle",
+        currentCliVersion: "0.10.0",
+        currentCliSource: "bundled",
+        bundledCliVersion: "0.10.0",
+        currentAppVersion: "0.2.1",
+        availableVersion: null,
+        minAppVersion: null,
+        maxAppVersion: null,
+        releaseNotes: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        lastCheckedAt: null,
+        configured: true,
+        canUpdateCli: true,
+        requiresOneTimeAdmin: false,
+        manualCommand: null,
+        error: null,
+        errorCode: null,
+      };
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            window.__eventHandlers[name] = cb;
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd, args) => {
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.1",
+                onboardingCompleted: true,
+                onboardingSkipped: false,
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "ja",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                pendingSettings: { tab: "cli", checkUpdates: false },
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") return { ...window.__mockCliStatus };
+            if (cmd === "get_cli_updater_status") return { ...window.__mockCliUpdater };
+            if (cmd === "check_for_cli_updates") {
+              window.__cliCheckCalls++;
+              if (window.__holdCliCheck) {
+                return await new Promise((resolve) => {
+                  window.__pendingCliCheckResolvers.push(resolve);
+                });
+              }
+              return { ...window.__mockCliUpdater, phase: "checking" };
+            }
+            if (cmd === "install_available_cli_update") {
+              window.__cliInstallCalls++;
+              window.__lastInstallArgs = args ?? null;
+              return { ...window.__mockCliUpdater, phase: "downloading", downloadedBytes: 1024, totalBytes: 2048 };
+            }
+            if (cmd === "get_updater_status") {
+              return {
+                phase: "up_to_date",
+                currentVersion: "0.2.1",
+                autoCheckEnabled: true,
+                configured: true,
+                lastCheckedAt: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+                error: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('Boolean(document.querySelector("[data-cli-updater-section=\\"true\\"]"))');
+
+  // 1. Verify initial CLI version & bundled source row + zero inline style (CSP)
+  const initialState = await evaluate(`(() => {
+    const activeRow = document.querySelector('[data-st-cli-active-version="true"]');
+    const inlineStyles = [...document.querySelectorAll('[data-cli-updater-section="true"] [style]')].length;
+    return {
+      activeText: activeRow?.textContent?.trim() || "",
+      inlineStyles,
+      checkDisabled: document.querySelector('button[data-st-cli-update-check="true"]')?.disabled ?? null,
+    };
+  })()`);
+  assert.match(initialState.activeText, /0\.10\.0/);
+  assert.equal(initialState.inlineStyles, 0, "CLI updater UI must have zero inline style attributes for CSP");
+  assert.equal(initialState.checkDisabled, false);
+
+  // 2. Duplicate/busy guard on manual check + focus preservation after available result
+  await evaluate(`(() => {
+    window.__holdCliCheck = true;
+    const btn = document.querySelector('button[data-st-cli-update-check="true"]');
+    btn.focus({ preventScroll: true });
+    btn.click();
+    btn.click(); // duplicate click while in-flight must be ignored
+  })()`);
+  await waitFor('window.__pendingCliCheckResolvers.length === 1');
+  assert.equal(await evaluate('window.__cliCheckCalls'), 1, "duplicate check clicks must be ignored while in-flight");
+  assert.equal(
+    await evaluate('document.querySelector(\'button[data-st-cli-update-check="true"]\')?.disabled'),
+    true,
+    "check button must be disabled while checking",
+  );
+
+  await evaluate(`(() => {
+    const resolveCheck = window.__pendingCliCheckResolvers.shift();
+    resolveCheck({ ...window.__mockCliUpdater, phase: "checking" });
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "available",
+        availableVersion: "0.11.0",
+        minAppVersion: "0.2.1",
+        releaseNotes: "Standalone CLI 0.11.0 improvements",
+        lastCheckedAt: "2026-12-15T00:05:00Z",
+      },
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'button[data-st-cli-update-install="true"]\'))');
+
+  const afterAvail = await evaluate(`(() => ({
+    focusKey: document.activeElement?.dataset?.focusKey ?? null,
+    hasVersion: document.querySelector('[data-cli-updater-section="true"]').textContent.includes("0.11.0"),
+    installDisabled: document.querySelector('button[data-st-cli-update-install="true"]')?.disabled ?? null,
+  }))()`);
+  assert.equal(afterAvail.focusKey, "st-cli-update-check", "focus must stay on Check button after check settles");
+  assert.equal(afterAvail.hasVersion, true);
+  assert.equal(afterAvail.installDisabled, false);
+
+  // 3. Manual Update CLI click -> downloading progress -> updated -> active version flips to Standalone updated
+  await evaluate(`(() => {
+    const btn = document.querySelector('button[data-st-cli-update-install="true"]');
+    btn.click();
+    btn.click(); // duplicate update click must be ignored
+  })()`);
+  await waitFor('window.__cliInstallCalls === 1');
+  assert.equal(await evaluate('window.__cliInstallCalls'), 1, "duplicate update clicks must be blocked");
+  assert.equal(
+    await evaluate('Boolean(document.querySelector(\'[data-cli-updater-section="true"] progress.al-progress\'))'),
+    true,
+    "downloading progress bar must render",
+  );
+
+  await evaluate(`(() => {
+    window.__mockCliStatus = {
+      ...window.__mockCliStatus,
+      status: "installed_standalone",
+      targetPath: "/Users/test/Library/Application Support/dev.alibai.desktop/cli/current",
+      activeVersion: "0.11.0",
+      cliSource: "standalone",
+      managedCliPath: "/Users/test/Library/Application Support/dev.alibai.desktop/cli/current",
+      managedCliVersion: "0.11.0",
+    };
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "updated",
+        currentCliVersion: "0.11.0",
+        currentCliSource: "standalone",
+        availableVersion: null,
+        lastCheckedAt: "2026-12-15T00:06:00Z",
+      },
+    });
+  })()`);
+  await waitFor('document.querySelector(\'[data-st-cli-active-version="true"]\')?.textContent?.includes("0.11.0")');
+  const afterUpdated = await evaluate(`(() => ({
+    activeText: document.querySelector('[data-st-cli-active-version="true"]')?.textContent?.trim() || "",
+    hasOkBadge: Boolean(document.querySelector('[data-cli-updater-section="true"] .al-st-status--ok')),
+  }))()`);
+  assert.match(afterUpdated.activeText, /0\.11\.0/);
+  assert.equal(afterUpdated.hasOkBadge, true);
+
+  // 4. Incompatible minAppVersion displays alert + jump to Updates tab button
+  await evaluate(`(() => {
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "incompatible",
+        availableVersion: "0.15.0",
+        minAppVersion: "0.3.0",
+        error: "Alibai CLI v0.15.0 requires Alibai Desktop v0.3.0 or newer.",
+        errorCode: "incompatible_app_version",
+      },
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'[data-cli-updater-incompatible="true"][role="alert"]\'))');
+  assert.equal(
+    await evaluate('Boolean(document.querySelector(\'button[data-st-cli-open-app-updates="true"]\'))'),
+    true,
+  );
+
+  // 5. Error state renders role="alert" with Retry button
+  await evaluate(`(() => {
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "error",
+        error: "Cryptographic signature verification failed.",
+        errorCode: "signature_invalid",
+      },
+    });
+  })()`);
+  await waitFor('Boolean(document.querySelector(\'[data-cli-updater-alert="true"][role="alert"]\'))');
+
+  // 6. Third-party npm CLI disables Update CLI button cleanly
+  await evaluate(`(() => {
+    window.__mockCliStatus = {
+      ...window.__mockCliStatus,
+      status: "existing_npm",
+      existingPath: "/opt/homebrew/bin/alibai",
+      existingVersion: "0.9.5",
+      existingKind: "npm",
+      activeVersion: "0.9.5",
+      cliSource: null,
+    };
+    window.__eventHandlers["alibai://cli-updater-status"]({
+      payload: {
+        ...window.__mockCliUpdater,
+        phase: "available",
+        availableVersion: "0.12.0",
+        canUpdateCli: false,
+      },
+    });
+    document.querySelector('button[data-st-cli-recheck="true"]').click();
+  })()`);
+  await waitFor('document.querySelector(\'button[data-st-cli-update-install="true"]\')?.disabled === true');
+
+  // 7. Narrow 640x480 Japanese layout in Light AND Dark themes: zero horizontal overflow, zero inline styles
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+    const layout = await evaluate(`(() => {
+      const pane = document.querySelector(".al-settings-pane-body");
+      const sec = document.querySelector('[data-cli-updater-section="true"]');
+      return {
+        overflowX: pane.scrollWidth - pane.clientWidth,
+        inlineStyles: sec ? sec.querySelectorAll("[style]").length : -1,
+        sectionVisible: Boolean(sec && sec.getBoundingClientRect().height > 40),
+      };
+    })()`);
+    assert.ok(layout.overflowX <= 1, `640x480 ${theme} Japanese CLI tab should not horizontally overflow (got ${layout.overflowX}px)`);
+    assert.equal(layout.inlineStyles, 0, `640x480 ${theme} must have zero inline style attributes`);
+    assert.equal(layout.sectionVisible, true);
+  }
+
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
