@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { chmod, copyFile, link: hardlink, mkdir, mkdtemp, readFile, rm, rmdir, stat, symlink, writeFile } = require("node:fs/promises");
+const { chmod, copyFile, link: hardlink, lstat, mkdir, mkdtemp, readFile, readlink, rm, rmdir, stat, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const test = require("node:test");
@@ -2400,4 +2400,235 @@ test("Displaced-file restoration preserves staged original and tracking entry wh
   assert.equal(listedAfterRestore.pendingLeftovers.length, 0);
   assert.equal(listedAfterRestore.runs.some((r) => r.id === RUN_A), true);
   assert.equal(listedAfterRestore.runs.some((r) => r.id === RUN_B), true);
+});
+
+test("Initial rollback on pre-check failure never overwrites an occupying file, symlink, or directory, persists displaced recovery, and restores cleanly on retry", async (t) => {
+  const runA = makeRichRun(RUN_A, { completed: true, title: "Initial Rollback Race Target Run A" });
+  const runB = makeRichRun(RUN_B, { completed: true, title: "Untouched Neighbor Run B", branch: "feat/untouched-rollback-b" });
+  const { url, dataDir } = await createIsolatedViewer(t, [
+    {
+      run: runA,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+    {
+      run: runB,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+  ]);
+
+  const firstSortedOriginal = join(dataDir, "runs", RUN_A, "screenshots", "shared-design.webp");
+  const originalBytes = await readFile(firstSortedOriginal);
+  const runBSharedPath = join(dataDir, "runs", RUN_B, "screenshots", "shared-design.webp");
+  const runBRunJsonPath = join(dataDir, "runs", RUN_B, "run.json");
+  const runBSharedBytes = await readFile(runBSharedPath);
+  const runBRunJsonBytes = await readFile(runBRunJsonPath);
+  const pendingRoot = join(dataDir, "runs", ".cleanup-pending");
+  const manifestPath = join(pendingRoot, "manifest.json");
+
+  const apiPost = (path, body) => {
+    const origin = new URL(url).origin;
+    return fetch(`${url}${path}`, {
+      method: "POST",
+      headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  };
+
+  // Race harness: photo #1 stages cleanly into `.delete-check-*`; right before photo #2 fails
+  // (triggering initial rollback), `occupyOriginalPath` populates photo #1's original path!
+  class InitialRollbackRaceStore extends RunStore {
+    constructor(dir, occupyOriginalPath) {
+      super(dir);
+      this.stageMoveCount = 0;
+      this.occupyOriginalPath = occupyOriginalPath;
+    }
+
+    async renamePath(from, to) {
+      if (to.includes(".delete-check-")) {
+        this.stageMoveCount++;
+        if (this.stageMoveCount === 2) {
+          await this.occupyOriginalPath();
+          throw Object.assign(new Error("EACCES: simulated failure on photo #2 staging move"), { code: "EACCES" });
+        }
+      }
+      return super.renamePath(from, to);
+    }
+  }
+
+  // ── Race 1: New FILE (distinct bytes) occupies photo #1's original path before step #2 fails ──
+  const occupyingFileBytes = Buffer.from("newly-arrived-occupant-bytes-must-not-be-overwritten");
+  const fileRaceStore = new InitialRollbackRaceStore(dataDir, async () => {
+    await writeFile(firstSortedOriginal, occupyingFileBytes);
+  });
+  const preview1 = await fileRaceStore.deletionPreview(RUN_A);
+  let fileRaceErr = null;
+  try {
+    await fileRaceStore.deleteRun(RUN_A, { revision: preview1.revision, comments: preview1.comments });
+  } catch (error) {
+    fileRaceErr = error;
+  }
+
+  // 1A. Honest error & tracked displaced metadata (NEVER claims record is untouched/intact!)
+  assert.ok(fileRaceErr, "deleteRun must reject when initial rollback hits an occupied target path");
+  assert.equal(fileRaceErr.code, "pending_leftover");
+  assert.equal(fileRaceErr.status, 500);
+  assert.doesNotMatch(fileRaceErr.message, /preserved intact|untouched/i);
+  assert.match(fileRaceErr.message, /NOT intact|displaced/i);
+  assert.match(fileRaceErr.message, /Path conflict|occupied/i);
+  assert.ok(fileRaceErr.pendingLeftover, "Must attach tracked pendingLeftover recovery info");
+  assert.equal(fileRaceErr.pendingLeftover.kind, "displaced_recovery");
+  assert.equal(fileRaceErr.pendingLeftover.runId, RUN_A);
+  assert.equal(fileRaceErr.pendingLeftover.originalPath, firstSortedOriginal);
+  assert.ok(fileRaceErr.pendingLeftover.stagedPath.includes(".delete-check-"));
+  assert.equal(fileRaceErr.pendingLeftover.files.length, 1);
+  assert.match(fileRaceErr.pendingLeftover.files[0].restoreError, /occupied.*file|conflict/i);
+
+  const recoveryId1 = fileRaceErr.pendingLeftover.id;
+  const stagedPath1 = fileRaceErr.pendingLeftover.stagedPath;
+  const stageDir1 = fileRaceErr.pendingLeftover.path;
+
+  // 1B. BOTH occupying file bytes AND staged original bytes survive 100% intact (0 overwrites!)
+  assert.deepEqual(await readFile(firstSortedOriginal), occupyingFileBytes, "Occupying file must NOT be overwritten during initial rollback");
+  assert.equal(await exists(stagedPath1), true, "Staged original photo #1 must survive intact during initial rollback conflict");
+  assert.deepEqual(await readFile(stagedPath1), originalBytes, "Staged original photo #1 bytes must match 100%");
+
+  // 1C. `.cleanup-pending/manifest.json` persists the `displaced` entry and API surfaces honest state
+  const manifest1 = JSON.parse(await readFile(manifestPath, "utf8"));
+  assert.equal(manifest1.version, 2);
+  assert.ok(manifest1.displaced?.[recoveryId1], "manifest.json must persist displaced entry on initial rollback conflict");
+  assert.equal(manifest1.displaced[recoveryId1].files.length, 1);
+  assert.equal(manifest1.displaced[recoveryId1].files[0].originalRelPath, `${RUN_A}/screenshots/shared-design.webp`);
+  assert.match(manifest1.displaced[recoveryId1].files[0].restoreError, /occupied.*file|conflict/i);
+
+  const listed1 = await (await fetch(`${url}api/runs`)).json();
+  const surfaced1 = listed1.pendingLeftovers.find((item) => item.id === recoveryId1);
+  assert.ok(surfaced1, "/api/runs must surface initial-rollback displaced entry in pendingLeftovers");
+  assert.equal(surfaced1.kind, "displaced_recovery");
+  assert.equal(surfaced1.stagedPath, stagedPath1);
+  assert.equal(surfaced1.originalPath, firstSortedOriginal);
+
+  // Attempting another full delete via HTTP while displaced must also fail honestly with pending_leftover
+  const blockedDeleteRes = await apiPost("api/runs/delete", {
+    action: "delete",
+    runs: [{ id: RUN_A, comments: preview1.comments, revision: preview1.revision }],
+  });
+  assert.equal(blockedDeleteRes.status, 200);
+  const blockedDeleteBody = await blockedDeleteRes.json();
+  assert.equal(blockedDeleteBody.results[0].code, "pending_leftover");
+  assert.equal(blockedDeleteBody.results[0].pendingLeftover?.id, recoveryId1);
+
+  // Retrying cleanup-pending BEFORE removing the occupying file still reports conflict and preserves BOTH files!
+  const stillOccupiedRes = await apiPost("api/runs/cleanup-pending", {});
+  assert.equal(stillOccupiedRes.status, 200);
+  const stillOccupiedBody = await stillOccupiedRes.json();
+  assert.equal(stillOccupiedBody.restored.length, 0);
+  assert.equal(stillOccupiedBody.failed.length, 1);
+  assert.equal(stillOccupiedBody.failed[0].id, recoveryId1);
+  assert.equal(stillOccupiedBody.failed[0].code, "conflict");
+  assert.equal(stillOccupiedBody.failed[0].path, firstSortedOriginal);
+  assert.equal(stillOccupiedBody.pendingLeftovers.length, 1);
+  assert.deepEqual(await readFile(firstSortedOriginal), occupyingFileBytes);
+  assert.deepEqual(await readFile(stagedPath1), originalBytes);
+
+  // 1D. Remove the occupying file and call POST /api/runs/cleanup-pending -> restores photo #1 byte-for-byte & clears pending entry!
+  await rm(firstSortedOriginal, { force: true });
+  const recover1Res = await apiPost("api/runs/cleanup-pending", {});
+  assert.equal(recover1Res.status, 200);
+  const recover1Body = await recover1Res.json();
+  assert.equal(recover1Body.failed.length, 0);
+  assert.equal(recover1Body.pendingLeftovers.length, 0);
+  assert.equal(recover1Body.restored.length, 1);
+  assert.equal(recover1Body.restored[0].id, recoveryId1);
+  assert.equal(recover1Body.restored[0].originalPath, firstSortedOriginal);
+  assert.equal(recover1Body.restored[0].stagedPath, stagedPath1);
+
+  assert.equal(await exists(firstSortedOriginal), true);
+  assert.deepEqual(await readFile(firstSortedOriginal), originalBytes, "Photo #1 must be restored byte-for-byte");
+  assert.equal(await exists(stagedPath1), false);
+  assert.equal(await exists(stageDir1), false);
+  assert.equal(await exists(manifestPath), false);
+
+  // ── Race 2: Occupying SYMLINK (dangling) at photo #1's original path during initial rollback ──
+  if (process.platform !== "win32") {
+    const danglingTarget = join(dataDir, "nonexistent-symlink-target.webp");
+    const symlinkRaceStore = new InitialRollbackRaceStore(dataDir, async () => {
+      await symlink(danglingTarget, firstSortedOriginal);
+    });
+    const preview2 = await symlinkRaceStore.deletionPreview(RUN_A);
+    let symErr = null;
+    try {
+      await symlinkRaceStore.deleteRun(RUN_A, { revision: preview2.revision, comments: preview2.comments });
+    } catch (error) {
+      symErr = error;
+    }
+    assert.ok(symErr);
+    assert.equal(symErr.code, "pending_leftover");
+    assert.match(symErr.pendingLeftover.files[0].restoreError, /occupied.*symlink|conflict/i);
+
+    const symStat = await lstat(firstSortedOriginal);
+    assert.equal(symStat.isSymbolicLink(), true, "Occupying dangling symlink must NOT be overwritten during initial rollback");
+    assert.equal(await readlink(firstSortedOriginal), danglingTarget);
+    assert.deepEqual(await readFile(symErr.pendingLeftover.stagedPath), originalBytes);
+
+    // Clear occupying symlink and recover via POST /api/runs/cleanup-pending
+    await rm(firstSortedOriginal, { force: true });
+    const recover2Body = await (await apiPost("api/runs/cleanup-pending", {})).json();
+    assert.equal(recover2Body.failed.length, 0);
+    assert.equal(recover2Body.pendingLeftovers.length, 0);
+    assert.equal(recover2Body.restored.length, 1);
+    assert.equal((await lstat(firstSortedOriginal)).isFile(), true);
+    assert.deepEqual(await readFile(firstSortedOriginal), originalBytes);
+    assert.equal(await exists(manifestPath), false);
+  }
+
+  // ── Race 3: Occupying DIRECTORY (with nested sentinel file) at photo #1's original path during initial rollback ──
+  const sentinelPath = join(firstSortedOriginal, "keep-initial-dir.txt");
+  const dirRaceStore = new InitialRollbackRaceStore(dataDir, async () => {
+    await mkdir(firstSortedOriginal, { recursive: true });
+    await writeFile(sentinelPath, "occupying-dir-sentinel", "utf8");
+  });
+  const preview3 = await dirRaceStore.deletionPreview(RUN_A);
+  let dirErr = null;
+  try {
+    await dirRaceStore.deleteRun(RUN_A, { revision: preview3.revision, comments: preview3.comments });
+  } catch (error) {
+    dirErr = error;
+  }
+  assert.ok(dirErr);
+  assert.equal(dirErr.code, "pending_leftover");
+  assert.match(dirErr.pendingLeftover.files[0].restoreError, /occupied.*directory|conflict/i);
+  assert.equal(await readFile(sentinelPath, "utf8"), "occupying-dir-sentinel", "Occupying directory contents must survive untouched");
+  assert.deepEqual(await readFile(dirErr.pendingLeftover.stagedPath), originalBytes);
+
+  // Clear occupying directory and recover via POST /api/runs/cleanup-pending
+  await rm(firstSortedOriginal, { recursive: true, force: true });
+  const recover3Body = await (await apiPost("api/runs/cleanup-pending", {})).json();
+  assert.equal(recover3Body.failed.length, 0);
+  assert.equal(recover3Body.pendingLeftovers.length, 0);
+  assert.equal(recover3Body.restored.length, 1);
+  assert.deepEqual(await readFile(firstSortedOriginal), originalBytes);
+  assert.equal(await exists(dirErr.pendingLeftover.path), false);
+  assert.equal(await exists(manifestPath), false);
+
+  // Neighbor run B was NEVER touched across any race!
+  assert.deepEqual(await readFile(runBSharedPath), runBSharedBytes);
+  assert.deepEqual(await readFile(runBRunJsonPath), runBRunJsonBytes);
+  const listedFinal = await (await fetch(`${url}api/runs`)).json();
+  assert.equal(listedFinal.pendingLeftovers.length, 0);
+  assert.equal(listedFinal.runs.some((r) => r.id === RUN_A), true);
+  assert.equal(listedFinal.runs.some((r) => r.id === RUN_B), true);
 });
