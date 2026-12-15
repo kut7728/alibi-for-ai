@@ -11,13 +11,18 @@ use tauri::{AppHandle, Runtime};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 pub const DEFAULT_CLI_LINK_PATH: &str = "/usr/local/bin/alibai";
+pub const DEFAULT_GLOBAL_MANAGED_CLI_DIR: &str =
+    "/Library/Application Support/dev.alibai.desktop/cli";
 pub const CLI_LINK_PATH_ENV: &str = "ALIBAI_CLI_LINK_PATH";
 pub const CLI_EXTRA_DIRS_ENV: &str = "ALIBAI_CLI_EXTRA_DIRS";
 pub const CLI_MANAGED_DIR_ENV: &str = "ALIBAI_CLI_MANAGED_DIR";
+#[cfg(any(test, feature = "qa-elevated-link-override"))]
+pub const CLI_GLOBAL_MANAGED_DIR_ENV: &str = "ALIBAI_CLI_GLOBAL_MANAGED_DIR";
 pub const MANAGED_CLI_CURRENT_NAME: &str = "current";
 pub const MANAGED_CLI_VERSIONS_DIR: &str = "versions";
 pub const MANAGED_CLI_STAGING_DIR: &str = "staging";
 pub const MANAGED_CLI_STATE_FILE: &str = "state.json";
+pub const MANAGED_CLI_RECEIPT_FILE: &str = "receipt.json";
 pub const NPM_UNINSTALL_COMMAND: &str = "npm uninstall -g alibai";
 const EXTRA_SEARCH_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -30,35 +35,48 @@ pub struct CliInstallReceipt {
     pub target_path: String,
 }
 
-fn cli_install_receipt_path() -> Option<PathBuf> {
+pub(crate) fn cli_install_receipt_path() -> Option<PathBuf> {
     resolve_config_dir()
         .ok()
         .map(|dir| dir.join(CLI_INSTALL_RECEIPT_FILE))
 }
 
-pub(crate) fn load_cli_install_receipt() -> Option<CliInstallReceipt> {
-    let path = cli_install_receipt_path()?;
+pub(crate) fn load_cli_install_receipt_from_path(path: &Path) -> Option<CliInstallReceipt> {
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-pub(crate) fn save_cli_install_receipt(link_path: &Path, target_path: &Path) {
-    let Some(path) = cli_install_receipt_path() else {
-        return;
-    };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if !parent.exists() && fs::create_dir_all(parent).is_err() {
-        return;
+pub(crate) fn load_cli_install_receipt() -> Option<CliInstallReceipt> {
+    let path = cli_install_receipt_path()?;
+    load_cli_install_receipt_from_path(&path)
+}
+
+pub(crate) fn load_global_cli_install_receipt(global_root: &Path) -> Option<CliInstallReceipt> {
+    load_cli_install_receipt_from_path(&managed_cli_receipt_path(global_root))
+}
+
+pub(crate) fn save_cli_install_receipt_to_path(
+    path: &Path,
+    link_path: &Path,
+    target_path: &Path,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Receipt path has no parent directory: {}", path.display()))?;
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "Failed to create receipt directory {}: {err}",
+                parent.display()
+            )
+        })?;
     }
     let receipt = CliInstallReceipt {
         link_path: link_path.display().to_string(),
         target_path: target_path.display().to_string(),
     };
-    let Ok(serialized) = serde_json::to_string_pretty(&receipt) else {
-        return;
-    };
+    let serialized = serde_json::to_string_pretty(&receipt)
+        .map_err(|err| format!("Failed to serialize CLI install receipt: {err}"))?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -67,17 +85,37 @@ pub(crate) fn save_cli_install_receipt(link_path: &Path, target_path: &Path) {
         ".cli-install-receipt.tmp.{}.{nanos}",
         std::process::id()
     ));
-    if fs::write(&tmp, format!("{serialized}\n")).is_err() {
-        return;
-    }
+    fs::write(&tmp, format!("{serialized}\n")).map_err(|err| {
+        format!(
+            "Failed to write temporary CLI install receipt {}: {err}",
+            tmp.display()
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    if fs::rename(&tmp, &path).is_err() {
+    fs::rename(&tmp, path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
-    }
+        format!(
+            "Failed to finalize CLI install receipt {}: {err}",
+            path.display()
+        )
+    })
+}
+
+pub(crate) fn try_save_cli_install_receipt(
+    link_path: &Path,
+    target_path: &Path,
+) -> Result<(), String> {
+    let path = cli_install_receipt_path()
+        .ok_or_else(|| "Could not determine desktop config directory for CLI receipt.".to_owned())?;
+    save_cli_install_receipt_to_path(&path, link_path, target_path)
+}
+
+pub(crate) fn save_cli_install_receipt(link_path: &Path, target_path: &Path) {
+    let _ = try_save_cli_install_receipt(link_path, target_path);
 }
 
 fn clear_cli_install_receipt_if_matches(removed_path: &Path) {
@@ -137,6 +175,13 @@ pub enum CliSourceKind {
     Standalone,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliInstallScope {
+    User,
+    Global,
+}
+
 pub fn is_app_managed_status(status: CliStatusKind) -> bool {
     matches!(
         status,
@@ -162,6 +207,7 @@ pub struct CliStatus {
     pub bundled_version: Option<String>,
     pub active_version: Option<String>,
     pub cli_source: Option<CliSourceKind>,
+    pub cli_scope: Option<CliInstallScope>,
     pub managed_cli_path: Option<String>,
     pub managed_cli_version: Option<String>,
     pub existing_path: Option<String>,
@@ -409,6 +455,208 @@ pub fn managed_cli_state_path(root: &Path) -> PathBuf {
     root.join(MANAGED_CLI_STATE_FILE)
 }
 
+pub fn managed_cli_receipt_path(root: &Path) -> PathBuf {
+    root.join(MANAGED_CLI_RECEIPT_FILE)
+}
+
+pub fn global_managed_cli_root_dir() -> PathBuf {
+    #[cfg(any(test, feature = "qa-elevated-link-override"))]
+    {
+        if let Ok(raw) = std::env::var(CLI_GLOBAL_MANAGED_DIR_ENV) {
+            let trimmed = raw.trim();
+            let path = Path::new(trimmed);
+            if !trimmed.is_empty() && path.is_absolute() {
+                return path.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from(DEFAULT_GLOBAL_MANAGED_CLI_DIR)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalRootOwnershipPolicy {
+    pub expected_uid: u32,
+    pub enforce_from_ancestor: PathBuf,
+    pub chown_to_root: bool,
+}
+
+impl GlobalRootOwnershipPolicy {
+    pub fn strict_root() -> Self {
+        Self {
+            expected_uid: 0,
+            enforce_from_ancestor: PathBuf::from("/"),
+            chown_to_root: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_isolated_test(expected_uid: u32, sandbox_root: PathBuf) -> Self {
+        Self {
+            expected_uid,
+            enforce_from_ancestor: sandbox_root,
+            chown_to_root: false,
+        }
+    }
+}
+
+/// Validates and normalizes the root-owned global managed CLI directory path.
+/// - In production builds (`allow_override_for_qa == false`), strictly restricted to
+///   `DEFAULT_GLOBAL_MANAGED_CLI_DIR` (`/Library/Application Support/dev.alibai.desktop/cli`).
+/// - In QA/test builds (`allow_override_for_qa == true`), also permits an isolated path
+///   strictly under `/private/tmp/<subdir>/...` (normalizing macOS `/tmp/...` -> `/private/tmp/...`).
+pub fn validate_global_managed_root_path_with_policy(
+    root: &Path,
+    allow_override_for_qa: bool,
+) -> Result<PathBuf, String> {
+    let strict = normalize_strict_absolute_path(root)?;
+    let default_root = Path::new(DEFAULT_GLOBAL_MANAGED_CLI_DIR);
+    if strict == default_root {
+        return Ok(strict);
+    }
+    if !allow_override_for_qa {
+        return Err(format!(
+            "Global managed CLI directory is restricted to {DEFAULT_GLOBAL_MANAGED_CLI_DIR} (got {}).",
+            strict.display()
+        ));
+    }
+    let qa_path = if let Ok(rel) = strict.strip_prefix("/tmp") {
+        Path::new("/private/tmp").join(rel)
+    } else {
+        strict
+    };
+    let rel_under_tmp = qa_path.strip_prefix("/private/tmp").map_err(|_| {
+        format!(
+            "QA global managed CLI directory only permits {DEFAULT_GLOBAL_MANAGED_CLI_DIR} or an isolated path under /private/tmp/ (got {}).",
+            qa_path.display()
+        )
+    })?;
+    if rel_under_tmp.components().count() < 2 {
+        return Err(format!(
+            "QA global managed CLI directory requires an isolated subdirectory under /private/tmp/ (got {}).",
+            qa_path.display()
+        ));
+    }
+    Ok(qa_path)
+}
+
+fn check_unix_root_owned_and_not_group_world_writable(
+    path: &Path,
+    meta: &fs::Metadata,
+    policy: &GlobalRootOwnershipPolicy,
+    is_symlink_ok: bool,
+) -> Result<(), String> {
+    if !is_symlink_ok && meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing global CLI path through symlinked component: {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != policy.expected_uid {
+            return Err(format!(
+                "Global CLI path {} is owned by uid {} (expected root uid {}).",
+                path.display(),
+                meta.uid(),
+                policy.expected_uid
+            ));
+        }
+        if !meta.file_type().is_symlink() && (meta.mode() & 0o022 != 0) {
+            return Err(format!(
+                "Global CLI path {} has unsafe group/world-writable mode {:o}.",
+                path.display(),
+                meta.mode() & 0o7777
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, meta, policy);
+    }
+    Ok(())
+}
+
+/// Verifies that `root` and EVERY existing ancestor directory (starting from `/` in production)
+/// are real non-symlink directories owned by `policy.expected_uid` and non-group/world-writable.
+pub fn verify_global_managed_root_safe(
+    root: &Path,
+    policy: &GlobalRootOwnershipPolicy,
+) -> Result<(), String> {
+    let strict = normalize_strict_absolute_path(root)?;
+    let mut prefixes = Vec::new();
+    prefixes.push(PathBuf::from("/"));
+    prefixes.extend(collect_parent_prefixes(&strict));
+
+    for prefix in prefixes {
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing global CLI storage through symlinked directory: {}",
+                        prefix.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Global CLI path component is not a directory: {}",
+                        prefix.display()
+                    ));
+                }
+                if prefix.starts_with(&policy.enforce_from_ancestor) {
+                    check_unix_root_owned_and_not_group_world_writable(
+                        &prefix, &meta, policy, false,
+                    )?;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(format!(
+                    "Failed to inspect global CLI directory ancestor {}: {err}",
+                    prefix.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Classifies whether an external `alibai` link path belongs to Global scope (root/admin-managed)
+/// or User scope (user-writable home directory).
+/// Global `/usr/local/bin/alibai` ALWAYS classifies as `CliInstallScope::Global` so it can NEVER
+/// be linked to a user-writable `~/Library/Application Support/...` path.
+pub fn classify_cli_link_scope(
+    link_path: &Path,
+    home: Option<&Path>,
+    global_managed_root: Option<&Path>,
+) -> CliInstallScope {
+    if paths_refer_to_same_slot(link_path, Path::new(DEFAULT_CLI_LINK_PATH)) {
+        return CliInstallScope::Global;
+    }
+    if let Some(gr) = global_managed_root {
+        if fs::read_link(link_path)
+            .ok()
+            .is_some_and(|raw| raw == managed_cli_current_link(gr) || raw.starts_with(gr))
+        {
+            return CliInstallScope::Global;
+        }
+    }
+    if let Some(h) = home {
+        if link_path.starts_with(h) {
+            return CliInstallScope::User;
+        }
+    }
+    if target_link_requires_admin(link_path) {
+        return CliInstallScope::Global;
+    }
+    for sys_prefix in ["/usr/", "/opt/", "/Library/", "/bin/", "/sbin/"] {
+        if link_path.to_string_lossy().starts_with(sys_prefix) {
+            return CliInstallScope::Global;
+        }
+    }
+    CliInstallScope::User
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedManagedCli {
     pub current_link: PathBuf,
@@ -416,7 +664,7 @@ pub(crate) struct ValidatedManagedCli {
     pub version: Option<String>,
 }
 
-/// Validates an app-managed standalone CLI installation under `managed_root`.
+/// Validates a user-scope app-managed standalone CLI installation under `managed_root`.
 /// Strictly requires:
 /// - `managed_root` is a real directory (never a symlink)
 /// - `managed_root/current` is a symlink resolving to a regular executable file
@@ -469,6 +717,98 @@ pub(crate) fn validate_managed_cli(
     {
         return None;
     }
+
+    let version = if probe_versions {
+        Some(probe_cli_version(&canonical_bin)?)
+    } else {
+        None
+    };
+
+    Some(ValidatedManagedCli {
+        current_link,
+        canonical_bin,
+        version,
+    })
+}
+
+/// Validates a global root-owned standalone CLI installation under `global_root`.
+/// Enforces EVERY ancestor directory, `global_root`, `versions`, `versions/<ver>`,
+/// `versions/<ver>/bin`, `versions/<ver>/bin/alibai`, and `current` symlink are owned by
+/// `policy.expected_uid` (root in production), non-symlink (except `current`), and
+/// non-group/world-writable (`mode & 0o022 == 0`).
+pub(crate) fn validate_global_managed_cli(
+    global_root: Option<&Path>,
+    policy: &GlobalRootOwnershipPolicy,
+    probe_versions: bool,
+) -> Option<ValidatedManagedCli> {
+    let root = global_root?;
+    verify_global_managed_root_safe(root, policy).ok()?;
+    let root_meta = fs::symlink_metadata(root).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return None;
+    }
+
+    let current_link = managed_cli_current_link(root);
+    let current_meta = fs::symlink_metadata(&current_link).ok()?;
+    if !current_meta.file_type().is_symlink() {
+        return None;
+    }
+    check_unix_root_owned_and_not_group_world_writable(&current_link, &current_meta, policy, true)
+        .ok()?;
+
+    let versions_dir = managed_cli_versions_dir(root);
+    let versions_meta = fs::symlink_metadata(&versions_dir).ok()?;
+    if versions_meta.file_type().is_symlink() || !versions_meta.is_dir() {
+        return None;
+    }
+    check_unix_root_owned_and_not_group_world_writable(
+        &versions_dir,
+        &versions_meta,
+        policy,
+        false,
+    )
+    .ok()?;
+    let versions_canon = fs::canonicalize(&versions_dir).ok()?;
+
+    let canonical_bin = fs::canonicalize(&current_link).ok()?;
+    if !canonical_bin.is_file() || !is_executable_file(&canonical_bin) {
+        return None;
+    }
+
+    let rel = canonical_bin.strip_prefix(&versions_canon).ok()?;
+    let mut comps = rel.components();
+    let version_comp = match comps.next()? {
+        std::path::Component::Normal(v) => v.to_str()?,
+        _ => return None,
+    };
+    let bin_comp = match comps.next()? {
+        std::path::Component::Normal(b) => b.to_str()?,
+        _ => return None,
+    };
+    let exe_comp = match comps.next()? {
+        std::path::Component::Normal(e) => e.to_str()?,
+        _ => return None,
+    };
+    if comps.next().is_some() || version_comp.is_empty() || bin_comp != "bin" || exe_comp != "alibai"
+    {
+        return None;
+    }
+
+    let version_dir = versions_dir.join(version_comp);
+    let bin_dir = version_dir.join("bin");
+    let exe_path = bin_dir.join("alibai");
+    for dir_path in [&version_dir, &bin_dir] {
+        let meta = fs::symlink_metadata(dir_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        check_unix_root_owned_and_not_group_world_writable(dir_path, &meta, policy, false).ok()?;
+    }
+    let exe_meta = fs::symlink_metadata(&exe_path).ok()?;
+    if exe_meta.file_type().is_symlink() || !exe_meta.is_file() {
+        return None;
+    }
+    check_unix_root_owned_and_not_group_world_writable(&exe_path, &exe_meta, policy, false).ok()?;
 
     let version = if probe_versions {
         Some(probe_cli_version(&canonical_bin)?)
@@ -894,8 +1234,7 @@ pub fn classify_osascript_output(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn run_elevated_macos_install(shell_cmd: &str) -> ElevatedExecResult {
-    const PROMPT: &str = "Alibai needs administrator permission to install the 'alibai' command.";
+pub(crate) fn run_elevated_macos_with_prompt(shell_cmd: &str, prompt: &str) -> ElevatedExecResult {
     match Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg("on run argv")
@@ -905,7 +1244,7 @@ pub(crate) fn run_elevated_macos_install(shell_cmd: &str) -> ElevatedExecResult 
         .arg("end run")
         .arg("--")
         .arg(shell_cmd)
-        .arg(PROMPT)
+        .arg(prompt)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -923,9 +1262,30 @@ pub(crate) fn run_elevated_macos_install(shell_cmd: &str) -> ElevatedExecResult 
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn run_elevated_macos_install(_shell_cmd: &str) -> ElevatedExecResult {
+pub(crate) fn run_elevated_macos_with_prompt(_shell_cmd: &str, _prompt: &str) -> ElevatedExecResult {
     ElevatedExecResult::Failed(
-        "Elevated CLI installation is only supported on macOS.".to_owned(),
+        "Elevated CLI administration is only supported on macOS.".to_owned(),
+    )
+}
+
+pub(crate) fn run_elevated_macos_install(shell_cmd: &str) -> ElevatedExecResult {
+    run_elevated_macos_with_prompt(
+        shell_cmd,
+        "Alibai needs administrator permission to install the 'alibai' command.",
+    )
+}
+
+pub(crate) fn run_elevated_macos_cli_update(shell_cmd: &str) -> ElevatedExecResult {
+    run_elevated_macos_with_prompt(
+        shell_cmd,
+        "Alibai needs administrator permission to update the global 'alibai' CLI.",
+    )
+}
+
+pub(crate) fn run_elevated_macos_cli_uninstall(shell_cmd: &str) -> ElevatedExecResult {
+    run_elevated_macos_with_prompt(
+        shell_cmd,
+        "Alibai needs administrator permission to remove the global 'alibai' CLI.",
     )
 }
 
@@ -1058,8 +1418,10 @@ fn describe_existing_target(candidate: &Path) -> Option<PathBuf> {
 
 fn is_broken_app_symlink_with_context(
     candidate: &Path,
-    managed_root: Option<&Path>,
+    user_managed_root: Option<&Path>,
+    global_managed_root: Option<&Path>,
     receipt: Option<&CliInstallReceipt>,
+    global_receipt: Option<&CliInstallReceipt>,
 ) -> Option<PathBuf> {
     let meta = fs::symlink_metadata(candidate).ok()?;
     if !meta.file_type().is_symlink() {
@@ -1076,10 +1438,12 @@ fn is_broken_app_symlink_with_context(
     if target_str.contains("Alibai.app") || target_str.contains("alibai-sidecar") {
         return Some(raw_target);
     }
-    if matches_recorded_receipt(candidate, &raw_target, receipt) {
+    if matches_recorded_receipt(candidate, &raw_target, receipt)
+        || matches_recorded_receipt(candidate, &raw_target, global_receipt)
+    {
         return Some(raw_target);
     }
-    if let Some(root) = managed_root {
+    for root in [user_managed_root, global_managed_root].into_iter().flatten() {
         if raw_target == managed_cli_current_link(root) || raw_target.starts_with(root) {
             return Some(raw_target);
         }
@@ -1112,15 +1476,19 @@ fn matches_recorded_receipt(
 }
 
 /// Strictly proves whether a symlink at `candidate` is owned by THIS Alibai desktop app
-/// (either pointing live to the bundled sidecar or validated app-managed standalone CLI,
+/// (either pointing live to the bundled sidecar or scope-appropriate validated standalone CLI,
 /// or matching an exact recorded install receipt when dangling).
-/// Never assumes ownership from a target path suffix heuristic, and never conflates
+/// Never allows a global-scope link to claim ownership of a user-writable standalone target,
+/// never assumes ownership from a target path suffix heuristic, and never conflates
 /// permission/access errors with `NotFound`/dangling symlinks.
 fn probe_cli_symlink_ownership(
     candidate: &Path,
+    candidate_scope: CliInstallScope,
     sidecar_canonical: Option<&Path>,
-    managed_canonical: Option<&Path>,
+    user_managed_canonical: Option<&Path>,
+    global_managed_canonical: Option<&Path>,
     receipt: Option<&CliInstallReceipt>,
+    global_receipt: Option<&CliInstallReceipt>,
 ) -> SymlinkOwnershipProbe {
     let raw_target = match fs::read_link(candidate) {
         Ok(target) => target,
@@ -1128,12 +1496,17 @@ fn probe_cli_symlink_ownership(
         Err(err) => return SymlinkOwnershipProbe::AccessError(err),
     };
 
+    let scope_managed_canonical = match candidate_scope {
+        CliInstallScope::User => user_managed_canonical,
+        CliInstallScope::Global => global_managed_canonical,
+    };
+
     match fs::canonicalize(candidate) {
         Ok(canonical_target) => {
             let owned_sidecar =
                 sidecar_canonical.is_some_and(|expected| canonical_target == expected);
             let owned_managed =
-                managed_canonical.is_some_and(|expected| canonical_target == expected);
+                scope_managed_canonical.is_some_and(|expected| canonical_target == expected);
             if owned_sidecar || owned_managed {
                 SymlinkOwnershipProbe::OwnedLive(canonical_target)
             } else {
@@ -1146,7 +1519,9 @@ fn probe_cli_symlink_ownership(
         Err(err)
             if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory =>
         {
-            if matches_recorded_receipt(candidate, &raw_target, receipt) {
+            if matches_recorded_receipt(candidate, &raw_target, receipt)
+                || matches_recorded_receipt(candidate, &raw_target, global_receipt)
+            {
                 SymlinkOwnershipProbe::OwnedDanglingReceipt(raw_target)
             } else {
                 SymlinkOwnershipProbe::NotOwned {
@@ -1162,10 +1537,20 @@ fn probe_cli_symlink_ownership(
 fn classify_existing_cli_with_context(
     candidate: &Path,
     resolved_target: Option<&Path>,
-    managed_root: Option<&Path>,
+    user_managed_root: Option<&Path>,
+    global_managed_root: Option<&Path>,
     receipt: Option<&CliInstallReceipt>,
+    global_receipt: Option<&CliInstallReceipt>,
 ) -> ExistingCliKind {
-    if is_broken_app_symlink_with_context(candidate, managed_root, receipt).is_some() {
+    if is_broken_app_symlink_with_context(
+        candidate,
+        user_managed_root,
+        global_managed_root,
+        receipt,
+        global_receipt,
+    )
+    .is_some()
+    {
         return ExistingCliKind::BrokenAppSymlink;
     }
 
@@ -1310,22 +1695,29 @@ pub fn inspect_cli_status_with_context(
     is_admin_user: bool,
     probe_versions: bool,
 ) -> CliStatus {
-    let managed_root = managed_cli_root_dir_for_home(home);
+    let user_managed_root = managed_cli_root_dir_for_home(home);
+    let global_managed_root = global_managed_cli_root_dir();
     let receipt = load_cli_install_receipt();
-    inspect_cli_status_with_managed_root(
+    let global_receipt = load_global_cli_install_receipt(&global_managed_root);
+    let global_policy = GlobalRootOwnershipPolicy::strict_root();
+    inspect_cli_status_with_roots(
         target_link,
         sidecar_bin,
         path_dirs,
         extra_dirs,
         home,
-        managed_root.as_deref(),
+        user_managed_root.as_deref(),
+        Some(global_managed_root.as_path()),
+        &global_policy,
         receipt.as_ref(),
+        global_receipt.as_ref(),
         is_admin_user,
         probe_versions,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn inspect_cli_status_with_managed_root(
     target_link: &Path,
     sidecar_bin: Option<&Path>,
@@ -1337,13 +1729,53 @@ pub(crate) fn inspect_cli_status_with_managed_root(
     is_admin_user: bool,
     probe_versions: bool,
 ) -> CliStatus {
+    let global_policy = GlobalRootOwnershipPolicy::strict_root();
+    inspect_cli_status_with_roots(
+        target_link,
+        sidecar_bin,
+        path_dirs,
+        extra_dirs,
+        home,
+        managed_root,
+        None,
+        &global_policy,
+        receipt,
+        None,
+        is_admin_user,
+        probe_versions,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inspect_cli_status_with_roots(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    home: Option<&Path>,
+    user_managed_root: Option<&Path>,
+    global_managed_root: Option<&Path>,
+    global_ownership_policy: &GlobalRootOwnershipPolicy,
+    receipt: Option<&CliInstallReceipt>,
+    global_receipt: Option<&CliInstallReceipt>,
+    is_admin_user: bool,
+    probe_versions: bool,
+) -> CliStatus {
     let requires_admin = target_link_requires_admin(target_link);
-    let managed_cli = validate_managed_cli(managed_root, probe_versions);
-    let managed_cli_path = managed_cli
+    let user_managed_cli = validate_managed_cli(user_managed_root, probe_versions);
+    let global_managed_cli =
+        validate_global_managed_cli(global_managed_root, global_ownership_policy, probe_versions);
+
+    let default_managed_cli = global_managed_cli.as_ref().or(user_managed_cli.as_ref());
+    let default_managed_cli_path = default_managed_cli.map(|m| m.current_link.display().to_string());
+    let default_managed_cli_version = default_managed_cli.and_then(|m| m.version.clone());
+
+    let user_managed_canonical = user_managed_cli
         .as_ref()
-        .map(|m| m.current_link.display().to_string());
-    let managed_cli_version = managed_cli.as_ref().and_then(|m| m.version.clone());
-    let managed_canonical = managed_cli.as_ref().map(|m| m.canonical_bin.as_path());
+        .map(|m| m.canonical_bin.as_path());
+    let global_managed_canonical = global_managed_cli
+        .as_ref()
+        .map(|m| m.canonical_bin.as_path());
 
     let (sidecar_canonical, bundled_version) =
         match validate_bundled_sidecar(sidecar_bin, probe_versions) {
@@ -1359,8 +1791,9 @@ pub(crate) fn inspect_cli_status_with_managed_root(
                     bundled_version: None,
                     active_version: None,
                     cli_source: None,
-                    managed_cli_path,
-                    managed_cli_version,
+                    cli_scope: None,
+                    managed_cli_path: default_managed_cli_path,
+                    managed_cli_version: default_managed_cli_version,
                     existing_path: None,
                     existing_version: None,
                     existing_kind: None,
@@ -1391,10 +1824,21 @@ pub(crate) fn inspect_cli_status_with_managed_root(
     let user_scope_available = user_scope_link.is_some();
     let user_scope_link_path = user_scope_link.map(|p| p.display().to_string());
 
+    let matches_scope_standalone = |candidate: &Path, scope: CliInstallScope| -> bool {
+        match scope {
+            CliInstallScope::User => {
+                user_managed_canonical.is_some_and(|mc| points_to_canonical_target(candidate, mc))
+            }
+            CliInstallScope::Global => {
+                global_managed_canonical.is_some_and(|mc| points_to_canonical_target(candidate, mc))
+            }
+        }
+    };
+
     // Walk PATH directories first, then standard extra directories, preserving exact
     // executable precedence: the FIRST matching `alibai` entry wins.
     let search_dirs = collect_search_dirs_with_extra(path_dirs, extra_dirs);
-    let mut winning_ours: Option<(PathBuf, CliSourceKind)> = None;
+    let mut winning_ours: Option<(PathBuf, CliSourceKind, CliInstallScope)> = None;
     let mut shadowed_non_ours: Option<PathBuf> = None;
 
     for dir in &search_dirs {
@@ -1402,15 +1846,16 @@ pub(crate) fn inspect_cli_status_with_managed_root(
         if fs::symlink_metadata(&candidate).is_err() {
             continue;
         }
-        if managed_canonical.is_some_and(|mc| points_to_canonical_target(&candidate, mc)) {
+        let candidate_scope = classify_cli_link_scope(&candidate, home, global_managed_root);
+        if matches_scope_standalone(&candidate, candidate_scope) {
             if winning_ours.is_none() {
-                winning_ours = Some((candidate, CliSourceKind::Standalone));
+                winning_ours = Some((candidate, CliSourceKind::Standalone, candidate_scope));
             }
             continue;
         }
         if points_to_canonical_target(&candidate, &sidecar_canonical) {
             if winning_ours.is_none() {
-                winning_ours = Some((candidate, CliSourceKind::Bundled));
+                winning_ours = Some((candidate, CliSourceKind::Bundled, candidate_scope));
             }
             continue;
         }
@@ -1428,8 +1873,10 @@ pub(crate) fn inspect_cli_status_with_managed_root(
         let kind = classify_existing_cli_with_context(
             &candidate,
             resolved_target.as_deref(),
-            managed_root,
+            user_managed_root,
+            global_managed_root,
             receipt,
+            global_receipt,
         );
         let same_slot = paths_refer_to_same_slot(&candidate, target_link);
         let path_conflict = !same_slot;
@@ -1456,8 +1903,9 @@ pub(crate) fn inspect_cli_status_with_managed_root(
             bundled_version,
             active_version: existing_version.clone(),
             cli_source: None,
-            managed_cli_path,
-            managed_cli_version,
+            cli_scope: Some(candidate_scope),
+            managed_cli_path: default_managed_cli_path,
+            managed_cli_version: default_managed_cli_version,
             existing_path: Some(candidate.display().to_string()),
             existing_version,
             existing_kind: Some(kind),
@@ -1480,35 +1928,41 @@ pub(crate) fn inspect_cli_status_with_managed_root(
     }
 
     // If an app-managed CLI (bundled or standalone) won in PATH, report it immediately.
-    if let Some((existing_ours, source)) = winning_ours {
+    if let Some((existing_ours, source, scope)) = winning_ours {
+        let target_scope = classify_cli_link_scope(target_link, home, global_managed_root);
         let target_link_is_ours = points_to_canonical_target(target_link, &sidecar_canonical)
-            || managed_canonical.is_some_and(|mc| points_to_canonical_target(target_link, mc));
+            || matches_scope_standalone(target_link, target_scope);
         if shadowed_non_ours.is_none()
             && fs::symlink_metadata(target_link).is_ok()
             && !target_link_is_ours
         {
             shadowed_non_ours = Some(target_link.to_path_buf());
         }
-        let (status, target_display, active_version) = match source {
+        let scoped_managed = match scope {
+            CliInstallScope::User => user_managed_cli.as_ref(),
+            CliInstallScope::Global => global_managed_cli.as_ref(),
+        };
+        let scoped_managed_path = scoped_managed.map(|m| m.current_link.display().to_string());
+        let scoped_managed_version = scoped_managed.and_then(|m| m.version.clone());
+        let (status, target_display, active_version, effective_requires_admin) = match source {
             CliSourceKind::Standalone => {
-                let raw_target = fs::read_link(&existing_ours)
-                    .ok()
-                    .unwrap_or_else(|| {
-                        managed_cli
-                            .as_ref()
-                            .map(|m| m.current_link.clone())
-                            .unwrap_or_else(|| sidecar_canonical.clone())
-                    });
+                let raw_target = fs::read_link(&existing_ours).ok().unwrap_or_else(|| {
+                    scoped_managed
+                        .map(|m| m.current_link.clone())
+                        .unwrap_or_else(|| sidecar_canonical.clone())
+                });
                 (
                     CliStatusKind::InstalledStandalone,
                     raw_target.display().to_string(),
-                    managed_cli_version.clone(),
+                    scoped_managed_version.clone(),
+                    scope == CliInstallScope::Global || target_link_requires_admin(&existing_ours),
                 )
             }
             CliSourceKind::Bundled => (
                 CliStatusKind::InstalledBundled,
                 sidecar_canonical.display().to_string(),
                 bundled_version.clone(),
+                target_link_requires_admin(&existing_ours),
             ),
         };
         return CliStatus {
@@ -1519,8 +1973,9 @@ pub(crate) fn inspect_cli_status_with_managed_root(
             bundled_version,
             active_version,
             cli_source: Some(source),
-            managed_cli_path,
-            managed_cli_version,
+            cli_scope: Some(scope),
+            managed_cli_path: scoped_managed_path.or(default_managed_cli_path),
+            managed_cli_version: scoped_managed_version.or(default_managed_cli_version),
             existing_path: None,
             existing_version: None,
             existing_kind: None,
@@ -1528,7 +1983,7 @@ pub(crate) fn inspect_cli_status_with_managed_root(
             path_conflict: false,
             can_replace_directly: true,
             is_legacy_outdated: false,
-            requires_admin: target_link_requires_admin(&existing_ours),
+            requires_admin: effective_requires_admin,
             is_admin_user,
             user_scope_available: false,
             user_scope_link_path: None,
@@ -1544,10 +1999,17 @@ pub(crate) fn inspect_cli_status_with_managed_root(
 
     // Inspect target_link directly when its parent was not in search_dirs.
     if fs::symlink_metadata(target_link).is_ok() {
-        if managed_canonical.is_some_and(|mc| points_to_canonical_target(target_link, mc)) {
+        let target_scope = classify_cli_link_scope(target_link, home, global_managed_root);
+        let scoped_managed = match target_scope {
+            CliInstallScope::User => user_managed_cli.as_ref(),
+            CliInstallScope::Global => global_managed_cli.as_ref(),
+        };
+        let scoped_managed_path = scoped_managed.map(|m| m.current_link.display().to_string());
+        let scoped_managed_version = scoped_managed.and_then(|m| m.version.clone());
+
+        if matches_scope_standalone(target_link, target_scope) {
             let raw_target = fs::read_link(target_link).ok().unwrap_or_else(|| {
-                managed_cli
-                    .as_ref()
+                scoped_managed
                     .map(|m| m.current_link.clone())
                     .unwrap_or_else(|| sidecar_canonical.clone())
             });
@@ -1557,10 +2019,11 @@ pub(crate) fn inspect_cli_status_with_managed_root(
                 target_path: Some(raw_target.display().to_string()),
                 bundled_path: Some(sidecar_canonical.display().to_string()),
                 bundled_version,
-                active_version: managed_cli_version.clone(),
+                active_version: scoped_managed_version.clone(),
                 cli_source: Some(CliSourceKind::Standalone),
-                managed_cli_path,
-                managed_cli_version,
+                cli_scope: Some(target_scope),
+                managed_cli_path: scoped_managed_path.or(default_managed_cli_path),
+                managed_cli_version: scoped_managed_version.or(default_managed_cli_version),
                 existing_path: None,
                 existing_version: None,
                 existing_kind: None,
@@ -1568,7 +2031,7 @@ pub(crate) fn inspect_cli_status_with_managed_root(
                 path_conflict: false,
                 can_replace_directly: true,
                 is_legacy_outdated: false,
-                requires_admin,
+                requires_admin: target_scope == CliInstallScope::Global || requires_admin,
                 is_admin_user,
                 user_scope_available: false,
                 user_scope_link_path: None,
@@ -1590,8 +2053,9 @@ pub(crate) fn inspect_cli_status_with_managed_root(
                 bundled_version: bundled_version.clone(),
                 active_version: bundled_version,
                 cli_source: Some(CliSourceKind::Bundled),
-                managed_cli_path,
-                managed_cli_version,
+                cli_scope: Some(target_scope),
+                managed_cli_path: scoped_managed_path.or(default_managed_cli_path),
+                managed_cli_version: scoped_managed_version.or(default_managed_cli_version),
                 existing_path: None,
                 existing_version: None,
                 existing_kind: None,
@@ -1617,8 +2081,10 @@ pub(crate) fn inspect_cli_status_with_managed_root(
         let kind = classify_existing_cli_with_context(
             target_link,
             resolved_target.as_deref(),
-            managed_root,
+            user_managed_root,
+            global_managed_root,
             receipt,
+            global_receipt,
         );
         let existing_version = if probe_versions && kind == ExistingCliKind::Npm {
             probe_cli_version(target_link)
@@ -1640,8 +2106,9 @@ pub(crate) fn inspect_cli_status_with_managed_root(
             bundled_version,
             active_version: existing_version.clone(),
             cli_source: None,
-            managed_cli_path,
-            managed_cli_version,
+            cli_scope: Some(target_scope),
+            managed_cli_path: default_managed_cli_path,
+            managed_cli_version: default_managed_cli_version,
             existing_path: Some(target_link.display().to_string()),
             existing_version,
             existing_kind: Some(kind),
@@ -1671,8 +2138,9 @@ pub(crate) fn inspect_cli_status_with_managed_root(
         bundled_version,
         active_version: None,
         cli_source: None,
-        managed_cli_path,
-        managed_cli_version,
+        cli_scope: None,
+        managed_cli_path: default_managed_cli_path,
+        managed_cli_version: default_managed_cli_version,
         existing_path: None,
         existing_version: None,
         existing_kind: None,
@@ -1698,6 +2166,7 @@ pub struct CliInstallOptions {
     pub user_scope: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn perform_elevated_link<F>(
     link_to_update: &Path,
     sidecar_canonical: &Path,
@@ -1706,6 +2175,11 @@ fn perform_elevated_link<F>(
     path_dirs: &[PathBuf],
     extra_dirs: &[PathBuf],
     home: Option<&Path>,
+    user_managed_root: Option<&Path>,
+    global_managed_root: Option<&Path>,
+    global_ownership_policy: &GlobalRootOwnershipPolicy,
+    receipt: Option<&CliInstallReceipt>,
+    global_receipt: Option<&CliInstallReceipt>,
     is_admin_user: bool,
     force: bool,
     allow_override_for_qa: bool,
@@ -1715,16 +2189,24 @@ fn perform_elevated_link<F>(
 where
     F: FnOnce(&str) -> ElevatedExecResult,
 {
-    if !is_admin_user {
-        let status = inspect_cli_status_with_context(
+    let refresh_status = || {
+        inspect_cli_status_with_roots(
             target_link,
             sidecar_bin,
             path_dirs,
             extra_dirs,
             home,
+            user_managed_root,
+            global_managed_root,
+            global_ownership_policy,
+            receipt,
+            global_receipt,
             is_admin_user,
             true,
-        );
+        )
+    };
+    if !is_admin_user {
+        let status = refresh_status();
         return CliActionResult {
             outcome: CliActionOutcomeKind::PermissionDenied,
             manual_command: Some(format_manual_install_command_with_force(
@@ -1743,15 +2225,7 @@ where
         match validate_elevated_link_path_with_policy(link_to_update, allow_override_for_qa) {
             Ok(path) => path,
             Err(reason) => {
-                let status = inspect_cli_status_with_context(
-                    target_link,
-                    sidecar_bin,
-                    path_dirs,
-                    extra_dirs,
-                    home,
-                    is_admin_user,
-                    true,
-                );
+                let status = refresh_status();
                 return CliActionResult {
                     outcome: CliActionOutcomeKind::Failed,
                     manual_command: Some(format_manual_install_command_with_force(
@@ -1768,15 +2242,7 @@ where
     let expectation = match capture_elevated_target_expectation(&validated_link, force) {
         Ok(exp) => exp,
         Err(reason) => {
-            let status = inspect_cli_status_with_context(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                home,
-                is_admin_user,
-                true,
-            );
+            let status = refresh_status();
             return CliActionResult {
                 outcome: CliActionOutcomeKind::Failed,
                 manual_command: Some(format_manual_install_command_with_force(
@@ -1804,15 +2270,7 @@ where
     ) {
         Ok(cmd) => cmd,
         Err(reason) => {
-            let status = inspect_cli_status_with_context(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                home,
-                is_admin_user,
-                true,
-            );
+            let status = refresh_status();
             return CliActionResult {
                 outcome: CliActionOutcomeKind::Failed,
                 manual_command: None,
@@ -1824,15 +2282,7 @@ where
 
     match run_elevated(&shell_cmd) {
         ElevatedExecResult::Canceled => {
-            let refreshed = inspect_cli_status_with_context(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                home,
-                is_admin_user,
-                true,
-            );
+            let refreshed = refresh_status();
             CliActionResult {
                 outcome: CliActionOutcomeKind::AuthCanceled,
                 status: refreshed,
@@ -1841,15 +2291,7 @@ where
             }
         }
         ElevatedExecResult::Failed(reason) => {
-            let refreshed = inspect_cli_status_with_context(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                home,
-                is_admin_user,
-                true,
-            );
+            let refreshed = refresh_status();
             CliActionResult {
                 outcome: CliActionOutcomeKind::Failed,
                 status: refreshed,
@@ -1864,15 +2306,7 @@ where
         ElevatedExecResult::Succeeded => {
             // Re-verify actual CLI status from disk/filesystem BEFORE reporting success.
             let verified_link = points_to_canonical_target(link_to_update, sidecar_canonical);
-            let updated = inspect_cli_status_with_context(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                home,
-                is_admin_user,
-                true,
-            );
+            let updated = refresh_status();
             if verified_link && updated.status == CliStatusKind::InstalledBundled {
                 CliActionResult {
                     outcome: success_outcome,
@@ -1939,16 +2373,67 @@ pub fn install_cli_with_runner_and_policy<F>(
 where
     F: FnOnce(&str) -> ElevatedExecResult,
 {
-    // ALWAYS require a valid executable bundled sidecar + version probe before writing any symlink.
-    let initial = inspect_cli_status_with_context(
+    let user_managed_root = managed_cli_root_dir_for_home(home);
+    let global_managed_root = global_managed_cli_root_dir();
+    let receipt = load_cli_install_receipt();
+    let global_receipt = load_global_cli_install_receipt(&global_managed_root);
+    let global_policy = GlobalRootOwnershipPolicy::strict_root();
+    install_cli_with_roots_and_runner(
         target_link,
         sidecar_bin,
         path_dirs,
         extra_dirs,
         home,
+        user_managed_root.as_deref(),
+        Some(global_managed_root.as_path()),
+        &global_policy,
+        receipt.as_ref(),
+        global_receipt.as_ref(),
         is_admin_user,
-        true,
-    );
+        options,
+        allow_override_for_qa,
+        run_elevated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn install_cli_with_roots_and_runner<F>(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    home: Option<&Path>,
+    user_managed_root: Option<&Path>,
+    global_managed_root: Option<&Path>,
+    global_ownership_policy: &GlobalRootOwnershipPolicy,
+    receipt: Option<&CliInstallReceipt>,
+    global_receipt: Option<&CliInstallReceipt>,
+    is_admin_user: bool,
+    options: CliInstallOptions,
+    allow_override_for_qa: bool,
+    run_elevated: F,
+) -> CliActionResult
+where
+    F: FnOnce(&str) -> ElevatedExecResult,
+{
+    let refresh_status = || {
+        inspect_cli_status_with_roots(
+            target_link,
+            sidecar_bin,
+            path_dirs,
+            extra_dirs,
+            home,
+            user_managed_root,
+            global_managed_root,
+            global_ownership_policy,
+            receipt,
+            global_receipt,
+            is_admin_user,
+            true,
+        )
+    };
+    // ALWAYS require a valid executable bundled sidecar + version probe before writing any symlink.
+    let initial = refresh_status();
 
     let Some(bundled_str) = initial.bundled_path.clone() else {
         return CliActionResult {
@@ -1993,15 +2478,7 @@ where
             return handle_link_error(err, &user_link, &sidecar_canonical, initial, false);
         }
         let verified = points_to_canonical_target(&user_link, &sidecar_canonical);
-        let updated = inspect_cli_status_with_context(
-            target_link,
-            sidecar_bin,
-            path_dirs,
-            extra_dirs,
-            home,
-            is_admin_user,
-            true,
-        );
+        let updated = refresh_status();
         if verified && updated.status == CliStatusKind::InstalledBundled {
             return CliActionResult {
                 outcome: CliActionOutcomeKind::Installed,
@@ -2046,6 +2523,11 @@ where
                     path_dirs,
                     extra_dirs,
                     home,
+                    user_managed_root,
+                    global_managed_root,
+                    global_ownership_policy,
+                    receipt,
+                    global_receipt,
                     is_admin_user,
                     true,
                     allow_override_for_qa,
@@ -2056,15 +2538,7 @@ where
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &link_to_update) {
                 return handle_link_error(err, &link_to_update, &sidecar_canonical, initial, true);
             }
-            let updated = inspect_cli_status_with_context(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                home,
-                is_admin_user,
-                true,
-            );
+            let updated = refresh_status();
             CliActionResult {
                 outcome: success_outcome,
                 status: updated,
@@ -2091,6 +2565,11 @@ where
                     path_dirs,
                     extra_dirs,
                     home,
+                    user_managed_root,
+                    global_managed_root,
+                    global_ownership_policy,
+                    receipt,
+                    global_receipt,
                     is_admin_user,
                     true,
                     allow_override_for_qa,
@@ -2101,15 +2580,7 @@ where
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &broken_link) {
                 return handle_link_error(err, &broken_link, &sidecar_canonical, initial, true);
             }
-            let updated = inspect_cli_status_with_context(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                home,
-                is_admin_user,
-                true,
-            );
+            let updated = refresh_status();
             CliActionResult {
                 outcome: CliActionOutcomeKind::Repaired,
                 status: updated,
@@ -2149,6 +2620,11 @@ where
                     path_dirs,
                     extra_dirs,
                     home,
+                    user_managed_root,
+                    global_managed_root,
+                    global_ownership_policy,
+                    receipt,
+                    global_receipt,
                     is_admin_user,
                     true,
                     allow_override_for_qa,
@@ -2159,15 +2635,7 @@ where
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, initial, true);
             }
-            let updated = inspect_cli_status_with_context(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                home,
-                is_admin_user,
-                true,
-            );
+            let updated = refresh_status();
             CliActionResult {
                 outcome: CliActionOutcomeKind::Switched,
                 status: updated,
@@ -2185,6 +2653,11 @@ where
                     path_dirs,
                     extra_dirs,
                     home,
+                    user_managed_root,
+                    global_managed_root,
+                    global_ownership_policy,
+                    receipt,
+                    global_receipt,
                     is_admin_user,
                     false,
                     allow_override_for_qa,
@@ -2195,15 +2668,7 @@ where
             if let Err(err) = ensure_parent_and_create_symlink(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, initial, false);
             }
-            let updated = inspect_cli_status_with_context(
-                target_link,
-                sidecar_bin,
-                path_dirs,
-                extra_dirs,
-                home,
-                is_admin_user,
-                true,
-            );
+            let updated = refresh_status();
             CliActionResult {
                 outcome: CliActionOutcomeKind::Installed,
                 status: updated,
@@ -2479,113 +2944,425 @@ pub fn uninstall_cli(
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ElevatedLinkError {
-    PermissionDenied {
-        message: String,
-        manual_command: String,
-    },
-    AuthCanceled,
-    Failed {
-        message: String,
-        manual_command: Option<String>,
-    },
+pub fn format_manual_dir_uninstall_command(dir: &Path) -> String {
+    format!("sudo rm -rf {}", shell_quote(dir))
 }
 
-/// Hardened one-time elevated symlink swap for transitioning a proven app-managed
-/// root-owned link (e.g. `/usr/local/bin/alibai`) to a new target such as the
-/// app-managed standalone CLI `current` pointer. Reuses the exact pre-auth TOCTOU
-/// expectation + ancestor symlink checks + atomic `mv -f` from `cli_install`.
-pub(crate) fn perform_elevated_link_to_target<F>(
-    link_to_update: &Path,
-    new_target: &Path,
-    expected_canonical_after: &Path,
-    is_admin_user: bool,
-    allow_override_for_qa: bool,
-    run_elevated: F,
-) -> Result<(), ElevatedLinkError>
-where
-    F: FnOnce(&str) -> ElevatedExecResult,
-{
-    if !is_admin_user {
-        return Err(ElevatedLinkError::PermissionDenied {
-            message: "This macOS account does not have administrator privileges.".to_owned(),
-            manual_command: format_manual_install_command_with_force(
-                link_to_update,
-                new_target,
-                true,
-            ),
-        });
-    }
+pub(crate) struct ElevatedGlobalCliUpdateRequest<'a> {
+    pub active_link: &'a Path,
+    pub expected_link_raw_target: &'a Path,
+    pub already_points_to_managed_current: bool,
+    pub expected_current_raw_target: Option<&'a Path>,
+    pub global_managed_root: &'a Path,
+    pub staged_archive_path: &'a Path,
+    pub expected_archive_sha256: &'a str,
+    pub version_dir_name: &'a str,
+    pub state_json_content: &'a str,
+    pub receipt_json_content: &'a str,
+    pub unique_suffix: &'a str,
+    pub allow_override_for_qa: bool,
+    pub ownership_policy: &'a GlobalRootOwnershipPolicy,
+}
 
+/// Builds the hardened elevated root shell command for installing or updating the
+/// global standalone CLI into a root-owned managed directory.
+/// Guarantees integrity through the final privileged write:
+/// 1. Re-verifies every ancestor of `global_managed_root` and `active_link` is non-symlink,
+///    root-owned, and non-group/world-writable.
+/// 2. Re-verifies `active_link` (and `current` when updating) still matches the pre-download
+///    snapshot BEFORE writing or swapping anything (aborts with exit 75 on slot race).
+/// 3. Copies the staged archive into a root-owned `0700` staging directory and re-verifies
+///    its SHA-256 inside root BEFORE extracting (eliminates unprivileged staging TOCTOU, exit 76).
+/// 4. Installs with `0755` dirs/`0755` bin (`root:wheel`), writes `state.json` & `receipt.json`
+///    before flipping live symlinks, and cleanly rolls back on any error without leaving dangling
+///    symlinks or overwriting a raced third-party slot.
+pub(crate) fn build_elevated_global_cli_update_shell_command(
+    req: &ElevatedGlobalCliUpdateRequest<'_>,
+) -> Result<String, String> {
     let validated_link =
-        validate_elevated_link_path_with_policy(link_to_update, allow_override_for_qa).map_err(
-            |reason| ElevatedLinkError::Failed {
-                message: reason,
-                manual_command: Some(format_manual_install_command_with_force(
-                    link_to_update,
-                    new_target,
-                    true,
-                )),
-            },
-        )?;
+        validate_elevated_link_path_with_policy(req.active_link, req.allow_override_for_qa)?;
+    let validated_global_root = validate_global_managed_root_path_with_policy(
+        req.global_managed_root,
+        req.allow_override_for_qa,
+    )?;
+    let validated_staged_archive = normalize_strict_absolute_path(req.staged_archive_path)?;
+    verify_global_managed_root_safe(&validated_global_root, req.ownership_policy)?;
 
-    let expectation = capture_elevated_target_expectation(&validated_link, true).map_err(|reason| {
-        ElevatedLinkError::Failed {
-            message: reason,
-            manual_command: Some(format_manual_install_command_with_force(
-                &validated_link,
-                new_target,
-                true,
-            )),
-        }
-    })?;
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let unique_suffix = format!("{}-{nanos}", std::process::id());
-    let shell_cmd = build_elevated_install_shell_command_with_policy(
-        &validated_link,
-        new_target,
-        &expectation,
-        &unique_suffix,
-        allow_override_for_qa,
-    )
-    .map_err(|reason| ElevatedLinkError::Failed {
-        message: reason,
-        manual_command: None,
-    })?;
-
-    match run_elevated(&shell_cmd) {
-        ElevatedExecResult::Canceled => Err(ElevatedLinkError::AuthCanceled),
-        ElevatedExecResult::Failed(reason) => Err(ElevatedLinkError::Failed {
-            message: reason,
-            manual_command: Some(format_manual_install_command_with_force(
-                &validated_link,
-                new_target,
-                true,
-            )),
-        }),
-        ElevatedExecResult::Succeeded => {
-            if points_to_canonical_target(&validated_link, expected_canonical_after) {
-                Ok(())
-            } else {
-                Err(ElevatedLinkError::Failed {
-                    message: format!(
-                        "Administrator authorization completed, but {} could not be verified on disk.",
-                        validated_link.display()
-                    ),
-                    manual_command: Some(format_manual_install_command_with_force(
-                        &validated_link,
-                        new_target,
-                        true,
-                    )),
-                })
-            }
+    if req.expected_archive_sha256.len() != 64
+        || !req
+            .expected_archive_sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("Invalid expected archive SHA-256 digest.".to_owned());
+    }
+    if req.version_dir_name.is_empty()
+        || !req
+            .version_dir_name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Err(format!(
+            "Invalid standalone CLI version directory name: {}",
+            req.version_dir_name
+        ));
+    }
+    if req.unique_suffix.is_empty()
+        || !req
+            .unique_suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("Invalid temporary staging suffix.".to_owned());
+    }
+    let expected_link_str = req.expected_link_raw_target.to_string_lossy();
+    if expected_link_str.is_empty()
+        || expected_link_str.contains('\0')
+        || expected_link_str.contains('\n')
+        || expected_link_str.contains('\r')
+    {
+        return Err("Invalid expected external symlink target.".to_owned());
+    }
+    if req.already_points_to_managed_current {
+        let cur_target = req.expected_current_raw_target.ok_or_else(|| {
+            "Missing expected current symlink target for global standalone upgrade.".to_owned()
+        })?;
+        let cur_str = cur_target.to_string_lossy();
+        if cur_str.is_empty()
+            || cur_str.contains('\0')
+            || cur_str.contains('\n')
+            || cur_str.contains('\r')
+        {
+            return Err("Invalid expected managed current symlink target.".to_owned());
         }
     }
+    if req.state_json_content.contains('\0') || req.receipt_json_content.contains('\0') {
+        return Err("Metadata payload contains forbidden NUL byte.".to_owned());
+    }
+
+    let link_parent = validated_link
+        .parent()
+        .ok_or_else(|| "Global CLI link path has no parent directory.".to_owned())?;
+    let versions_dir = managed_cli_versions_dir(&validated_global_root);
+    let global_current = managed_cli_current_link(&validated_global_root);
+    let state_path = managed_cli_state_path(&validated_global_root);
+    let receipt_path = managed_cli_receipt_path(&validated_global_root);
+    let final_version_dir = versions_dir.join(req.version_dir_name);
+    let final_bin = final_version_dir.join("bin").join("alibai");
+
+    let root_stage = validated_global_root.join(format!(".staging-{}", req.unique_suffix));
+    let root_archive = root_stage.join("archive.tar.gz");
+    let root_extracted = root_stage.join("extracted");
+    let extracted_bin_dir = root_extracted.join("bin");
+    let extracted_bin = extracted_bin_dir.join("alibai");
+    let stage_state = root_stage.join("state.json");
+    let stage_receipt = root_stage.join("receipt.json");
+    let prev_state = root_stage.join("prev-state.json");
+    let prev_receipt = root_stage.join("prev-receipt.json");
+    let tmp_current = validated_global_root.join(format!(".current-tmp-{}", req.unique_suffix));
+    let tmp_link = link_parent.join(format!(".alibai-link-tmp-{}", req.unique_suffix));
+
+    let stat_uid_mode_fmt = if cfg!(target_os = "macos") {
+        "-f '%u:%Lp'"
+    } else {
+        "-c '%u:%a'"
+    };
+    let sha256_cmd = if cfg!(target_os = "macos") {
+        "/usr/bin/shasum -a 256"
+    } else {
+        "/usr/bin/sha256sum"
+    };
+    let expected_uid = req.ownership_policy.expected_uid;
+    let chown_root = req.ownership_policy.chown_to_root;
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("umask 022".to_owned());
+
+    // 1. Execution-time ancestor symlink & ownership/mode guards
+    for prefix in collect_parent_prefixes(link_parent) {
+        let qp = shell_quote(&prefix);
+        lines.push(format!(
+            "if [ -L {qp} ] || {{ [ -e {qp} ] && [ ! -d {qp} ]; }}; then echo 'Parent path is not a real directory' >&2; exit 73; fi"
+        ));
+    }
+
+    let mut global_prefixes = vec![PathBuf::from("/")];
+    global_prefixes.extend(collect_parent_prefixes(&validated_global_root));
+    for prefix in global_prefixes {
+        let qp = shell_quote(&prefix);
+        lines.push(format!(
+            "if [ -L {qp} ] || {{ [ -e {qp} ] && [ ! -d {qp} ]; }}; then echo 'Global managed CLI path is not a real directory' >&2; exit 73; fi"
+        ));
+        if prefix.starts_with(&req.ownership_policy.enforce_from_ancestor) {
+            lines.push(format!(
+                "if [ -e {qp} ]; then uid_mode=\"$(/usr/bin/stat {stat_uid_mode_fmt} {qp})\" || exit 73; p_uid=\"${{uid_mode%%:*}}\"; p_mode=\"${{uid_mode#*:}}\"; if [ \"$p_uid\" != '{expected_uid}' ] || [ \"$(( 0${{p_mode}} & 022 ))\" -ne 0 ]; then echo 'Unsafe global managed CLI directory ownership or permissions' >&2; exit 73; fi; fi"
+            ));
+        }
+    }
+
+    let q_link = shell_quote(&validated_link);
+    let q_expected_link_target = shell_quote(req.expected_link_raw_target);
+    let q_global_root = shell_quote(&validated_global_root);
+    let q_versions_dir = shell_quote(&versions_dir);
+    let q_global_current = shell_quote(&global_current);
+    let q_state_path = shell_quote(&state_path);
+    let q_receipt_path = shell_quote(&receipt_path);
+    let q_final_ver_dir = shell_quote(&final_version_dir);
+    let q_final_bin = shell_quote(&final_bin);
+    let q_staged_archive = shell_quote(&validated_staged_archive);
+    let q_root_stage = shell_quote(&root_stage);
+    let q_root_archive = shell_quote(&root_archive);
+    let q_root_extracted = shell_quote(&root_extracted);
+    let q_extracted_bin_dir = shell_quote(&extracted_bin_dir);
+    let q_extracted_bin = shell_quote(&extracted_bin);
+    let q_stage_state = shell_quote(&stage_state);
+    let q_stage_receipt = shell_quote(&stage_receipt);
+    let q_prev_state = shell_quote(&prev_state);
+    let q_prev_receipt = shell_quote(&prev_receipt);
+    let q_tmp_current = shell_quote(&tmp_current);
+    let q_tmp_link = shell_quote(&tmp_link);
+    let q_expected_sha = shell_quote(Path::new(req.expected_archive_sha256));
+    let q_version_name = shell_quote(Path::new(req.version_dir_name));
+    let q_state_json = shell_quote(Path::new(req.state_json_content));
+    let q_receipt_json = shell_quote(Path::new(req.receipt_json_content));
+
+    // 2. Pre-flight slot check INSIDE root BEFORE creating or touching any files
+    lines.push(format!(
+        "if [ ! -L {q_link} ] || [ \"$(/usr/bin/readlink {q_link})\" != {q_expected_link_target} ]; then echo 'Target CLI link changed before global update; refusing to overwrite' >&2; exit 75; fi"
+    ));
+    if let Some(expected_cur) = req.expected_current_raw_target {
+        if req.already_points_to_managed_current {
+            let q_expected_cur = shell_quote(expected_cur);
+            lines.push(format!(
+                "if [ ! -L {q_global_current} ] || [ \"$(/usr/bin/readlink {q_global_current})\" != {q_expected_cur} ]; then echo 'Managed global CLI current link changed before update; refusing to overwrite' >&2; exit 75; fi"
+            ));
+        }
+    }
+
+    // 3. Ensure root-owned managed directories exist (0755)
+    lines.push(format!("/bin/mkdir -p {q_versions_dir} || exit 1"));
+    lines.push(format!(
+        "if [ -L {q_global_root} ] || [ ! -d {q_global_root} ] || [ -L {q_versions_dir} ] || [ ! -d {q_versions_dir} ]; then echo 'Global managed directory changed during setup' >&2; exit 73; fi"
+    ));
+    lines.push(format!(
+        "/bin/chmod 0755 {q_global_root} {q_versions_dir} || exit 1"
+    ));
+    if chown_root {
+        lines.push(format!(
+            "/usr/sbin/chown 0:0 {q_global_root} {q_versions_dir} || exit 1"
+        ));
+    }
+
+    // 4. Create root-owned private staging directory (0700) and copy staged archive into it
+    lines.push(format!("/bin/mkdir -p {q_root_stage} || exit 1"));
+    lines.push(format!(
+        "/bin/chmod 0700 {q_root_stage} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+    ));
+    if chown_root {
+        lines.push(format!(
+            "/usr/sbin/chown 0:0 {q_root_stage} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+        ));
+    }
+    lines.push(format!(
+        "/bin/cp -- {q_staged_archive} {q_root_archive} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+    ));
+    lines.push(format!(
+        "/bin/chmod 0600 {q_root_archive} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+    ));
+
+    // 5. Re-verify SHA-256 on the root-owned archive copy INSIDE root (eliminates TOCTOU)
+    lines.push(format!(
+        "actual_sha=\"$({sha256_cmd} {q_root_archive} | /usr/bin/awk '{{print $1}}')\" || {{ /bin/rm -rf {q_root_stage}; exit 76; }}"
+    ));
+    lines.push(format!(
+        "if [ \"$actual_sha\" != {q_expected_sha} ]; then /bin/rm -rf {q_root_stage}; echo 'Archive SHA-256 mismatch inside elevated installer' >&2; exit 76; fi"
+    ));
+
+    // 6. Extract verified archive into root-owned staging dir and normalize permissions/ownership
+    lines.push(format!(
+        "/bin/mkdir -p {q_root_extracted} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+    ));
+    lines.push(format!(
+        "/usr/bin/tar -xzf {q_root_archive} -C {q_root_extracted} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+    ));
+    lines.push(format!(
+        "if [ -L {q_extracted_bin} ] || [ ! -f {q_extracted_bin} ]; then /bin/rm -rf {q_root_stage}; echo 'Extracted CLI binary is missing or unsafe' >&2; exit 1; fi"
+    ));
+    lines.push(format!(
+        "/bin/chmod -R go-w {q_root_extracted} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+    ));
+    lines.push(format!(
+        "/bin/chmod 0755 {q_root_extracted} {q_extracted_bin_dir} {q_extracted_bin} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+    ));
+    if chown_root {
+        lines.push(format!(
+            "/usr/sbin/chown -R 0:0 {q_root_extracted} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+        ));
+    }
+
+    // 7. Promote verified extraction to versions/<version>
+    lines.push(format!(
+        "if [ -e {q_final_ver_dir} ] || [ -L {q_final_ver_dir} ]; then /bin/rm -rf {q_final_ver_dir} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}; fi"
+    ));
+    lines.push(format!(
+        "/bin/mv {q_root_extracted} {q_final_ver_dir} || {{ /bin/rm -rf {q_root_stage}; exit 1; }}"
+    ));
+
+    // 8. Stage metadata (state.json & receipt.json) inside root_stage
+    lines.push(format!(
+        "printf '%s\\n' {q_state_json} > {q_stage_state} || {{ /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 77; }}"
+    ));
+    lines.push(format!(
+        "printf '%s\\n' {q_receipt_json} > {q_stage_receipt} || {{ /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 77; }}"
+    ));
+    lines.push(format!(
+        "/bin/chmod 0644 {q_stage_state} {q_stage_receipt} || {{ /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 77; }}"
+    ));
+    if chown_root {
+        lines.push(format!(
+            "/usr/sbin/chown 0:0 {q_stage_state} {q_stage_receipt} || {{ /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 77; }}"
+        ));
+    }
+    lines.push(format!(
+        "if [ -d {q_state_path} ] || [ -L {q_state_path} ] || [ -d {q_receipt_path} ] || [ -L {q_receipt_path} ]; then /bin/rm -rf {q_final_ver_dir} {q_root_stage}; echo 'Refusing unsafe metadata file path' >&2; exit 77; fi"
+    ));
+
+    // 9. Prepare temp symlinks
+    lines.push(format!(
+        "/bin/ln -s {q_final_bin} {q_tmp_current} || {{ /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 1; }}"
+    ));
+    if chown_root {
+        lines.push(format!(
+            "/usr/sbin/chown -h 0:0 {q_tmp_current} || {{ /bin/rm -f {q_tmp_current}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 1; }}"
+        ));
+    }
+
+    // Back up previous metadata so any failure restores prior state cleanly
+    lines.push(format!(
+        "if [ -f {q_state_path} ]; then /bin/cp -p {q_state_path} {q_prev_state} || true; fi"
+    ));
+    lines.push(format!(
+        "if [ -f {q_receipt_path} ]; then /bin/cp -p {q_receipt_path} {q_prev_receipt} || true; fi"
+    ));
+
+    let restore_meta = format!(
+        "if [ -f {q_prev_state} ]; then /bin/mv -f {q_prev_state} {q_state_path}; else /bin/rm -f {q_state_path}; fi; if [ -f {q_prev_receipt} ]; then /bin/mv -f {q_prev_receipt} {q_receipt_path}; else /bin/rm -f {q_receipt_path}; fi"
+    );
+
+    if !req.already_points_to_managed_current {
+        // Initial bundled -> global standalone transition:
+        // active_link STILL points to bundled sidecar while we commit metadata & global_current.
+        lines.push(format!(
+            "/bin/ln -s {q_global_current} {q_tmp_link} || {{ /bin/rm -f {q_tmp_current}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 1; }}"
+        ));
+        if chown_root {
+            lines.push(format!(
+                "/usr/sbin/chown -h 0:0 {q_tmp_link} || {{ /bin/rm -f {q_tmp_current} {q_tmp_link}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 1; }}"
+            ));
+        }
+        lines.push(format!(
+            "prev_cur=\"\"; if [ -L {q_global_current} ]; then prev_cur=\"$(/usr/bin/readlink {q_global_current} || true)\"; fi"
+        ));
+        lines.push(format!(
+            "/bin/mv -f {q_stage_state} {q_state_path} || {{ /bin/rm -f {q_tmp_current} {q_tmp_link}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 77; }}"
+        ));
+        lines.push(format!(
+            "/bin/mv -f {q_stage_receipt} {q_receipt_path} || {{ {restore_meta}; /bin/rm -f {q_tmp_current} {q_tmp_link}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 77; }}"
+        ));
+        lines.push(format!(
+            "/bin/mv -f {q_tmp_current} {q_global_current} || {{ {restore_meta}; /bin/rm -f {q_tmp_current} {q_tmp_link}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 1; }}"
+        ));
+        // Final pre-publish check on active_link immediately before atomic swap!
+        lines.push(format!(
+            "if [ ! -L {q_link} ] || [ \"$(/usr/bin/readlink {q_link})\" != {q_expected_link_target} ]; then if [ -n \"$prev_cur\" ]; then /bin/ln -sf \"$prev_cur\" {q_global_current}; else /bin/rm -f {q_global_current}; fi; {restore_meta}; /bin/rm -f {q_tmp_link}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; echo 'Target CLI link changed during update; refusing to overwrite' >&2; exit 75; fi"
+        ));
+        lines.push(format!(
+            "/bin/mv -f {q_tmp_link} {q_link} || {{ if [ -n \"$prev_cur\" ]; then /bin/ln -sf \"$prev_cur\" {q_global_current}; else /bin/rm -f {q_global_current}; fi; {restore_meta}; /bin/rm -f {q_tmp_link}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 1; }}"
+        ));
+    } else {
+        // Existing global standalone v1 -> v2 upgrade:
+        // global_current STILL points to v1 while we commit metadata & re-verify slot!
+        let q_expected_cur = shell_quote(req.expected_current_raw_target.unwrap());
+        lines.push(format!(
+            "/bin/mv -f {q_stage_state} {q_state_path} || {{ /bin/rm -f {q_tmp_current}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 77; }}"
+        ));
+        lines.push(format!(
+            "/bin/mv -f {q_stage_receipt} {q_receipt_path} || {{ {restore_meta}; /bin/rm -f {q_tmp_current}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 77; }}"
+        ));
+        lines.push(format!(
+            "if [ ! -L {q_link} ] || [ \"$(/usr/bin/readlink {q_link})\" != {q_expected_link_target} ] || [ ! -L {q_global_current} ] || [ \"$(/usr/bin/readlink {q_global_current})\" != {q_expected_cur} ]; then {restore_meta}; /bin/rm -f {q_tmp_current}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; echo 'Target CLI link changed during update; refusing to overwrite' >&2; exit 75; fi"
+        ));
+        lines.push(format!(
+            "/bin/mv -f {q_tmp_current} {q_global_current} || {{ {restore_meta}; /bin/rm -f {q_tmp_current}; /bin/rm -rf {q_final_ver_dir} {q_root_stage}; exit 1; }}"
+        ));
+    }
+
+    // 10. Prune old unused versions only AFTER atomic activation succeeded, then remove root_stage
+    lines.push(format!(
+        "for entry in {q_versions_dir}/*; do [ -e \"$entry\" ] || [ -L \"$entry\" ] || continue; base=\"${{entry##*/}}\"; if [ \"$base\" != {q_version_name} ]; then /bin/rm -rf \"$entry\" || true; fi; done"
+    ));
+    lines.push(format!("/bin/rm -rf {q_root_stage}"));
+
+    Ok(lines.join("\n"))
+}
+
+/// Builds a hardened elevated root shell command for removing a proven app-owned
+/// global CLI symlink and/or the root-owned global managed CLI directory.
+pub(crate) fn build_elevated_uninstall_shell_command_with_policy(
+    links_to_remove: &[(PathBuf, PathBuf)],
+    global_managed_root_to_remove: Option<&Path>,
+    allow_override_for_qa: bool,
+) -> Result<String, String> {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("umask 022".to_owned());
+
+    for (link_path, expected_raw_target) in links_to_remove {
+        let validated_link =
+            validate_elevated_link_path_with_policy(link_path, allow_override_for_qa)?;
+        let raw_str = expected_raw_target.to_string_lossy();
+        if raw_str.is_empty()
+            || raw_str.contains('\0')
+            || raw_str.contains('\n')
+            || raw_str.contains('\r')
+        {
+            return Err("Expected symlink target contains forbidden control characters.".to_owned());
+        }
+        let parent = validated_link
+            .parent()
+            .ok_or_else(|| "CLI link path has no parent directory.".to_owned())?;
+        for prefix in collect_parent_prefixes(parent) {
+            let qp = shell_quote(&prefix);
+            lines.push(format!(
+                "if [ -L {qp} ] || {{ [ -e {qp} ] && [ ! -d {qp} ]; }}; then echo 'Parent path is not a real directory' >&2; exit 73; fi"
+            ));
+        }
+        let q_link = shell_quote(&validated_link);
+        let q_expected = shell_quote(expected_raw_target);
+        // Re-verify symlink target inside root right before removing (never delete third-party CLI)
+        lines.push(format!(
+            "if [ -L {q_link} ]; then if [ \"$(/usr/bin/readlink {q_link})\" != {q_expected} ]; then echo 'Target CLI link changed before uninstall; refusing to remove' >&2; exit 75; fi; /bin/rm -f {q_link} || exit 1; elif [ -e {q_link} ]; then echo 'Target CLI link replaced by non-symlink; refusing to remove' >&2; exit 75; fi"
+        ));
+    }
+
+    if let Some(global_root) = global_managed_root_to_remove {
+        let validated_root =
+            validate_global_managed_root_path_with_policy(global_root, allow_override_for_qa)?;
+        for prefix in collect_parent_prefixes(&validated_root) {
+            let qp = shell_quote(&prefix);
+            lines.push(format!(
+                "if [ -L {qp} ] || {{ [ -e {qp} ] && [ ! -d {qp} ]; }}; then echo 'Global managed CLI path is not a real directory' >&2; exit 73; fi"
+            ));
+        }
+        let q_root = shell_quote(&validated_root);
+        lines.push(format!(
+            "if [ -L {q_root} ]; then echo 'Refusing to remove symlinked global CLI root' >&2; exit 73; elif [ -d {q_root} ]; then /bin/rm -rf {q_root} || exit 1; fi"
+        ));
+    }
+
+    if lines.len() <= 1 {
+        return Err("Nothing to remove in elevated uninstall.".to_owned());
+    }
+    Ok(lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -2608,6 +3385,8 @@ pub fn uninstall_cli_with_receipt(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn uninstall_cli_with_managed_root(
     target_link: &Path,
     sidecar_bin: Option<&Path>,
@@ -2617,10 +3396,55 @@ pub(crate) fn uninstall_cli_with_managed_root(
     receipt: Option<&CliInstallReceipt>,
     probe_versions: bool,
 ) -> CliUninstallResult {
+    let global_policy = GlobalRootOwnershipPolicy::strict_root();
+    uninstall_cli_with_roots_and_runner(
+        target_link,
+        sidecar_bin,
+        path_dirs,
+        extra_dirs,
+        current_home_dir().as_deref(),
+        managed_root,
+        None,
+        &global_policy,
+        receipt,
+        None,
+        false,
+        false,
+        false,
+        probe_versions,
+        |_| ElevatedExecResult::Failed("elevation disabled".to_owned()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn uninstall_cli_with_roots_and_runner<F>(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    home: Option<&Path>,
+    user_managed_root: Option<&Path>,
+    global_managed_root: Option<&Path>,
+    global_ownership_policy: &GlobalRootOwnershipPolicy,
+    receipt: Option<&CliInstallReceipt>,
+    global_receipt: Option<&CliInstallReceipt>,
+    is_admin_user: bool,
+    elevate: bool,
+    allow_override_for_qa: bool,
+    probe_versions: bool,
+    run_elevated: F,
+) -> CliUninstallResult
+where
+    F: FnOnce(&str) -> ElevatedExecResult,
+{
     let sidecar_canonical = validate_bundled_sidecar(sidecar_bin, false)
         .ok()
         .map(|(canonical, _)| canonical);
-    let managed_canonical = validate_managed_cli(managed_root, false).map(|m| m.canonical_bin);
+    let user_managed_canonical =
+        validate_managed_cli(user_managed_root, false).map(|m| m.canonical_bin);
+    let global_managed_canonical =
+        validate_global_managed_cli(global_managed_root, global_ownership_policy, false)
+            .map(|m| m.canonical_bin);
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.push(target_link.to_path_buf());
@@ -2638,7 +3462,9 @@ pub(crate) fn uninstall_cli_with_managed_root(
     let mut removed = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
-    let mut failed_depends_on_managed = false;
+    let mut failed_depends_on_user_managed = false;
+    let mut failed_depends_on_global_managed = false;
+    let mut pending_elevated_links: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
 
     for candidate in candidates {
         let meta = match fs::symlink_metadata(&candidate) {
@@ -2668,12 +3494,17 @@ pub(crate) fn uninstall_cli_with_managed_root(
             }
         };
 
+        let candidate_scope = classify_cli_link_scope(&candidate, home, global_managed_root);
+
         if meta.file_type().is_symlink() {
             match probe_cli_symlink_ownership(
                 &candidate,
+                candidate_scope,
                 sidecar_canonical.as_deref(),
-                managed_canonical.as_deref(),
+                user_managed_canonical.as_deref(),
+                global_managed_canonical.as_deref(),
                 receipt,
+                global_receipt,
             ) {
                 SymlinkOwnershipProbe::Disappeared => continue,
                 SymlinkOwnershipProbe::AccessError(err) => {
@@ -2703,15 +3534,22 @@ pub(crate) fn uninstall_cli_with_managed_root(
                 SymlinkOwnershipProbe::OwnedLive(proven_target)
                 | SymlinkOwnershipProbe::OwnedDanglingReceipt(proven_target) => {
                     // Re-verify immediately before unlinking to defend against concurrent replacement.
+                    let raw_target = match fs::read_link(&candidate) {
+                        Ok(raw) => raw,
+                        Err(_) => continue,
+                    };
                     let still_owned = matches!(
                         fs::symlink_metadata(&candidate),
                         Ok(ref current_meta) if current_meta.file_type().is_symlink()
                     ) && matches!(
                         probe_cli_symlink_ownership(
                             &candidate,
+                            candidate_scope,
                             sidecar_canonical.as_deref(),
-                            managed_canonical.as_deref(),
+                            user_managed_canonical.as_deref(),
+                            global_managed_canonical.as_deref(),
                             receipt,
+                            global_receipt,
                         ),
                         SymlinkOwnershipProbe::OwnedLive(_)
                             | SymlinkOwnershipProbe::OwnedDanglingReceipt(_)
@@ -2725,10 +3563,14 @@ pub(crate) fn uninstall_cli_with_managed_root(
                         });
                         continue;
                     }
-                    let target_is_managed = managed_canonical
+                    let target_is_user_managed = user_managed_canonical
                         .as_deref()
                         .is_some_and(|mc| proven_target == mc)
-                        || managed_root.is_some_and(|mr| proven_target.starts_with(mr));
+                        || user_managed_root.is_some_and(|mr| proven_target.starts_with(mr));
+                    let target_is_global_managed = global_managed_canonical
+                        .as_deref()
+                        .is_some_and(|mc| proven_target == mc)
+                        || global_managed_root.is_some_and(|mr| proven_target.starts_with(mr));
                     match fs::remove_file(&candidate) {
                         Ok(()) => {
                             removed.push(CliCleanupRemovedItem {
@@ -2736,26 +3578,47 @@ pub(crate) fn uninstall_cli_with_managed_root(
                                 target: Some(proven_target.display().to_string()),
                             });
                         }
-                        Err(err) if err.kind() == ErrorKind::NotFound => {
-                            // Already removed concurrently; treat as idempotent.
-                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
                         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                            if target_is_managed {
-                                failed_depends_on_managed = true;
+                            if elevate
+                                && is_admin_user
+                                && validate_elevated_link_path_with_policy(
+                                    &candidate,
+                                    allow_override_for_qa,
+                                )
+                                .is_ok()
+                            {
+                                pending_elevated_links.push((
+                                    candidate.clone(),
+                                    raw_target,
+                                    proven_target,
+                                ));
+                            } else {
+                                if target_is_user_managed {
+                                    failed_depends_on_user_managed = true;
+                                }
+                                if target_is_global_managed {
+                                    failed_depends_on_global_managed = true;
+                                }
+                                failed.push(CliCleanupFailedItem {
+                                    path: candidate.display().to_string(),
+                                    code: "permission_denied".to_owned(),
+                                    error: format!(
+                                        "Permission denied removing {}: {err}",
+                                        candidate.display()
+                                    ),
+                                    manual_command: Some(format_manual_uninstall_command(
+                                        &candidate,
+                                    )),
+                                });
                             }
-                            failed.push(CliCleanupFailedItem {
-                                path: candidate.display().to_string(),
-                                code: "permission_denied".to_owned(),
-                                error: format!(
-                                    "Permission denied removing {}: {err}",
-                                    candidate.display()
-                                ),
-                                manual_command: Some(format_manual_uninstall_command(&candidate)),
-                            });
                         }
                         Err(err) => {
-                            if target_is_managed {
-                                failed_depends_on_managed = true;
+                            if target_is_user_managed {
+                                failed_depends_on_user_managed = true;
+                            }
+                            if target_is_global_managed {
+                                failed_depends_on_global_managed = true;
                             }
                             failed.push(CliCleanupFailedItem {
                                 path: candidate.display().to_string(),
@@ -2774,8 +3637,10 @@ pub(crate) fn uninstall_cli_with_managed_root(
                         match classify_existing_cli_with_context(
                             &candidate,
                             target.as_deref(),
-                            managed_root,
+                            user_managed_root,
+                            global_managed_root,
                             receipt,
+                            global_receipt,
                         ) {
                             ExistingCliKind::Npm => CliCleanupItemReason::SeparateNpmCli,
                             ExistingCliKind::BrokenAppSymlink => {
@@ -2804,8 +3669,14 @@ pub(crate) fn uninstall_cli_with_managed_root(
         }
 
         // Preserve any non-symlink binary/file and report its exact path & reason.
-        let reason = match classify_existing_cli_with_context(&candidate, None, managed_root, receipt)
-        {
+        let reason = match classify_existing_cli_with_context(
+            &candidate,
+            None,
+            user_managed_root,
+            global_managed_root,
+            receipt,
+            global_receipt,
+        ) {
             ExistingCliKind::Npm => CliCleanupItemReason::SeparateNpmCli,
             ExistingCliKind::BrokenAppSymlink => CliCleanupItemReason::OwnershipUncertain,
             ExistingCliKind::Other => CliCleanupItemReason::SeparateOtherCli,
@@ -2817,10 +3688,9 @@ pub(crate) fn uninstall_cli_with_managed_root(
         });
     }
 
-    // Remove app-managed standalone CLI directory (versions, staging, current, state.json)
-    // as long as no failed symlink removal still points into it. Never delete if root is a symlink!
-    if !failed_depends_on_managed {
-        if let Some(root) = managed_root {
+    // Remove user-managed standalone CLI directory unprivileged if no failed link still depends on it.
+    if !failed_depends_on_user_managed {
+        if let Some(root) = user_managed_root {
             if let Ok(meta) = fs::symlink_metadata(root) {
                 if !meta.file_type().is_symlink() && meta.is_dir() {
                     match fs::remove_dir_all(root) {
@@ -2853,17 +3723,213 @@ pub(crate) fn uninstall_cli_with_managed_root(
         }
     }
 
+    // Check if root-owned global managed CLI directory exists and needs removal.
+    let mut pending_elevated_global_root: Option<PathBuf> = None;
+    if !failed_depends_on_global_managed {
+        if let Some(root) = global_managed_root {
+            if let Ok(meta) = fs::symlink_metadata(root) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    if !pending_elevated_links.is_empty() || !is_path_writable(root) {
+                        if elevate
+                            && is_admin_user
+                            && validate_global_managed_root_path_with_policy(
+                                root,
+                                allow_override_for_qa,
+                            )
+                            .is_ok()
+                        {
+                            pending_elevated_global_root = Some(root.to_path_buf());
+                        } else {
+                            failed.push(CliCleanupFailedItem {
+                                path: root.display().to_string(),
+                                code: "permission_denied".to_owned(),
+                                error: format!(
+                                    "Administrator permission is required to remove global standalone CLI directory {}.",
+                                    root.display()
+                                ),
+                                manual_command: Some(format_manual_dir_uninstall_command(root)),
+                            });
+                        }
+                    } else {
+                        match fs::remove_dir_all(root) {
+                            Ok(()) => {
+                                removed.push(CliCleanupRemovedItem {
+                                    path: root.display().to_string(),
+                                    target: None,
+                                });
+                            }
+                            Err(err) if err.kind() == ErrorKind::NotFound => {}
+                            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                                if elevate
+                                    && is_admin_user
+                                    && validate_global_managed_root_path_with_policy(
+                                        root,
+                                        allow_override_for_qa,
+                                    )
+                                    .is_ok()
+                                {
+                                    pending_elevated_global_root = Some(root.to_path_buf());
+                                } else {
+                                    failed.push(CliCleanupFailedItem {
+                                        path: root.display().to_string(),
+                                        code: "permission_denied".to_owned(),
+                                        error: format!(
+                                            "Permission denied removing global standalone CLI directory {}: {err}",
+                                            root.display()
+                                        ),
+                                        manual_command: Some(format_manual_dir_uninstall_command(
+                                            root,
+                                        )),
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                failed.push(CliCleanupFailedItem {
+                                    path: root.display().to_string(),
+                                    code: "failed".to_owned(),
+                                    error: format!(
+                                        "Failed to remove global standalone CLI directory {}: {err}",
+                                        root.display()
+                                    ),
+                                    manual_command: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Run single hardened elevated uninstall script if any proven global link or global managed dir needs root.
+    if !pending_elevated_links.is_empty() || pending_elevated_global_root.is_some() {
+        let link_pairs: Vec<(PathBuf, PathBuf)> = pending_elevated_links
+            .iter()
+            .map(|(link, raw, _)| (link.clone(), raw.clone()))
+            .collect();
+        match build_elevated_uninstall_shell_command_with_policy(
+            &link_pairs,
+            pending_elevated_global_root.as_deref(),
+            allow_override_for_qa,
+        ) {
+            Ok(shell_cmd) => match run_elevated(&shell_cmd) {
+                ElevatedExecResult::Succeeded => {
+                    for (link, _, proven_target) in &pending_elevated_links {
+                        if fs::symlink_metadata(link).is_err() {
+                            removed.push(CliCleanupRemovedItem {
+                                path: link.display().to_string(),
+                                target: Some(proven_target.display().to_string()),
+                            });
+                        } else {
+                            failed.push(CliCleanupFailedItem {
+                                path: link.display().to_string(),
+                                code: "failed".to_owned(),
+                                error: format!(
+                                    "Administrator authorization completed, but {} still exists.",
+                                    link.display()
+                                ),
+                                manual_command: Some(format_manual_uninstall_command(link)),
+                            });
+                        }
+                    }
+                    if let Some(ref root) = pending_elevated_global_root {
+                        if fs::symlink_metadata(root).is_err() {
+                            removed.push(CliCleanupRemovedItem {
+                                path: root.display().to_string(),
+                                target: None,
+                            });
+                        } else {
+                            failed.push(CliCleanupFailedItem {
+                                path: root.display().to_string(),
+                                code: "failed".to_owned(),
+                                error: format!(
+                                    "Administrator authorization completed, but {} still exists.",
+                                    root.display()
+                                ),
+                                manual_command: Some(format_manual_dir_uninstall_command(root)),
+                            });
+                        }
+                    }
+                }
+                ElevatedExecResult::Canceled => {
+                    for (link, _, _) in &pending_elevated_links {
+                        failed.push(CliCleanupFailedItem {
+                            path: link.display().to_string(),
+                            code: "auth_canceled".to_owned(),
+                            error: format!(
+                                "Administrator authorization was canceled; {} was not removed.",
+                                link.display()
+                            ),
+                            manual_command: Some(format_manual_uninstall_command(link)),
+                        });
+                    }
+                    if let Some(ref root) = pending_elevated_global_root {
+                        failed.push(CliCleanupFailedItem {
+                            path: root.display().to_string(),
+                            code: "auth_canceled".to_owned(),
+                            error: format!(
+                                "Administrator authorization was canceled; {} was not removed.",
+                                root.display()
+                            ),
+                            manual_command: Some(format_manual_dir_uninstall_command(root)),
+                        });
+                    }
+                }
+                ElevatedExecResult::Failed(reason) => {
+                    for (link, _, _) in &pending_elevated_links {
+                        failed.push(CliCleanupFailedItem {
+                            path: link.display().to_string(),
+                            code: "failed".to_owned(),
+                            error: reason.clone(),
+                            manual_command: Some(format_manual_uninstall_command(link)),
+                        });
+                    }
+                    if let Some(ref root) = pending_elevated_global_root {
+                        failed.push(CliCleanupFailedItem {
+                            path: root.display().to_string(),
+                            code: "failed".to_owned(),
+                            error: reason.clone(),
+                            manual_command: Some(format_manual_dir_uninstall_command(root)),
+                        });
+                    }
+                }
+            },
+            Err(reason) => {
+                for (link, _, _) in &pending_elevated_links {
+                    failed.push(CliCleanupFailedItem {
+                        path: link.display().to_string(),
+                        code: "failed".to_owned(),
+                        error: reason.clone(),
+                        manual_command: Some(format_manual_uninstall_command(link)),
+                    });
+                }
+                if let Some(ref root) = pending_elevated_global_root {
+                    failed.push(CliCleanupFailedItem {
+                        path: root.display().to_string(),
+                        code: "failed".to_owned(),
+                        error: reason.clone(),
+                        manual_command: Some(format_manual_dir_uninstall_command(root)),
+                    });
+                }
+            }
+        }
+    }
+
     let already_absent = removed.is_empty() && skipped.is_empty() && failed.is_empty();
-    let home = current_home_dir();
-    let status = inspect_cli_status_with_managed_root(
+    let refreshed_global_receipt =
+        global_managed_root.and_then(load_global_cli_install_receipt);
+    let status = inspect_cli_status_with_roots(
         target_link,
         sidecar_bin,
         path_dirs,
         extra_dirs,
-        home.as_deref(),
-        managed_root,
+        home,
+        user_managed_root,
+        global_managed_root,
+        global_ownership_policy,
         receipt,
-        current_user_is_admin(),
+        refreshed_global_receipt.as_ref().or(global_receipt),
+        is_admin_user,
         probe_versions,
     );
 
@@ -2876,35 +3942,56 @@ pub(crate) fn uninstall_cli_with_managed_root(
     }
 }
 
-pub fn uninstall_current_cli() -> CliUninstallResult {
+pub fn uninstall_current_cli_with_elevation(elevate: bool) -> CliUninstallResult {
     let target_link = configured_target_link_path();
     let path_dirs = current_path_dirs();
     let extra_dirs = configured_extra_search_dirs();
     let sidecar = resolve_sidecar_path().ok();
-    let managed_root = managed_cli_root_dir();
+    let home = current_home_dir();
+    let user_managed_root = managed_cli_root_dir();
+    let global_managed_root = global_managed_cli_root_dir();
     let receipt = load_cli_install_receipt();
-    let result = uninstall_cli_with_managed_root(
+    let global_receipt = load_global_cli_install_receipt(&global_managed_root);
+    let global_policy = GlobalRootOwnershipPolicy::strict_root();
+    let is_admin_user = current_user_is_admin();
+
+    let result = uninstall_cli_with_roots_and_runner(
         &target_link,
         sidecar.as_deref(),
         &path_dirs,
         &extra_dirs,
-        managed_root.as_deref(),
+        home.as_deref(),
+        user_managed_root.as_deref(),
+        Some(global_managed_root.as_path()),
+        &global_policy,
         receipt.as_ref(),
+        global_receipt.as_ref(),
+        is_admin_user,
+        elevate,
+        allow_elevated_override_path(),
         true,
+        run_elevated_macos_cli_uninstall,
     );
     for item in &result.removed {
         clear_cli_install_receipt_if_matches(Path::new(&item.path));
     }
     if let Some(ref rec) = receipt {
-        if let Some(ref root) = managed_root {
-            let rec_target = Path::new(&rec.target_path);
-            let rec_link = Path::new(&rec.link_path);
-            if rec_target.starts_with(root) && fs::symlink_metadata(rec_link).is_err() {
-                clear_cli_install_receipt_if_matches(rec_link);
-            }
+        let rec_target = Path::new(&rec.target_path);
+        let rec_link = Path::new(&rec.link_path);
+        let points_managed = user_managed_root
+            .as_deref()
+            .is_some_and(|r| rec_target.starts_with(r))
+            || rec_target.starts_with(&global_managed_root);
+        if points_managed && fs::symlink_metadata(rec_link).is_err() {
+            clear_cli_install_receipt_if_matches(rec_link);
         }
     }
     result
+}
+
+#[allow(dead_code)]
+pub fn uninstall_current_cli() -> CliUninstallResult {
+    uninstall_current_cli_with_elevation(true)
 }
 
 pub fn dialog_copy(outcome: &InstallOutcome) -> (MessageDialogKind, String, String) {
@@ -4483,5 +5570,118 @@ mod tests {
         assert!(sidecar.exists(), "bundled sidecar must stay untouched");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_scope_classification_root_ownership_validation_and_elevated_uninstall_slot_guard() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // 1. `/usr/local/bin/alibai` ALWAYS classifies as Global scope (never user-writable!)
+        let home = PathBuf::from("/Users/example-user");
+        assert_eq!(
+            classify_cli_link_scope(Path::new(DEFAULT_CLI_LINK_PATH), Some(&home), None),
+            CliInstallScope::Global
+        );
+        assert_eq!(
+            classify_cli_link_scope(&home.join(".local/bin/alibai"), Some(&home), None),
+            CliInstallScope::User
+        );
+
+        // 2. Production global managed root policy strictly restricts to DEFAULT_GLOBAL_MANAGED_CLI_DIR
+        assert!(validate_global_managed_root_path_with_policy(
+            Path::new(DEFAULT_GLOBAL_MANAGED_CLI_DIR),
+            false
+        )
+        .is_ok());
+        assert!(validate_global_managed_root_path_with_policy(
+            &home.join("Library/Application Support/dev.alibai.desktop/cli"),
+            false
+        )
+        .is_err());
+        assert!(validate_global_managed_root_path_with_policy(
+            &home.join("Library/Application Support/dev.alibai.desktop/cli"),
+            true
+        )
+        .is_err());
+
+        // 3. validate_global_managed_cli rejects group/world-writable binary or dir
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = if cfg!(target_os = "macos") {
+            PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let sandbox = base.join(format!(
+            "alibai-cli-inst-global-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::set_permissions(&sandbox, fs::Permissions::from_mode(0o755)).unwrap();
+        let uid = fs::metadata(&sandbox).unwrap().uid();
+        let policy = GlobalRootOwnershipPolicy::for_isolated_test(uid, sandbox.clone());
+
+        let global_root = sandbox.join("global-cli");
+        let bin_path = create_fake_binary(
+            &global_root.join("versions/0.11.0/bin/alibai"),
+            "#!/bin/sh\necho 0.11.0\n",
+        );
+        for d in [
+            global_root.clone(),
+            global_root.join("versions"),
+            global_root.join("versions/0.11.0"),
+            global_root.join("versions/0.11.0/bin"),
+        ] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cur = managed_cli_current_link(&global_root);
+        std::os::unix::fs::symlink(&bin_path, &cur).unwrap();
+
+        assert!(validate_global_managed_cli(Some(&global_root), &policy, true).is_some());
+
+        // Make binary group-writable -> MUST be rejected!
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(validate_global_managed_cli(Some(&global_root), &policy, true).is_none());
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Make versions dir world-writable -> MUST be rejected!
+        fs::set_permissions(
+            global_root.join("versions"),
+            fs::Permissions::from_mode(0o757),
+        )
+        .unwrap();
+        assert!(validate_global_managed_cli(Some(&global_root), &policy, true).is_none());
+        fs::set_permissions(
+            global_root.join("versions"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // 4. Elevated uninstall script refuses to delete if link was swapped to third-party mid-auth!
+        let g_bin = sandbox.join("global-bin");
+        fs::create_dir_all(&g_bin).unwrap();
+        let g_link = g_bin.join("alibai");
+        let third_party = create_fake_binary(&sandbox.join("third-party/alibai"), "#!/bin/sh\necho 9.9.9\n");
+        std::os::unix::fs::symlink(&cur, &g_link).unwrap();
+        let cmd = build_elevated_uninstall_shell_command_with_policy(
+            &[(g_link.clone(), cur.clone())],
+            Some(&global_root),
+            true,
+        )
+        .unwrap();
+        // Swap g_link to third_party right before executing elevated uninstall!
+        replace_symlink_atomic(&third_party, &g_link).unwrap();
+        let out = Command::new("/bin/sh").arg("-c").arg(&cmd).output().unwrap();
+        assert!(!out.status.success(), "elevated uninstall must refuse swapped third-party link");
+        assert_eq!(
+            fs::canonicalize(&g_link).unwrap(),
+            fs::canonicalize(&third_party).unwrap(),
+            "third-party link must be preserved intact"
+        );
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

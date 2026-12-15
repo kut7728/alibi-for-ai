@@ -382,12 +382,18 @@ async fn repair_cli_command(
 }
 
 #[tauri::command]
-fn uninstall_cli_command(
+async fn uninstall_cli_command(
     window: WebviewWindow,
     app: AppHandle,
+    elevate: Option<bool>,
 ) -> Result<CliUninstallResult, String> {
     require_local_viewer_origin(&window, &app)?;
-    let result = cli_install::uninstall_current_cli();
+    let allow_elevate = elevate.unwrap_or(true);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        cli_install::uninstall_current_cli_with_elevation(allow_elevate)
+    })
+    .await
+    .map_err(|err| format!("CLI uninstall task failed: {err}"))?;
     let _ = tray::refresh_recent_cases(&app);
     Ok(result)
 }
