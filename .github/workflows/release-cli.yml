@@ -1,0 +1,331 @@
+name: Release Standalone CLI (macOS)
+
+on:
+  push:
+    tags:
+      - 'cli-v*'
+  workflow_dispatch:
+    inputs:
+      min_app_version:
+        description: 'Minimum compatible Alibai Desktop version (defaults to tauri.conf.json version)'
+        required: false
+        default: ''
+      max_app_version:
+        description: 'Optional maximum compatible Alibai Desktop version'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-cli-macos:
+    name: Build & Sign Universal macOS Standalone CLI
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check signing and updater secrets
+        id: secrets_check
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          INPUT_MIN_APP_VERSION: ${{ inputs.min_app_version }}
+          INPUT_MAX_APP_VERSION: ${{ inputs.max_app_version }}
+        run: |
+          set -euo pipefail
+
+          is_tag_release="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/cli-v* ]]; then
+            is_tag_release="true"
+          fi
+
+          cli_version="$(python3 -c 'import json; print(str(json.load(open("package.json", encoding="utf-8")).get("version", "")).strip())')"
+          conf_app_version="$(python3 -c 'import json; print(str(json.load(open("desktop/src-tauri/tauri.conf.json", encoding="utf-8")).get("version", "")).strip())')"
+          min_app_version="${INPUT_MIN_APP_VERSION:-$conf_app_version}"
+          max_app_version="${INPUT_MAX_APP_VERSION:-}"
+
+          echo "cli_version=${cli_version}" >> "$GITHUB_OUTPUT"
+          echo "min_app_version=${min_app_version}" >> "$GITHUB_OUTPUT"
+          echo "max_app_version=${max_app_version}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$is_tag_release" == "true" ]]; then
+            tag_version="${GITHUB_REF_NAME#cli-v}"
+            if [[ "$tag_version" != "$cli_version" ]]; then
+              echo "::error::CLI release tag '${GITHUB_REF_NAME}' (${tag_version}) does not match package.json version (${cli_version})."
+              exit 1
+            fi
+          fi
+
+          missing=()
+          for name in \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID \
+            TAURI_SIGNING_PRIVATE_KEY; do
+            if [[ -z "${!name:-}" ]]; then
+              missing+=("Secret: ${name}")
+            fi
+          done
+
+          updater_pubkey="$(python3 -c 'import json; conf = json.load(open("desktop/src-tauri/tauri.conf.json", encoding="utf-8")); print(str(conf.get("plugins", {}).get("updater", {}).get("pubkey", "")).strip())')"
+          if [[ ${#updater_pubkey} -lt 16 || "$updater_pubkey" == *[[:space:]]* ]]; then
+            missing+=("Config: desktop/src-tauri/tauri.conf.json -> plugins.updater.pubkey")
+          fi
+
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "Missing signing/updater configuration:"
+            printf '  - %s\n' "${missing[@]}"
+            if [[ "$is_tag_release" == "true" ]]; then
+              echo "::error::Cannot publish signed CLI release '${GITHUB_REF_NAME}' without required secrets."
+              exit 1
+            fi
+            echo "signing_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "publish_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "signing_enabled=true" >> "$GITHUB_OUTPUT"
+            if [[ "$is_tag_release" == "true" ]]; then
+              echo "publish_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "workflow_dispatch dry-run: signed Universal CLI build will run WITHOUT publishing a GitHub Release."
+              echo "publish_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Build and Developer ID sign Universal macOS CLI binary (signed mode)
+        if: steps.secrets_check.outputs.signing_enabled == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          cert_path="$RUNNER_TEMP/cli-certificate.p12"
+          keychain_path="$RUNNER_TEMP/cli-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          original_keychains=()
+          search_list_modified="false"
+
+          cleanup() {
+            rm -f "$cert_path"
+            if [[ "$search_list_modified" == "true" ]]; then
+              if [[ ${#original_keychains[@]} -gt 0 ]]; then
+                security list-keychains -d user -s "${original_keychains[@]}" >/dev/null 2>&1 || true
+              else
+                security list-keychains -d user -s >/dev/null 2>&1 || true
+              fi
+            fi
+            security delete-keychain "$keychain_path" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          while IFS= read -r kc_line; do
+            kc_line="${kc_line#"${kc_line%%[![:space:]]*}"}"
+            kc_line="${kc_line%"${kc_line##*[![:space:]]*}"}"
+            kc_line="${kc_line#\"}"
+            kc_line="${kc_line%\"}"
+            if [[ -n "$kc_line" ]]; then
+              original_keychains+=("$kc_line")
+            fi
+          done < <(security list-keychains -d user)
+
+          printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$cert_path"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$cert_path" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -t agg \
+            -f pkcs12 \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security \
+            -k "$keychain_path"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain_path" >/dev/null
+          security list-keychains -d user -s "$keychain_path" ${original_keychains[@]+"${original_keychains[@]}"}
+          search_list_modified="true"
+
+          APPLE_KEYCHAIN_PATH="$keychain_path" \
+          APPLE_SIGNING_IDENTITY="$APPLE_SIGNING_IDENTITY" \
+            ./desktop/scripts/build-sidecar.sh --universal
+
+          universal_bin="desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin"
+          lipo_out="$(lipo -info "$universal_bin")"
+          echo "$lipo_out"
+          if [[ "$lipo_out" != *arm64* || "$lipo_out" != *x86_64* ]]; then
+            echo "::error::Expected Universal binary containing arm64 and x86_64."
+            exit 1
+          fi
+
+          codesign --verify --deep --strict --verbose=2 "$universal_bin"
+          cs_info="$(codesign -dvv "$universal_bin" 2>&1)"
+          team_id="$(printf '%s\n' "$cs_info" | awk '/^TeamIdentifier=/{sub(/^TeamIdentifier=/, ""); print; exit}')"
+          if [[ -z "$team_id" || "$team_id" != "$APPLE_TEAM_ID" ]]; then
+            echo "::error::Universal CLI TeamIdentifier '${team_id}' does not match APPLE_TEAM_ID '${APPLE_TEAM_ID}'."
+            exit 1
+          fi
+
+      - name: Build Universal macOS CLI binary (unsigned dry-run)
+        if: steps.secrets_check.outputs.signing_enabled != 'true'
+        run: |
+          set -euo pipefail
+          ./desktop/scripts/build-sidecar.sh --universal
+          lipo -info desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin
+
+      - name: Notarize Universal macOS CLI binary (signed mode)
+        if: steps.secrets_check.outputs.signing_enabled == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          universal_bin="desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin"
+          notary_zip="$RUNNER_TEMP/alibai-cli-universal.zip"
+          rm -f "$notary_zip"
+          ditto -c -k --keepParent "$universal_bin" "$notary_zip"
+          xcrun notarytool submit "$notary_zip" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          rm -f "$notary_zip"
+
+      - name: Verify Universal CLI binary endpoints and standalone commands
+        run: |
+          set -euo pipefail
+          node desktop/scripts/verify-sidecar.mjs --bin desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin
+
+      - name: Package, sign, and verify standalone CLI release artifacts
+        env:
+          SIGNING_ENABLED: ${{ steps.secrets_check.outputs.signing_enabled }}
+          CLI_VERSION: ${{ steps.secrets_check.outputs.cli_version }}
+          MIN_APP_VERSION: ${{ steps.secrets_check.outputs.min_app_version }}
+          MAX_APP_VERSION: ${{ steps.secrets_check.outputs.max_app_version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/cli-release-assets"
+          rm -rf "$out_dir"
+
+          pkg_args=(
+            desktop/scripts/package-cli-release.mjs
+            --bin desktop/src-tauri/binaries/alibai-sidecar-universal-apple-darwin
+            --resources desktop/src-tauri/resources
+            --out-dir "$out_dir"
+            --version "$CLI_VERSION"
+            --min-app-version "$MIN_APP_VERSION"
+            --repo "$GITHUB_REPOSITORY"
+            --tag "cli-v${CLI_VERSION}"
+            --arch universal
+          )
+          if [[ -n "$MAX_APP_VERSION" ]]; then
+            pkg_args+=(--max-app-version "$MAX_APP_VERSION")
+          fi
+          if [[ "$SIGNING_ENABLED" != "true" ]]; then
+            pkg_args+=(--ephemeral-test-key)
+          fi
+
+          node "${pkg_args[@]}"
+          ls -la "$out_dir"
+
+      - name: Run Rust CLI updater unit tests
+        working-directory: desktop/src-tauri
+        run: RUSTFLAGS='-D warnings' cargo test --locked
+
+      - name: Upload verified CLI release artifacts (workflow_dispatch dry-run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: alibai-cli-macos-universal-${{ steps.secrets_check.outputs.cli_version }}
+          path: ${{ runner.temp }}/cli-release-assets/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Publish versioned cli-v* release and mirror cli-latest manifest (make_latest=false)
+        if: steps.secrets_check.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLI_VERSION: ${{ steps.secrets_check.outputs.cli_version }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/cli-release-assets"
+          tag="${GITHUB_REF_NAME}"
+          archive_asset="alibai-cli-${CLI_VERSION}-darwin-universal.tar.gz"
+
+          prerelease_flag=""
+          if [[ "$CLI_VERSION" == *-* ]]; then
+            prerelease_flag="--prerelease"
+          fi
+
+          # Publish versioned release (cli-v<version>) with make_latest=false (never disturbs desktop-latest or npm releases)
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              "${out_dir}/${archive_asset}" \
+              "${out_dir}/${archive_asset}.sig" \
+              "${out_dir}/cli-latest.json" \
+              "${out_dir}/cli-latest.json.sig" \
+              "${out_dir}/SHA256SUMS.txt" \
+              --clobber \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" \
+              "${out_dir}/${archive_asset}" \
+              "${out_dir}/${archive_asset}.sig" \
+              "${out_dir}/cli-latest.json" \
+              "${out_dir}/cli-latest.json.sig" \
+              "${out_dir}/SHA256SUMS.txt" \
+              --title "Alibai CLI v${CLI_VERSION}" \
+              --notes "Standalone macOS Universal CLI v${CLI_VERSION} (signed and verified)." \
+              --latest=false \
+              ${prerelease_flag} \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+
+          # Mirror ONLY cli-latest.json and cli-latest.json.sig to rolling cli-latest release (make_latest=false)
+          if [[ "$CLI_VERSION" != *-* ]]; then
+            if gh release view "cli-latest" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "cli-latest" \
+                "${out_dir}/cli-latest.json" \
+                "${out_dir}/cli-latest.json.sig" \
+                --clobber \
+                --repo "$GITHUB_REPOSITORY"
+            else
+              gh release create "cli-latest" \
+                "${out_dir}/cli-latest.json" \
+                "${out_dir}/cli-latest.json.sig" \
+                --title "Alibai CLI Latest Feed" \
+                --notes "Rolling signed manifest feed for standalone Alibai CLI updates." \
+                --latest=false \
+                --repo "$GITHUB_REPOSITORY"
+            fi
+          fi
