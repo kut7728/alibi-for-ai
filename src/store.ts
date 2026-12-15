@@ -9,6 +9,38 @@ import { imageDimensions, screenshotDimensions, type ImageDimensions, type Image
 
 export class DataDirError extends Error {}
 
+export type RunMutationErrorCode = "not_found" | "in_progress" | "conflict" | "invalid" | "failed";
+
+export class RunMutationError extends Error {
+  readonly code: RunMutationErrorCode;
+  readonly status: 400 | 404 | 409 | 500;
+
+  constructor(code: RunMutationErrorCode, status: 400 | 404 | 409 | 500, message: string) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export type RunItemsDeletePreview = {
+  id: string;
+  revision: string;
+  items: number;
+  screenshots: number;
+  sharedScreenshots: number;
+  comments: number;
+};
+
+export type RunItemsDeleteResult = {
+  id: string;
+  run: Run;
+  deletedIds: string[];
+  removedScreenshots: number;
+  preservedSharedScreenshots: number;
+  removedComments: number;
+  failedScreenshots: string[];
+};
+
 export function sharedDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const raw = env.ALIBAI_DATA_DIR;
   if (raw !== undefined) {
@@ -442,6 +474,14 @@ async function readComments(directory: string): Promise<Comments> {
   return validateComments(comments, path);
 }
 
+const SAFE_SCREENSHOT_REL_PATTERN = /^screenshots\/([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9]+)?)$/;
+
+function computeRunRevision(run: Run, comments: Comments): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ run, comments }))
+    .digest("hex");
+}
+
 export class RunStore {
   private readonly home: string;
   private readonly runs: string;
@@ -591,7 +631,139 @@ export class RunStore {
     const stored = await this.read(directory, id);
     if (stored.run.verdict === undefined) throw new Error(`Run ${id} is still in progress.`);
     const comments = Object.values(await readComments(directory)).reduce((count, thread) => count + thread.length, 0);
-    return { ...stored, comments, bytes: measure ? await directoryBytes(directory) : 0 };
+    const exhibits = stored.run.steps.length + stored.run.checks.length;
+    const screenshots = new Set(stored.run.steps.flatMap(stepScreenshots)).size;
+    return { ...stored, comments, exhibits, screenshots, bytes: measure ? await directoryBytes(directory) : 0 };
+  }
+
+  private planItemDeletion(run: Run, comments: Comments, itemIds: readonly string[]) {
+    if (!itemIds.length || !itemIds.every((itemId) => itemId.length === 36 && runId.test(itemId))) {
+      throw new RunMutationError("invalid", 400, "Invalid timeline item selection.");
+    }
+    const deleteSet = new Set(itemIds);
+    if (deleteSet.size !== itemIds.length) {
+      throw new RunMutationError("invalid", 400, "Duplicate timeline item IDs.");
+    }
+    if (run.verdict === undefined) {
+      throw new RunMutationError("in_progress", 409, `Run ${run.id} is still in progress.`);
+    }
+    const existingIds = new Set([...run.steps.map((step) => step.id), ...run.checks.map((check) => check.id)]);
+    for (const itemId of deleteSet) {
+      if (!existingIds.has(itemId)) {
+        throw new RunMutationError("conflict", 409, `Timeline item ${itemId} was already removed or changed.`);
+      }
+    }
+    const deletedSteps = run.steps.filter((step) => deleteSet.has(step.id));
+    const remainingSteps = run.steps.filter((step) => !deleteSet.has(step.id));
+    const remainingChecks = run.checks.filter((check) => !deleteSet.has(check.id));
+    const removedPaths = new Set(deletedSteps.flatMap(stepScreenshots));
+    const keptPaths = new Set(remainingSteps.flatMap(stepScreenshots));
+    const exclusivePaths = [...removedPaths].filter((path) => !keptPaths.has(path));
+    const sharedPreservedPaths = [...removedPaths].filter((path) => keptPaths.has(path));
+    let removedComments = 0;
+    let commentsChanged = false;
+    const nextComments: Comments = {};
+    for (const [exhibitId, thread] of Object.entries(comments)) {
+      if (deleteSet.has(exhibitId)) {
+        removedComments += thread.length;
+        commentsChanged = true;
+      } else {
+        nextComments[exhibitId] = thread;
+      }
+    }
+    const revision = computeRunRevision(run, comments);
+    return {
+      deleteSet,
+      remainingSteps,
+      remainingChecks,
+      exclusivePaths,
+      sharedPreservedPaths,
+      removedComments,
+      commentsChanged,
+      nextComments,
+      revision,
+    };
+  }
+
+  async previewDeleteItems(id: string, itemIds: readonly string[]): Promise<RunItemsDeletePreview> {
+    if (id.length !== 36 || !runId.test(id)) {
+      throw new RunMutationError("invalid", 400, "Invalid run id.");
+    }
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new RunMutationError("not_found", 404, `Run ${id} was not found.`);
+    const { run } = await this.read(directory, id);
+    const comments = await readComments(directory);
+    const plan = this.planItemDeletion(run, comments, itemIds);
+    return {
+      id,
+      revision: plan.revision,
+      items: itemIds.length,
+      screenshots: plan.exclusivePaths.length,
+      sharedScreenshots: plan.sharedPreservedPaths.length,
+      comments: plan.removedComments,
+    };
+  }
+
+  async deleteItems(id: string, itemIds: readonly string[], expectedRevision: string): Promise<RunItemsDeleteResult> {
+    if (id.length !== 36 || !runId.test(id)) {
+      throw new RunMutationError("invalid", 400, "Invalid run id.");
+    }
+    if (!SHA256_HEX_PATTERN.test(expectedRevision)) {
+      throw new RunMutationError("invalid", 400, "Invalid run revision.");
+    }
+    const directory = await this.existingDirectory(id);
+    if (!directory) throw new RunMutationError("not_found", 404, `Run ${id} was not found.`);
+    return this.withRunLock(directory, id, async () => {
+      const verifiedDir = await this.existingDirectory(id);
+      if (!verifiedDir) throw new RunMutationError("not_found", 404, `Run ${id} was not found.`);
+      const { run } = await this.read(verifiedDir, id);
+      const comments = await readComments(verifiedDir);
+      const plan = this.planItemDeletion(run, comments, itemIds);
+      if (plan.revision !== expectedRevision) {
+        throw new RunMutationError("conflict", 409, `Run ${id} changed since the preview. Review it and try again.`);
+      }
+      const nextRun: Run = {
+        ...structuredClone(run),
+        steps: structuredClone(plan.remainingSteps),
+        checks: structuredClone(plan.remainingChecks),
+      };
+      // Persist updated run.json first (schema-validated and atomic) before deleting any comments or screenshots.
+      await save(verifiedDir, nextRun);
+      if (plan.commentsChanged) {
+        await saveJson(verifiedDir, "comments.json", plan.nextComments);
+      }
+      this.runCache.delete(id);
+      this.commentCache.delete(id);
+      this.listed = { runs: [], invalidRuns: [] };
+
+      let removedScreenshots = 0;
+      const failedScreenshots: string[] = [];
+      for (const rel of plan.exclusivePaths) {
+        const match = SAFE_SCREENSHOT_REL_PATTERN.exec(rel);
+        if (!match) continue;
+        const full = join(verifiedDir, "screenshots", match[1]);
+        try {
+          const st = await lstat(full);
+          if (st.isSymbolicLink() || !st.isFile()) continue;
+          await rm(full, { force: false });
+          removedScreenshots++;
+        } catch (error) {
+          if (!hasCode(error, "ENOENT")) {
+            failedScreenshots.push(rel);
+          }
+        }
+      }
+
+      return {
+        id,
+        run: nextRun,
+        deletedIds: [...itemIds],
+        removedScreenshots,
+        preservedSharedScreenshots: plan.sharedPreservedPaths.length,
+        removedComments: plan.removedComments,
+        failedScreenshots,
+      };
+    }, false);
   }
 
   async deleteRun(id: string, expected: { comments: number } | { run: Run }) {

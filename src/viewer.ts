@@ -11,7 +11,7 @@ import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } fro
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
 import { changeConfig, ConfigDirError, loadDeviceState, sharedConfigDir } from "./presets";
-import { DataDirError, RunStore, sharedDataDir, type CommentChange } from "./store";
+import { DataDirError, RunMutationError, RunStore, sharedDataDir, type CommentChange } from "./store";
 import { runId, type ProjectMetadata, type Run } from "./report";
 import { inspectSkills, installSkillsForAgents, isSkillInstallTarget, type SkillInstallTarget } from "./skill";
 
@@ -107,6 +107,29 @@ function parseRunDeletion(value: unknown) {
   if (action === "preview" && runs.every(isRunId) && new Set(runs).size === runs.length) return { action, runs };
   if (action === "delete" && runs.every(isConfirmedRun) && new Set(runs.map(({ id }) => id)).size === runs.length) {
     return { action, runs };
+  }
+}
+
+const REVISION_PATTERN = /^[0-9a-f]{64}$/;
+
+function parseRunItemsDeletion(value: unknown):
+  | { action: "preview"; runId: string; items: string[] }
+  | { action: "delete"; runId: string; items: string[]; revision: string }
+  | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  const { action, runId: targetRunId, items, revision } = record;
+  if (!isRunId(targetRunId)) return;
+  if (!Array.isArray(items) || items.length === 0 || items.length > 250) return;
+  if (!items.every(isRunId) || new Set(items).size !== items.length) return;
+  if (action === "preview" && keys.length === 3 && keys.every((k) => k === "action" || k === "runId" || k === "items")) {
+    return { action: "preview", runId: targetRunId, items };
+  }
+  if (action === "delete" && keys.length === 4 &&
+      keys.every((k) => k === "action" || k === "runId" || k === "items" || k === "revision") &&
+      typeof revision === "string" && REVISION_PATTERN.test(revision)) {
+    return { action: "delete", runId: targetRunId, items, revision };
   }
 }
 
@@ -410,6 +433,37 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
           }
         }
         return json({ results });
+      }
+      if (path === "/api/runs/items/delete") {
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        if (!hasStrictOrigin || (site !== undefined && site !== "same-origin")) {
+          return text(403, "Forbidden.");
+        }
+        if (contentType() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        sharedDataDir();
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid timeline item deletion request.");
+        }
+        const change = parseRunItemsDeletion(body.value);
+        if (!change) return text(400, "Invalid timeline item deletion request.");
+        try {
+          if (change.action === "preview") {
+            return json(await store.previewDeleteItems(change.runId, change.items));
+          }
+          return json(await store.deleteItems(change.runId, change.items, change.revision));
+        } catch (error) {
+          if (error instanceof RunMutationError) {
+            return json({ error: error.message, code: error.code }, error.status);
+          }
+          return json({ error: (error as Error).message, code: "failed" }, 500);
+        }
       }
       if (request.method !== "GET") {
         response.setHeader("Allow", "GET");
