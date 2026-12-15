@@ -3,16 +3,18 @@ use crate::cli_install::{
     classify_cli_link_scope, cli_install_receipt_path, configured_extra_search_dirs,
     configured_target_link_path, current_home_dir, current_path_dirs, current_user_is_admin,
     global_managed_cli_root_dir, inspect_cli_status_with_roots, is_app_managed_status,
-    is_executable_file, load_cli_install_receipt, load_global_cli_install_receipt,
-    managed_cli_current_link, managed_cli_receipt_path, managed_cli_root_dir,
-    managed_cli_staging_dir, managed_cli_state_path, managed_cli_versions_dir,
-    points_to_canonical_target, replace_symlink_atomic, run_elevated_macos_cli_update,
-    save_cli_install_receipt_to_path, validate_elevated_link_path_with_policy,
-    validate_global_managed_cli, validate_global_managed_root_path_with_policy,
-    validate_managed_cli, verify_global_link_path_safe, verify_global_managed_tree_safe,
-    CliInstallReceipt, CliInstallScope, CliSourceKind, CliStatus, CliStatusKind,
-    ElevatedExecResult, ElevatedGlobalCliUpdateRequest, ExpectedReceiptState,
-    ExpectedSymlinkIdentity, GlobalRootOwnershipPolicy, ScopeFileLock,
+    is_executable_file, load_cli_install_receipt, load_global_cli_install_receipt_with_policy,
+    load_managed_version_metadata, managed_cli_current_link, managed_cli_receipt_path,
+    managed_cli_root_dir, managed_cli_staging_dir, managed_cli_state_path,
+    managed_cli_version_metadata_path, managed_cli_versions_dir, points_to_canonical_target,
+    probe_cli_version, read_verified_regular_file_bytes, reconcile_user_managed_scope_locked,
+    replace_symlink_atomic, run_elevated_macos_cli_update,
+    validate_elevated_link_path_with_policy, validate_global_managed_cli,
+    validate_global_managed_root_path_with_policy, validate_managed_cli,
+    verify_global_link_path_safe, verify_global_managed_tree_safe, CliInstallReceipt,
+    CliInstallScope, CliSourceKind, CliStatus, CliStatusKind, ElevatedExecResult,
+    ElevatedGlobalCliUpdateRequest, ExpectedReceiptState, ExpectedSymlinkIdentity,
+    GlobalRootOwnershipPolicy, ManagedCliVersionMetadata, ScopeFileLock, MAX_RECEIPT_FILE_BYTES,
 };
 use crate::lifecycle::MAIN_WINDOW_LABEL;
 use crate::sidecar::resolve_sidecar_path;
@@ -188,7 +190,10 @@ pub struct CliReleaseManifest {
 #[serde(rename_all = "camelCase")]
 struct ManagedCliStateFile {
     version: String,
-    sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binary_sha256: Option<String>,
     updated_at: String,
 }
 
@@ -2050,11 +2055,64 @@ pub async fn fetch_and_verify_manifest(
     )
 }
 
-fn serialize_managed_state_json(version: &str, sha256: &str) -> Result<String, CliUpdaterError> {
+fn serialize_version_metadata_json(
+    version: &str,
+    archive_sha256: &str,
+    binary_sha256: &str,
+    installed_at: &str,
+) -> Result<String, CliUpdaterError> {
+    let payload = ManagedCliVersionMetadata {
+        version: version.to_owned(),
+        archive_sha256: archive_sha256.to_ascii_lowercase(),
+        binary_sha256: binary_sha256.to_ascii_lowercase(),
+        installed_at: installed_at.to_owned(),
+    };
+    serde_json::to_string_pretty(&payload).map_err(|err| {
+        CliUpdaterError::new(
+            "state_write_failed",
+            format!("Failed to serialize immutable version metadata: {err}"),
+        )
+    })
+}
+
+fn write_immutable_version_metadata(
+    version_dir: &Path,
+    version: &str,
+    archive_sha256: &str,
+    binary_sha256: &str,
+    installed_at: &str,
+) -> Result<(), CliUpdaterError> {
+    let serialized =
+        serialize_version_metadata_json(version, archive_sha256, binary_sha256, installed_at)?;
+    let meta_path = managed_cli_version_metadata_path(version_dir);
+    fs::write(&meta_path, format!("{serialized}\n")).map_err(|err| {
+        CliUpdaterError::new(
+            "state_write_failed",
+            format!(
+                "Failed to write immutable version metadata {}: {err}",
+                meta_path.display()
+            ),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn serialize_managed_state_json(
+    version: &str,
+    archive_sha256: &str,
+    binary_sha256: &str,
+    updated_at: &str,
+) -> Result<String, CliUpdaterError> {
     let payload = ManagedCliStateFile {
         version: version.to_owned(),
-        sha256: sha256.to_ascii_lowercase(),
-        updated_at: now_iso_utc(),
+        sha256: Some(archive_sha256.to_ascii_lowercase()),
+        binary_sha256: Some(binary_sha256.to_ascii_lowercase()),
+        updated_at: updated_at.to_owned(),
     };
     serde_json::to_string_pretty(&payload).map_err(|err| {
         CliUpdaterError::new(
@@ -2064,11 +2122,15 @@ fn serialize_managed_state_json(version: &str, sha256: &str) -> Result<String, C
     })
 }
 
-fn write_managed_state_file(
+/// Validates `state.json` is not a directory/symlink and stages a sibling temp file ready for
+/// atomic rename AFTER the single atomic publish flip.
+fn stage_managed_state_file(
     managed_root: &Path,
     version: &str,
-    sha256: &str,
-) -> Result<(), CliUpdaterError> {
+    archive_sha256: &str,
+    binary_sha256: &str,
+    updated_at: &str,
+) -> Result<(PathBuf, PathBuf), CliUpdaterError> {
     let state_path = managed_cli_state_path(managed_root);
     if let Ok(meta) = fs::symlink_metadata(&state_path) {
         if meta.is_dir() || meta.file_type().is_symlink() {
@@ -2081,7 +2143,7 @@ fn write_managed_state_file(
             ));
         }
     }
-    let serialized = serialize_managed_state_json(version, sha256)?;
+    let serialized = serialize_managed_state_json(version, archive_sha256, binary_sha256, updated_at)?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2098,6 +2160,83 @@ fn write_managed_state_file(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
+    Ok((tmp, state_path))
+}
+
+/// Validates `receipt_path` is not a directory/symlink and stages a sibling temp file ready for
+/// atomic rename AFTER the single atomic publish flip (so the pre-publish commitment check can
+/// still verify the untouched original receipt right up to the atomic swap!).
+fn stage_receipt_file(
+    receipt_path: &Path,
+    link_path: &Path,
+    target_path: &Path,
+) -> Result<PathBuf, CliUpdaterError> {
+    if let Ok(meta) = fs::symlink_metadata(receipt_path) {
+        if meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(CliUpdaterError::new(
+                "receipt_write_failed",
+                format!(
+                    "Refusing to overwrite non-regular CLI install receipt path: {}",
+                    receipt_path.display()
+                ),
+            ));
+        }
+    }
+    let parent = receipt_path.parent().ok_or_else(|| {
+        CliUpdaterError::new(
+            "receipt_write_failed",
+            format!("Receipt path has no parent directory: {}", receipt_path.display()),
+        )
+    })?;
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|err| {
+            CliUpdaterError::new(
+                "receipt_write_failed",
+                format!("Failed to create receipt directory {}: {err}", parent.display()),
+            )
+        })?;
+    }
+    let receipt = CliInstallReceipt {
+        link_path: link_path.display().to_string(),
+        target_path: target_path.display().to_string(),
+    };
+    let serialized = serde_json::to_string_pretty(&receipt).map_err(|err| {
+        CliUpdaterError::new(
+            "receipt_write_failed",
+            format!("Failed to serialize CLI install receipt: {err}"),
+        )
+    })?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".cli-install-receipt.tmp.{}.{nanos}",
+        std::process::id()
+    ));
+    fs::write(&tmp, format!("{serialized}\n")).map_err(|err| {
+        CliUpdaterError::new(
+            "receipt_write_failed",
+            format!("Failed to write temporary CLI install receipt {}: {err}", tmp.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    Ok(tmp)
+}
+
+#[cfg(test)]
+fn write_managed_state_file(
+    managed_root: &Path,
+    version: &str,
+    archive_sha256: &str,
+) -> Result<(), CliUpdaterError> {
+    let ts = now_iso_utc();
+    let (tmp, state_path) =
+        stage_managed_state_file(managed_root, version, archive_sha256, archive_sha256, &ts)?;
     fs::rename(&tmp, &state_path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         CliUpdaterError::new(
@@ -2105,14 +2244,6 @@ fn write_managed_state_file(
             format!("Failed to finalize managed CLI state: {err}"),
         )
     })
-}
-
-fn restore_file_bytes_best_effort(path: &Path, previous: &Option<Vec<u8>>) {
-    if let Some(bytes) = previous {
-        let _ = fs::write(path, bytes);
-    } else {
-        let _ = fs::remove_file(path);
-    }
 }
 
 fn path_is_inside_or_equal(candidate: &Path, dir: &Path) -> bool {
@@ -2177,6 +2308,7 @@ pub(crate) fn remove_version_dir_if_unreferenced(
 fn prune_unused_versions(
     versions_dir: &Path,
     active_version_dir_name: &str,
+    previous_version_dir_name: Option<&str>,
     managed_current: &Path,
     active_link: &Path,
 ) {
@@ -2185,7 +2317,11 @@ fn prune_unused_versions(
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy() == active_version_dir_name {
+        let name_s = name.to_string_lossy();
+        if name_s == active_version_dir_name {
+            continue;
+        }
+        if previous_version_dir_name.is_some_and(|prev| name_s == prev) {
             continue;
         }
         let path = entry.path();
@@ -2194,56 +2330,181 @@ fn prune_unused_versions(
 }
 
 /// Reconciles any stale temp files or `state.json` drift left behind by an interrupted publish
-/// while holding the exclusive scope lock. Never deletes any version directory referenced by
-/// `current` or `active_link`.
-pub(crate) fn reconcile_user_managed_scope(managed_root: &Path, active_link: &Path) {
-    if let Ok(entries) = fs::read_dir(managed_root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            if name_s.starts_with(".state.json.tmp.")
-                || name_s.starts_with(".current-tmp-")
-                || name_s.starts_with(".alibai-link-tmp-")
-            {
-                let _ = fs::remove_file(entry.path());
+/// while holding the exclusive scope lock. Delegates to `reconcile_user_managed_scope_locked`
+/// which strictly sources hashes from immutable `versions/<live_ver>/metadata.json`.
+#[cfg(test)]
+pub(crate) fn reconcile_user_managed_scope(managed_root: &Path, _active_link: &Path) {
+    reconcile_user_managed_scope_locked(managed_root);
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn renamex_np(
+        from: *const std::ffi::c_char,
+        to: *const std::ffi::c_char,
+        flags: std::ffi::c_uint,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(test)]
+type PreSwapTestHook = Box<dyn FnOnce(&Path) + Send>;
+
+#[cfg(test)]
+static TEST_PRE_SWAP_HOOK: std::sync::OnceLock<Mutex<Option<PreSwapTestHook>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+struct PreSwapHookGuard;
+
+#[cfg(test)]
+impl Drop for PreSwapHookGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = TEST_PRE_SWAP_HOOK.get() {
+            if let Ok(mut guard) = lock.lock() {
+                *guard = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+fn set_test_pre_swap_hook(hook: PreSwapTestHook) -> PreSwapHookGuard {
+    let lock = TEST_PRE_SWAP_HOOK.get_or_init(|| Mutex::new(None));
+    *lock.lock().unwrap() = Some(hook);
+    PreSwapHookGuard
+}
+
+#[cfg(test)]
+fn run_test_pre_swap_hook(dest_link: &Path) {
+    if let Some(lock) = TEST_PRE_SWAP_HOOK.get() {
+        if let Some(hook) = lock.lock().unwrap().take() {
+            hook(dest_link);
+        }
+    }
+}
+
+/// Atomically replaces `dest_link` with `tmp_link` ONLY IF `dest_link` still has the exact
+/// committed `(expected_dev, expected_ino, expected_raw_target)`.
+///
+/// On macOS, uses `renamex_np(tmp_link, dest_link, RENAME_SWAP)` so even if an external process
+/// (e.g. a third-party CLI installer) replaced `dest_link` in the microsecond between pre-swap
+/// verification and the syscall, the raced-in entry is NEVER destroyed: it lands intact at
+/// `tmp_link`, fails identity verification, and is immediately swapped RIGHT BACK to `dest_link`!
+fn swap_verified_symlink_lossless(
+    tmp_link: &Path,
+    dest_link: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_raw_target: &Path,
+) -> Result<(), CliUpdaterError> {
+    #[cfg(test)]
+    run_test_pre_swap_hook(dest_link);
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        const RENAME_SWAP: std::ffi::c_uint = 0x0000_0002;
+        const ENOTSUP_MACOS: i32 = 45;
+        const EINVAL_MACOS: i32 = 22;
+
+        let staged_meta = fs::symlink_metadata(tmp_link).map_err(|err| {
+            CliUpdaterError::new(
+                "install_failed",
+                format!("Failed to inspect staged symlink {}: {err}", tmp_link.display()),
+            )
+        })?;
+        let (staged_dev, staged_ino) = (staged_meta.dev(), staged_meta.ino());
+
+        let from_c = CString::new(tmp_link.as_os_str().as_bytes()).map_err(|_| {
+            CliUpdaterError::new("install_failed", "Staged symlink path contains NUL byte.")
+        })?;
+        let to_c = CString::new(dest_link.as_os_str().as_bytes()).map_err(|_| {
+            CliUpdaterError::new("install_failed", "Destination symlink path contains NUL byte.")
+        })?;
+
+        // SAFETY: `from_c` and `to_c` are valid NUL-terminated C strings.
+        let rc = unsafe { renamex_np(from_c.as_ptr(), to_c.as_ptr(), RENAME_SWAP) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::NotFound {
+                let _ = fs::remove_file(tmp_link);
+                return Err(CliUpdaterError::new(
+                    "slot_changed",
+                    format!(
+                        "Refusing to overwrite {} because it disappeared immediately before activation.",
+                        dest_link.display()
+                    ),
+                ));
+            }
+            if matches!(err.raw_os_error(), Some(ENOTSUP_MACOS) | Some(EINVAL_MACOS)) {
+                return fs::rename(tmp_link, dest_link).map_err(|rerr| {
+                    let _ = fs::remove_file(tmp_link);
+                    CliUpdaterError::new(
+                        "install_failed",
+                        format!("Failed to update {}: {rerr}", dest_link.display()),
+                    )
+                });
+            }
+            let _ = fs::remove_file(tmp_link);
+            return Err(CliUpdaterError::new(
+                "install_failed",
+                format!("Failed to atomically swap {}: {err}", dest_link.display()),
+            ));
+        }
+
+        // `tmp_link` now holds the EXACT entry that was at `dest_link` immediately before the swap!
+        let old_matches = match fs::symlink_metadata(tmp_link) {
+            Ok(old_meta) if old_meta.file_type().is_symlink() => {
+                old_meta.dev() == expected_dev
+                    && old_meta.ino() == expected_ino
+                    && fs::read_link(tmp_link).ok().as_deref() == Some(expected_raw_target)
+            }
+            _ => false,
+        };
+
+        if old_matches {
+            let _ = fs::remove_file(tmp_link);
+            return Ok(());
+        }
+
+        // Race detected! A third-party entry replaced `dest_link` right before `renamex_np`.
+        // Restore the raced-in entry atomically back to `dest_link` while `dest_link` still holds
+        // our staged symlink, so the third-party entry is preserved completely intact!
+        let dest_still_ours = fs::symlink_metadata(dest_link)
+            .map(|m| m.file_type().is_symlink() && m.dev() == staged_dev && m.ino() == staged_ino)
+            .unwrap_or(false);
+        if dest_still_ours {
+            // SAFETY: `from_c` and `to_c` are valid NUL-terminated C strings.
+            let restore_rc = unsafe { renamex_np(from_c.as_ptr(), to_c.as_ptr(), RENAME_SWAP) };
+            if restore_rc == 0 {
+                let _ = fs::remove_file(tmp_link);
+            } else {
+                let _ = fs::rename(tmp_link, dest_link);
+            }
+        }
+        return Err(CliUpdaterError::new(
+            "slot_changed",
+            format!(
+                "Refusing to overwrite {} because another process replaced it immediately before activation; existing entry was preserved.",
+                dest_link.display()
+            ),
+        ));
     }
 
-    // If `current` points to a valid live standalone version and `state.json` exists as a regular
-    // file with a mismatched version (e.g. crash between writing state.json and flipping current),
-    // reconcile `state.json` to match the live executable version.
-    if let Some(validated) = validate_managed_cli(Some(managed_root), false) {
-        let versions_dir = managed_cli_versions_dir(managed_root);
-        if let (Ok(vc), Ok(rel)) = (
-            fs::canonicalize(&versions_dir),
-            fs::canonicalize(&validated.canonical_bin),
-        ) {
-            if let Ok(stripped) = rel.strip_prefix(&vc) {
-                if let Some(std::path::Component::Normal(live_ver_os)) = stripped.components().next()
-                {
-                    let live_ver = live_ver_os.to_string_lossy();
-                    let state_path = managed_cli_state_path(managed_root);
-                    if let Ok(meta) = fs::symlink_metadata(&state_path) {
-                        if !meta.file_type().is_symlink() && meta.is_file() {
-                            let needs_reconcile = fs::read_to_string(&state_path)
-                                .ok()
-                                .and_then(|s| serde_json::from_str::<ManagedCliStateFile>(&s).ok())
-                                .map(|st| st.version != live_ver.as_ref())
-                                .unwrap_or(true);
-                            if needs_reconcile {
-                                let bin_sha = fs::read(&validated.canonical_bin)
-                                    .map(|b| compute_sha256_hex(&b))
-                                    .unwrap_or_else(|_| "0".repeat(64));
-                                let _ = write_managed_state_file(managed_root, &live_ver, &bin_sha);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (expected_dev, expected_ino, expected_raw_target);
+        fs::rename(tmp_link, dest_link).map_err(|err| {
+            let _ = fs::remove_file(tmp_link);
+            CliUpdaterError::new(
+                "install_failed",
+                format!("Failed to update {}: {err}", dest_link.display()),
+            )
+        })
     }
-    let _ = active_link;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2256,58 +2517,30 @@ enum ReceiptFileSnapshot {
     },
 }
 
-fn snapshot_receipt_file(path: &Path) -> Result<ReceiptFileSnapshot, CliUpdaterError> {
-    const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
-    match fs::symlink_metadata(path) {
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(ReceiptFileSnapshot::Absent),
-        Err(err) => Err(CliUpdaterError::new(
-            "receipt_write_failed",
-            format!(
-                "Failed to inspect CLI install receipt {}: {err}",
-                path.display()
-            ),
-        )),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(CliUpdaterError::new(
-                    "receipt_write_failed",
-                    format!(
-                        "Refusing unsafe non-regular CLI install receipt path: {}",
-                        path.display()
-                    ),
-                ));
-            }
-            if meta.len() > MAX_RECEIPT_BYTES {
-                return Err(CliUpdaterError::new(
-                    "receipt_write_failed",
-                    format!(
-                        "CLI install receipt {} exceeds maximum allowed size.",
-                        path.display()
-                    ),
-                ));
-            }
-            #[cfg(unix)]
-            let (dev, ino) = {
-                use std::os::unix::fs::MetadataExt;
-                (meta.dev(), meta.ino())
+fn snapshot_receipt_file(
+    path: &Path,
+    global_policy: Option<&GlobalRootOwnershipPolicy>,
+) -> Result<ReceiptFileSnapshot, CliUpdaterError> {
+    match read_verified_regular_file_bytes(path, MAX_RECEIPT_FILE_BYTES, global_policy) {
+        Ok(None) => Ok(ReceiptFileSnapshot::Absent),
+        Ok(Some((bytes, dev, ino))) => Ok(ReceiptFileSnapshot::Present {
+            dev,
+            ino,
+            sha256: compute_sha256_hex(&bytes),
+        }),
+        Err(reason) => {
+            let lower = reason.to_ascii_lowercase();
+            let code = if global_policy.is_some()
+                && (lower.contains("acl")
+                    || lower.contains("owned by uid")
+                    || lower.contains("writable")
+                    || lower.contains("symlinked directory"))
+            {
+                "unsafe_global_managed_dir"
+            } else {
+                "receipt_write_failed"
             };
-            #[cfg(not(unix))]
-            let (dev, ino) = (0u64, 0u64);
-
-            let bytes = fs::read(path).map_err(|err| {
-                CliUpdaterError::new(
-                    "receipt_write_failed",
-                    format!(
-                        "Failed to read CLI install receipt {}: {err}",
-                        path.display()
-                    ),
-                )
-            })?;
-            Ok(ReceiptFileSnapshot::Present {
-                dev,
-                ino,
-                sha256: compute_sha256_hex(&bytes),
-            })
+            Err(CliUpdaterError::new(code, reason))
         }
     }
 }
@@ -2318,6 +2551,7 @@ struct PreDownloadCommitment {
     scope: CliInstallScope,
     raw_target: PathBuf,
     canonical_target: PathBuf,
+    committed_active_version: Option<String>,
     lstat_dev: u64,
     lstat_ino: u64,
     initial_status_kind: CliStatusKind,
@@ -2509,16 +2743,25 @@ fn capture_verified_pre_download_commitment(
         }
     }
 
+    let receipt_policy = match scope {
+        CliInstallScope::Global => Some(global_ownership_policy),
+        CliInstallScope::User => None,
+    };
     let receipt_file_snapshot = match receipt_file_path.as_deref() {
-        Some(path) => snapshot_receipt_file(path)?,
+        Some(path) => snapshot_receipt_file(path, receipt_policy)?,
         None => ReceiptFileSnapshot::Absent,
     };
+
+    // Probe the effective active version directly from THIS exact committed canonical target
+    // so version monotonicity is bound to the verified slot rather than a stale initial snapshot!
+    let committed_active_version = probe_cli_version(&canonical_target);
 
     Ok(PreDownloadCommitment {
         link_path: active_link.to_path_buf(),
         scope,
         raw_target,
         canonical_target,
+        committed_active_version,
         lstat_dev,
         lstat_ino,
         initial_status_kind,
@@ -2706,7 +2949,11 @@ fn verify_commitment_matches(
 
     if check_receipt {
         if let Some(ref receipt_path) = commitment.receipt_file_path {
-            let actual = snapshot_receipt_file(receipt_path).map_err(|_| {
+            let receipt_policy = match commitment.scope {
+                CliInstallScope::Global => Some(global_ownership_policy),
+                CliInstallScope::User => None,
+            };
+            let actual = snapshot_receipt_file(receipt_path, receipt_policy).map_err(|_| {
                 CliUpdaterError::new(
                     "slot_changed",
                     format!(
@@ -2723,6 +2970,83 @@ fn verify_commitment_matches(
                         receipt_path.display()
                     ),
                 ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_monotonic_version_against(
+    target_version: &str,
+    active_version: Option<&str>,
+) -> Result<(), CliUpdaterError> {
+    let Some(active) = active_version else {
+        return Ok(());
+    };
+    if is_newer_cli_version(target_version, Some(active))? {
+        return Ok(());
+    }
+    let target_sv = parse_strict_stable_version(target_version).map_err(|_| {
+        CliUpdaterError::new(
+            "invalid_manifest",
+            format!("Invalid target CLI version '{target_version}'."),
+        )
+    })?;
+    let active_sv = parse_strict_stable_version(active).ok();
+    if active_sv.is_some_and(|cur| target_sv < cur) {
+        return Err(CliUpdaterError::new(
+            "downgrade_rejected",
+            format!(
+                "Refusing to downgrade Alibai CLI from active v{active} to older v{target_version}."
+            ),
+        ));
+    }
+    Err(CliUpdaterError::new(
+        "already_up_to_date",
+        format!("Alibai CLI v{active} is already up to date."),
+    ))
+}
+
+/// Resolves the live active version directory name (if any) currently pointed to by `managed_current`.
+fn resolve_live_managed_version_dir_name(managed_root: &Path) -> Option<String> {
+    let validated = validate_managed_cli(Some(managed_root), false)?;
+    let versions_dir = managed_cli_versions_dir(managed_root);
+    let vc = fs::canonicalize(&versions_dir).ok()?;
+    let bc = fs::canonicalize(&validated.canonical_bin).ok()?;
+    let rel = bc.strip_prefix(&vc).ok()?;
+    match rel.components().next()? {
+        Component::Normal(v) => Some(v.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// Enforces strict monotonic version upgrade under the exclusive scope lock against the live
+/// active binary on disk AND (when `check_managed_current` is true) any live managed `current`
+/// version directory & immutable metadata.
+fn enforce_monotonic_upgrade_under_lock(
+    active_link: &Path,
+    user_managed_root: &Path,
+    committed_active_version: Option<&str>,
+    target_version: &str,
+    check_managed_current: bool,
+) -> Result<(), CliUpdaterError> {
+    check_monotonic_version_against(target_version, committed_active_version)?;
+
+    if let Ok(live_canon) = fs::canonicalize(active_link) {
+        if let Some(live_probed) = probe_cli_version(&live_canon) {
+            check_monotonic_version_against(target_version, Some(live_probed.as_str()))?;
+        }
+    }
+
+    if check_managed_current {
+        if let Some(live_dir_ver) = resolve_live_managed_version_dir_name(user_managed_root) {
+            if parse_strict_stable_version(&live_dir_ver).is_ok() {
+                check_monotonic_version_against(target_version, Some(live_dir_ver.as_str()))?;
+            }
+            let ver_dir = managed_cli_versions_dir(user_managed_root).join(&live_dir_ver);
+            if let Some(meta) = load_managed_version_metadata(&ver_dir, None) {
+                check_monotonic_version_against(target_version, Some(meta.version.as_str()))?;
             }
         }
     }
@@ -2994,18 +3318,11 @@ where
         }
     }
 
-    if !is_newer_cli_version(&manifest.version, initial_status.active_version.as_deref())? {
-        return Err(CliUpdaterError::new(
-            "already_up_to_date",
-            format!(
-                "Alibai CLI v{} is already up to date.",
-                initial_status
-                    .active_version
-                    .as_deref()
-                    .unwrap_or(&manifest.version)
-            ),
-        ));
-    }
+    let effective_committed_active_version = commitment
+        .committed_active_version
+        .as_deref()
+        .or(initial_status.active_version.as_deref());
+    check_monotonic_version_against(&manifest.version, effective_committed_active_version)?;
 
     let parsed_ver = parse_strict_stable_version(&manifest.version).map_err(|_| {
         CliUpdaterError::new(
@@ -3062,6 +3379,14 @@ where
         ctx.host_macos_version,
         &ctx.verification_mode,
     )?;
+    let staged_bin_bytes = fs::read(&staged_bin).map_err(|err| {
+        CliUpdaterError::new(
+            "verification_failed",
+            format!("Failed to read verified staged CLI binary for digest: {err}"),
+        )
+    })?;
+    let actual_binary_sha256 = compute_sha256_hex(&staged_bin_bytes);
+    let installed_at = now_iso_utc();
 
     // 7. Pre-publish re-check #1: verify external slot, managed pointer, provenance, AND receipt
     //    STILL match the pre-download commitment!
@@ -3161,7 +3486,18 @@ where
         let (expected_archive_dev, expected_archive_ino) = (0u64, 0u64);
         let expected_archive_size = archive_bytes.len() as u64;
 
-        let state_json = serialize_managed_state_json(&version_dir_name, &actual_sha256)?;
+        let version_metadata_json = serialize_version_metadata_json(
+            &version_dir_name,
+            &actual_sha256,
+            &actual_binary_sha256,
+            &installed_at,
+        )?;
+        let state_json = serialize_managed_state_json(
+            &version_dir_name,
+            &actual_sha256,
+            &actual_binary_sha256,
+            &installed_at,
+        )?;
         let global_current = managed_cli_current_link(&validated_global_root);
         let global_receipt_payload = CliInstallReceipt {
             link_path: active_link.display().to_string(),
@@ -3199,6 +3535,7 @@ where
                 sha256: sha256.as_str(),
             },
         };
+        let expected_active_ver = effective_committed_active_version.unwrap_or("");
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3216,6 +3553,7 @@ where
                 already_points_to_managed_current: commitment.already_points_to_managed_current,
                 expected_current,
                 expected_receipt,
+                expected_active_version: expected_active_ver,
                 global_managed_root: &validated_global_root,
                 staged_archive_path: &staged_archive_path,
                 expected_archive_dev,
@@ -3223,7 +3561,9 @@ where
                 expected_archive_size,
                 max_archive_bytes: MAX_ARCHIVE_BYTES,
                 expected_archive_sha256: &actual_sha256,
+                expected_binary_sha256: &actual_binary_sha256,
                 version_dir_name: &version_dir_name,
+                version_metadata_json_content: &version_metadata_json,
                 state_json_content: &state_json,
                 receipt_json_content: &receipt_json,
                 unique_suffix: &unique_suffix,
@@ -3257,16 +3597,24 @@ where
             }
             ElevatedExecResult::Failed(reason) => {
                 let lower = reason.to_ascii_lowercase();
-                let code = if lower.contains("changed before")
+                let code = if lower.contains("downgrade") {
+                    "downgrade_rejected"
+                } else if lower.contains("changed before")
                     || lower.contains("changed during")
                     || lower.contains("refusing to overwrite")
                 {
                     "slot_changed"
                 } else if lower.contains("sha-256 mismatch") {
                     "checksum_mismatch"
-                } else if lower.contains("staged archive") {
+                } else if lower.contains("staged archive")
+                    || lower.contains("extracted cli archive")
+                    || lower.contains("symlink entry")
+                    || lower.contains("hardlinked file")
+                    || lower.contains("non-regular entry")
+                {
                     "invalid_archive"
                 } else if lower.contains("unsafe global")
+                    || lower.contains("unsafe extracted")
                     || lower.contains("not a real directory")
                     || lower.contains("macos acl")
                 {
@@ -3328,7 +3676,12 @@ where
             ));
         }
 
-        let refreshed_global_receipt = load_global_cli_install_receipt(&validated_global_root);
+        let refreshed_global_receipt = load_global_cli_install_receipt_with_policy(
+            &validated_global_root,
+            &ctx.global_ownership_policy,
+        )
+        .ok()
+        .flatten();
         let refreshed_status = inspect_cli_status_with_roots(
             ctx.target_link,
             ctx.sidecar_bin,
@@ -3349,22 +3702,39 @@ where
     }
 
     // 8B. User scope (`~/.local/bin/alibai` or writable user link): zero admin elevation!
+    // Write immutable per-version metadata INSIDE `extracted_dir` BEFORE acquiring lock & promoting!
+    write_immutable_version_metadata(
+        &extracted_dir,
+        &version_dir_name,
+        &actual_sha256,
+        &actual_binary_sha256,
+        &installed_at,
+    )?;
+
     // Acquire cross-process exclusive scope lock BEFORE mutating anything in `user_managed_root`!
     let _scope_lock = ScopeFileLock::acquire(ctx.user_managed_root).map_err(|reason| {
         CliUpdaterError::new("install_failed", reason)
     })?;
 
-    // Re-verify the FULL pre-download commitment (slot + current + provenance + receipt) INSIDE
-    // the exclusive scope lock before touching versions/, state.json, receipt, or symlinks!
+    // Reconcile stale temp files or prior crash drift safely under the lock (strictly from
+    // immutable per-version metadata, without mutating live receipt.json before commitment check).
+    reconcile_user_managed_scope_locked(ctx.user_managed_root);
+
+    // Re-verify FULL pre-download commitment (slot + current + provenance + receipt) AND strict
+    // monotonic version upgrade INSIDE the exclusive lock before touching versions/ or symlinks!
     verify_commitment_matches(
         &commitment,
         ctx.user_managed_root,
         &ctx.global_ownership_policy,
         true,
     )?;
-
-    // Reconcile any stale temp files or prior interrupted state drift safely under the lock.
-    reconcile_user_managed_scope(ctx.user_managed_root, &active_link);
+    enforce_monotonic_upgrade_under_lock(
+        &active_link,
+        ctx.user_managed_root,
+        effective_committed_active_version,
+        &version_dir_name,
+        commitment.already_points_to_managed_current,
+    )?;
 
     let versions_dir = managed_cli_versions_dir(ctx.user_managed_root);
     ensure_private_real_dir(&versions_dir)?;
@@ -3373,17 +3743,41 @@ where
     let final_bin = final_version_dir.join("bin").join("alibai");
 
     let prev_current_target = fs::read_link(&managed_current).ok();
-    let state_path = managed_cli_state_path(ctx.user_managed_root);
-    let prev_state_bytes = fs::read(&state_path).ok();
-
+    let prev_live_version = resolve_live_managed_version_dir_name(ctx.user_managed_root);
     let effective_receipt_path = user_effective_receipt_path;
-    let prev_receipt_bytes = effective_receipt_path
-        .as_deref()
-        .and_then(|p| fs::read(p).ok());
+
+    // Validate & pre-stage derived `state.json` and `receipt.json` mirror temp files BEFORE
+    // promoting or flipping any symlink, WITHOUT mutating the live `state.json`/`receipt.json`
+    // yet so `check_receipt = true` stays intact right up to the single atomic publish point!
+    let (staged_state_tmp, state_path) = stage_managed_state_file(
+        ctx.user_managed_root,
+        &version_dir_name,
+        &actual_sha256,
+        &actual_binary_sha256,
+        &installed_at,
+    )?;
+    let staged_receipt_tmp: Option<PathBuf> = match effective_receipt_path.as_deref() {
+        Some(rpath) => match stage_receipt_file(rpath, &active_link, &managed_current) {
+            Ok(tmp) => Some(tmp),
+            Err(err) => {
+                let _ = fs::remove_file(&staged_state_tmp);
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+
+    let cleanup_staged_mirrors = || {
+        let _ = fs::remove_file(&staged_state_tmp);
+        if let Some(ref rtmp) = staged_receipt_tmp {
+            let _ = fs::remove_file(rtmp);
+        }
+    };
 
     // NEVER delete or overwrite a version directory that is currently referenced by `current` or `active_link`!
     if fs::symlink_metadata(&final_version_dir).is_ok() {
         if is_version_dir_referenced(&final_version_dir, &managed_current, &active_link) {
+            cleanup_staged_mirrors();
             return Err(CliUpdaterError::new(
                 "already_up_to_date",
                 format!("Alibai CLI v{version_dir_name} is already active."),
@@ -3391,6 +3785,7 @@ where
         }
         remove_version_dir_if_unreferenced(&final_version_dir, &managed_current, &active_link);
         if fs::symlink_metadata(&final_version_dir).is_ok() {
+            cleanup_staged_mirrors();
             return Err(CliUpdaterError::new(
                 "slot_changed",
                 format!(
@@ -3401,28 +3796,25 @@ where
         }
     }
 
-    fs::rename(&extracted_dir, &final_version_dir).map_err(|err| {
-        CliUpdaterError::new(
+    if let Err(err) = fs::rename(&extracted_dir, &final_version_dir) {
+        cleanup_staged_mirrors();
+        return Err(CliUpdaterError::new(
             "install_failed",
             format!(
                 "Failed to move verified CLI into {}: {err}",
                 final_version_dir.display()
             ),
-        )
-    })?;
+        ));
+    }
 
-    // Helper to restore metadata & `managed_current` + clean up `final_version_dir` ONLY if unreferenced.
     let rollback_user_unpublished = |restore_current: bool| {
+        cleanup_staged_mirrors();
         if restore_current {
             if let Some(ref prev) = prev_current_target {
                 let _ = replace_symlink_atomic(prev, &managed_current);
             } else {
                 let _ = fs::remove_file(&managed_current);
             }
-        }
-        restore_file_bytes_best_effort(&state_path, &prev_state_bytes);
-        if let Some(ref rpath) = effective_receipt_path {
-            restore_file_bytes_best_effort(rpath, &prev_receipt_bytes);
         }
         remove_version_dir_if_unreferenced(&final_version_dir, &managed_current, &active_link);
     };
@@ -3446,40 +3838,17 @@ where
             ));
         }
 
-        // Step U2: re-check full commitment (including receipt) BEFORE writing metadata/receipt!
-        if let Err(err) = verify_commitment_matches(
-            &commitment,
-            ctx.user_managed_root,
-            &ctx.global_ownership_policy,
-            true,
-        ) {
-            rollback_user_unpublished(true);
-            return Err(err);
-        }
-
-        // Step U3: write state.json & receipt BEFORE flipping `active_link`!
-        if let Err(err) = write_managed_state_file(
-            ctx.user_managed_root,
-            &version_dir_name,
-            &actual_sha256,
-        ) {
-            rollback_user_unpublished(true);
-            return Err(err);
-        }
-        if let Some(ref rpath) = effective_receipt_path {
-            if let Err(reason) =
-                save_cli_install_receipt_to_path(rpath, &active_link, &managed_current)
-            {
+        // Step U2: stage temp symlink next to `active_link`.
+        let link_parent = match active_link.parent() {
+            Some(p) => p,
+            None => {
                 rollback_user_unpublished(true);
-                return Err(CliUpdaterError::new("receipt_write_failed", reason));
+                return Err(CliUpdaterError::new(
+                    "install_failed",
+                    "Active CLI link has no parent directory.",
+                ));
             }
-        }
-
-        // Step U4: prepare temp symlink next to `active_link`, then verify commitment RIGHT before atomic rename!
-        let link_parent = active_link.parent().ok_or_else(|| {
-            rollback_user_unpublished(true);
-            CliUpdaterError::new("install_failed", "Active CLI link has no parent directory.")
-        })?;
+        };
         let tmp_link = link_parent.join(format!(
             ".alibai-link-tmp-{}-{swap_nanos}",
             std::process::id()
@@ -3499,10 +3868,23 @@ where
             ));
         }
 
+        // Step U3: final pre-publish verification (slot + provenance + untouched receipt WITH
+        //          check_receipt=true + monotonic version) immediately before lossless atomic swap!
         if let Err(err) = verify_commitment_matches(
             &commitment,
             ctx.user_managed_root,
             &ctx.global_ownership_policy,
+            true,
+        ) {
+            let _ = fs::remove_file(&tmp_link);
+            rollback_user_unpublished(true);
+            return Err(err);
+        }
+        if let Err(err) = enforce_monotonic_upgrade_under_lock(
+            &active_link,
+            ctx.user_managed_root,
+            effective_committed_active_version,
+            &version_dir_name,
             false,
         ) {
             let _ = fs::remove_file(&tmp_link);
@@ -3510,46 +3892,22 @@ where
             return Err(err);
         }
 
-        if let Err(err) = fs::rename(&tmp_link, &active_link) {
-            let _ = fs::remove_file(&tmp_link);
+        // Step U4: SINGLE ATOMIC PUBLISH POINT using lossless macOS `renamex_np(..., RENAME_SWAP)`:
+        //          if a third-party CLI replaced `active_link` in the microsecond before the syscall,
+        //          it is detected and atomically swapped back without losing a single byte!
+        if let Err(err) = swap_verified_symlink_lossless(
+            &tmp_link,
+            &active_link,
+            commitment.lstat_dev,
+            commitment.lstat_ino,
+            &commitment.raw_target,
+        ) {
             rollback_user_unpublished(true);
-            return Err(CliUpdaterError::new(
-                "install_failed",
-                format!("Failed to link {}: {err}", active_link.display()),
-            ));
+            return Err(err);
         }
     } else {
         // Existing user-scope standalone upgrade (v1 -> v2):
-        // Step S1: re-check full commitment (including receipt) BEFORE writing metadata/receipt!
-        if let Err(err) = verify_commitment_matches(
-            &commitment,
-            ctx.user_managed_root,
-            &ctx.global_ownership_policy,
-            true,
-        ) {
-            rollback_user_unpublished(false);
-            return Err(err);
-        }
-
-        // Step S2: write state.json & receipt FIRST while `managed_current` STILL points to working v1!
-        if let Err(err) = write_managed_state_file(
-            ctx.user_managed_root,
-            &version_dir_name,
-            &actual_sha256,
-        ) {
-            rollback_user_unpublished(false);
-            return Err(err);
-        }
-        if let Some(ref rpath) = effective_receipt_path {
-            if let Err(reason) =
-                save_cli_install_receipt_to_path(rpath, &active_link, &managed_current)
-            {
-                rollback_user_unpublished(false);
-                return Err(CliUpdaterError::new("receipt_write_failed", reason));
-            }
-        }
-
-        // Step S3: prepare temp symlink next to `managed_current`, verify commitment immediately before rename!
+        // Step S1: stage temp symlink next to `managed_current`.
         let tmp_current = ctx.user_managed_root.join(format!(
             ".current-tmp-{}-{swap_nanos}",
             std::process::id()
@@ -3572,33 +3930,72 @@ where
             ));
         }
 
+        // Step S2: final pre-publish verification (slot + current + untouched receipt WITH
+        //          check_receipt=true + monotonic version) immediately before atomic swap!
         if let Err(err) = verify_commitment_matches(
             &commitment,
             ctx.user_managed_root,
             &ctx.global_ownership_policy,
-            false,
+            true,
+        ) {
+            let _ = fs::remove_file(&tmp_current);
+            rollback_user_unpublished(false);
+            return Err(err);
+        }
+        if let Err(err) = enforce_monotonic_upgrade_under_lock(
+            &active_link,
+            ctx.user_managed_root,
+            effective_committed_active_version,
+            &version_dir_name,
+            true,
         ) {
             let _ = fs::remove_file(&tmp_current);
             rollback_user_unpublished(false);
             return Err(err);
         }
 
-        if let Err(err) = fs::rename(&tmp_current, &managed_current) {
-            let _ = fs::remove_file(&tmp_current);
+        // Step S3: SINGLE ATOMIC PUBLISH POINT flipping `current` -> `versions/<new>/bin/alibai`
+        //          (which already carries immutable `versions/<new>/metadata.json`!).
+        let expected_cur_raw = commitment
+            .managed_current_raw_target
+            .as_deref()
+            .unwrap_or_else(|| Path::new(""));
+        if let Err(err) = swap_verified_symlink_lossless(
+            &tmp_current,
+            &managed_current,
+            commitment.managed_current_dev.unwrap_or(0),
+            commitment.managed_current_ino.unwrap_or(0),
+            expected_cur_raw,
+        ) {
             rollback_user_unpublished(false);
+            return Err(err);
+        }
+    }
+
+    // 9. Post-publish derived mirror updates (`state.json` & `receipt.json`).
+    //    Even if interrupted right before this step, `current` + immutable `versions/<new>/metadata.json`
+    //    are ALREADY live and consistent, and the very next entry reconciles cleanly!
+    if let Err(err) = fs::rename(&staged_state_tmp, &state_path) {
+        let _ = fs::remove_file(&staged_state_tmp);
+        if let Some(ref rtmp) = staged_receipt_tmp {
+            let _ = fs::remove_file(rtmp);
+        }
+        return Err(CliUpdaterError::new(
+            "state_write_failed",
+            format!("Failed to finalize managed CLI state: {err}"),
+        ));
+    }
+    if let (Some(ref rtmp), Some(ref rpath)) = (&staged_receipt_tmp, &effective_receipt_path) {
+        if let Err(err) = fs::rename(rtmp, rpath) {
+            let _ = fs::remove_file(rtmp);
             return Err(CliUpdaterError::new(
-                "install_failed",
-                format!(
-                    "Failed to update managed CLI pointer {}: {err}",
-                    managed_current.display()
-                ),
+                "receipt_write_failed",
+                format!("Failed to finalize CLI install receipt: {err}"),
             ));
         }
     }
 
-    // 9. Post-swap verification on the live active link BEFORE pruning old versions.
-    //    NEVER overwrite a third-party `active_link` AND NEVER delete any version directory
-    //    that is still referenced by `managed_current` or `active_link`!
+    // 10. Post-swap verification on the live active link BEFORE retention-safe pruning.
     let final_bin_canon = fs::canonicalize(&final_bin).map_err(|err| {
         CliUpdaterError::new(
             "verification_failed",
@@ -3611,14 +4008,20 @@ where
                 && replace_symlink_atomic(&commitment.raw_target, &active_link).is_ok()
                 && points_to_canonical_target(&active_link, &commitment.canonical_target)
             {
-                rollback_user_unpublished(true);
+                if let Some(ref prev) = prev_current_target {
+                    let _ = replace_symlink_atomic(prev, &managed_current);
+                } else {
+                    let _ = fs::remove_file(&managed_current);
+                }
+                remove_version_dir_if_unreferenced(
+                    &final_version_dir,
+                    &managed_current,
+                    &active_link,
+                );
             }
         } else if let Some(ref prev) = prev_current_target {
             if replace_symlink_atomic(prev, &managed_current).is_ok() {
-                restore_file_bytes_best_effort(&state_path, &prev_state_bytes);
-                if let Some(ref rpath) = effective_receipt_path {
-                    restore_file_bytes_best_effort(rpath, &prev_receipt_bytes);
-                }
+                reconcile_user_managed_scope_locked(ctx.user_managed_root);
                 remove_version_dir_if_unreferenced(
                     &final_version_dir,
                     &managed_current,
@@ -3635,9 +4038,11 @@ where
         ));
     }
 
+    // Keep active version AND immediately previous version (avoid risky immediate deletion).
     prune_unused_versions(
         &versions_dir,
         &version_dir_name,
+        prev_live_version.as_deref(),
         &managed_current,
         &active_link,
     );
@@ -3735,9 +4140,11 @@ fn inspect_runtime_cli_status() -> CliStatus {
     let home = current_home_dir();
     let user_managed_root = managed_cli_root_dir();
     let global_managed_root = global_managed_cli_root_dir();
-    let receipt = load_cli_install_receipt();
-    let global_receipt = load_global_cli_install_receipt(&global_managed_root);
     let global_policy = GlobalRootOwnershipPolicy::strict_root();
+    let receipt = load_cli_install_receipt();
+    let global_receipt = load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
+        .ok()
+        .flatten();
     inspect_cli_status_with_roots(
         &target_link,
         sidecar.as_deref(),
@@ -4049,8 +4456,12 @@ pub fn install_available_cli_update_via_ipc<R: Runtime>(
         let extra_dirs = configured_extra_search_dirs();
         let sidecar = resolve_sidecar_path().ok();
         let home = current_home_dir();
+        let global_policy = GlobalRootOwnershipPolicy::strict_root();
         let receipt = load_cli_install_receipt();
-        let global_receipt = load_global_cli_install_receipt(&global_managed_root);
+        let global_receipt =
+            load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
+                .ok()
+                .flatten();
         let is_admin_user = current_user_is_admin();
         let host_macos = tauri::async_runtime::spawn_blocking(current_macos_version)
             .await
@@ -4174,8 +4585,8 @@ pub fn install_available_cli_update_via_ipc<R: Runtime>(
 mod tests {
     use super::*;
     use crate::cli_install::{
-        install_cli_with_roots_and_runner, managed_cli_receipt_path, probe_cli_version,
-        uninstall_cli_with_managed_root, uninstall_cli_with_roots_and_runner,
+        install_cli_with_roots_and_runner, managed_cli_lock_path, managed_cli_receipt_path,
+        probe_cli_version, uninstall_cli_with_managed_root, uninstall_cli_with_roots_and_runner,
         validate_macos_ls_acl_output, verify_global_managed_root_safe, CliActionOutcomeKind,
         CliInstallOptions,
     };
@@ -4661,10 +5072,18 @@ mod tests {
             assert_eq!(status_v12.cli_scope, Some(CliInstallScope::User));
             assert_eq!(status_v12.active_version.as_deref(), Some("0.12.0"));
             assert_eq!(probe_cli_version(&active_link).as_deref(), Some("0.12.0"));
-            assert!(!managed_cli_versions_dir(&user_managed_root).join("0.11.0").exists());
+            // Retention safety: immediately previous version (0.11.0) is retained while 0.12.0 is active!
+            assert!(managed_cli_versions_dir(&user_managed_root).join("0.11.0").exists());
             assert!(managed_cli_versions_dir(&user_managed_root).join("0.12.0").exists());
 
-            // Step C: Cleanup / uninstall removes active_link + user_managed_root, preserves sidecar!
+            // Step C: Cleanup / uninstall removes active_link + standalone CLI contents while
+            // preserving the stable `.lock` file (exact same inode!) and bundled sidecar!
+            #[cfg(unix)]
+            let lock_id_before = {
+                use std::os::unix::fs::MetadataExt;
+                let m = fs::symlink_metadata(managed_cli_lock_path(&user_managed_root)).unwrap();
+                (m.dev(), m.ino())
+            };
             let cleanup = uninstall_cli_with_managed_root(
                 &active_link,
                 Some(&sidecar),
@@ -4678,7 +5097,19 @@ mod tests {
             assert!(cleanup.failed.is_empty());
             assert!(cleanup.skipped.is_empty());
             assert!(fs::symlink_metadata(&active_link).is_err());
-            assert!(!user_managed_root.exists());
+            assert!(!managed_cli_versions_dir(&user_managed_root).exists());
+            assert!(!managed_cli_current_link(&user_managed_root).exists());
+            assert!(!managed_cli_state_path(&user_managed_root).exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let m = fs::symlink_metadata(managed_cli_lock_path(&user_managed_root)).unwrap();
+                assert_eq!(
+                    (m.dev(), m.ino()),
+                    lock_id_before,
+                    "uninstall must preserve user scope lock file inode"
+                );
+            }
             assert!(sidecar.exists(), "bundled sidecar must NEVER be deleted by cleanup");
             assert_eq!(cleanup.status.status, CliStatusKind::NotInstalled);
 
@@ -4881,12 +5312,15 @@ mod tests {
             assert!(status12.requires_admin);
             assert_eq!(status12.active_version.as_deref(), Some("0.12.0"));
             assert_eq!(probe_cli_version(&active_link).as_deref(), Some("0.12.0"));
-            assert!(!managed_cli_versions_dir(&global_managed_root).join("0.11.0").exists());
+            // Retention safety: immediately previous version (0.11.0) is retained while 0.12.0 is active!
+            assert!(managed_cli_versions_dir(&global_managed_root).join("0.11.0").exists());
             assert!(managed_cli_versions_dir(&global_managed_root).join("0.12.0").exists());
 
             // 3. Global reinstall/repair resets global link back to bundled sidecar via elevation
             let gb3 = global_bin.clone();
-            let global_rec = load_global_cli_install_receipt(&global_managed_root);
+            let global_rec = load_global_cli_install_receipt_with_policy(&global_managed_root, &policy)
+                .ok()
+                .flatten();
             let reinstalled = install_cli_with_roots_and_runner(
                 &active_link,
                 Some(&sidecar),
@@ -4922,7 +5356,13 @@ mod tests {
             assert_eq!(reinstalled.status.status, CliStatusKind::InstalledBundled);
             assert_eq!(probe_cli_version(&active_link).as_deref(), Some("0.10.0"));
 
-            // 4. Global elevated uninstall cleans up global link AND global_managed_root while preserving bundled sidecar!
+            // 4. Global elevated uninstall cleans up global link AND standalone contents while
+            //    preserving global `.lock` inode and bundled sidecar!
+            let global_lock_before = {
+                use std::os::unix::fs::MetadataExt;
+                let m = fs::symlink_metadata(managed_cli_lock_path(&global_managed_root)).unwrap();
+                (m.dev(), m.ino())
+            };
             let gb4 = global_bin.clone();
             let gmr4 = global_managed_root.clone();
             fs::set_permissions(&global_managed_root, fs::Permissions::from_mode(0o555)).unwrap();
@@ -4957,7 +5397,19 @@ mod tests {
             );
             assert!(cleaned.failed.is_empty(), "global uninstall errors: {:?}", cleaned.failed);
             assert!(fs::symlink_metadata(&active_link).is_err());
-            assert!(!global_managed_root.exists());
+            assert!(!managed_cli_versions_dir(&global_managed_root).exists());
+            assert!(!managed_cli_current_link(&global_managed_root).exists());
+            assert!(!managed_cli_state_path(&global_managed_root).exists());
+            assert!(!managed_cli_receipt_path(&global_managed_root).exists());
+            {
+                use std::os::unix::fs::MetadataExt;
+                let m = fs::symlink_metadata(managed_cli_lock_path(&global_managed_root)).unwrap();
+                assert_eq!(
+                    (m.dev(), m.ino()),
+                    global_lock_before,
+                    "global uninstall must preserve stable `.lock` inode"
+                );
+            }
             assert!(sidecar.exists(), "bundled sidecar must stay untouched");
 
             let _ = fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o755));
@@ -6961,7 +7413,7 @@ mod tests {
         ));
         assert!(v11_referenced_by_current.is_dir());
 
-        prune_unused_versions(&versions_dir, "0.12.0", &managed_current, &extra_ext_link);
+        prune_unused_versions(&versions_dir, "0.12.0", None, &managed_current, &extra_ext_link);
         assert!(
             !v10_unreferenced.exists(),
             "unreferenced old version should be pruned"
@@ -6978,7 +7430,19 @@ mod tests {
         let _ = fs::remove_dir_all(&v115_referenced_by_ext);
 
         // 3. Interrupted mid-publish (state.json written for 0.12.0 + temp files left behind BEFORE
-        //    flipping `current` from 0.11.0) leaves executable 0.11.0 intact AND cleanly recovers on retry!
+        //    flipping `current` from 0.11.0) leaves executable 0.11.0 intact AND cleanly recovers
+        //    using genuine immutable versions/0.11.0/metadata.json hashes (never zeros / mixed hashes)!
+        let v11_genuine_archive_sha = "1".repeat(64);
+        let v11_genuine_binary_sha =
+            compute_sha256_hex(&fs::read(versions_dir.join("0.11.0/bin/alibai")).unwrap());
+        write_immutable_version_metadata(
+            &versions_dir.join("0.11.0"),
+            "0.11.0",
+            &v11_genuine_archive_sha,
+            &v11_genuine_binary_sha,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
         write_managed_state_file(&user_managed, "0.12.0", &"a".repeat(64)).unwrap();
         fs::write(user_managed.join(".current-tmp-99999"), "abandoned").unwrap();
         create_fake_binary(&versions_dir.join("0.12.0/bin/alibai"), "0.12.0");
@@ -6997,6 +7461,16 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(managed_cli_state_path(&user_managed)).unwrap())
                 .unwrap();
         assert_eq!(reconciled_state.version, "0.11.0");
+        assert_eq!(
+            reconciled_state.sha256.as_deref(),
+            Some(v11_genuine_archive_sha.as_str()),
+            "reconciled state.json must preserve genuine archive SHA-256"
+        );
+        assert_eq!(
+            reconciled_state.binary_sha256.as_deref(),
+            Some(v11_genuine_binary_sha.as_str()),
+            "reconciled state.json must preserve genuine binary SHA-256 separately"
+        );
 
         // Retry full update to 0.12.0 after interrupted publish -> succeeds cleanly!
         tauri::async_runtime::block_on(async {
@@ -7331,5 +7805,1568 @@ mod tests {
         assert_eq!(parse_macos_version_tuple("99999999999999999999999999.0"), None);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // =========================================================================
+    // Regression Suite A: Shared Stable Lock Contention Across Update, Repair &
+    // Uninstall + Exact Lock Inode Preservation (User & Global Scopes)
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_scope_lock_serializes_update_repair_and_uninstall_preserving_lock_inode() {
+        use crate::cli_install::{
+            has_removable_managed_cli_entries, install_cli_with_roots_receipt_path_and_runner,
+            managed_cli_lock_path, uninstall_cli_with_roots_receipt_path_and_runner,
+        };
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // --- Part 1: User Scope ---
+        {
+            let root = make_temp_dir("shared-lock-user");
+            let sidecar = create_fake_binary(
+                &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+                "0.10.0",
+            );
+            let home_dir = root.join("home");
+            let user_bin = home_dir.join(".local/bin");
+            fs::create_dir_all(&user_bin).unwrap();
+            let active_link = user_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar, &active_link).unwrap();
+
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let unused_global = root.join("unused-global");
+            let receipt_file = root.join("config/cli-install-receipt.json");
+
+            let kp = TestMinisignKeypair::generate();
+            let server_v11 = start_version_mock_server(&kp, "0.11.0");
+            let feed_v11 = make_test_feed(&server_v11, &kp);
+
+            tauri::async_runtime::block_on(async {
+                let ctx = StandaloneInstallContext {
+                    target_link: &active_link,
+                    sidecar_bin: Some(&sidecar),
+                    path_dirs: std::slice::from_ref(&user_bin),
+                    extra_dirs: &[],
+                    home: Some(&home_dir),
+                    user_managed_root: &user_managed,
+                    global_managed_root: &unused_global,
+                    global_ownership_policy: GlobalRootOwnershipPolicy::strict_root(),
+                    receipt: None,
+                    global_receipt: None,
+                    current_app_version: "0.2.1",
+                    host_macos_version: Some("15.0"),
+                    is_admin_user: false,
+                    elevate: false,
+                    allow_elevated_override_for_qa: false,
+                    verification_mode: BinaryVerificationMode::TestScript,
+                    save_receipt_to_config: false,
+                    receipt_path_override: Some(&receipt_file),
+                };
+                let (v11, _) = perform_standalone_cli_install(
+                    &ctx,
+                    &feed_v11,
+                    None,
+                    "darwin",
+                    "aarch64",
+                    |_, _, _| {},
+                    |_| panic!("no elevation"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(v11, "0.11.0");
+            });
+
+            let lock_path = managed_cli_lock_path(&user_managed);
+            let initial_lock_meta = fs::symlink_metadata(&lock_path).unwrap();
+            let initial_lock_id = (initial_lock_meta.dev(), initial_lock_meta.ino());
+
+            // 1A. Hold user scope lock, spawn bundled repair/reinstall -> repair MUST block until
+            //     lock release and update both link & receipt cleanly on the exact same inode!
+            let entered_repair = Arc::new(AtomicBool::new(false));
+            let released_repair_at = Arc::new(Mutex::new(None::<Instant>));
+            let um_t = user_managed.clone();
+            let ent_t = Arc::clone(&entered_repair);
+            let rel_t = Arc::clone(&released_repair_at);
+            let holder = thread::spawn(move || {
+                let _lk = ScopeFileLock::acquire(&um_t).unwrap();
+                ent_t.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(160));
+                *rel_t.lock().unwrap() = Some(Instant::now());
+            });
+            while !entered_repair.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let repaired = install_cli_with_roots_receipt_path_and_runner(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&user_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                None,
+                &GlobalRootOwnershipPolicy::strict_root(),
+                None,
+                None,
+                Some(&receipt_file),
+                false,
+                CliInstallOptions {
+                    repair_only: true,
+                    ..Default::default()
+                },
+                false,
+                |_| panic!("no elevation"),
+            );
+            let repair_done_at = Instant::now();
+            holder.join().unwrap();
+            assert!(
+                repair_done_at >= released_repair_at.lock().unwrap().unwrap(),
+                "bundled repair MUST serialize on the exact same user ScopeFileLock"
+            );
+            assert_eq!(repaired.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(repaired.status.status, CliStatusKind::InstalledBundled);
+            let repaired_rec =
+                crate::cli_install::load_cli_install_receipt_from_path(&receipt_file).unwrap();
+            assert_eq!(
+                PathBuf::from(&repaired_rec.target_path),
+                fs::canonicalize(&sidecar).unwrap()
+            );
+
+            // 1B. Hold user scope lock, spawn uninstall -> uninstall MUST block until lock release,
+            //     remove all standalone CLI artifacts + active link + receipt, and preserve the
+            //     EXACT SAME `.lock` inode!
+            let entered_uninst = Arc::new(AtomicBool::new(false));
+            let released_uninst_at = Arc::new(Mutex::new(None::<Instant>));
+            let um_t2 = user_managed.clone();
+            let ent_t2 = Arc::clone(&entered_uninst);
+            let rel_t2 = Arc::clone(&released_uninst_at);
+            let holder2 = thread::spawn(move || {
+                let _lk = ScopeFileLock::acquire(&um_t2).unwrap();
+                ent_t2.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(160));
+                *rel_t2.lock().unwrap() = Some(Instant::now());
+            });
+            while !entered_uninst.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let uninstalled = uninstall_cli_with_roots_receipt_path_and_runner(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&user_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                None,
+                &GlobalRootOwnershipPolicy::strict_root(),
+                None,
+                None,
+                Some(&receipt_file),
+                false,
+                false,
+                false,
+                true,
+                |_| panic!("no elevation"),
+            );
+            let uninst_done_at = Instant::now();
+            holder2.join().unwrap();
+            assert!(
+                uninst_done_at >= released_uninst_at.lock().unwrap().unwrap(),
+                "user uninstall MUST serialize on the exact same user ScopeFileLock"
+            );
+            assert!(uninstalled.failed.is_empty());
+            assert!(fs::symlink_metadata(&active_link).is_err());
+            assert!(!receipt_file.exists(), "user receipt must be cleared under lock");
+            assert!(
+                !has_removable_managed_cli_entries(&user_managed),
+                "all standalone CLI artifacts must be deleted"
+            );
+            let after_lock_meta = fs::symlink_metadata(&lock_path).unwrap();
+            assert_eq!(
+                (after_lock_meta.dev(), after_lock_meta.ino()),
+                initial_lock_id,
+                "user uninstall MUST preserve `.lock` file and its exact inode"
+            );
+
+            // Second uninstall reports already_absent while still preserving lock inode!
+            let second_uninst = uninstall_cli_with_roots_receipt_path_and_runner(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&user_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                None,
+                &GlobalRootOwnershipPolicy::strict_root(),
+                None,
+                None,
+                Some(&receipt_file),
+                false,
+                false,
+                false,
+                true,
+                |_| panic!("no elevation"),
+            );
+            assert!(second_uninst.already_absent);
+            let after2_lock_meta = fs::symlink_metadata(&lock_path).unwrap();
+            assert_eq!((after2_lock_meta.dev(), after2_lock_meta.ino()), initial_lock_id);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // --- Part 2: Global Scope (mocked elevation in isolated /private/tmp sandbox) ---
+        {
+            let sandbox = make_private_tmp_sandbox("shared-lock-global");
+            let uid = current_test_uid();
+            let sidecar = create_fake_binary(
+                &sandbox.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+                "0.10.0",
+            );
+            let global_bin = sandbox.join("readonly-global-bin");
+            fs::create_dir_all(&global_bin).unwrap();
+            let active_link = global_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar, &active_link).unwrap();
+            fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let home_dir = sandbox.join("home");
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let global_managed = sandbox.join("global-root/dev.alibai.desktop/cli");
+            fs::create_dir_all(global_managed.parent().unwrap()).unwrap();
+            fs::set_permissions(sandbox.join("global-root"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+            fs::set_permissions(
+                global_managed.parent().unwrap(),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+
+            let policy = GlobalRootOwnershipPolicy::for_isolated_test(uid, sandbox.clone());
+            let kp = TestMinisignKeypair::generate();
+            let server_v11 = start_version_mock_server(&kp, "0.11.0");
+            let feed_v11 = make_test_feed(&server_v11, &kp);
+
+            tauri::async_runtime::block_on(async {
+                let ctx = StandaloneInstallContext {
+                    target_link: &active_link,
+                    sidecar_bin: Some(&sidecar),
+                    path_dirs: std::slice::from_ref(&global_bin),
+                    extra_dirs: &[],
+                    home: Some(&home_dir),
+                    user_managed_root: &user_managed,
+                    global_managed_root: &global_managed,
+                    global_ownership_policy: policy.clone(),
+                    receipt: None,
+                    global_receipt: None,
+                    current_app_version: "0.2.1",
+                    host_macos_version: Some("15.0"),
+                    is_admin_user: true,
+                    elevate: true,
+                    allow_elevated_override_for_qa: true,
+                    verification_mode: BinaryVerificationMode::TestScript,
+                    save_receipt_to_config: false,
+                    receipt_path_override: None,
+                };
+                let gb = global_bin.clone();
+                let (v11, _) = perform_standalone_cli_install(
+                    &ctx,
+                    &feed_v11,
+                    None,
+                    "darwin",
+                    "aarch64",
+                    |_, _, _| {},
+                    move |shell_cmd| {
+                        fs::set_permissions(&gb, fs::Permissions::from_mode(0o755)).unwrap();
+                        let out = Command::new("/bin/sh").arg("-c").arg(shell_cmd).output().unwrap();
+                        fs::set_permissions(&gb, fs::Permissions::from_mode(0o555)).unwrap();
+                        if out.status.success() {
+                            ElevatedExecResult::Succeeded
+                        } else {
+                            ElevatedExecResult::Failed(
+                                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                            )
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(v11, "0.11.0");
+            });
+
+            let g_lock_path = managed_cli_lock_path(&global_managed);
+            let g_lock_before = {
+                let m = fs::symlink_metadata(&g_lock_path).unwrap();
+                (m.dev(), m.ino())
+            };
+
+            // 2A. Hold global `.lock`, run elevated bundled repair -> MUST block on same lock inode!
+            let g_rel_repair = Arc::new(Mutex::new(None::<Instant>));
+            let g_rel_r_cb = Arc::clone(&g_rel_repair);
+            let gm_r = global_managed.clone();
+            let gb_r = global_bin.clone();
+            let repaired = install_cli_with_roots_and_runner(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&global_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                Some(&global_managed),
+                &policy,
+                None,
+                None,
+                true,
+                CliInstallOptions {
+                    repair_only: true,
+                    elevate: true,
+                    ..Default::default()
+                },
+                true,
+                move |shell_cmd| {
+                    let entered = Arc::new(AtomicBool::new(false));
+                    let ent = Arc::clone(&entered);
+                    let gm_t = gm_r.clone();
+                    let rel_t = Arc::clone(&g_rel_r_cb);
+                    let th = thread::spawn(move || {
+                        let _lk = ScopeFileLock::acquire(&gm_t).unwrap();
+                        ent.store(true, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(160));
+                        *rel_t.lock().unwrap() = Some(Instant::now());
+                    });
+                    while !entered.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    fs::set_permissions(&gb_r, fs::Permissions::from_mode(0o755)).unwrap();
+                    let out = Command::new("/bin/sh").arg("-c").arg(shell_cmd).output().unwrap();
+                    th.join().unwrap();
+                    fs::set_permissions(&gb_r, fs::Permissions::from_mode(0o555)).unwrap();
+                    if out.status.success() {
+                        ElevatedExecResult::Succeeded
+                    } else {
+                        ElevatedExecResult::Failed(
+                            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                        )
+                    }
+                },
+            );
+            let g_repair_done = Instant::now();
+            assert!(
+                g_repair_done >= g_rel_repair.lock().unwrap().unwrap(),
+                "elevated global repair MUST block on shared `<global_root>/.lock`"
+            );
+            assert_eq!(repaired.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(repaired.status.status, CliStatusKind::InstalledBundled);
+
+            // 2B. Hold global `.lock`, run elevated global uninstall -> MUST block on same lock inode,
+            //     delete global link + standalone contents, and preserve `<global_root>/.lock` inode!
+            let g_rel_uninst = Arc::new(Mutex::new(None::<Instant>));
+            let g_rel_u_cb = Arc::clone(&g_rel_uninst);
+            let gm_u = global_managed.clone();
+            let gb_u = global_bin.clone();
+            fs::set_permissions(&global_managed, fs::Permissions::from_mode(0o555)).unwrap();
+            let uninstalled = uninstall_cli_with_roots_and_runner(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&global_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                Some(&global_managed),
+                &policy,
+                None,
+                None,
+                true,
+                true,
+                true,
+                true,
+                move |shell_cmd| {
+                    fs::set_permissions(&gm_u, fs::Permissions::from_mode(0o755)).unwrap();
+                    let entered = Arc::new(AtomicBool::new(false));
+                    let ent = Arc::clone(&entered);
+                    let gm_t = gm_u.clone();
+                    let rel_t = Arc::clone(&g_rel_u_cb);
+                    let th = thread::spawn(move || {
+                        let _lk = ScopeFileLock::acquire(&gm_t).unwrap();
+                        ent.store(true, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(160));
+                        *rel_t.lock().unwrap() = Some(Instant::now());
+                    });
+                    while !entered.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    fs::set_permissions(&gb_u, fs::Permissions::from_mode(0o755)).unwrap();
+                    let out = Command::new("/bin/sh").arg("-c").arg(shell_cmd).output().unwrap();
+                    th.join().unwrap();
+                    fs::set_permissions(&gb_u, fs::Permissions::from_mode(0o555)).unwrap();
+                    if out.status.success() {
+                        ElevatedExecResult::Succeeded
+                    } else {
+                        ElevatedExecResult::Failed(
+                            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                        )
+                    }
+                },
+            );
+            let g_uninst_done = Instant::now();
+            assert!(
+                g_uninst_done >= g_rel_uninst.lock().unwrap().unwrap(),
+                "elevated global uninstall MUST block on shared `<global_root>/.lock`"
+            );
+            assert!(uninstalled.failed.is_empty(), "errors: {:?}", uninstalled.failed);
+            assert!(fs::symlink_metadata(&active_link).is_err());
+            assert!(!has_removable_managed_cli_entries(&global_managed));
+            let g_lock_after = {
+                let m = fs::symlink_metadata(&g_lock_path).unwrap();
+                (m.dev(), m.ino())
+            };
+            assert_eq!(
+                g_lock_after, g_lock_before,
+                "global elevated uninstall MUST preserve `<global_root>/.lock` inode"
+            );
+
+            // Second global uninstall sees only `.lock` -> already_absent == true & zero elevation!
+            let second_g_uninst = uninstall_cli_with_roots_and_runner(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&global_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                Some(&global_managed),
+                &policy,
+                None,
+                None,
+                true,
+                true,
+                true,
+                true,
+                |_| panic!("second global uninstall must NOT invoke elevation when only .lock remains"),
+            );
+            assert!(second_g_uninst.already_absent);
+            let g_lock_after2 = {
+                let m = fs::symlink_metadata(&g_lock_path).unwrap();
+                (m.dev(), m.ino())
+            };
+            assert_eq!(g_lock_after2, g_lock_before);
+
+            let _ = fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o755));
+            let _ = fs::remove_dir_all(&sandbox);
+        }
+    }
+
+    // =========================================================================
+    // Regression Suite B: Interrupted Mid-Publish Crash Recovery, Immutable
+    // Per-Version Hashes (Zero Fake/Mixed Hashes), & Retention Safety (User & Global)
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_mid_publish_recovers_cleanly_across_all_entries_with_genuine_immutable_hashes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let kp = TestMinisignKeypair::generate();
+        let archive_v11_sha = compute_sha256_hex(&build_test_cli_tar_gz("0.11.0"));
+        let archive_v12_sha = compute_sha256_hex(&build_test_cli_tar_gz("0.12.0"));
+        let archive_v13_sha = compute_sha256_hex(&build_test_cli_tar_gz("0.13.0"));
+        let server_v11 = start_version_mock_server(&kp, "0.11.0");
+        let server_v12 = start_version_mock_server(&kp, "0.12.0");
+        let server_v13 = start_version_mock_server(&kp, "0.13.0");
+        let feed_v11 = make_test_feed(&server_v11, &kp);
+        let feed_v12 = make_test_feed(&server_v12, &kp);
+        let feed_v13 = make_test_feed(&server_v13, &kp);
+
+        // --- Part 1: User scope interrupted BEFORE & AFTER `current` flip + retention ---
+        {
+            let root = make_temp_dir("crash-recovery-user");
+            let sidecar = create_fake_binary(
+                &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+                "0.10.0",
+            );
+            let home_dir = root.join("home");
+            let user_bin = home_dir.join(".local/bin");
+            fs::create_dir_all(&user_bin).unwrap();
+            let active_link = user_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar, &active_link).unwrap();
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let unused_global = root.join("unused-global");
+
+            let ctx = StandaloneInstallContext {
+                target_link: &active_link,
+                sidecar_bin: Some(&sidecar),
+                path_dirs: std::slice::from_ref(&user_bin),
+                extra_dirs: &[],
+                home: Some(&home_dir),
+                user_managed_root: &user_managed,
+                global_managed_root: &unused_global,
+                global_ownership_policy: GlobalRootOwnershipPolicy::strict_root(),
+                receipt: None,
+                global_receipt: None,
+                current_app_version: "0.2.1",
+                host_macos_version: Some("15.0"),
+                is_admin_user: false,
+                elevate: false,
+                allow_elevated_override_for_qa: false,
+                verification_mode: BinaryVerificationMode::TestScript,
+                save_receipt_to_config: false,
+                receipt_path_override: None,
+            };
+
+            tauri::async_runtime::block_on(async {
+                let (v11, _) = perform_standalone_cli_install(
+                    &ctx, &feed_v11, None, "darwin", "aarch64", |_, _, _| {}, |_| panic!(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(v11, "0.11.0");
+            });
+
+            // Verify immutable metadata.json has genuine distinct archiveSha256 and binarySha256!
+            let v11_dir = managed_cli_versions_dir(&user_managed).join("0.11.0");
+            let v11_meta = load_managed_version_metadata(&v11_dir, None).unwrap();
+            let v11_actual_bin_sha =
+                compute_sha256_hex(&fs::read(v11_dir.join("bin/alibai")).unwrap());
+            assert_eq!(v11_meta.version, "0.11.0");
+            assert_eq!(v11_meta.archive_sha256, archive_v11_sha);
+            assert_eq!(v11_meta.binary_sha256, v11_actual_bin_sha);
+            assert_ne!(
+                v11_meta.archive_sha256, v11_meta.binary_sha256,
+                "archive SHA-256 and binary SHA-256 must never be mixed"
+            );
+            assert_ne!(v11_meta.archive_sha256, "0".repeat(64));
+
+            // Simulate interrupted publish: corrupt state.json (wrong version) + abandoned temp file
+            fs::write(
+                managed_cli_state_path(&user_managed),
+                r#"{"version":"0.99.0","sha256":"deadbeef","updatedAt":"2026-01-01T00:00:00Z"}"#,
+            )
+            .unwrap();
+            fs::write(user_managed.join(".current-tmp-abandoned"), "stale").unwrap();
+
+            // Next entry = READ-ONLY STATUS CHECK -> recognizes runnable 0.11.0 AND reconciles
+            // state.json cleanly from immutable versions/0.11.0/metadata.json!
+            let st_after_crash = inspect_cli_status_with_roots(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&user_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                None,
+                &GlobalRootOwnershipPolicy::strict_root(),
+                None,
+                None,
+                false,
+                true,
+            );
+            assert_eq!(st_after_crash.status, CliStatusKind::InstalledStandalone);
+            assert_eq!(st_after_crash.active_version.as_deref(), Some("0.11.0"));
+            assert!(!user_managed.join(".current-tmp-abandoned").exists());
+            let rec_state: ManagedCliStateFile = serde_json::from_str(
+                &fs::read_to_string(managed_cli_state_path(&user_managed)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(rec_state.version, "0.11.0");
+            assert_eq!(rec_state.sha256.as_deref(), Some(archive_v11_sha.as_str()));
+            assert_eq!(rec_state.binary_sha256.as_deref(), Some(v11_actual_bin_sha.as_str()));
+
+            // Upgrade 0.11.0 -> 0.12.0 -> 0.13.0 and verify retention (keeps active + 1 previous, prunes 3rd oldest!)
+            tauri::async_runtime::block_on(async {
+                let (v12, _) = perform_standalone_cli_install(
+                    &ctx, &feed_v12, None, "darwin", "aarch64", |_, _, _| {}, |_| panic!(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(v12, "0.12.0");
+                assert!(managed_cli_versions_dir(&user_managed).join("0.11.0").exists());
+                assert!(managed_cli_versions_dir(&user_managed).join("0.12.0").exists());
+
+                // Simulate interrupted AFTER `current` flipped to 0.12.0 BEFORE state.json updated!
+                fs::remove_file(managed_cli_state_path(&user_managed)).unwrap();
+                let st_missing_state = inspect_cli_status_with_roots(
+                    &active_link,
+                    Some(&sidecar),
+                    std::slice::from_ref(&user_bin),
+                    &[],
+                    Some(&home_dir),
+                    Some(&user_managed),
+                    None,
+                    &GlobalRootOwnershipPolicy::strict_root(),
+                    None,
+                    None,
+                    false,
+                    true,
+                );
+                assert_eq!(st_missing_state.status, CliStatusKind::InstalledStandalone);
+                assert_eq!(st_missing_state.active_version.as_deref(), Some("0.12.0"));
+                let rec_v12: ManagedCliStateFile = serde_json::from_str(
+                    &fs::read_to_string(managed_cli_state_path(&user_managed)).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(rec_v12.version, "0.12.0");
+                assert_eq!(rec_v12.sha256.as_deref(), Some(archive_v12_sha.as_str()));
+
+                let (v13, _) = perform_standalone_cli_install(
+                    &ctx, &feed_v13, None, "darwin", "aarch64", |_, _, _| {}, |_| panic!(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(v13, "0.13.0");
+                assert!(!managed_cli_versions_dir(&user_managed).join("0.11.0").exists());
+                assert!(managed_cli_versions_dir(&user_managed).join("0.12.0").exists());
+                assert!(managed_cli_versions_dir(&user_managed).join("0.13.0").exists());
+            });
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // --- Part 2: Global scope interrupted mid-publish recovery across status, update, repair, uninstall ---
+        {
+            let sandbox = make_private_tmp_sandbox("crash-recovery-global");
+            let uid = current_test_uid();
+            let sidecar = create_fake_binary(
+                &sandbox.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+                "0.10.0",
+            );
+            let global_bin = sandbox.join("readonly-global-bin");
+            fs::create_dir_all(&global_bin).unwrap();
+            let active_link = global_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar, &active_link).unwrap();
+            fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let home_dir = sandbox.join("home");
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let global_managed = sandbox.join("global-root/dev.alibai.desktop/cli");
+            fs::create_dir_all(global_managed.parent().unwrap()).unwrap();
+            fs::set_permissions(sandbox.join("global-root"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+            fs::set_permissions(
+                global_managed.parent().unwrap(),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+
+            let policy = GlobalRootOwnershipPolicy::for_isolated_test(uid, sandbox.clone());
+            let run_mock_elev = |gb: PathBuf| {
+                move |shell_cmd: &str| {
+                    fs::set_permissions(&gb, fs::Permissions::from_mode(0o755)).unwrap();
+                    let out = Command::new("/bin/sh").arg("-c").arg(shell_cmd).output().unwrap();
+                    fs::set_permissions(&gb, fs::Permissions::from_mode(0o555)).unwrap();
+                    if out.status.success() {
+                        ElevatedExecResult::Succeeded
+                    } else {
+                        ElevatedExecResult::Failed(
+                            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                        )
+                    }
+                }
+            };
+
+            let ctx = StandaloneInstallContext {
+                target_link: &active_link,
+                sidecar_bin: Some(&sidecar),
+                path_dirs: std::slice::from_ref(&global_bin),
+                extra_dirs: &[],
+                home: Some(&home_dir),
+                user_managed_root: &user_managed,
+                global_managed_root: &global_managed,
+                global_ownership_policy: policy.clone(),
+                receipt: None,
+                global_receipt: None,
+                current_app_version: "0.2.1",
+                host_macos_version: Some("15.0"),
+                is_admin_user: true,
+                elevate: true,
+                allow_elevated_override_for_qa: true,
+                verification_mode: BinaryVerificationMode::TestScript,
+                save_receipt_to_config: false,
+                receipt_path_override: None,
+            };
+
+            tauri::async_runtime::block_on(async {
+                let (v11, _) = perform_standalone_cli_install(
+                    &ctx,
+                    &feed_v11,
+                    None,
+                    "darwin",
+                    "aarch64",
+                    |_, _, _| {},
+                    run_mock_elev(global_bin.clone()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(v11, "0.11.0");
+            });
+
+            // Verify global immutable metadata.json has genuine archive + binary SHA-256!
+            let g_v11_dir = managed_cli_versions_dir(&global_managed).join("0.11.0");
+            let g_v11_meta = load_managed_version_metadata(&g_v11_dir, Some(&policy)).unwrap();
+            assert_eq!(g_v11_meta.version, "0.11.0");
+            assert_eq!(g_v11_meta.archive_sha256, archive_v11_sha);
+            assert_ne!(g_v11_meta.archive_sha256, g_v11_meta.binary_sha256);
+
+            // Simulate global mid-publish crash: stale state.json + abandoned `.staging-*` & `.current-tmp-*`
+            // while `current` still points to runnable 0.11.0!
+            fs::write(
+                managed_cli_state_path(&global_managed),
+                r#"{"version":"0.12.0","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","updatedAt":"2026-01-01T00:00:00Z"}"#,
+            )
+            .unwrap();
+            fs::create_dir_all(global_managed.join(".staging-abandoned")).unwrap();
+            fs::write(global_managed.join(".current-tmp-abandoned"), "stale").unwrap();
+
+            // 1. Status check immediately recognizes runnable global 0.11.0!
+            let g_status = inspect_cli_status_with_roots(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&global_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                Some(&global_managed),
+                &policy,
+                None,
+                None,
+                true,
+                true,
+            );
+            assert_eq!(g_status.status, CliStatusKind::InstalledStandalone);
+            assert_eq!(g_status.active_version.as_deref(), Some("0.11.0"));
+
+            // 2. Next global update to 0.12.0 cleans stale temp files and succeeds cleanly!
+            let g_rec = load_global_cli_install_receipt_with_policy(&global_managed, &policy)
+                .unwrap();
+            let ctx2 = StandaloneInstallContext {
+                global_receipt: g_rec.as_ref(),
+                ..ctx.clone()
+            };
+            tauri::async_runtime::block_on(async {
+                let (v12, st12) = perform_standalone_cli_install(
+                    &ctx2,
+                    &feed_v12,
+                    None,
+                    "darwin",
+                    "aarch64",
+                    |_, _, _| {},
+                    run_mock_elev(global_bin.clone()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(v12, "0.12.0");
+                assert_eq!(st12.active_version.as_deref(), Some("0.12.0"));
+            });
+            assert!(!global_managed.join(".staging-abandoned").exists());
+            assert!(!global_managed.join(".current-tmp-abandoned").exists());
+
+            // 3. Simulate global crash AFTER `current` flipped to 0.12.0 and BEFORE state.json &
+            //    receipt.json updated (missing state.json and missing receipt.json!).
+            fs::remove_file(managed_cli_state_path(&global_managed)).unwrap();
+            fs::remove_file(managed_cli_receipt_path(&global_managed)).unwrap();
+
+            // Status check STILL recognizes runnable global 0.12.0!
+            let g_status_after = inspect_cli_status_with_roots(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&global_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                Some(&global_managed),
+                &policy,
+                None,
+                None,
+                true,
+                true,
+            );
+            assert_eq!(g_status_after.status, CliStatusKind::InstalledStandalone);
+            assert_eq!(g_status_after.active_version.as_deref(), Some("0.12.0"));
+
+            // Next global update to 0.13.0 reconciles & succeeds cleanly!
+            tauri::async_runtime::block_on(async {
+                let (v13, st13) = perform_standalone_cli_install(
+                    &ctx,
+                    &feed_v13,
+                    None,
+                    "darwin",
+                    "aarch64",
+                    |_, _, _| {},
+                    run_mock_elev(global_bin.clone()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(v13, "0.13.0");
+                assert_eq!(st13.active_version.as_deref(), Some("0.13.0"));
+            });
+            let g_state_13: ManagedCliStateFile = serde_json::from_str(
+                &fs::read_to_string(managed_cli_state_path(&global_managed)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(g_state_13.version, "0.13.0");
+            assert_eq!(g_state_13.sha256.as_deref(), Some(archive_v13_sha.as_str()));
+            assert!(managed_cli_versions_dir(&global_managed).join("0.12.0").exists());
+            assert!(!managed_cli_versions_dir(&global_managed).join("0.11.0").exists());
+
+            // 4. Even with missing state.json & receipt.json again, global uninstall recognizes
+            //    runnable standalone CLI and cleans up cleanly while preserving `.lock`!
+            fs::remove_file(managed_cli_state_path(&global_managed)).unwrap();
+            fs::remove_file(managed_cli_receipt_path(&global_managed)).unwrap();
+            let cleaned = uninstall_cli_with_roots_and_runner(
+                &active_link,
+                Some(&sidecar),
+                std::slice::from_ref(&global_bin),
+                &[],
+                Some(&home_dir),
+                Some(&user_managed),
+                Some(&global_managed),
+                &policy,
+                None,
+                None,
+                true,
+                true,
+                true,
+                true,
+                run_mock_elev(global_bin.clone()),
+            );
+            assert!(cleaned.failed.is_empty(), "errors: {:?}", cleaned.failed);
+            assert!(fs::symlink_metadata(&active_link).is_err());
+
+            let _ = fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o755));
+            let _ = fs::remove_dir_all(&sandbox);
+        }
+    }
+
+    // =========================================================================
+    // Regression Suite C: Pre-Read Receipt Type/Ownership/ACL Rejection on Status
+    // & Install Entry + Hardened Elevated Extraction Tree Verification
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_read_receipt_validation_and_elevated_extraction_tree_hardening() {
+        use crate::cli_install::{
+            load_cli_install_receipt_from_path_checked,
+            load_global_cli_install_receipt_with_policy,
+        };
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let sandbox = make_private_tmp_sandbox("receipt-extract-hardening");
+        let uid = current_test_uid();
+        let policy = GlobalRootOwnershipPolicy::for_isolated_test(uid, sandbox.clone());
+        let g_managed = sandbox.join("global-root/dev.alibai.desktop/cli");
+        fs::create_dir_all(&g_managed).unwrap();
+        for d in [
+            sandbox.join("global-root"),
+            sandbox.join("global-root/dev.alibai.desktop"),
+            g_managed.clone(),
+        ] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let g_rec_path = managed_cli_receipt_path(&g_managed);
+        let valid_rec_json = r#"{"linkPath":"/usr/local/bin/alibai","targetPath":"/tmp/x"}"#;
+
+        // 1. Symlinked global receipt -> REJECTED before reading!
+        let real_other = sandbox.join("other-receipt.json");
+        fs::write(&real_other, valid_rec_json).unwrap();
+        std::os::unix::fs::symlink(&real_other, &g_rec_path).unwrap();
+        assert!(
+            load_global_cli_install_receipt_with_policy(&g_managed, &policy).is_err(),
+            "symlinked global receipt must be rejected BEFORE reading"
+        );
+        assert!(
+            snapshot_receipt_file(&g_rec_path, Some(&policy)).is_err(),
+            "snapshot_receipt_file must reject symlinked receipt"
+        );
+        fs::remove_file(&g_rec_path).unwrap();
+
+        // 2. FIFO (named pipe) receipt -> REJECTED immediately without hanging!
+        let mkfifo_ok = Command::new("/usr/bin/mkfifo")
+            .arg(&g_rec_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if mkfifo_ok {
+            let t0 = Instant::now();
+            assert!(
+                load_global_cli_install_receipt_with_policy(&g_managed, &policy).is_err(),
+                "FIFO global receipt must be rejected BEFORE open/read without hanging"
+            );
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            fs::remove_file(&g_rec_path).unwrap();
+        }
+
+        // 3. Group/world-writable receipt (0666) -> REJECTED before reading on BOTH global & user!
+        fs::write(&g_rec_path, valid_rec_json).unwrap();
+        fs::set_permissions(&g_rec_path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            load_global_cli_install_receipt_with_policy(&g_managed, &policy).is_err(),
+            "world-writable global receipt must be rejected BEFORE reading"
+        );
+        assert!(
+            load_cli_install_receipt_from_path_checked(&g_rec_path, None).is_err(),
+            "world-writable user receipt must be rejected BEFORE reading"
+        );
+
+        // 4. Wrong-owner global receipt (policy expects uid != current uid) -> REJECTED before reading!
+        fs::set_permissions(&g_rec_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let wrong_owner_policy = GlobalRootOwnershipPolicy::for_isolated_test(
+            uid.saturating_add(1),
+            g_rec_path.clone(),
+        );
+        assert!(
+            load_global_cli_install_receipt_with_policy(&g_managed, &wrong_owner_policy).is_err(),
+            "wrong-owner global receipt must be rejected BEFORE reading"
+        );
+
+        // 5. macOS unsafe write ACL on receipt -> REJECTED before reading on BOTH global & user!
+        #[cfg(target_os = "macos")]
+        {
+            let acl_added = Command::new("/bin/chmod")
+                .args(["+a", "everyone allow write"])
+                .arg(&g_rec_path)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if acl_added {
+                assert!(
+                    load_global_cli_install_receipt_with_policy(&g_managed, &policy).is_err(),
+                    "ACL-writable global receipt must be rejected BEFORE reading"
+                );
+                assert!(
+                    load_cli_install_receipt_from_path_checked(&g_rec_path, None).is_err(),
+                    "ACL-writable user receipt must be rejected BEFORE reading"
+                );
+                let _ = Command::new("/bin/chmod").args(["-N"]).arg(&g_rec_path).status();
+            }
+        }
+        // Clean 0644 receipt owned by expected uid -> accepted!
+        assert!(load_global_cli_install_receipt_with_policy(&g_managed, &policy)
+            .unwrap()
+            .is_some());
+        fs::remove_file(&g_rec_path).unwrap();
+
+        // 6. Hardened elevated extraction:
+        //    - Verify bsdtar metadata-suppression flags in generated command
+        //    - Verify symlink entry inside archive fed to elevated script is REJECTED BEFORE activation,
+        //      keeping existing runnable CLI completely untouched!
+        let g_sidecar = create_fake_binary(
+            &sandbox.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "0.10.0",
+        );
+        let g_bin = sandbox.join("readonly-global-bin");
+        fs::create_dir_all(&g_bin).unwrap();
+        let g_link = g_bin.join("alibai");
+        std::os::unix::fs::symlink(&g_sidecar, &g_link).unwrap();
+        fs::set_permissions(&g_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let malicious_tar_path = sandbox.join("malicious-symlink.tar.gz");
+        let mut tar_buf = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut tar_buf, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+
+            let bin_script = b"#!/bin/sh\necho 0.11.0\n";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bin_script.len() as u64);
+            h.set_mode(0o777);
+            h.set_cksum();
+            builder.append_data(&mut h, "bin/alibai", &bin_script[..]).unwrap();
+
+            for rel in [
+                "resources/viewer/index.html",
+                "resources/browser/grouped-evidence.js",
+                "resources/skills/alibai/SKILL.md",
+            ] {
+                let data = b"ok\n";
+                let mut rh = tar::Header::new_gnu();
+                rh.set_size(data.len() as u64);
+                rh.set_mode(0o666);
+                rh.set_cksum();
+                builder.append_data(&mut rh, rel, &data[..]).unwrap();
+            }
+
+            // Inject a forbidden symlink entry!
+            let mut sh = tar::Header::new_gnu();
+            sh.set_entry_type(tar::EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_link_name("/etc/passwd").unwrap();
+            sh.set_cksum();
+            builder.append_data(&mut sh, "resources/evil-link", std::io::empty()).unwrap();
+
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        fs::write(&malicious_tar_path, &tar_buf).unwrap();
+        let mal_meta = fs::symlink_metadata(&malicious_tar_path).unwrap();
+        let mal_sha = compute_sha256_hex(&tar_buf);
+        let bin_sha = compute_sha256_hex(b"#!/bin/sh\necho 0.11.0\n");
+
+        let link_meta = fs::symlink_metadata(&g_link).unwrap();
+        let link_raw = fs::read_link(&g_link).unwrap();
+        let vmeta_json = serialize_version_metadata_json(
+            "0.11.0",
+            &mal_sha,
+            &bin_sha,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        let state_json = serialize_managed_state_json(
+            "0.11.0",
+            &mal_sha,
+            &bin_sha,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        let rec_json = serde_json::to_string(&CliInstallReceipt {
+            link_path: g_link.display().to_string(),
+            target_path: managed_cli_current_link(&g_managed).display().to_string(),
+        })
+        .unwrap();
+
+        let elev_cmd = build_elevated_global_cli_update_shell_command(
+            &ElevatedGlobalCliUpdateRequest {
+                active_link: &g_link,
+                expected_link: ExpectedSymlinkIdentity {
+                    raw_target: &link_raw,
+                    dev: link_meta.dev(),
+                    ino: link_meta.ino(),
+                },
+                already_points_to_managed_current: false,
+                expected_current: None,
+                expected_receipt: ExpectedReceiptState::Absent,
+                expected_active_version: "0.10.0",
+                global_managed_root: &g_managed,
+                staged_archive_path: &malicious_tar_path,
+                expected_archive_dev: mal_meta.dev(),
+                expected_archive_ino: mal_meta.ino(),
+                expected_archive_size: tar_buf.len() as u64,
+                max_archive_bytes: MAX_ARCHIVE_BYTES,
+                expected_archive_sha256: &mal_sha,
+                expected_binary_sha256: &bin_sha,
+                version_dir_name: "0.11.0",
+                version_metadata_json_content: &vmeta_json,
+                state_json_content: &state_json,
+                receipt_json_content: &rec_json,
+                unique_suffix: "mal-sym-1",
+                allow_override_for_qa: true,
+                ownership_policy: &policy,
+            },
+        )
+        .unwrap();
+
+        assert!(elev_cmd.contains("--no-same-owner"));
+        assert!(elev_cmd.contains("--no-same-permissions"));
+        assert!(elev_cmd.contains("--no-acls"));
+        assert!(elev_cmd.contains("--no-xattrs"));
+        assert!(elev_cmd.contains("--no-fflags"));
+        assert!(elev_cmd.contains("--no-mac-metadata"));
+
+        fs::set_permissions(&g_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new("/bin/sh").arg("-c").arg(&elev_cmd).output().unwrap();
+        fs::set_permissions(&g_bin, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(
+            !out.status.success(),
+            "elevated extraction MUST reject symlink entry in extracted tree BEFORE activation"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.to_ascii_lowercase().contains("symlink entry"),
+            "unexpected stderr: {stderr}"
+        );
+        assert_eq!(
+            probe_cli_version(&g_link).as_deref(),
+            Some("0.10.0"),
+            "existing runnable CLI MUST stay intact after rejected elevated extraction"
+        );
+        assert!(!managed_cli_current_link(&g_managed).exists());
+        assert!(!managed_cli_versions_dir(&g_managed).join("0.11.0").exists());
+
+        // 7. Hardlink entry inside archive -> REJECTED inside elevated extraction BEFORE activation!
+        let hardlink_tar_path = sandbox.join("malicious-hardlink.tar.gz");
+        let mut hl_buf = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut hl_buf, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let bin_script = b"#!/bin/sh\necho 0.11.0\n";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bin_script.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            builder.append_data(&mut h, "bin/alibai", &bin_script[..]).unwrap();
+            for rel in [
+                "resources/viewer/index.html",
+                "resources/browser/grouped-evidence.js",
+                "resources/skills/alibai/SKILL.md",
+            ] {
+                let data = b"ok\n";
+                let mut rh = tar::Header::new_gnu();
+                rh.set_size(data.len() as u64);
+                rh.set_mode(0o644);
+                rh.set_cksum();
+                builder.append_data(&mut rh, rel, &data[..]).unwrap();
+            }
+            let mut hlh = tar::Header::new_gnu();
+            hlh.set_entry_type(tar::EntryType::Link);
+            hlh.set_size(0);
+            hlh.set_mode(0o644);
+            hlh.set_link_name("resources/viewer/index.html").unwrap();
+            hlh.set_cksum();
+            builder.append_data(&mut hlh, "resources/viewer/hardlink-copy.html", std::io::empty()).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        fs::write(&hardlink_tar_path, &hl_buf).unwrap();
+        let hl_meta = fs::symlink_metadata(&hardlink_tar_path).unwrap();
+        let hl_sha = compute_sha256_hex(&hl_buf);
+        let hl_cmd = build_elevated_global_cli_update_shell_command(
+            &ElevatedGlobalCliUpdateRequest {
+                active_link: &g_link,
+                expected_link: ExpectedSymlinkIdentity {
+                    raw_target: &link_raw,
+                    dev: link_meta.dev(),
+                    ino: link_meta.ino(),
+                },
+                already_points_to_managed_current: false,
+                expected_current: None,
+                expected_receipt: ExpectedReceiptState::Absent,
+                expected_active_version: "0.10.0",
+                global_managed_root: &g_managed,
+                staged_archive_path: &hardlink_tar_path,
+                expected_archive_dev: hl_meta.dev(),
+                expected_archive_ino: hl_meta.ino(),
+                expected_archive_size: hl_buf.len() as u64,
+                max_archive_bytes: MAX_ARCHIVE_BYTES,
+                expected_archive_sha256: &hl_sha,
+                expected_binary_sha256: &bin_sha,
+                version_dir_name: "0.11.0",
+                version_metadata_json_content: &vmeta_json,
+                state_json_content: &state_json,
+                receipt_json_content: &rec_json,
+                unique_suffix: "mal-hl-1",
+                allow_override_for_qa: true,
+                ownership_policy: &policy,
+            },
+        )
+        .unwrap();
+        fs::set_permissions(&g_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let hl_out = Command::new("/bin/sh").arg("-c").arg(&hl_cmd).output().unwrap();
+        fs::set_permissions(&g_bin, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!hl_out.status.success(), "hardlink inside archive must be rejected before activation");
+        assert!(
+            String::from_utf8_lossy(&hl_out.stderr)
+                .to_ascii_lowercase()
+                .contains("hardlinked"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&hl_out.stderr)
+        );
+        assert_eq!(probe_cli_version(&g_link).as_deref(), Some("0.10.0"));
+        assert!(!managed_cli_current_link(&g_managed).exists());
+
+        // 8. Archive with wrong extracted binary SHA-256 -> REJECTED inside elevated extraction BEFORE activation!
+        let good_tar = build_test_cli_tar_gz("0.11.0");
+        let good_tar_path = sandbox.join("good-tar-bad-binsha.tar.gz");
+        fs::write(&good_tar_path, &good_tar).unwrap();
+        let gt_meta = fs::symlink_metadata(&good_tar_path).unwrap();
+        let gt_sha = compute_sha256_hex(&good_tar);
+        let wrong_bin_sha = "f".repeat(64);
+        let bad_bsha_cmd = build_elevated_global_cli_update_shell_command(
+            &ElevatedGlobalCliUpdateRequest {
+                active_link: &g_link,
+                expected_link: ExpectedSymlinkIdentity {
+                    raw_target: &link_raw,
+                    dev: link_meta.dev(),
+                    ino: link_meta.ino(),
+                },
+                already_points_to_managed_current: false,
+                expected_current: None,
+                expected_receipt: ExpectedReceiptState::Absent,
+                expected_active_version: "0.10.0",
+                global_managed_root: &g_managed,
+                staged_archive_path: &good_tar_path,
+                expected_archive_dev: gt_meta.dev(),
+                expected_archive_ino: gt_meta.ino(),
+                expected_archive_size: good_tar.len() as u64,
+                max_archive_bytes: MAX_ARCHIVE_BYTES,
+                expected_archive_sha256: &gt_sha,
+                expected_binary_sha256: &wrong_bin_sha,
+                version_dir_name: "0.11.0",
+                version_metadata_json_content: &vmeta_json,
+                state_json_content: &state_json,
+                receipt_json_content: &rec_json,
+                unique_suffix: "bad-bsha-1",
+                allow_override_for_qa: true,
+                ownership_policy: &policy,
+            },
+        )
+        .unwrap();
+        fs::set_permissions(&g_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let bsha_out = Command::new("/bin/sh").arg("-c").arg(&bad_bsha_cmd).output().unwrap();
+        fs::set_permissions(&g_bin, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!bsha_out.status.success(), "extracted binary SHA-256 mismatch must be rejected");
+        assert!(
+            String::from_utf8_lossy(&bsha_out.stderr)
+                .to_ascii_lowercase()
+                .contains("binary sha-256 mismatch"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&bsha_out.stderr)
+        );
+        assert_eq!(probe_cli_version(&g_link).as_deref(), Some("0.10.0"));
+        assert!(!managed_cli_current_link(&g_managed).exists());
+
+        let _ = fs::set_permissions(&g_bin, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    // =========================================================================
+    // Regression Suite D: First User-Scope Transition Lossless Swap Against
+    // Third-Party Race + Monotonic Version Enforcement Under Lock (User & Global)
+    // =========================================================================
+
+    #[cfg(unix)]
+    #[test]
+    fn first_user_transition_lossless_third_party_race_and_monotonic_version_enforcement() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let kp = TestMinisignKeypair::generate();
+        let server_v11 = start_version_mock_server(&kp, "0.11.0");
+        let server_v12 = start_version_mock_server(&kp, "0.12.0");
+        let feed_v11 = make_test_feed(&server_v11, &kp);
+        let feed_v12 = make_test_feed(&server_v12, &kp);
+
+        // --- Part 1: First user-scope transition microsecond race -> lossless preservation! ---
+        {
+            let root = make_temp_dir("first-user-lossless-race");
+            let sidecar = create_fake_binary(
+                &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+                "0.10.0",
+            );
+            let home_dir = root.join("home");
+            let user_bin = home_dir.join(".local/bin");
+            fs::create_dir_all(&user_bin).unwrap();
+            let active_link = user_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar, &active_link).unwrap();
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let unused_global = root.join("unused-global");
+            let receipt_file = root.join("config/cli-install-receipt.json");
+
+            let third_party_id = Arc::new(Mutex::new(None::<(u64, u64)>));
+            let tp_id_cb = Arc::clone(&third_party_id);
+            let third_party_body = "#!/bin/sh\necho 9.9.9-npm-third-party\n";
+
+            // Inject a third-party binary right AFTER the final pre-swap check and RIGHT BEFORE
+            // `swap_verified_symlink_lossless` (`renamex_np(..., RENAME_SWAP)` on macOS)!
+            let _hook_guard = set_test_pre_swap_hook(Box::new(move |dest_link: &Path| {
+                let tmp_tp = dest_link.parent().unwrap().join(".third-party-race");
+                fs::write(&tmp_tp, third_party_body).unwrap();
+                fs::set_permissions(&tmp_tp, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::rename(&tmp_tp, dest_link).unwrap();
+                let m = fs::symlink_metadata(dest_link).unwrap();
+                *tp_id_cb.lock().unwrap() = Some((m.dev(), m.ino()));
+            }));
+
+            let ctx = StandaloneInstallContext {
+                target_link: &active_link,
+                sidecar_bin: Some(&sidecar),
+                path_dirs: std::slice::from_ref(&user_bin),
+                extra_dirs: &[],
+                home: Some(&home_dir),
+                user_managed_root: &user_managed,
+                global_managed_root: &unused_global,
+                global_ownership_policy: GlobalRootOwnershipPolicy::strict_root(),
+                receipt: None,
+                global_receipt: None,
+                current_app_version: "0.2.1",
+                host_macos_version: Some("15.0"),
+                is_admin_user: false,
+                elevate: false,
+                allow_elevated_override_for_qa: false,
+                verification_mode: BinaryVerificationMode::TestScript,
+                save_receipt_to_config: false,
+                receipt_path_override: Some(&receipt_file),
+            };
+
+            let err = tauri::async_runtime::block_on(async {
+                perform_standalone_cli_install(
+                    &ctx,
+                    &feed_v11,
+                    None,
+                    "darwin",
+                    "aarch64",
+                    |_, _, _| {},
+                    |_| panic!("no elevation"),
+                )
+                .await
+                .unwrap_err()
+            });
+            assert_eq!(
+                err.code, "slot_changed",
+                "microsecond third-party slot race MUST be detected and aborted"
+            );
+
+            // Prove the raced-in third-party binary was preserved with ZERO loss and EXACT SAME INODE!
+            let after_meta = fs::symlink_metadata(&active_link).unwrap();
+            assert!(!after_meta.file_type().is_symlink() && after_meta.is_file());
+            assert_eq!(
+                (after_meta.dev(), after_meta.ino()),
+                third_party_id.lock().unwrap().unwrap(),
+                "third-party binary must be restored with its exact original inode"
+            );
+            assert_eq!(fs::read_to_string(&active_link).unwrap(), third_party_body);
+            assert!(!managed_cli_current_link(&user_managed).exists());
+            assert!(!receipt_file.exists(), "receipt must NOT be written when swap aborted");
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // --- Part 2: Monotonic version enforcement under lock (User scope) ---
+        {
+            let root = make_temp_dir("monotonic-user");
+            let sidecar = create_fake_binary(
+                &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+                "0.10.0",
+            );
+            let home_dir = root.join("home");
+            let user_bin = home_dir.join(".local/bin");
+            fs::create_dir_all(&user_bin).unwrap();
+            let active_link = user_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar, &active_link).unwrap();
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let unused_global = root.join("unused-global");
+
+            let ctx = StandaloneInstallContext {
+                target_link: &active_link,
+                sidecar_bin: Some(&sidecar),
+                path_dirs: std::slice::from_ref(&user_bin),
+                extra_dirs: &[],
+                home: Some(&home_dir),
+                user_managed_root: &user_managed,
+                global_managed_root: &unused_global,
+                global_ownership_policy: GlobalRootOwnershipPolicy::strict_root(),
+                receipt: None,
+                global_receipt: None,
+                current_app_version: "0.2.1",
+                host_macos_version: Some("15.0"),
+                is_admin_user: false,
+                elevate: false,
+                allow_elevated_override_for_qa: false,
+                verification_mode: BinaryVerificationMode::TestScript,
+                save_receipt_to_config: false,
+                receipt_path_override: None,
+            };
+
+            // Install 0.12.0 first
+            tauri::async_runtime::block_on(async {
+                let (v12, _) = perform_standalone_cli_install(
+                    &ctx, &feed_v12, None, "darwin", "aarch64", |_, _, _| {}, |_| panic!(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(v12, "0.12.0");
+
+                // Stale feed offering older 0.11.0 MUST be rejected with `downgrade_rejected`!
+                let err_down = perform_standalone_cli_install(
+                    &ctx, &feed_v11, None, "darwin", "aarch64", |_, _, _| {}, |_| panic!(),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err_down.code, "downgrade_rejected");
+                assert_eq!(probe_cli_version(&active_link).as_deref(), Some("0.12.0"));
+
+                // Direct lock-scoped monotonic helper also rejects downgrade & equal version!
+                let err_lock_down = enforce_monotonic_upgrade_under_lock(
+                    &active_link,
+                    &user_managed,
+                    Some("0.10.0"),
+                    "0.11.0",
+                    true,
+                )
+                .unwrap_err();
+                assert_eq!(err_lock_down.code, "downgrade_rejected");
+                let err_lock_eq = enforce_monotonic_upgrade_under_lock(
+                    &active_link,
+                    &user_managed,
+                    Some("0.10.0"),
+                    "0.12.0",
+                    true,
+                )
+                .unwrap_err();
+                assert_eq!(err_lock_eq.code, "already_up_to_date");
+            });
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // --- Part 3: Monotonic version enforcement inside root Perl under global flock ---
+        {
+            let sandbox = make_private_tmp_sandbox("monotonic-global");
+            let uid = current_test_uid();
+            let sidecar = create_fake_binary(
+                &sandbox.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+                "0.10.0",
+            );
+            let global_bin = sandbox.join("readonly-global-bin");
+            fs::create_dir_all(&global_bin).unwrap();
+            let active_link = global_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar, &active_link).unwrap();
+            fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let home_dir = sandbox.join("home");
+            let user_managed = home_dir.join("Library/Application Support/dev.alibai.desktop/cli");
+            let global_managed = sandbox.join("global-root/dev.alibai.desktop/cli");
+            fs::create_dir_all(global_managed.parent().unwrap()).unwrap();
+            fs::set_permissions(sandbox.join("global-root"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+            fs::set_permissions(
+                global_managed.parent().unwrap(),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let policy = GlobalRootOwnershipPolicy::for_isolated_test(uid, sandbox.clone());
+
+            let ctx = StandaloneInstallContext {
+                target_link: &active_link,
+                sidecar_bin: Some(&sidecar),
+                path_dirs: std::slice::from_ref(&global_bin),
+                extra_dirs: &[],
+                home: Some(&home_dir),
+                user_managed_root: &user_managed,
+                global_managed_root: &global_managed,
+                global_ownership_policy: policy.clone(),
+                receipt: None,
+                global_receipt: None,
+                current_app_version: "0.2.1",
+                host_macos_version: Some("15.0"),
+                is_admin_user: true,
+                elevate: true,
+                allow_elevated_override_for_qa: true,
+                verification_mode: BinaryVerificationMode::TestScript,
+                save_receipt_to_config: false,
+                receipt_path_override: None,
+            };
+
+            let gb_inst = global_bin.clone();
+            tauri::async_runtime::block_on(async {
+                let (v12, _) = perform_standalone_cli_install(
+                    &ctx,
+                    &feed_v12,
+                    None,
+                    "darwin",
+                    "aarch64",
+                    |_, _, _| {},
+                    move |shell_cmd| {
+                        fs::set_permissions(&gb_inst, fs::Permissions::from_mode(0o755)).unwrap();
+                        let out = Command::new("/bin/sh").arg("-c").arg(shell_cmd).output().unwrap();
+                        fs::set_permissions(&gb_inst, fs::Permissions::from_mode(0o555)).unwrap();
+                        if out.status.success() {
+                            ElevatedExecResult::Succeeded
+                        } else {
+                            ElevatedExecResult::Failed(
+                                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                            )
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(v12, "0.12.0");
+
+                // 3A. Stale feed (0.11.0) rejected by updater before download!
+                let err_g_down = perform_standalone_cli_install(
+                    &ctx,
+                    &feed_v11,
+                    None,
+                    "darwin",
+                    "aarch64",
+                    |_, _, _| {},
+                    |_| panic!("downgrade must be rejected before invoking elevation"),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err_g_down.code, "downgrade_rejected");
+            });
+
+            // 3B. Direct invocation of elevated global Perl script targeting older 0.11.0 even with
+            //     matching slot/current/receipt commitment MUST be rejected inside root `flock`!
+            let archive_v11_bytes = build_test_cli_tar_gz("0.11.0");
+            let archive_v11_sha = compute_sha256_hex(&archive_v11_bytes);
+            let staged_v11 = sandbox.join("staged-v11.tar.gz");
+            fs::write(&staged_v11, &archive_v11_bytes).unwrap();
+            let sm = fs::symlink_metadata(&staged_v11).unwrap();
+            let link_m = fs::symlink_metadata(&active_link).unwrap();
+            let link_raw = fs::read_link(&active_link).unwrap();
+            let g_cur = managed_cli_current_link(&global_managed);
+            let cur_m = fs::symlink_metadata(&g_cur).unwrap();
+            let cur_raw = fs::read_link(&g_cur).unwrap();
+            let rec_path = managed_cli_receipt_path(&global_managed);
+            let rec_m = fs::symlink_metadata(&rec_path).unwrap();
+            let rec_sha = compute_sha256_hex(&fs::read(&rec_path).unwrap());
+
+            let fake_bin_sha = "b".repeat(64);
+            let vmeta_json = serialize_version_metadata_json(
+                "0.11.0",
+                &archive_v11_sha,
+                &fake_bin_sha,
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+            let state_json = serialize_managed_state_json(
+                "0.11.0",
+                &archive_v11_sha,
+                &fake_bin_sha,
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+            let rec_json = fs::read_to_string(&rec_path).unwrap();
+
+            let cmd_down = build_elevated_global_cli_update_shell_command(
+                &ElevatedGlobalCliUpdateRequest {
+                    active_link: &active_link,
+                    expected_link: ExpectedSymlinkIdentity {
+                        raw_target: &link_raw,
+                        dev: link_m.dev(),
+                        ino: link_m.ino(),
+                    },
+                    already_points_to_managed_current: true,
+                    expected_current: Some(ExpectedSymlinkIdentity {
+                        raw_target: &cur_raw,
+                        dev: cur_m.dev(),
+                        ino: cur_m.ino(),
+                    }),
+                    expected_receipt: ExpectedReceiptState::Present {
+                        dev: rec_m.dev(),
+                        ino: rec_m.ino(),
+                        sha256: &rec_sha,
+                    },
+                    expected_active_version: "0.10.0", // intentionally stale!
+                    global_managed_root: &global_managed,
+                    staged_archive_path: &staged_v11,
+                    expected_archive_dev: sm.dev(),
+                    expected_archive_ino: sm.ino(),
+                    expected_archive_size: archive_v11_bytes.len() as u64,
+                    max_archive_bytes: MAX_ARCHIVE_BYTES,
+                    expected_archive_sha256: &archive_v11_sha,
+                    expected_binary_sha256: &fake_bin_sha,
+                    version_dir_name: "0.11.0",
+                    version_metadata_json_content: &vmeta_json,
+                    state_json_content: &state_json,
+                    receipt_json_content: &rec_json,
+                    unique_suffix: "down-root-1",
+                    allow_override_for_qa: true,
+                    ownership_policy: &policy,
+                },
+            )
+            .unwrap();
+
+            let out = Command::new("/bin/sh").arg("-c").arg(&cmd_down).output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(78),
+                "elevated root script MUST reject downgrade under flock with exit 78; stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                probe_cli_version(&active_link).as_deref(),
+                Some("0.12.0"),
+                "active global CLI 0.12.0 MUST stay untouched"
+            );
+
+            let _ = fs::set_permissions(&global_bin, fs::Permissions::from_mode(0o755));
+            let _ = fs::remove_dir_all(&sandbox);
+        }
     }
 }
