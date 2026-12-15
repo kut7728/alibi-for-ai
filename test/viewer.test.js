@@ -250,7 +250,6 @@ test("viewer sends a fresh snapshot only when run or comment data changes", asyn
 test("run deletion API validates requests before touching a record", async (t) => {
   const { url, run, directory } = await fixture(t);
   const origin = new URL(url).origin;
-  const body = { action: "delete", runs: [{ id: run.id, comments: 0 }] };
   const path = url + "api/runs/delete";
   const post = (value, headers = {}, target = path) => fetch(target, {
     method: "POST", headers: { "Content-Type": "application/json", Origin: origin, ...headers }, body: JSON.stringify(value),
@@ -261,7 +260,14 @@ test("run deletion API validates requests before touching a record", async (t) =
   // Allow paths: plain local browser same-origin JSON (with or without Sec-Fetch-Site: same-origin, no desktop token required).
   const previewOk = await post({ action: "preview", runs: [run.id] }, { "Sec-Fetch-Site": "same-origin" });
   assert.equal(previewOk.status, 200);
-  assert.deepEqual(await previewOk.json(), { results: [{ id: run.id, comments: 0 }] });
+  const previewJson = await previewOk.json();
+  assert.equal(previewJson.results.length, 1);
+  assert.equal(previewJson.results[0].id, run.id);
+  assert.equal(previewJson.results[0].comments, 0);
+  assert.equal(previewJson.results[0].exhibits, 10);
+  assert.equal(previewJson.results[0].screenshots, 8);
+  assert.match(previewJson.results[0].revision, /^[0-9a-f]{64}$/);
+  const body = { action: "delete", runs: [{ id: run.id, comments: 0, revision: previewJson.results[0].revision }] };
   const charsetOk = await post({ action: "preview", runs: [run.id] }, { "Content-Type": "APPLICATION/JSON; charset=utf-8" });
   assert.equal(charsetOk.status, 200);
   // Reject paths MUST fail before body parsing (malformed/oversized bodies still yield 403/415, not 400/413).
@@ -287,10 +293,13 @@ test("run deletion API validates requests before touching a record", async (t) =
   assert.equal((await fetch(path)).status, 405);
   for (const value of [
     null, [], {}, { ...body, extra: true }, { action: "purge", runs: body.runs },
-    { ...body, runs: [] }, { ...body, runs: [run.id] }, { ...body, runs: [{ id: run.id, comments: -1 }] },
-    { ...body, runs: [{ id: run.id, comments: 0.5 }] }, { ...body, runs: [...body.runs, ...body.runs] },
-    { ...body, runs: [{ id: "../" + run.id, comments: 0 }] },
-    { ...body, runs: [{ id: run.id + "\n", comments: 0 }] },
+    { ...body, runs: [] }, { ...body, runs: [run.id] }, { ...body, runs: [{ id: run.id, comments: 0 }] },
+    { ...body, runs: [{ id: run.id, comments: -1, revision: "0".repeat(64) }] },
+    { ...body, runs: [{ id: run.id, comments: 0.5, revision: "0".repeat(64) }] },
+    { ...body, runs: [{ id: run.id, comments: 0, revision: "not-hex" }] },
+    { ...body, runs: [...body.runs, ...body.runs] },
+    { ...body, runs: [{ id: "../" + run.id, comments: 0, revision: "0".repeat(64) }] },
+    { ...body, runs: [{ id: run.id + "\n", comments: 0, revision: "0".repeat(64) }] },
     { action: "preview", runs: [run.id, run.id] },
   ]) assert.equal((await post(value)).status, 400, JSON.stringify(value));
   assert.equal((await post("x".repeat(33000))).status, 413);
@@ -315,40 +324,55 @@ test("deletion reports partial results and rechecks completion, comments, and lo
     await symlink(outside, join(directory, "screenshots", "linked"), "dir");
   }
   await mkdir(join(runs, lockedId, ".lock"));
-  const change = async (action, items) => {
+  const change = async (action, items, expectedStatus = 200) => {
     const response = await fetch(url + "api/runs/delete", {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: new URL(url).origin },
       body: JSON.stringify({ action, runs: items }),
     });
-    assert.equal(response.status, 200);
+    assert.equal(response.status, expectedStatus);
     return (await response.json()).results;
   };
   const [step] = run.steps;
   const comment = { id: otherId, createdAt: run.createdAt, text: "Synthetic comment" };
   const sidecar = { [step.id]: [comment, { ...comment, id: lockedId }] };
   await saveJson(directory, "comments.json", sidecar);
-  assert.deepEqual(await change("preview", [run.id, otherId]), [{ id: run.id, comments: 2 }, { id: otherId, comments: 0 }]);
+  const initialPreviews = await change("preview", [run.id, otherId]);
+  assert.equal(initialPreviews[0].id, run.id);
+  assert.equal(initialPreviews[0].comments, 2);
+  assert.match(initialPreviews[0].revision, /^[0-9a-f]{64}$/);
+  assert.equal(initialPreviews[1].id, otherId);
+  assert.equal(initialPreviews[1].comments, 0);
+  assert.match(initialPreviews[1].revision, /^[0-9a-f]{64}$/);
   sidecar[step.id].push({ ...comment, id: openId });
   await saveJson(directory, "comments.json", sidecar);
+  const dummyRev = "0".repeat(64);
   const targets = [
-    { id: run.id, comments: 2 }, { id: openId, comments: 0 }, { id: lockedId, comments: 0 },
-    { id: invalidId, comments: 0 }, { id: otherId, comments: 0 }, { id: linkId, comments: 0 },
+    { id: run.id, comments: 2, revision: initialPreviews[0].revision },
+    { id: openId, comments: 0, revision: dummyRev },
+    { id: lockedId, comments: 0, revision: dummyRev },
+    { id: invalidId, comments: 0, revision: dummyRev },
+    { id: otherId, comments: 0, revision: initialPreviews[1].revision },
+    { id: linkId, comments: 0, revision: dummyRev },
   ];
   const [changed, unfinished, locked, invalid, removed, linked] = await change("delete", targets);
   assert.match(changed.error, /changed since the preview/);
+  assert.equal(changed.code, "conflict");
   assert.match(unfinished.error, /still in progress/);
   assert.match(locked.error, /is locked/);
   assert.match(invalid.error, /invalid JSON/);
   assert.deepEqual(removed, { id: otherId, deleted: true });
   assert.match(linked.error, /Expected a directory|was not found/);
-  assert.deepEqual(await change("delete", [{ id: run.id, comments: 3 }]), [{ id: run.id, deleted: true }]);
+  const refreshedPreview = await change("preview", [run.id]);
+  assert.equal(refreshedPreview[0].comments, 3);
+  assert.notEqual(refreshedPreview[0].revision, initialPreviews[0].revision);
+  assert.deepEqual(await change("delete", [{ id: run.id, comments: 3, revision: refreshedPreview[0].revision }]), [{ id: run.id, deleted: true }]);
   assert.deepEqual((await readdir(runs)).sort(), [invalidId, openId, lockedId, ...(process.platform === "win32" ? [] : [linkId])]);
   assert.equal(await readFile(join(outside, "keep"), "utf8"), "never remove");
   assert.equal((await stat(join(runs, lockedId, ".lock"))).isDirectory(), true);
   assert.equal((await fetch(url + `api/comments/${run.id}`)).status, 404);
   assert.equal((await fetch(url + `screenshots/${run.id}/phone-after.webp`)).status, 404);
-  assert.match((await change("delete", [{ id: run.id, comments: 3 }]))[0].error, /was not found/);
+  assert.match((await change("delete", [{ id: run.id, comments: 3, revision: refreshedPreview[0].revision }]))[0].error, /was not found/);
 });
 
 test("local usage measures run files, including comments and images, and ignores links", async (t) => {

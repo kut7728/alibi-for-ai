@@ -439,7 +439,8 @@ test("prune removes the locked directory and preserves a replacement writer's lo
     const rename = fs.rename;
     fs.rename = async (source, target) => {
       await rename(source, target);
-      if (basename(dirname(target)).startsWith(".delete-")) {
+      if (basename(source) === basename(target) &&
+          (basename(dirname(target)).startsWith(".delete-") || basename(dirname(target)) === ".cleanup-pending")) {
         await fs.mkdir(source);
         await fs.mkdir(join(source, ".lock"));
         await fs.writeFile(join(source, "untouched"), "replacement record");

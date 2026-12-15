@@ -6,6 +6,7 @@ const { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile 
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const test = require("node:test");
+const { deflateSync } = require("node:zlib");
 const { RunStore } = require("../dist/store");
 const { startViewer } = require("../dist/viewer");
 
@@ -833,7 +834,7 @@ test("Chromium E2E: all 4 next-update UI pillars (toasts, export bar stability, 
   const sliderAfter = await evaluate('Number(document.querySelector("dialog.compare-dialog[open] input[type=range]").value)');
   assert.equal(sliderAfter, sliderBefore + 1);
   await press("Escape", "Escape", 27);
-  await waitFor('!document.querySelector("dialog.compare-dialog[open]")');
+  await waitFor('!document.querySelector("dialog.compare-dialog")');
 
   // ── Pillar 3B: Timeline Edit Mode (multi-mark, Undo, Cancel sheet = 0 writes, Confirm = deletes ONLY marked item & preserves shared screenshot!) ──
   await evaluate('document.querySelector(".case-menu-trigger").click()');
@@ -913,4 +914,682 @@ test("Chromium E2E: all 4 next-update UI pillars (toasts, export bar stability, 
   // ── CSP Violation Check across entire session: MUST be 0! ──
   const cspViolations = await evaluate("window.__cspViolations");
   assert.deepEqual(cspViolations, []);
+});
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, "ascii");
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function makeSolidPng(width, height, [r, g, b]) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const row = Buffer.alloc(1 + width * 3);
+  row[0] = 0;
+  for (let x = 0; x < width; x++) {
+    row[1 + x * 3] = r;
+    row[2 + x * 3] = g;
+    row[3 + x * 3] = b;
+  }
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("Finding 1: deleteItems preserves run/comments/files on comment or run save failure and reports partial screenshot cleanup failures", async (t) => {
+  const runA = makeRichRun(RUN_A, { completed: true });
+  const initialComments = {
+    [STEP_1]: [{ id: COMMENT_1, text: "Step 1 comment", createdAt: "2026-12-10T10:10:00.000Z" }],
+    [STEP_2]: [{ id: COMMENT_2, text: "Step 2 comment", createdAt: "2026-12-10T10:11:00.000Z" }],
+  };
+  const { url, dataDir } = await createIsolatedViewer(t, [{
+    run: runA,
+    comments: initialComments,
+    screenshots: {
+      "shared-design.webp": sampleImg1,
+      "step1-before.webp": sampleImg1,
+      "step1-after.webp": sampleImg2,
+      "step2-after.webp": sampleImg3,
+      "step3-only.webp": sampleImg1,
+      "step4-healthy.webp": sampleImg2,
+    },
+  }]);
+
+  const runDir = join(dataDir, "runs", RUN_A);
+  const shotsDir = join(runDir, "screenshots");
+
+  // 1A: Comment save failure leaves run.json, comments.json, and all screenshots 100% consistent and untouched.
+  class FailingCommentsStore extends RunStore {
+    async saveCommentsFile() {
+      throw new Error("Simulated comments.json write failure");
+    }
+  }
+  const failingCommentsStore = new FailingCommentsStore(dataDir);
+  const preview1 = await failingCommentsStore.previewDeleteItems(RUN_A, [STEP_1]);
+  await assert.rejects(
+    () => failingCommentsStore.deleteItems(RUN_A, [STEP_1], preview1.revision),
+    /Simulated comments\.json write failure/,
+  );
+  const runAfterCommentFail = JSON.parse(await readFile(join(runDir, "run.json"), "utf8"));
+  const commentsAfterCommentFail = JSON.parse(await readFile(join(runDir, "comments.json"), "utf8"));
+  assert.equal(runAfterCommentFail.steps.some((s) => s.id === STEP_1), true, "run.json must remain intact when comments save fails");
+  assert.deepEqual(commentsAfterCommentFail, initialComments, "comments.json must remain intact");
+  assert.equal(await exists(join(shotsDir, "step1-before.webp")), true, "exclusive screenshot must remain intact");
+  assert.equal(await exists(join(shotsDir, "step1-after.webp")), true, "exclusive screenshot must remain intact");
+
+  // 1B: run.json save failure after comments.json write rolls back comments.json cleanly so both stay consistent.
+  class FailingRunStore extends RunStore {
+    async saveRunFile() {
+      throw new Error("Simulated run.json write failure");
+    }
+  }
+  const failingRunStore = new FailingRunStore(dataDir);
+  await assert.rejects(
+    () => failingRunStore.deleteItems(RUN_A, [STEP_1], preview1.revision),
+    /Simulated run\.json write failure/,
+  );
+  const runAfterRunFail = JSON.parse(await readFile(join(runDir, "run.json"), "utf8"));
+  const commentsAfterRunFail = JSON.parse(await readFile(join(runDir, "comments.json"), "utf8"));
+  assert.equal(runAfterRunFail.steps.some((s) => s.id === STEP_1), true);
+  assert.deepEqual(commentsAfterRunFail, initialComments, "comments.json must be rolled back when run.json save fails");
+  assert.equal(await exists(join(shotsDir, "step1-before.webp")), true);
+
+  // 1C: Exclusive screenshot unlink failure (unwritable screenshots/ dir) returns explicit partialCleanupFailure + warning details.
+  if (process.platform !== "win32") {
+    const origin = new URL(url).origin;
+    const post = (body) => fetch(`${url}api/runs/items/delete`, {
+      method: "POST",
+      headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const previewRes = await (await post({ action: "preview", runId: RUN_A, items: [STEP_3] })).json();
+    await chmod(shotsDir, 0o500);
+    let deleteBody;
+    try {
+      const res = await post({ action: "delete", runId: RUN_A, items: [STEP_3], revision: previewRes.revision });
+      assert.equal(res.status, 200);
+      deleteBody = await res.json();
+    } finally {
+      await chmod(shotsDir, 0o700);
+    }
+    assert.equal(deleteBody.partialCleanupFailure, true);
+    assert.deepEqual(deleteBody.failedScreenshots, ["screenshots/step3-only.webp"]);
+    assert.equal(deleteBody.failedScreenshotDetails.length, 1);
+    assert.equal(deleteBody.failedScreenshotDetails[0].path, "screenshots/step3-only.webp");
+    assert.match(deleteBody.warning, /step3-only\.webp/);
+  }
+});
+
+test("Finding 2: full case deletion uses content-sensitive revision (rejects same-count comment body & run detail edits with 409)", async (t) => {
+  const runA = makeRichRun(RUN_A, { completed: true, title: "Original case title" });
+  const { url, dataDir } = await createIsolatedViewer(t, [{
+    run: runA,
+    comments: {
+      [STEP_1]: [{ id: COMMENT_1, text: "Original comment body", createdAt: "2026-12-10T10:10:00.000Z" }],
+    },
+    screenshots: {
+      "shared-design.webp": sampleImg1,
+      "step1-before.webp": sampleImg1,
+      "step1-after.webp": sampleImg2,
+      "step2-after.webp": sampleImg3,
+      "step3-only.webp": sampleImg1,
+      "step4-healthy.webp": sampleImg2,
+    },
+  }]);
+
+  const origin = new URL(url).origin;
+  const delPost = (body) => fetch(`${url}api/runs/delete`, {
+    method: "POST",
+    headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  // 1. Preview returns content-sensitive 64-hex revision.
+  const preview1Res = await delPost({ action: "preview", runs: [RUN_A] });
+  assert.equal(preview1Res.status, 200);
+  const preview1 = (await preview1Res.json()).results[0];
+  assert.equal(preview1.comments, 1);
+  assert.match(preview1.revision, /^[0-9a-f]{64}$/);
+
+  // 2. Edit ONLY the comment body in-place (count stays 1 -> 1!) -> delete with stale revision MUST return 409 conflict!
+  const editRes = await fetch(`${url}api/comments/${RUN_A}/${STEP_1}`, {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ id: COMMENT_1, action: "edit", text: "Updated important comment body" }),
+  });
+  assert.equal(editRes.status, 200);
+
+  const conflict1 = await delPost({
+    action: "delete",
+    runs: [{ id: RUN_A, comments: 1, revision: preview1.revision }],
+  });
+  assert.equal(conflict1.status, 409, "Same-count comment body change must reject with 409");
+  const conflict1Body = await conflict1.json();
+  assert.equal(conflict1Body.results[0].code, "conflict");
+  assert.equal(await exists(join(dataDir, "runs", RUN_A, "run.json")), true, "Case must be preserved on conflict");
+  const preservedComments = JSON.parse(await readFile(join(dataDir, "runs", RUN_A, "comments.json"), "utf8"));
+  assert.equal(preservedComments[STEP_1][0].text, "Updated important comment body");
+
+  // 3. Re-preview gets new revision; now edit ONLY run.json summary/title (same counts!) -> MUST also reject with 409!
+  const preview2 = (await (await delPost({ action: "preview", runs: [RUN_A] })).json()).results[0];
+  assert.notEqual(preview2.revision, preview1.revision);
+  const runPath = join(dataDir, "runs", RUN_A, "run.json");
+  const latestRun = JSON.parse(await readFile(runPath, "utf8"));
+  latestRun.summary = "Updated summary details after review";
+  await writeFile(runPath, JSON.stringify(latestRun, null, 2));
+
+  const conflict2 = await delPost({
+    action: "delete",
+    runs: [{ id: RUN_A, comments: 1, revision: preview2.revision }],
+  });
+  assert.equal(conflict2.status, 409, "Run detail change with identical counts must reject with 409");
+  assert.equal((await conflict2.json()).results[0].code, "conflict");
+  assert.equal(JSON.parse(await readFile(runPath, "utf8")).summary, "Updated summary details after review");
+
+  // 4. Re-preview against latest content and confirm -> succeeds!
+  const preview3 = (await (await delPost({ action: "preview", runs: [RUN_A] })).json()).results[0];
+  assert.notEqual(preview3.revision, preview2.revision);
+  const confirmOk = await delPost({
+    action: "delete",
+    runs: [{ id: RUN_A, comments: 1, revision: preview3.revision }],
+  });
+  assert.equal(confirmOk.status, 200);
+  assert.deepEqual((await confirmOk.json()).results, [{ id: RUN_A, deleted: true }]);
+  assert.equal(await exists(join(dataDir, "runs", RUN_A)), false);
+});
+
+test("Finding 3: full case deletion preserves intact case or exposes verified retry path when an exclusive photo fails to delete", async (t) => {
+  const runA = makeRichRun(RUN_A, { completed: true, title: "Protected delete target" });
+  const runB = makeRichRun(RUN_B, { completed: true, title: "Unrelated healthy run", branch: "feat/keep-b" });
+  const { url, dataDir } = await createIsolatedViewer(t, [
+    {
+      run: runA,
+      comments: {
+        [STEP_1]: [{ id: COMMENT_1, text: "Keep if delete fails", createdAt: "2026-12-10T10:10:00.000Z" }],
+      },
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+    {
+      run: runB,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+  ]);
+
+  const origin = new URL(url).origin;
+  const runDirA = join(dataDir, "runs", RUN_A);
+  const shotsDirA = join(runDirA, "screenshots");
+
+  // 3A: Unwritable screenshots/ directory -> reversible pre-check rolls back cleanly; case remains 100% intact & visible in /api/runs!
+  if (process.platform !== "win32") {
+    const preview = (await (await fetch(`${url}api/runs/delete`, {
+      method: "POST",
+      headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "preview", runs: [RUN_A] }),
+    })).json()).results[0];
+
+    await chmod(shotsDirA, 0o500);
+    let deleteResult;
+    try {
+      const res = await fetch(`${url}api/runs/delete`, {
+        method: "POST",
+        headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete", runs: [{ id: RUN_A, comments: preview.comments, revision: preview.revision }] }),
+      });
+      deleteResult = (await res.json()).results[0];
+    } finally {
+      await chmod(shotsDirA, 0o700);
+    }
+    assert.ok(deleteResult.error, "Delete must fail when exclusive screenshot cannot be moved/removed");
+    assert.equal(await exists(join(runDirA, "run.json")), true, "run.json must remain intact in runs/");
+    assert.equal(await exists(join(runDirA, "comments.json")), true, "comments.json must remain intact in runs/");
+    assert.equal(await exists(join(shotsDirA, "step1-before.webp")), true, "Screenshots must all remain intact");
+    assert.equal(await exists(join(shotsDirA, "step3-only.webp")), true);
+
+    const listed = await (await fetch(`${url}api/runs`)).json();
+    assert.equal(listed.runs.some((r) => r.id === RUN_A), true, "Failed delete must NOT drop case from runs list");
+    assert.equal(listed.runs.some((r) => r.id === RUN_B), true, "Other runs remain untouched");
+  }
+
+  // 3B: Unlink failure AFTER staging -> tracked in .cleanup-pending/manifest.json, surfaced via /api/runs pendingLeftovers, and retryable via POST /api/runs/cleanup-pending!
+  class FailingUnlinkStore extends RunStore {
+    async unlinkFile(path) {
+      if (path.endsWith("step3-only.webp")) {
+        throw Object.assign(new Error("EPERM: simulated locked photo"), { code: "EPERM" });
+      }
+      return super.unlinkFile(path);
+    }
+  }
+  const failStore = new FailingUnlinkStore(dataDir);
+  const preview = await failStore.deletionPreview(RUN_A);
+  await assert.rejects(
+    () => failStore.deleteRun(RUN_A, { revision: preview.revision, comments: preview.comments }),
+    (err) => err.code === "pending_leftover" && err.pendingLeftover?.id === RUN_A,
+  );
+  const afterLeftover = await (await fetch(`${url}api/runs`)).json();
+  assert.equal(afterLeftover.pendingLeftovers.length, 1);
+  assert.equal(afterLeftover.pendingLeftovers[0].id, RUN_A);
+  // run.json is deleted LAST so it is still inside .cleanup-pending/<RUN_A> while step3-only.webp failed before it.
+  assert.equal(await exists(join(dataDir, "runs", ".cleanup-pending", RUN_A, "run.json")), true);
+
+  // Retry via POST /api/runs/cleanup-pending completes cleanup cleanly while preserving RUN_B!
+  const retryRes = await fetch(`${url}api/runs/cleanup-pending`, {
+    method: "POST",
+    headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(retryRes.status, 200);
+  const retryBody = await retryRes.json();
+  assert.equal(retryBody.removed.length, 1);
+  assert.equal(retryBody.removed[0].id, RUN_A);
+  assert.equal(retryBody.pendingLeftovers.length, 0);
+
+  const finalListed = await (await fetch(`${url}api/runs`)).json();
+  assert.equal(finalListed.pendingLeftovers.length, 0);
+  assert.equal(finalListed.runs.some((r) => r.id === RUN_B), true, "Other runs must remain untouched");
+  assert.equal(await exists(join(dataDir, "runs", RUN_B, "run.json")), true);
+});
+
+test("Chromium E2E: Findings 1B, 2, 4, 5, 6, 7 regressions (375x667 portrait zoom at 640x480 Light/Dark, collapsed body focus, menu Tab lock + Back focus, HTML timeout/browser no fake success, conflict re-confirm, partial cleanup warning toast)", {
+  skip: !chromium,
+  timeout: 60000,
+}, async (t) => {
+  const portraitDir = await mkdtemp(join(tmpdir(), "alibai-portrait-375x667-"));
+  t.after(() => rm(portraitDir, { recursive: true, force: true }));
+  const portraitA = join(portraitDir, "portrait-a.png");
+  const portraitB = join(portraitDir, "portrait-b.png");
+  const portraitC = join(portraitDir, "portrait-c.png");
+  await writeFile(portraitA, makeSolidPng(375, 667, [38, 120, 220]));
+  await writeFile(portraitB, makeSolidPng(375, 667, [220, 90, 56]));
+  await writeFile(portraitC, makeSolidPng(375, 667, [48, 175, 110]));
+
+  const runA = makeRichRun(RUN_A, { completed: true, title: "Portrait & Focus Regression Run A" });
+  // Use genuine 375x667 portrait PNGs for multi-photo (STEP_1) and single-photo (STEP_3)
+  runA.steps[0].design = { image: "screenshots/portrait-design.png" };
+  runA.steps[0].before = "screenshots/portrait-before.png";
+  runA.steps[0].after = "screenshots/portrait-after.png";
+  runA.steps[1].design = { image: "screenshots/portrait-design.png" };
+  runA.steps[1].after = "screenshots/portrait-b.png";
+  runA.steps[2].after = "screenshots/portrait-single.png";
+
+  const runB = makeRichRun(RUN_B, { completed: true, title: "Second Row Focus Target Run B", branch: "feat/row-b" });
+
+  const { url, root, dataDir } = await createIsolatedViewer(t, [
+    {
+      run: runA,
+      comments: {
+        [STEP_1]: [{ id: COMMENT_1, text: "Initial comment body", createdAt: "2026-12-10T10:10:00.000Z" }],
+      },
+      screenshots: {
+        "portrait-design.png": portraitA,
+        "portrait-before.png": portraitB,
+        "portrait-after.png": portraitC,
+        "portrait-b.png": portraitB,
+        "portrait-single.png": portraitA,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+    {
+      run: runB,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+  ]);
+
+  const { send, evaluate, waitFor, press } = await connectChromium(t, root);
+
+  // Inject mock Tauri IPC bridge (toggleable to test both desktop timeout and browser mode).
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__cspViolations = [];
+      window.addEventListener("securitypolicyviolation", (e) => {
+        window.__cspViolations.push({ directive: e.violatedDirective, blocked: e.blockedURI });
+      });
+      if (!location.search.includes("mode=browser")) {
+        window.__mockListeners = new Map();
+        window.__TAURI__ = {
+          core: { invoke: async () => null },
+          event: {
+            listen: async (name, cb) => {
+              const list = window.__mockListeners.get(name) ?? [];
+              list.push(cb);
+              window.__mockListeners.set(name, list);
+              return () => {};
+            },
+          },
+        };
+      }
+    })();`,
+  });
+
+  // ── Finding 6B: Runs list -> click specific case row (RUN_B) -> Back restores focus to EXACT clicked link! ──
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await waitFor(`Boolean(document.querySelector('tr[data-run-id="${RUN_B}"] .case-title a'))`);
+
+  await evaluate(`document.querySelector('tr[data-run-id="${RUN_B}"] .case-title a').click()`);
+  await waitFor('Boolean(document.querySelector(".case-sticky-header .case-back"))');
+  await evaluate('document.querySelector(".case-sticky-header .case-back").click()');
+  await waitFor(`Boolean(document.querySelector('tr[data-run-id="${RUN_B}"] .case-title a'))`);
+  const exactRowLinkFocused = await evaluate(`document.activeElement === document.querySelector('tr[data-run-id="${RUN_B}"] .case-title a')`);
+  assert.equal(exactRowLinkFocused, true, "Back from Case Detail must restore focus to the exact clicked case link in runs list");
+
+  // Direct URL entry (no list click) -> Back falls back cleanly to list heading (h1)
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${RUN_A}` });
+  await waitFor('document.querySelectorAll(".exhibit").length === 5 && document.querySelectorAll(".exhibit .shot-open").length >= 7');
+  await evaluate('document.querySelector(".case-sticky-header .case-back").click()');
+  await waitFor('Boolean(document.querySelector("table.runs-table"))');
+  assert.equal(await evaluate('document.activeElement?.tagName === "H1"'), true, "Direct URL entry Back should fall back to list heading");
+
+  // Re-open RUN_A from runs list for the remaining checks at 640x480!
+  await evaluate(`document.querySelector('tr[data-run-id="${RUN_A}"] .case-title a').click()`);
+  await waitFor('document.querySelectorAll(".exhibit").length === 5 && document.querySelectorAll(".exhibit .shot-open").length >= 7');
+
+  // ── Finding 4: 375x667 portrait photo fits 100% inside 640x480 zoom stage in BOTH Light and Dark (1-photo + multi-photo + after switch) ──
+  const verifyZoomFit = async (label) => {
+    const metrics = await evaluate(`(() => {
+      const dialog = document.querySelector("dialog.zoom-dialog[open]");
+      const stage = dialog.querySelector(".zoom-viewport");
+      const img = dialog.querySelector(".zoom-image");
+      const sr = stage.getBoundingClientRect();
+      const ir = img.getBoundingClientRect();
+      return {
+        naturalWidth: img.naturalWidth,
+        naturalHeight: img.naturalHeight,
+        stage: { top: sr.top, bottom: sr.bottom, left: sr.left, right: sr.right, w: sr.width, h: sr.height },
+        img: { top: ir.top, bottom: ir.bottom, left: ir.left, right: ir.right, w: ir.width, h: ir.height },
+        fitsStage: ir.width > 0 && ir.height > 0 &&
+          ir.top >= sr.top - 0.5 && ir.bottom <= sr.bottom + 0.5 &&
+          ir.left >= sr.left - 0.5 && ir.right <= sr.right + 0.5,
+        fitsViewport: ir.top >= 0 && ir.bottom <= 480.5 && ir.left >= 0 && ir.right <= 640.5,
+      };
+    })()`);
+    assert.equal(metrics.naturalWidth, 375, `${label}: naturalWidth`);
+    assert.equal(metrics.naturalHeight, 667, `${label}: naturalHeight`);
+    assert.equal(metrics.fitsStage, true, `${label}: portrait image must fit 100% inside zoom stage: ${JSON.stringify(metrics)}`);
+    assert.equal(metrics.fitsViewport, true, `${label}: portrait image must fit 100% inside 640x480 viewport: ${JSON.stringify(metrics)}`);
+  };
+
+  for (const themeName of ["light", "dark"]) {
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: themeName }] });
+    // Single-photo item (STEP_3, exhibit 2)
+    await evaluate('document.querySelectorAll(".exhibit")[2].querySelector(".shot-open").click()');
+    await waitFor('Boolean(document.querySelector("dialog.zoom-dialog[open] .zoom-image")) && document.querySelector("dialog.zoom-dialog[open] .zoom-image").naturalHeight === 667');
+    assert.equal(await evaluate('document.querySelector("dialog.zoom-dialog[open] .zoom-nav").hidden'), true);
+    await verifyZoomFit(`${themeName}-single-375x667`);
+    await press("Escape", "Escape", 27);
+    await waitFor('!document.querySelector("dialog.zoom-dialog")');
+
+    // Multi-photo item (STEP_1, exhibit 0): photo 1 -> ArrowRight -> photo 2 -> ArrowLeft -> photo 1
+    await evaluate('document.querySelectorAll(".exhibit")[0].querySelectorAll(".shot-open")[0].click()');
+    await waitFor('Boolean(document.querySelector("dialog.zoom-dialog[open] .zoom-image")) && document.querySelector("dialog.zoom-dialog[open] .zoom-image").naturalHeight === 667');
+    assert.equal(await evaluate('document.querySelector("dialog.zoom-dialog[open] .zoom-nav").hidden'), false);
+    await verifyZoomFit(`${themeName}-multi-photo1-375x667`);
+    await press("ArrowRight", "ArrowRight", 39);
+    await waitFor('document.querySelector("dialog.zoom-dialog[open] .zoom-pos").textContent.includes("2") && !document.querySelector("dialog.zoom-dialog[open] .zoom-image").classList.contains("is-swapping")');
+    await verifyZoomFit(`${themeName}-multi-photo2-375x667`);
+    await press("ArrowLeft", "ArrowLeft", 37);
+    await waitFor('document.querySelector("dialog.zoom-dialog[open] .zoom-pos").textContent.includes("1") && !document.querySelector("dialog.zoom-dialog[open] .zoom-image").classList.contains("is-swapping")');
+    await verifyZoomFit(`${themeName}-multi-back-photo1-375x667`);
+    await press("Escape", "Escape", 27);
+    await waitFor('!document.querySelector("dialog.zoom-dialog")');
+  }
+
+  // ── Finding 5: Collapsed Case Detail body unreachable via Tab at mid-scroll & handles active focus inside body during collapse ──
+  await evaluate(`(async () => {
+    window.scrollTo(0, 0);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    document.querySelector(".case-header-clip details > summary").focus();
+  })()`);
+  assert.equal(await evaluate('document.querySelector(".case-header-clip").contains(document.activeElement)'), true);
+
+  // Scroll to mid-collapse where body becomes visually hidden (0.45 <= p < 1) -> focus MUST move to visible sticky control!
+  const midCollapseFocus = await evaluate(`(async () => {
+    const spacer = document.querySelector(".case-header-spacer");
+    const midY = Math.round((spacer?.offsetHeight || 260) * 0.7);
+    window.scrollTo(0, midY);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const hdr = document.querySelector(".case-sticky-header");
+    const clip = hdr.querySelector(".case-header-clip");
+    return {
+      progress: Number(hdr.dataset.collapseProgress),
+      clipInert: Boolean(clip.inert),
+      clipVisibility: getComputedStyle(clip).visibility,
+      clipAriaHidden: clip.getAttribute("aria-hidden"),
+      activeInsideClip: clip.contains(document.activeElement),
+      activeIsBack: document.activeElement === hdr.querySelector(".case-back"),
+    };
+  })()`);
+  assert.ok(midCollapseFocus.progress >= 0.45 && midCollapseFocus.progress < 1, `Expected mid-scroll collapse progress in [0.45, 1), got ${midCollapseFocus.progress}`);
+  assert.equal(midCollapseFocus.clipInert, true);
+  assert.equal(midCollapseFocus.clipVisibility, "hidden");
+  assert.equal(midCollapseFocus.clipAriaHidden, "true");
+  assert.equal(midCollapseFocus.activeInsideClip, false, "Focus must not stay trapped inside hidden collapsed body");
+  assert.equal(midCollapseFocus.activeIsBack, true, "Focus must move gracefully to sticky header control (.case-back)");
+
+  // Press Tab & Shift+Tab while mid-scrolled -> whenever header body is hidden (p >= 0.45), focus MUST NEVER land inside .case-header-clip!
+  for (let i = 0; i < 6; i++) {
+    await press("Tab", "Tab", 9);
+    const step = await evaluate(`(() => {
+      const hdr = document.querySelector(".case-sticky-header");
+      const clip = hdr.querySelector(".case-header-clip");
+      return { p: Number(hdr.dataset.collapseProgress), inClip: clip.contains(document.activeElement) };
+    })()`);
+    if (step.p >= 0.45) assert.equal(step.inClip, false, `Tab #${i + 1} must never land inside hidden .case-header-clip (p=${step.p})`);
+  }
+  // Verify at 1280x840 where sticky .case-navigation stays mid-viewport so scrollY stays locked at mid-scroll across Tab & Shift+Tab!
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  const desktopMid = await evaluate(`(async () => {
+    const spacer = document.querySelector(".case-header-spacer");
+    window.scrollTo(0, Math.round((spacer?.offsetHeight || 220) * 0.72));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const hdr = document.querySelector(".case-sticky-header");
+    hdr.querySelector(".case-back").focus();
+    return Number(hdr.dataset.collapseProgress);
+  })()`);
+  assert.ok(desktopMid >= 0.45 && desktopMid < 1, `Expected desktop mid-scroll p in [0.45, 1), got ${desktopMid}`);
+  for (let i = 0; i < 5; i++) {
+    await press("Tab", "Tab", 9);
+    const step = await evaluate(`(() => {
+      const hdr = document.querySelector(".case-sticky-header");
+      return { p: Number(hdr.dataset.collapseProgress), inClip: hdr.querySelector(".case-header-clip").contains(document.activeElement) };
+    })()`);
+    assert.ok(step.p >= 0.45, `Desktop Tab #${i + 1} stayed mid-scrolled (p=${step.p})`);
+    assert.equal(step.inClip, false, `Desktop Tab #${i + 1} must never land inside hidden .case-header-clip`);
+  }
+  for (let i = 0; i < 5; i++) {
+    await press("Tab", "Tab", 9, 8);
+    const step = await evaluate(`(() => {
+      const hdr = document.querySelector(".case-sticky-header");
+      return { p: Number(hdr.dataset.collapseProgress), inClip: hdr.querySelector(".case-header-clip").contains(document.activeElement) };
+    })()`);
+    assert.ok(step.p >= 0.45, `Desktop Shift+Tab #${i + 1} stayed mid-scrolled (p=${step.p})`);
+    assert.equal(step.inClip, false, `Desktop Shift+Tab #${i + 1} must never land inside hidden .case-header-clip`);
+  }
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`(async () => {
+    window.scrollTo(0, 0);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  })()`);
+
+  // ── Finding 6A: ⋮ menu Tab closes menu & releases scroll-lock; Escape & outside-click restore focus to ⋮ trigger ──
+  await evaluate('document.querySelector(".case-menu-trigger").click()');
+  await waitFor('Boolean(document.querySelector(".case-menu"))');
+  assert.equal(await evaluate('document.documentElement.classList.contains("is-case-menu-open")'), true);
+  await press("Tab", "Tab", 9);
+  const afterMenuTab = await evaluate(`({
+    menuStillOpen: Boolean(document.querySelector(".case-menu")),
+    scrollLockActive: document.documentElement.classList.contains("is-case-menu-open"),
+    expanded: document.querySelector(".case-menu-trigger").getAttribute("aria-expanded"),
+  })`);
+  assert.deepEqual(afterMenuTab, { menuStillOpen: false, scrollLockActive: false, expanded: "false" });
+
+  // Escape restores focus to ⋮ trigger
+  await evaluate('document.querySelector(".case-menu-trigger").click()');
+  await waitFor('Boolean(document.querySelector(".case-menu"))');
+  await press("Escape", "Escape", 27);
+  assert.deepEqual(await evaluate(`({
+    menuOpen: Boolean(document.querySelector(".case-menu")),
+    scrollLock: document.documentElement.classList.contains("is-case-menu-open"),
+    focusedTrigger: document.activeElement === document.querySelector(".case-menu-trigger"),
+  })`), { menuOpen: false, scrollLock: false, focusedTrigger: true });
+
+  // Outside click on empty background restores focus to ⋮ trigger and releases scroll-lock
+  await evaluate('document.querySelector(".case-menu-trigger").click()');
+  await waitFor('Boolean(document.querySelector(".case-menu"))');
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 10, y: 240, button: "left", clickCount: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 10, y: 240, button: "left", clickCount: 1 });
+  assert.deepEqual(await evaluate(`({
+    menuOpen: Boolean(document.querySelector(".case-menu")),
+    scrollLock: document.documentElement.classList.contains("is-case-menu-open"),
+    focusedTrigger: document.activeElement === document.querySelector(".case-menu-trigger"),
+  })`), { menuOpen: false, scrollLock: false, focusedTrigger: true });
+
+  // ── Finding 7 (Desktop mode): HTML export without completion signal MUST fail on timeout (NO fake success!) and preserve selection ──
+  await evaluate(`(() => {
+    exportReport.desktopDownloadTimeoutMs = 150;
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origClick; };
+    document.querySelectorAll(".exhibit-select input")[0].click();
+    document.querySelectorAll(".exhibit-select input")[1].click();
+  })()`);
+  await waitFor('!document.querySelector(".export-remote").hidden');
+  await evaluate('document.querySelector(".export-remote .report-html").click()');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "failure"', 3000);
+  const desktopTimeoutState = await evaluate(`(() => {
+    const bar = document.querySelector(".export-remote");
+    return {
+      barState: bar.dataset.barState,
+      failureReason: bar.dataset.failureReason,
+      hasRetry: Boolean(bar.querySelector(".remote-retry")),
+      hasClose: Boolean(bar.querySelector(".remote-close-fail")),
+    };
+  })()`);
+  assert.deepEqual(desktopTimeoutState, {
+    barState: "failure",
+    failureReason: "timeout",
+    hasRetry: true,
+    hasClose: true,
+  });
+  await evaluate('document.querySelector(".export-remote .remote-close-fail").click()');
+  assert.equal(await evaluate('document.querySelector(".export-remote .selection-count").textContent'), "2개 선택", "Timeout close must preserve selection");
+
+  // ── Finding 1B UI: Partial timeline delete when exclusive screenshot fails MUST NOT render full-success toast ──
+  if (process.platform !== "win32") {
+    const shotsDirA = join(dataDir, "runs", RUN_A, "screenshots");
+    await evaluate('document.querySelector(".case-menu-trigger").click()');
+    await waitFor('Boolean(document.querySelector(".case-menu"))');
+    await evaluate('document.querySelector(\'[data-case-menu-action="edit-timeline"]\').click()');
+    await waitFor('document.querySelector(".case-detail").classList.contains("is-editing")');
+    await evaluate('document.querySelectorAll(".timeline-remove-btn")[2].click()');
+    await evaluate('document.querySelector(".case-edit-done").click()');
+    await waitFor('Boolean(document.querySelector("dialog.confirm-sheet[open]")) && !document.querySelector("dialog.confirm-sheet .confirm-sheet-danger").disabled');
+    await chmod(shotsDirA, 0o500);
+    try {
+      await evaluate('document.querySelector("dialog.confirm-sheet .confirm-sheet-danger").click()');
+      await waitFor('!document.querySelector("dialog.confirm-sheet") && Boolean(document.querySelector(".viewer-toast"))');
+    } finally {
+      await chmod(shotsDirA, 0o700);
+    }
+    const partialToast = await evaluate(`(() => {
+      const toast = document.querySelector(".viewer-toast");
+      return {
+        isSuccess: toast.classList.contains("is-success"),
+        isWarning: toast.classList.contains("is-warning"),
+        role: toast.getAttribute("role"),
+        text: toast.textContent,
+      };
+    })()`);
+    assert.equal(partialToast.isSuccess, false, "Exclusive photo cleanup failure must NEVER render full-success toast");
+    assert.equal(partialToast.isWarning, true, "Exclusive photo cleanup failure must render warning toast");
+    assert.equal(partialToast.role, "alert");
+    assert.match(partialToast.text, /portrait-single\.png/);
+    await evaluate("dismissToast()");
+  }
+
+  // ── Finding 2 UI: Full case delete sheet rejects same-count comment edit with 409, preserves newer content, refreshes preview, and allows explicit re-confirm! ──
+  await evaluate('document.querySelector(".case-menu-trigger").click()');
+  await waitFor('Boolean(document.querySelector(".case-menu"))');
+  await evaluate('document.querySelector(\'[data-case-menu-action="delete-case"]\').click()');
+  await waitFor('Boolean(document.querySelector("dialog.confirm-sheet[open]")) && !document.querySelector("dialog.confirm-sheet .confirm-sheet-danger").disabled');
+
+  // Edit comment body externally while sheet is open (comment count stays 1!)
+  const origin = new URL(url).origin;
+  assert.equal((await fetch(`${url}api/comments/${RUN_A}/${STEP_1}`, {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ id: COMMENT_1, action: "edit", text: "Brand-new review comment body" }),
+  })).status, 200);
+
+  // First confirm -> rejected with 409, sheet stays open with conflict message AND re-enabled Delete button!
+  await evaluate('document.querySelector("dialog.confirm-sheet .confirm-sheet-danger").click()');
+  await waitFor('Boolean(document.querySelector("dialog.confirm-sheet[open] .confirm-sheet-error:not([hidden])")) && !document.querySelector("dialog.confirm-sheet[open] .confirm-sheet-danger").disabled');
+  assert.equal(await exists(join(dataDir, "runs", RUN_A, "run.json")), true, "Newer case must remain untouched on 409 conflict");
+  assert.equal(JSON.parse(await readFile(join(dataDir, "runs", RUN_A, "comments.json"), "utf8"))[STEP_1][0].text, "Brand-new review comment body");
+  assert.equal(await evaluate('document.querySelector("dialog.confirm-sheet[open] .confirm-sheet-danger").hidden'), false, "Delete button must remain visible for explicit re-confirm");
+
+  // Explicitly re-confirm against refreshed preview -> now deletes cleanly!
+  await evaluate('document.querySelector("dialog.confirm-sheet[open] .confirm-sheet-danger").click()');
+  await waitFor('Boolean(document.querySelector("table.runs-table"))');
+  assert.equal(await exists(join(dataDir, "runs", RUN_A)), false);
+  assert.equal(await exists(join(dataDir, "runs", RUN_B, "run.json")), true);
+
+  // ── Finding 7 (Browser mode, no __TAURI__): HTML export does NOT show fake "saved" success and preserves selection ──
+  await send("Page.navigate", { url: `${url}?lang=ko&mode=browser#case/${RUN_B}` });
+  await waitFor('Boolean(document.querySelector(".case-sticky-header")) && document.querySelectorAll(".exhibit-select input").length >= 2');
+  await evaluate(`(() => {
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origClick; };
+    document.querySelectorAll(".exhibit-select input")[0].click();
+  })()`);
+  await waitFor('!document.querySelector(".export-remote").hidden');
+  await evaluate('document.querySelector(".export-remote .report-html").click()');
+  await waitFor('!document.querySelector(".export-remote .report-html").disabled');
+  const browserHtmlState = await evaluate(`({
+    barState: document.querySelector(".export-remote").dataset.barState,
+    selection: document.querySelector(".export-remote .selection-count").textContent,
+  })`);
+  assert.deepEqual(browserHtmlState, { barState: "selection", selection: "1개 선택" });
+
+  assert.deepEqual(await evaluate("window.__cspViolations"), []);
 });
