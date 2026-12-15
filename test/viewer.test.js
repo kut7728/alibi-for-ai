@@ -623,11 +623,21 @@ async function connectChromium(t, root, onEvent) {
   const profile = await mkdtemp(`${root}-chromium-`);
   const browser = spawn(chromium, ["--headless", "--no-first-run", "--remote-debugging-pipe",
     `--user-data-dir=${profile}`], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-  const closed = new Promise((resolve) => browser.once("close", resolve));
+  const exited = new Promise((resolve) => browser.once("exit", resolve));
   t.after(async () => {
-    browser.kill();
-    await closed;
-    await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+    try { await Promise.race([send("Browser.close"), new Promise((r) => setTimeout(r, 300))]); } catch {}
+    browser.stdio[3].destroy();
+    browser.stdio[4].destroy();
+    if (browser.exitCode === null && browser.signalCode === null) {
+      browser.kill();
+      const forceKill = setTimeout(() => {
+        if (browser.exitCode === null && browser.signalCode === null) browser.kill("SIGKILL");
+      }, 500);
+      forceKill.unref();
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+      clearTimeout(forceKill);
+    }
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   let seq = 0;
   let buffer = "";
@@ -1411,7 +1421,7 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
   await evaluate('window.searchField = app.querySelector("input[type=search]"); searchField.focus();');
   open.steps = steps.slice(0, 1);
   await saveJson(directory, "run.json", open);
-  await waitFor('app.querySelector(".exhibit-cell .mono")?.textContent === "1"');
+  await waitFor('app.querySelector(".exhibit-cell .mono")?.textContent === "1건"');
   assert.equal(await evaluate("document.activeElement === searchField"), true);
   await evaluate(`window.originalDocument = document.documentElement; location.hash = ${caseHash}`);
   await waitFor('document.querySelector(".case-progress")?.textContent.includes("아직 테스트 중이에요. 끝나면 자동으로 바뀌어요.")');
@@ -5469,4 +5479,944 @@ test("compare dialog handles 320x480 stacked trio, 667x230/320x640 wrapped flush
 
   await evaluate('document.querySelector(".compare-dialog[open] .dialog-close").click(); window.__g4.remove(); screenshotUrl = window.__revOrigUrl;');
   await waitFor('!document.querySelector(".compare-dialog")');
+});
+
+test("Item #564 Req 2: runs table prevents branch/worktree overflow across ko/en/ja, fits real date widths, supports drag/keyboard resize + reset, narrow->wide restore, desktop persistence, and preserves selection mode", {
+  skip: !process.env.ALIBAI_TEST_CHROMIUM,
+  timeout: 45000,
+}, async (t) => {
+  const { root, runs, url } = await fixture(t);
+  const longBranch = "feat/very-long-desktop-onboarding-cli-privilege-and-resizable-runs-table-columns";
+  const longWorktree = "/tmp/synthetic-workspace/alibai-very-long-worktree-name-verification-564";
+  const longTitle = "Synthetic verification run with an intentionally very long case title to validate clipping and hover tooltip";
+  const longRunId = "30000000-0000-4000-8000-000000000564";
+  const longRunDir = join(runs, longRunId);
+  await mkdir(longRunDir, { recursive: true });
+  await saveJson(longRunDir, "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 2,
+    id: longRunId,
+    title: longTitle,
+    platform: "web",
+    createdAt: "2026-12-28T23:59:59.000Z",
+    endedAt: "2026-12-28T23:59:59.000Z",
+    verdict: "pass",
+    git: { ...sample.git, branch: longBranch },
+    project: {
+      name: "demo-workspace-project",
+      commonDir: "/tmp/synthetic-workspace/.git",
+      worktree: longWorktree,
+    },
+    steps: sample.steps.slice(0, 2).map((s, idx) => ({ ...s, viewport: idx === 0 ? "375x667" : "1440x900" })),
+    checks: sample.checks.slice(0, 2),
+  });
+
+  const savedDesktopState = { runsTableColumns: null };
+  const openClient = async (targetUrl) => {
+    const client = await connectChromium(t, root);
+    await client.send("Page.enable");
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+    await client.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `
+        (() => {
+          window.__colsState = ${JSON.stringify(savedDesktopState)};
+          window.__colsCalls = [];
+          window.__TAURI__ = {
+            core: {
+              invoke: async (cmd, args) => {
+                window.__colsCalls.push({ cmd, args: args ?? null });
+                if (cmd === "get_autostart_enabled") return false;
+                if (cmd === "get_desktop_state") {
+                  return {
+                    appVersion: "0.2.0",
+                    desktopSessionToken: "synthetic-token",
+                    onboardingCompleted: true,
+                    onboardingSkipped: false,
+                    shouldShowOnboarding: false,
+                    autoCheckUpdates: true,
+                    language: null,
+                    runsTableColumns: window.__colsState.runsTableColumns,
+                    reduceTransparency: false,
+                    pendingSettings: null,
+                  };
+                }
+                if (cmd === "set_runs_table_columns") {
+                  window.__colsState.runsTableColumns = args?.columns ?? null;
+                  return { runsTableColumns: window.__colsState.runsTableColumns };
+                }
+                if (cmd === "set_desktop_language") return { language: args?.language ?? "en" };
+                return { ok: true };
+              },
+            },
+            event: { listen: async () => () => {} },
+          };
+        })();
+      `,
+    });
+    await client.send("Page.navigate", { url: targetUrl });
+    await client.waitFor(`Boolean(document.querySelector('tbody tr[data-run-id="${longRunId}"]'))`);
+    return client;
+  };
+
+  const { send, evaluate, waitFor } = await openClient(`${url}?lang=ko`);
+
+  // 1. Verify ZERO branch/worktree overlap into Evidence, full untruncated tooltips, real date width fits, and concise search placeholder across ko/en/ja!
+  for (const loc of ["ko", "en", "ja"]) {
+    await send("Page.navigate", { url: `${url}?lang=${loc}` });
+    await waitFor(`document.documentElement.lang === "${loc}" && Boolean(document.querySelector('tbody tr[data-run-id="${longRunId}"]'))`);
+    const audit = await evaluate(`(() => {
+      const row = document.querySelector('tbody tr[data-run-id="${longRunId}"]');
+      const titleCell = row.querySelector(".case-title").getBoundingClientRect();
+      const titleLink = row.querySelector(".case-title a");
+      const branchCell = row.querySelector(".branch-cell").getBoundingClientRect();
+      const branchChip = row.querySelector(".branch-cell .branch");
+      const branchRect = branchChip.getBoundingClientRect();
+      const wtEl = row.querySelector(".branch-cell .worktree-meta");
+      const wtRect = wtEl.getBoundingClientRect();
+      const exhibitCell = row.querySelector(".exhibit-cell").getBoundingClientRect();
+      const timeCell = row.querySelector(".time-cell");
+      const timeRect = timeCell.getBoundingClientRect();
+      const timeEl = timeCell.querySelector("time");
+      const timeElRect = timeEl.getBoundingClientRect();
+      const resultCell = row.querySelector(".result-cell").getBoundingClientRect();
+      const search = document.querySelector(".search");
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        branchContained: branchRect.right <= branchCell.right + 0.5 && wtRect.right <= branchCell.right + 0.5,
+        noOverlapEvidence: branchCell.right <= exhibitCell.left + 0.5,
+        noOverlapTitleBranch: titleCell.right <= branchCell.left + 0.5,
+        noOverlapDateVerdict: timeRect.right <= resultCell.left + 0.5,
+        dateFitsSingleLine: timeElRect.right <= timeRect.right + 0.5 && timeElRect.height <= 24,
+        dateText: timeEl.textContent,
+        fullTitleTooltip: titleLink.title === ${JSON.stringify(longTitle)},
+        fullBranchTooltip: branchChip.title === ${JSON.stringify(longBranch)},
+        fullWorktreeTooltip: wtEl.title.includes(${JSON.stringify(longWorktree)}),
+        searchPlaceholderLen: search.placeholder.length,
+      };
+    })()`);
+    assert.equal(audit.overflowX, false, `${loc}: horizontal overflow`);
+    assert.equal(audit.branchContained, true, `${loc}: branch/worktree escaped branch-cell: ${JSON.stringify(audit)}`);
+    assert.equal(audit.noOverlapEvidence, true, `${loc}: branch overlapped evidence`);
+    assert.equal(audit.noOverlapTitleBranch, true, `${loc}: title overlapped branch`);
+    assert.equal(audit.noOverlapDateVerdict, true, `${loc}: date overlapped verdict`);
+    assert.equal(audit.dateFitsSingleLine, true, `${loc}: date clipped/wrapped: ${JSON.stringify(audit)}`);
+    assert.equal(audit.fullTitleTooltip, true, `${loc}: missing full title tooltip`);
+    assert.equal(audit.fullBranchTooltip, true, `${loc}: missing full branch tooltip`);
+    assert.equal(audit.fullWorktreeTooltip, true, `${loc}: missing full worktree tooltip`);
+    assert.ok(audit.searchPlaceholderLen <= 24, `${loc}: search placeholder too long (${audit.searchPlaceholderLen})`);
+  }
+
+  // 2. Interactive pointer drag resize between Title & Branch preserves Evidence/Started/Verdict widths & persists via Tauri IPC!
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await waitFor(`Boolean(document.querySelector('[data-col-resize="title-branch"]'))`);
+  const beforeResize = await evaluate(`(() => ({
+    title: Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width),
+    branch: Math.round(document.querySelector(".col-header-branch").getBoundingClientRect().width),
+    exhibits: Math.round(document.querySelector(".col-header-exhibits").getBoundingClientRect().width),
+    started: Math.round(document.querySelector(".col-header-started").getBoundingClientRect().width),
+    verdict: Math.round(document.querySelector(".col-header-verdict").getBoundingClientRect().width),
+    role: document.querySelector('[data-col-resize="title-branch"]').getAttribute("role"),
+    orientation: document.querySelector('[data-col-resize="title-branch"]').getAttribute("aria-orientation"),
+    tabIndex: document.querySelector('[data-col-resize="title-branch"]').tabIndex,
+  }))()`);
+  assert.equal(beforeResize.role, "separator");
+  assert.equal(beforeResize.orientation, "vertical");
+  assert.equal(beforeResize.tabIndex, 0);
+
+  await evaluate(`(() => {
+    const h = document.querySelector('[data-col-resize="title-branch"]');
+    const r = h.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    h.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1, clientX: x, clientY: y }));
+    h.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 1, clientX: x - 80, clientY: y }));
+    h.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1, clientX: x - 80, clientY: y }));
+  })()`);
+  const afterDrag = await evaluate(`(() => ({
+    title: Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width),
+    branch: Math.round(document.querySelector(".col-header-branch").getBoundingClientRect().width),
+    exhibits: Math.round(document.querySelector(".col-header-exhibits").getBoundingClientRect().width),
+    started: Math.round(document.querySelector(".col-header-started").getBoundingClientRect().width),
+    verdict: Math.round(document.querySelector(".col-header-verdict").getBoundingClientRect().width),
+    resetVisible: !document.querySelector('[data-col-reset="true"]').hidden,
+    saved: window.__colsState.runsTableColumns,
+  }))()`);
+  assert.ok(afterDrag.title <= beforeResize.title - 70, `title should shrink on left drag: ${JSON.stringify({ beforeResize, afterDrag })}`);
+  assert.ok(afterDrag.branch >= beforeResize.branch + 70, `branch should grow on left drag: ${JSON.stringify({ beforeResize, afterDrag })}`);
+  assert.equal(afterDrag.exhibits, beforeResize.exhibits, "exhibits width must stay preserved");
+  assert.equal(afterDrag.started, beforeResize.started, "started width must stay preserved");
+  assert.equal(afterDrag.verdict, beforeResize.verdict, "verdict width must stay preserved");
+  assert.equal(afterDrag.resetVisible, true);
+  assert.equal(afterDrag.saved.title, afterDrag.title);
+
+  // 3. Keyboard resizing (ArrowRight -> widens title, Home -> resets defaults, ArrowLeft -> customizes again)
+  await evaluate('document.querySelector(\'[data-col-resize="title-branch"]\').focus()');
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 });
+  const afterArrow = await evaluate('Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width)');
+  assert.ok(afterArrow >= afterDrag.title + 12, `ArrowRight did not widen title: ${afterDrag.title} -> ${afterArrow}`);
+
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Home", code: "Home", windowsVirtualKeyCode: 36 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Home", code: "Home", windowsVirtualKeyCode: 36 });
+  const afterHome = await evaluate(`(() => ({
+    title: Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width),
+    resetHidden: document.querySelector('[data-col-reset="true"]').hidden,
+    saved: window.__colsState.runsTableColumns,
+  }))()`);
+  assert.equal(afterHome.title, beforeResize.title);
+  assert.equal(afterHome.resetHidden, true);
+  assert.equal(afterHome.saved, null);
+
+  // Re-apply custom width with Shift+ArrowLeft, then test narrow (640x480) -> wide (1280x840) restore!
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37, modifiers: 8 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37, modifiers: 8 });
+  const savedBeforeNarrow = await evaluate('window.__colsState.runsTableColumns');
+  assert.ok(savedBeforeNarrow && savedBeforeNarrow.title < beforeResize.title);
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 640, height: 480, deviceScaleFactor: 2, mobile: false });
+  await waitFor('getComputedStyle(document.querySelector(".runs-table tbody")).display === "block"');
+  assert.equal(await evaluate('document.documentElement.scrollWidth > document.documentElement.clientWidth'), false, "640x480 narrow layout overflowed");
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  await waitFor('getComputedStyle(document.querySelector(".runs-table tbody")).display === "table-row-group"');
+  const restoredAfterWiden = await evaluate('Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width)');
+  assert.equal(restoredAfterWiden, savedBeforeNarrow.title, "widening back from narrow must restore user's saved column widths");
+
+  // 4. Selection mode ("기록 선택") stays completely intact with resized columns!
+  await evaluate('document.querySelector(".run-cleanup-toggle").click()');
+  await waitFor('!document.querySelector(".run-cleanup").hidden && document.querySelectorAll("tbody .run-select").length >= 2');
+  assert.equal(await evaluate('document.documentElement.scrollWidth > document.documentElement.clientWidth'), false);
+  await evaluate('document.querySelector(".run-cleanup-cancel").click()');
+  await waitFor('document.querySelector(".run-cleanup").hidden');
+
+  // 5. Simulate desktop restart on a BRAND-NEW loopback sidecar port (empty localStorage) -> restores exact saved column widths from desktop.json!
+  savedDesktopState.runsTableColumns = savedBeforeNarrow;
+  const secondServer = await startViewer(root);
+  t.after(() => new Promise((resolve) => {
+    secondServer.server.close(resolve);
+    secondServer.server.closeAllConnections();
+  }));
+  assert.notEqual(new URL(secondServer.url).port, new URL(url).port);
+  const s2 = await openClient(`${secondServer.url}?lang=ko`);
+  const hydratedTitle = await s2.evaluate('Math.round(document.querySelector(".col-header-title").getBoundingClientRect().width)');
+  assert.equal(hydratedTitle, savedBeforeNarrow.title, "desktop restart on new sidecar port must restore saved column widths");
+});
+
+test("Item #583: runs table final design renders App/Web outline icons, bottom legend, exact git branch SVG, middle ellipsis, branch popover copy without row navigation/selection, 2-line evidence, compact local timestamps, and WCAG AA contrast", {
+  skip: !chromium,
+  timeout: 45000,
+}, async (t) => {
+  const { root, runs, url } = await fixture(t);
+  const nowYear = new Date().getFullYear();
+  const priorYear = nowYear - 1;
+  const appRunId = "40000000-0000-4000-8000-000000000581";
+  const webFailRunId = "40000000-0000-4000-8000-000000000582";
+  const priorWebRunId = "40000000-0000-4000-8000-000000000583";
+  const exactBranchSvgPath = "M230,64a30,30,0,1,0-36,29.4V112a10,10,0,0,1-10,10H96a21.84,21.84,0,0,0-10,2.42v-31a30,30,0,1,0-12,0v69.2a30,30,0,1,0,12,0V144a10,10,0,0,1,10-10h88a22,22,0,0,0,22-22V93.4A30.05,30.05,0,0,0,230,64ZM62,64A18,18,0,1,1,80,82,18,18,0,0,1,62,64ZM98,192a18,18,0,1,1-18-18A18,18,0,0,1,98,192ZM200,82a18,18,0,1,1,18-18A18,18,0,0,1,200,82Z";
+  const appBranch = "fix/ticket-use-hold-confirmation-add-warning-tab";
+  const appWorktree = "/tmp/synthetic-workspace/worktrees/qa-worktree-for-multiple-mobile-targets-a";
+  const webFailBranch = "feat/login-form-error-message-spacing";
+  const priorBranch = "fix/payment-completion-layout-suffixxyz";
+  const priorWorktree = "/tmp/synthetic-workspace/worktrees/qa-responsive-checkout-review";
+  const currentIso = `${nowYear}-06-14T06:27:59.000Z`;
+  const failIso = `${nowYear}-06-14T02:04:18.000Z`;
+  const priorIso = `${priorYear}-12-13T00:10:02.000Z`;
+
+  const makeSteps = (overrides) => overrides.map((extra, idx) => ({
+    ...structuredClone(sample.steps[0]),
+    id: `50000000-0000-4000-8000-0000000005${idx}${extra.result === "fail" ? "9" : "1"}`,
+    order: idx + 1,
+    ...extra,
+  }));
+
+  await mkdir(join(runs, appRunId), { recursive: true });
+  await saveJson(join(runs, appRunId), "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 2,
+    id: appRunId,
+    title: "Ticket hold warning modal display and close flow",
+    platform: "flutter",
+    createdAt: currentIso,
+    endedAt: currentIso,
+    verdict: "pass",
+    git: { ...sample.git, branch: appBranch },
+    project: { name: "synthetic-mobile-app", commonDir: "/tmp/synthetic-workspace/.git", worktree: appWorktree },
+    steps: makeSteps([
+      { device: "iPhone 16 Pro", os: "iOS 18.2", viewport: undefined, result: "pass" },
+      { device: "Pixel 9", os: "Android 15", viewport: undefined, result: "pass" },
+    ]),
+    checks: sample.checks.slice(0, 2).map((c) => ({ ...c, result: "pass" })),
+  });
+
+  await mkdir(join(runs, webFailRunId), { recursive: true });
+  await saveJson(join(runs, webFailRunId), "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 1,
+    id: webFailRunId,
+    title: "Login form validation error spacing check",
+    platform: "web",
+    createdAt: failIso,
+    endedAt: failIso,
+    verdict: "fail",
+    git: { ...sample.git, branch: webFailBranch },
+    project: undefined,
+    steps: makeSteps([
+      { viewport: "375x667", result: "fail" },
+      { viewport: "768x1024", result: "pass" },
+      { viewport: "1440x900", result: "pass" },
+    ]),
+    checks: sample.checks.slice(0, 1).map((c) => ({ ...c, result: "fail" })),
+  });
+
+  await mkdir(join(runs, priorWebRunId), { recursive: true });
+  await saveJson(join(runs, priorWebRunId), "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 2,
+    id: priorWebRunId,
+    title: "Checkout confirmation receipt layout comparison",
+    platform: "web",
+    createdAt: priorIso,
+    endedAt: priorIso,
+    verdict: "pass",
+    git: { ...sample.git, branch: priorBranch },
+    project: { name: "synthetic-mobile-app", commonDir: "/tmp/synthetic-workspace/.git", worktree: priorWorktree },
+    steps: [],
+    checks: sample.checks.slice(0, 1).map((c) => ({ ...c, result: "pass" })),
+  });
+
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Page.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__copied = [];
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: async (text) => { window.__copied.push(text); } },
+      });
+    })();`,
+  });
+
+  const expectedLocal = (iso, includeYear) => {
+    const d = new Date(iso);
+    const p = (n) => String(n).padStart(2, "0");
+    const y = d.getFullYear();
+    const mm = p(d.getMonth() + 1);
+    const dd = p(d.getDate());
+    const hh = p(d.getHours());
+    const mi = p(d.getMinutes());
+    const ss = p(d.getSeconds());
+    return {
+      text: includeYear ? `${p(y % 100)}/${mm}/${dd} ${hh}:${mi}` : `${mm}/${dd} ${hh}:${mi}`,
+      precise: `${y}-${mm}-${dd} ${hh}:${mi}:${ss}`,
+    };
+  };
+
+  // 1. Wide desktop (1280x840) audit across ko / en / ja
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  const localeExpectations = {
+    ko: { appLabel: "앱 · Flutter", webLabel: "웹", appEv: ["4건", "기기 2대"], failEv: ["4건", "너비 3개"], oneEv: ["1건", null], copiedBtn: "완료", copiedStatus: "복사됨" },
+    en: { appLabel: "App · Flutter", webLabel: "Web", appEv: ["4 items", "2 devices"], failEv: ["4 items", "3 widths"], oneEv: ["1 item", null], copiedBtn: "Copied", copiedStatus: "Copied" },
+    ja: { appLabel: "アプリ · Flutter", webLabel: "Web", appEv: ["4件", "デバイス 2台"], failEv: ["4件", "表示幅 3種"], oneEv: ["1件", null], copiedBtn: "完了", copiedStatus: "コピーしました" },
+  };
+
+  for (const [loc, exp] of Object.entries(localeExpectations)) {
+    await send("Page.navigate", { url: `${url}?lang=${loc}` });
+    await waitFor(`document.documentElement.lang === "${loc}" && Boolean(document.querySelector('tbody tr[data-run-id="${appRunId}"]'))`);
+    const audit = await evaluate(`(() => {
+      const appRow = document.querySelector('tbody tr[data-run-id="${appRunId}"]');
+      const failRow = document.querySelector('tbody tr[data-run-id="${webFailRunId}"]');
+      const priorRow = document.querySelector('tbody tr[data-run-id="${priorWebRunId}"]');
+      const tableBox = document.querySelector(".table-box").getBoundingClientRect();
+      const legend = document.querySelector(".platform-legend");
+      const legendRect = legend.getBoundingClientRect();
+      const filtersRect = document.querySelector(".filters").getBoundingClientRect();
+      const searchRect = document.querySelector(".search").getBoundingClientRect();
+      const toggleRect = document.querySelector(".run-cleanup-toggle").getBoundingClientRect();
+      const phoneRect = appRow.querySelector(".platform-glyph.phone").getBoundingClientRect();
+      const browserRect = failRow.querySelector(".platform-glyph.browser").getBoundingClientRect();
+      const branchSvg = appRow.querySelector(".branch-glyph");
+      const branchLabel = appRow.querySelector(".branch-label");
+      const wtLabel = appRow.querySelector(".worktree-label");
+      const appTime = appRow.querySelector(".time-cell time");
+      const priorTime = priorRow.querySelector(".time-cell time");
+      const readEv = (row) => [
+        row.querySelector(".exhibit-total")?.textContent ?? null,
+        row.querySelector(".case-target-count")?.textContent ?? null,
+      ];
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        tableHasTextPlatformBadge: Boolean(document.querySelector("table.runs-table .platform-badge")),
+        tableHasExBar: Boolean(document.querySelector("table.runs-table .ex-bar")),
+        legendInHeading: Boolean(document.querySelector(".case-list-heading .platform-legend")),
+        legendBelowTable: legendRect.top >= tableBox.bottom - 0.5,
+        legendRightAligned: legendRect.right <= tableBox.right + 0.5 && legendRect.left >= tableBox.left - 0.5,
+        legendDisjointFilters: legendRect.top >= filtersRect.bottom && legendRect.top >= searchRect.bottom && legendRect.top >= toggleRect.bottom,
+        phonePortrait: phoneRect.height > phoneRect.width,
+        browserLandscape: browserRect.width > browserRect.height,
+        appAria: appRow.querySelector(".run-platform").getAttribute("aria-label"),
+        appTitle: appRow.querySelector(".run-platform").title,
+        webAria: failRow.querySelector(".run-platform").getAttribute("aria-label"),
+        webTitle: failRow.querySelector(".run-platform").title,
+        svgViewBox: branchSvg.getAttribute("viewBox"),
+        svgFill: branchSvg.getAttribute("fill"),
+        svgPathD: branchSvg.querySelector("path")?.getAttribute("d"),
+        wtHasSvg: Boolean(wtLabel.querySelector("svg")),
+        wtAlignedWithBranch: Math.abs(wtLabel.getBoundingClientRect().left - branchLabel.getBoundingClientRect().left) <= 1.5,
+        wtShortNameWithoutProjectPrefix: wtLabel.textContent === "qa-worktree-for-multiple-mobile-targets-a",
+        branchHasMiddleEllipsisSpans: Boolean(branchLabel.querySelector(".name-start") && branchLabel.querySelector(".name-end")),
+        branchStartEllipsisCss: getComputedStyle(branchLabel.querySelector(".name-start")).textOverflow,
+        wtHasMiddleEllipsisSpans: Boolean(wtLabel.querySelector(".name-start") && wtLabel.querySelector(".name-end")),
+        failRowHasWorktree: Boolean(failRow.querySelector(".worktree-label")),
+        appEv: readEv(appRow),
+        failEv: readEv(failRow),
+        oneEv: readEv(priorRow),
+        sameEvidenceColorPassFail: getComputedStyle(appRow.querySelector(".exhibit-total")).color === getComputedStyle(failRow.querySelector(".exhibit-total")).color,
+        appTimeText: appTime.textContent,
+        appDateTime: appTime.dateTime,
+        appTimeTitle: appTime.title,
+        priorTimeText: priorTime.textContent,
+        priorDateTime: priorTime.dateTime,
+        priorTimeTitle: priorTime.title,
+        exhibitsColW: Math.round(document.querySelector(".col-header-exhibits").getBoundingClientRect().width),
+        startedColW: Math.round(document.querySelector(".col-header-started").getBoundingClientRect().width),
+        verdictColW: Math.round(document.querySelector(".col-header-verdict").getBoundingClientRect().width),
+      };
+    })()`);
+
+    assert.equal(audit.overflowX, false, `${loc}: wide horizontal overflow`);
+    assert.equal(audit.tableHasTextPlatformBadge, false, `${loc}: old platform-badge should not render in runs table`);
+    assert.equal(audit.tableHasExBar, false, `${loc}: progress bar must be removed from runs table`);
+    assert.equal(audit.legendInHeading, false, `${loc}: legend must be below list, not in heading`);
+    assert.equal(audit.legendBelowTable, true, `${loc}: legend must sit below table-box`);
+    assert.equal(audit.legendRightAligned, true, `${loc}: legend must align inside table right edge`);
+    assert.equal(audit.legendDisjointFilters, true, `${loc}: legend must never overlap filters/search/select`);
+    assert.equal(audit.phonePortrait, true, `${loc}: App icon must be portrait phone outline`);
+    assert.equal(audit.browserLandscape, true, `${loc}: Web icon must be landscape browser outline`);
+    assert.equal(audit.appAria, exp.appLabel);
+    assert.equal(audit.appTitle, exp.appLabel);
+    assert.equal(audit.webAria, exp.webLabel);
+    assert.equal(audit.webTitle, exp.webLabel);
+    assert.equal(audit.svgViewBox, "0 0 256 256");
+    assert.equal(audit.svgFill, "currentColor");
+    assert.equal(audit.svgPathD, exactBranchSvgPath);
+    assert.equal(audit.wtHasSvg, false);
+    assert.equal(audit.wtAlignedWithBranch, true, `${loc}: worktree left edge must align with branch text start`);
+    assert.equal(audit.wtShortNameWithoutProjectPrefix, true, `${loc}: single-project + unassigned must show worktree basename without project prefix`);
+    assert.equal(audit.branchHasMiddleEllipsisSpans, true);
+    assert.equal(audit.branchStartEllipsisCss, "ellipsis");
+    assert.equal(audit.wtHasMiddleEllipsisSpans, true);
+    assert.equal(audit.failRowHasWorktree, false, `${loc}: worktree-less row must not render blank worktree line`);
+    assert.deepEqual(audit.appEv, exp.appEv);
+    assert.deepEqual(audit.failEv, exp.failEv);
+    assert.deepEqual(audit.oneEv, exp.oneEv);
+    assert.equal(audit.sameEvidenceColorPassFail, true, `${loc}: Evidence cell color must not vary by verdict`);
+    const expCurr = expectedLocal(currentIso, false);
+    const expPrior = expectedLocal(priorIso, true);
+    assert.equal(audit.appTimeText, expCurr.text);
+    assert.equal(audit.appDateTime, currentIso);
+    assert.equal(audit.appTimeTitle, expCurr.precise);
+    assert.equal(audit.priorTimeText, expPrior.text);
+    assert.equal(audit.priorDateTime, priorIso);
+    assert.equal(audit.priorTimeTitle, expPrior.precise);
+    assert.doesNotMatch(audit.appTimeText, /JST|UTC|GMT|:\d{2}:\d{2}/);
+    assert.ok(audit.exhibitsColW <= 116 && audit.startedColW <= 138 && audit.verdictColW <= 116,
+      `${loc}: compact columns should reclaim width for Title & Branch (${JSON.stringify(audit)})`);
+  }
+
+  // 2. Branch/worktree `⋯` popover: inspect, copy full branch & worktree, unclipped, Escape restores focus, NEVER triggers row click or selection toggle!
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await waitFor(`Boolean(document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open'))`);
+  await evaluate(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open').click()`);
+  await waitFor('document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  const popOpen = await evaluate(`(() => {
+    const pop = document.querySelector("#branch-metadata-popover");
+    const rect = pop.getBoundingClientRect();
+    const btn = document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open');
+    return {
+      hash: location.hash,
+      expanded: btn.getAttribute("aria-expanded"),
+      branchCode: pop.querySelector('[data-field="branch"] code').textContent,
+      wtHidden: pop.querySelector('[data-field="worktree"]').hidden,
+      wtCode: pop.querySelector('[data-field="worktree"] code').textContent,
+      withinViewport: rect.left >= 0 && rect.top >= 0 && rect.right <= window.innerWidth && rect.bottom <= window.innerHeight && rect.width >= 200,
+    };
+  })()`);
+  assert.equal(popOpen.hash, "", "clicking ⋯ must never navigate to case detail");
+  assert.equal(popOpen.expanded, "true");
+  assert.equal(popOpen.branchCode, appBranch);
+  assert.equal(popOpen.wtHidden, false);
+  assert.equal(popOpen.wtCode, appWorktree);
+  assert.equal(popOpen.withinViewport, true);
+
+  await evaluate('document.querySelector(\'#branch-metadata-popover [data-field="branch"] .branch-meta-copy\').click()');
+  await waitFor('document.querySelector(\'#branch-metadata-popover [data-field="branch"] .branch-meta-copy\').textContent === "완료"');
+  await evaluate('document.querySelector(\'#branch-metadata-popover [data-field="worktree"] .branch-meta-copy\').click()');
+  await waitFor('document.querySelector(\'#branch-metadata-popover [data-field="worktree"] .branch-meta-copy\').textContent === "완료"');
+  assert.deepEqual(await evaluate("window.__copied"), [appBranch, appWorktree]);
+  assert.equal(await evaluate("location.hash"), "");
+
+  // WCAG AA contrast check in both Light & Dark themes (including open popover + table text + bottom legend)
+  const contrastAudit = `(() => {
+    const parseRgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number);
+    const lum = ([r, g, b]) => [r, g, b].map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const ratio = (fg, bg) => {
+      const l1 = lum(parseRgb(fg));
+      const l2 = lum(parseRgb(bg));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const row = document.querySelector('tbody tr[data-run-id="${appRunId}"]');
+    const surfaceBg = getComputedStyle(document.querySelector(".table-box")).backgroundColor;
+    const bodyBg = getComputedStyle(document.body).backgroundColor;
+    const pop = document.querySelector("#branch-metadata-popover");
+    const popBg = getComputedStyle(pop).backgroundColor;
+    return {
+      legend: ratio(getComputedStyle(document.querySelector(".platform-legend")).color, bodyBg),
+      branch: ratio(getComputedStyle(row.querySelector(".branch-label")).color, surfaceBg),
+      worktree: ratio(getComputedStyle(row.querySelector(".worktree-label")).color, surfaceBg),
+      evTotal: ratio(getComputedStyle(row.querySelector(".exhibit-total")).color, surfaceBg),
+      evSub: ratio(getComputedStyle(row.querySelector(".case-target-count")).color, surfaceBg),
+      time: ratio(getComputedStyle(row.querySelector(".time-cell")).color, surfaceBg),
+      popCode: ratio(getComputedStyle(pop.querySelector("code")).color, popBg),
+      popLabel: ratio(getComputedStyle(pop.querySelector(".branch-meta-label")).color, popBg),
+      popCopy: ratio(getComputedStyle(pop.querySelector(".branch-meta-copy")).color, popBg),
+    };
+  })()`;
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}"; document.getAnimations().forEach((a) => a.finish());`);
+    const ratios = await evaluate(contrastAudit);
+    for (const [key, val] of Object.entries(ratios)) {
+      assert.ok(val >= 4.5, `${theme} ${key} contrast ${val.toFixed(2)} < 4.5`);
+    }
+  }
+
+  // Escape closes popover and restores focus to triggering ⋯ button
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await waitFor('!document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  assert.deepEqual(await evaluate(`({
+    expanded: document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open').getAttribute("aria-expanded"),
+    focusRestored: document.activeElement === document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open'),
+  })`), { expanded: "false", focusRestored: true });
+
+  // Worktree-less row popover hides worktree field cleanly
+  await evaluate(`document.querySelector('tbody tr[data-run-id="${webFailRunId}"] .branch-open').click()`);
+  await waitFor('document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  assert.deepEqual(await evaluate(`({
+    branch: document.querySelector('#branch-metadata-popover [data-field="branch"] code').textContent,
+    wtHidden: document.querySelector('#branch-metadata-popover [data-field="worktree"]').hidden,
+  })`), { branch: webFailBranch, wtHidden: true });
+  await evaluate('document.querySelector("#branch-metadata-popover .branch-meta-close").click()');
+  await waitFor('!document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+
+  // Selection mode ("기록 선택"): clicking ⋯ opens popover without toggling checkbox!
+  await evaluate('document.querySelector(".run-cleanup-toggle").click()');
+  await waitFor('!document.querySelector(".run-cleanup").hidden');
+  await evaluate(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .branch-open').click()`);
+  await waitFor('document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  assert.equal(await evaluate(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .run-select').checked`), false);
+  await evaluate('document.querySelector("#branch-metadata-popover .branch-meta-close").click()');
+  await waitFor('!document.querySelector("#branch-metadata-popover").matches(":popover-open")');
+  await evaluate('document.querySelector(".run-cleanup-cancel").click()');
+  await waitFor('document.querySelector(".run-cleanup").hidden');
+
+  // Empty search hides the legend together with the table!
+  await evaluate('(() => { const s = document.querySelector(".search"); s.value = "zz-no-such-run-583"; s.dispatchEvent(new Event("input")); })()');
+  await waitFor('document.querySelector("table.runs-table").hidden');
+  assert.equal(await evaluate('document.querySelector(".platform-legend").hidden'), true);
+  await evaluate('(() => { const s = document.querySelector(".search"); s.value = ""; s.dispatchEvent(new Event("input")); })()');
+  await waitFor('!document.querySelector("table.runs-table").hidden');
+  assert.equal(await evaluate('document.querySelector(".platform-legend").hidden'), false);
+
+  // 2b. Desktop minimum branch width (1280px & 830px): middle-ellipsis tail (-suffixxyz / -targets-a) stays unclipped inside label!
+  for (const w of [1280, 830]) {
+    await send("Emulation.setDeviceMetricsOverride", { width: w, height: 840, deviceScaleFactor: 2, mobile: false });
+    await waitFor('getComputedStyle(document.querySelector(".runs-table tbody")).display === "table-row-group"');
+    await evaluate('document.querySelector(\'[data-col-resize="title-branch"]\').focus()');
+    for (let step = 0; step < 12; step++) {
+      const atMax = await evaluate(`(() => {
+        const sep = document.querySelector('[data-col-resize="title-branch"]');
+        return Number(sep.getAttribute("aria-valuenow")) >= Number(sep.getAttribute("aria-valuemax"));
+      })()`);
+      if (atMax) break;
+      await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, modifiers: 8 });
+      await send("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, modifiers: 8 });
+    }
+    const minBranchAudit = await evaluate(`(() => {
+      const checkLabel = (el) => {
+        const labelRect = el.getBoundingClientRect();
+        const start = el.querySelector(".name-start");
+        const end = el.querySelector(".name-end");
+        const startRect = start.getBoundingClientRect();
+        const endRect = end.getBoundingClientRect();
+        return {
+          endText: end.textContent,
+          endInsideRight: endRect.right <= labelRect.right + 0.5,
+          endUnclipped: end.scrollWidth <= end.clientWidth + 0.5,
+          startVisible: startRect.width > 12,
+        };
+      };
+      const priorRow = document.querySelector('tbody tr[data-run-id="${priorWebRunId}"]');
+      const appRow = document.querySelector('tbody tr[data-run-id="${appRunId}"]');
+      const sep = document.querySelector('[data-col-resize="title-branch"]');
+      return {
+        atMax: Number(sep.getAttribute("aria-valuenow")) === Number(sep.getAttribute("aria-valuemax")),
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        branchTail: checkLabel(priorRow.querySelector(".branch-label")),
+        wtTail: checkLabel(appRow.querySelector(".worktree-label")),
+      };
+    })()`);
+    assert.deepEqual(minBranchAudit, {
+      atMax: true,
+      overflowX: false,
+      branchTail: { endText: "-suffixxyz", endInsideRight: true, endUnclipped: true, startVisible: true },
+      wtTail: { endText: "-targets-a", endInsideRight: true, endUnclipped: true, startVisible: true },
+    }, `desktop min branch tail check failed at ${w}px: ${JSON.stringify(minBranchAudit)}`);
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Home", code: "Home", windowsVirtualKeyCode: 36 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Home", code: "Home", windowsVirtualKeyCode: 36 });
+  }
+
+  // 2c. Auto-refresh project-count transitions (1+unassigned -> 2+unassigned -> 1+unassigned) refresh cached row worktree prefix!
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  const secondProjectRunId = "40000000-0000-4000-8000-000000000584";
+  const secondWorktree = "/tmp/second-workspace/worktrees/beta-feature-tree";
+  await mkdir(join(runs, secondProjectRunId), { recursive: true });
+  await saveJson(join(runs, secondProjectRunId), "run.json", {
+    ...structuredClone(sample),
+    formatVersion: 2,
+    id: secondProjectRunId,
+    title: "Second project auto-refresh prefix check",
+    platform: "web",
+    createdAt: currentIso,
+    endedAt: currentIso,
+    verdict: "pass",
+    git: { ...sample.git, branch: "feat/second-project-refresh" },
+    project: { name: "second-mobile-app", commonDir: "/tmp/second-workspace/.git", worktree: secondWorktree },
+    steps: [],
+    checks: sample.checks.slice(0, 1).map((c) => ({ ...c, result: "pass" })),
+  });
+  await waitFor(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.textContent === "synthetic-mobile-app · qa-worktree-for-multiple-mobile-targets-a"`, 8000);
+  const twoProjectsState = await evaluate(`({
+    appWt: document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.textContent,
+    appWtTitle: document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.title,
+    secondWt: document.querySelector('tbody tr[data-run-id="${secondProjectRunId}"] .worktree-label')?.textContent,
+  })`);
+  assert.deepEqual(twoProjectsState, {
+    appWt: "synthetic-mobile-app · qa-worktree-for-multiple-mobile-targets-a",
+    appWtTitle: `synthetic-mobile-app · ${appWorktree}`,
+    secondWt: "second-mobile-app · beta-feature-tree",
+  });
+
+  await rm(join(runs, secondProjectRunId), { recursive: true, force: true });
+  await waitFor(`!document.querySelector('tbody tr[data-run-id="${secondProjectRunId}"]') && document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.textContent === "qa-worktree-for-multiple-mobile-targets-a"`, 8000);
+  assert.equal(
+    await evaluate(`document.querySelector('tbody tr[data-run-id="${appRunId}"] .worktree-label')?.title`),
+    appWorktree,
+  );
+
+  // 3. Narrow windows (640x480 and 390x530): compact timestamp visible, legend below list, zero overflow!
+  for (const [w, h] of [[640, 480], [390, 530]]) {
+    await send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 2, mobile: w < 500 });
+    await waitFor('getComputedStyle(document.querySelector(".runs-table tbody")).display === "block"');
+    const narrow = await evaluate(`(() => {
+      const appRow = document.querySelector('tbody tr[data-run-id="${appRunId}"]');
+      const timeRect = appRow.querySelector(".time-cell time").getBoundingClientRect();
+      const tableBox = document.querySelector(".table-box").getBoundingClientRect();
+      const legendRect = document.querySelector(".platform-legend").getBoundingClientRect();
+      return {
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        timeVisible: timeRect.width > 40 && timeRect.height > 10,
+        legendBelowTable: legendRect.top >= tableBox.bottom - 0.5,
+        legendFitsWidth: legendRect.right <= document.documentElement.clientWidth + 0.5 && legendRect.left >= 0,
+      };
+    })()`);
+    assert.deepEqual(narrow, { overflowX: false, timeVisible: true, legendBelowTable: true, legendFitsWidth: true },
+      `narrow check failed at ${w}x${h}: ${JSON.stringify(narrow)}`);
+  }
+
+  // 4. Case detail view preserves platform-badge and original full timestamp format unchanged!
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`location.hash = "#case/${appRunId}"`);
+  await waitFor('Boolean(document.querySelector(".case-header .platform-badge"))');
+  const detailCheck = await evaluate(`({
+    hasBadge: Boolean(document.querySelector(".case-header .platform-badge.app")),
+    badgeText: document.querySelector(".case-header .platform-badge").textContent,
+    startedText: document.querySelector(".meta time").textContent,
+    startedTitle: document.querySelector(".meta time").title,
+  })`);
+  assert.equal(detailCheck.hasBadge, true);
+  assert.equal(detailCheck.badgeText, "앱 · Flutter");
+  assert.match(detailCheck.startedText, /UTC/);
+  assert.equal(detailCheck.startedTitle, currentIso);
+});
+
+test("Item #585: truly empty case list restores centered card UI (mascot, friendly heading, first-record guidance, no speech bubble/link/command) with theme tokens and keeps filter/search/project 0-match distinct", {
+  skip: !chromium,
+  timeout: 30000,
+}, async (t) => {
+  const { execFileSync } = require("node:child_process");
+  const baseDir = await mkdtemp(join(tmpdir(), "alibai-empty-mascot-"));
+  const dataDir = join(baseDir, "data");
+  const configDir = join(baseDir, "config");
+  const runsDir = join(dataDir, "runs");
+  const prevData = process.env.ALIBAI_DATA_DIR;
+  const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+  t.after(() => {
+    if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = prevData;
+    if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+    return rm(baseDir, { recursive: true, force: true });
+  });
+  await mkdir(runsDir, { recursive: true });
+
+  const { server, url } = await startViewer(baseDir);
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+
+  const { send, evaluate, waitFor } = await connectChromium(t, baseDir);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await waitFor('document.querySelector(".empty-state") && !document.querySelector(".empty-state").hidden');
+
+  const wide = await evaluate(`(() => {
+    const app = document.querySelector("#app");
+    const header = document.querySelector(".case-list-heading").getBoundingClientRect();
+    const empty = document.querySelector(".empty-state");
+    const emptyRect = empty.getBoundingClientRect();
+    const emptyStyle = getComputedStyle(empty);
+    const mascot = empty.querySelector(".empty-mascot");
+    const mascotRect = mascot.getBoundingClientRect();
+    const heading = empty.querySelector("h2");
+    const headingRect = heading.getBoundingClientRect();
+    const guidance = empty.querySelector("p");
+    const guidanceRect = guidance.getBoundingClientRect();
+    const svg = mascot.querySelector("svg");
+    const childOrder = [...empty.children].map((node) => node.className || node.tagName.toLowerCase());
+    return {
+      isEmptyList: app.classList.contains("is-empty-list"),
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      mascotW: Math.round(mascotRect.width),
+      mascotH: Math.round(mascotRect.height),
+      svgViewBox: svg.getAttribute("viewBox"),
+      svgAriaHidden: svg.getAttribute("aria-hidden"),
+      animations: svg.getAnimations({ subtree: true }).length,
+      centeredX: Math.abs((emptyRect.left + emptyRect.width / 2) - window.innerWidth / 2) <= 2,
+      belowHeading: emptyRect.top > header.bottom + 20,
+      cardWidth: Math.round(emptyRect.width),
+      cardPadding: [emptyStyle.paddingTop, emptyStyle.paddingRight, emptyStyle.paddingBottom, emptyStyle.paddingLeft].join(" "),
+      cardRadius: emptyStyle.borderRadius,
+      hasSpeechBubble: Boolean(empty.querySelector(".empty-speech")),
+      childOrder,
+      mascotAboveHeading: mascotRect.bottom <= headingRect.top + 1,
+      headingAboveGuidance: headingRect.bottom <= guidanceRect.top + 1,
+      headingText: heading.textContent,
+      guidanceText: guidance.textContent,
+      hasLink: Boolean(empty.querySelector("a")),
+      hasCommand: Boolean(empty.querySelector("pre, code")),
+      controlsHidden: document.querySelector(".filters").hidden,
+      legendHidden: document.querySelector(".platform-legend").hidden,
+      statusHidden: document.querySelector("p.empty").hidden,
+    };
+  })()`);
+  assert.deepEqual(wide, {
+    isEmptyList: true,
+    overflowX: false,
+    mascotW: 128,
+    mascotH: 128,
+    svgViewBox: "0 0 160 160",
+    svgAriaHidden: "true",
+    animations: 0,
+    centeredX: true,
+    belowHeading: true,
+    cardWidth: 440,
+    cardPadding: "40px 32px 32px 32px",
+    cardRadius: "16px",
+    hasSpeechBubble: false,
+    childOrder: ["empty-mascot", "h2", "p"],
+    mascotAboveHeading: true,
+    headingAboveGuidance: true,
+    headingText: "아직 사건이 없어요",
+    guidanceText: "Git 작업 트리에서 사건 기록을 시작하세요.",
+    hasLink: false,
+    hasCommand: false,
+    controlsHidden: true,
+    legendHidden: true,
+    statusHidden: true,
+  });
+
+  // Check localized friendly headings and reused first-record guidance across en / ja / ko
+  for (const [loc, expectedHeading, expectedGuidance] of [
+    ["en", "No cases yet", "Start a case from your Git working tree."],
+    ["ja", "まだ事件はありません", "Git の作業ツリーで事件の記録を開始してください。"],
+    ["ko", "아직 사건이 없어요", "Git 작업 트리에서 사건 기록을 시작하세요."],
+  ]) {
+    await send("Page.navigate", { url: `${url}?lang=${loc}` });
+    await waitFor(`document.documentElement.lang === "${loc}" && document.querySelector(".empty-state h2")?.textContent === ${JSON.stringify(expectedHeading)}`);
+    assert.deepEqual(await evaluate(`({
+      heading: document.querySelector(".empty-state h2")?.textContent,
+      guidance: document.querySelector(".empty-state p")?.textContent,
+      hasSpeech: Boolean(document.querySelector(".empty-speech")),
+      hasLink: Boolean(document.querySelector(".empty-state a")),
+      hasCommand: Boolean(document.querySelector(".empty-state pre, .empty-state code")),
+    })`), {
+      heading: expectedHeading,
+      guidance: expectedGuidance,
+      hasSpeech: false,
+      hasLink: false,
+      hasCommand: false,
+    });
+  }
+
+  // Check Light & Dark theme card styling, mascot tokens, CSP-safe computed SVG fills, & WCAG AA contrast
+  for (const [theme, expectedBg, expectedHasShadow, expectedPaper, expectedBodyFill, expectedPaperFill] of [
+    ["light", "rgb(255, 255, 255)", true, "#FFF0D6", "rgb(224, 88, 46)", "rgb(255, 240, 214)"],
+    ["dark", "rgb(28, 28, 30)", false, "#F1E2C8", "rgb(242, 117, 75)", "rgb(241, 226, 200)"],
+  ]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}";`);
+    const themeCheck = await evaluate(`(() => {
+      const parseRgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number);
+      const lum = ([r, g, b]) => [r, g, b].map((c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const ratio = (fg, bg) => {
+        const l1 = lum(parseRgb(fg));
+        const l2 = lum(parseRgb(bg));
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const empty = document.querySelector(".empty-state");
+      const emptyStyle = getComputedStyle(empty);
+      const cardBg = emptyStyle.backgroundColor;
+      return {
+        cardBg,
+        cardRadius: emptyStyle.borderRadius,
+        hasShadow: emptyStyle.boxShadow !== "none",
+        paper: getComputedStyle(document.documentElement).getPropertyValue("--al-mascot-paper").trim().toUpperCase(),
+        bodyFill: getComputedStyle(empty.querySelector(".al-mascot-body")).fill,
+        paperFill: getComputedStyle(empty.querySelector(".al-mascot-paper")).fill,
+        headingContrast: ratio(getComputedStyle(empty.querySelector("h2")).color, cardBg),
+        guidanceContrast: ratio(getComputedStyle(empty.querySelector("p")).color, cardBg),
+      };
+    })()`);
+    assert.equal(themeCheck.cardBg, expectedBg);
+    assert.equal(themeCheck.cardRadius, "16px");
+    assert.equal(themeCheck.hasShadow, expectedHasShadow);
+    assert.equal(themeCheck.paper, expectedPaper);
+    assert.equal(themeCheck.bodyFill, expectedBodyFill, `${theme} mascot body fill must render under CSP`);
+    assert.equal(themeCheck.paperFill, expectedPaperFill, `${theme} mascot folder fill must render under CSP`);
+    assert.ok(themeCheck.headingContrast >= 4.5, `${theme} card heading contrast ${themeCheck.headingContrast}`);
+    assert.ok(themeCheck.guidanceContrast >= 4.5, `${theme} card guidance contrast ${themeCheck.guidanceContrast}`);
+  }
+
+  // Narrow viewport (390x700): 96px mascot inside centered card, mascot -> heading -> guidance, zero overflow
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
+  const narrow = await evaluate(`(() => {
+    const empty = document.querySelector(".empty-state");
+    const emptyRect = empty.getBoundingClientRect();
+    const emptyStyle = getComputedStyle(empty);
+    const mascotRect = empty.querySelector(".empty-mascot").getBoundingClientRect();
+    const headingRect = empty.querySelector("h2").getBoundingClientRect();
+    const guidanceRect = empty.querySelector("p").getBoundingClientRect();
+    return {
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      mascotW: Math.round(mascotRect.width),
+      mascotH: Math.round(mascotRect.height),
+      centeredX: Math.abs((emptyRect.left + emptyRect.width / 2) - window.innerWidth / 2) <= 2,
+      cardPadding: [emptyStyle.paddingTop, emptyStyle.paddingRight, emptyStyle.paddingBottom, emptyStyle.paddingLeft].join(" "),
+      mascotAboveHeading: mascotRect.bottom <= headingRect.top + 1,
+      headingAboveGuidance: headingRect.bottom <= guidanceRect.top + 1,
+      hasSpeechBubble: Boolean(empty.querySelector(".empty-speech")),
+      hasLink: Boolean(empty.querySelector("a")),
+      hasCommand: Boolean(empty.querySelector("pre, code")),
+    };
+  })()`);
+  assert.deepEqual(narrow, {
+    overflowX: false,
+    mascotW: 96,
+    mascotH: 96,
+    centeredX: true,
+    cardPadding: "28px 20px 24px 20px",
+    mascotAboveHeading: true,
+    headingAboveGuidance: true,
+    hasSpeechBubble: false,
+    hasLink: false,
+    hasCommand: false,
+  });
+
+  // Navigating to Targets clears is-empty-list
+  await evaluate('location.hash = "#targets/app"');
+  await waitFor('!document.querySelector("#app").classList.contains("is-empty-list")');
+
+  // Add a passing run -> now search 0-match & verdict filter 0-match show p.empty ("noMatchingCases") and NEVER show .empty-state mascot!
+  const passRunId = "60000000-0000-4000-8000-000000000585";
+  await mkdir(join(runsDir, passRunId), { recursive: true });
+  await saveJson(join(runsDir, passRunId), "run.json", {
+    ...structuredClone(sample),
+    id: passRunId,
+    verdict: "pass",
+    checks: sample.checks.slice(0, 1).map((c) => ({ ...c, result: "pass" })),
+    steps: sample.steps.slice(0, 1).map((s) => ({ ...s, result: "pass" })),
+  });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 2, mobile: false });
+  await send("Page.navigate", { url: `${url}?lang=ko` });
+  await waitFor(`Boolean(document.querySelector('tbody tr[data-run-id="${passRunId}"]'))`);
+  assert.equal(await evaluate('document.querySelector(".empty-state").hidden'), true);
+
+  // Search 0-match
+  await evaluate('(() => { const s = document.querySelector(".search"); s.value = "no-such-case-585"; s.dispatchEvent(new Event("input")); })()');
+  await waitFor('!document.querySelector("p.empty").hidden');
+  assert.deepEqual(await evaluate(`({
+    emptyHidden: document.querySelector(".empty-state").hidden,
+    isEmptyList: document.querySelector("#app").classList.contains("is-empty-list"),
+    statusText: document.querySelector("p.empty").textContent,
+    legendHidden: document.querySelector(".platform-legend").hidden,
+  })`), {
+    emptyHidden: true,
+    isEmptyList: false,
+    statusText: "조건에 맞는 사건이 없습니다.",
+    legendHidden: true,
+  });
+
+  // Verdict filter 0-match (Failed = 0)
+  await evaluate('(() => { const s = document.querySelector(".search"); s.value = ""; s.dispatchEvent(new Event("input")); document.querySelectorAll(".filters .chip")[1].click(); })()');
+  await waitFor('!document.querySelector("p.empty").hidden');
+  assert.deepEqual(await evaluate(`({
+    emptyHidden: document.querySelector(".empty-state").hidden,
+    isEmptyList: document.querySelector("#app").classList.contains("is-empty-list"),
+    statusText: document.querySelector("p.empty").textContent,
+  })`), {
+    emptyHidden: true,
+    isEmptyList: false,
+    statusText: "조건에 맞는 사건이 없습니다.",
+  });
+
+  // Project scope 0-match (current Git repo has 0 runs while another stored run exists): keeps .empty-state hidden and shows p.empty
+  const emptyRepo = join(baseDir, "empty-project-585");
+  await mkdir(emptyRepo, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: emptyRepo, encoding: "utf8" });
+  const { server: projectServer, url: projectUrl } = await startViewer(emptyRepo);
+  t.after(() => new Promise((resolve) => {
+    projectServer.close(resolve);
+    projectServer.closeAllConnections();
+  }));
+  await send("Page.navigate", { url: `${projectUrl}?lang=ko` });
+  await waitFor('document.querySelector("p.empty") && !document.querySelector("p.empty").hidden');
+  assert.deepEqual(await evaluate(`({
+    emptyHidden: document.querySelector(".empty-state").hidden,
+    isEmptyList: document.querySelector("#app").classList.contains("is-empty-list"),
+    statusText: document.querySelector("p.empty").textContent,
+    controlsHidden: document.querySelector(".filters").hidden,
+  })`), {
+    emptyHidden: true,
+    isEmptyList: false,
+    statusText: "조건에 맞는 사건이 없습니다.",
+    controlsHidden: true,
+  });
 });

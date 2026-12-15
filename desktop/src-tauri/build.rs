@@ -5,6 +5,8 @@ fn main() {
             "set_autostart_enabled",
             "get_desktop_state",
             "set_onboarding_state",
+            "set_desktop_language",
+            "set_runs_table_columns",
             "get_cli_status",
             "install_cli_command",
             "repair_cli_command",

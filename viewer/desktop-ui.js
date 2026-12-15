@@ -66,8 +66,8 @@
     return el;
   }
 
-  function createAppIcon(size = 84) {
-    const uid = `al-proof-${size}-${Math.random().toString(36).slice(2, 7)}`;
+  function createAppIcon(size = 84, scope = "mark") {
+    const uid = `al-proof-${size}-${scope}`;
     const defs = svgEl("defs", {},
       svgEl("linearGradient", { id: `${uid}-bg`, x1: 512, y1: 100, x2: 512, y2: 924, gradientUnits: "userSpaceOnUse" },
         svgEl("stop", { offset: "0%", "stop-color": "#FFFFFF" }),
@@ -126,6 +126,12 @@
       stroke: "currentColor", "stroke-width": "1.5",
       "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
     };
+    if (name === "general") {
+      return svgEl("svg", base,
+        svgEl("circle", { cx: 8, cy: 8, r: 2.2 }),
+        svgEl("path", { d: "M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4" }),
+      );
+    }
     if (name === "terminal") {
       return svgEl("svg", base,
         svgEl("rect", { x: 1.75, y: 2.75, width: 12.5, height: 10.5, rx: 2.25 }),
@@ -198,6 +204,16 @@
         svgEl("path", { d: "M4.5 2.5L8 6L4.5 9.5" }),
       );
     }
+    if (name === "back") {
+      return svgEl("svg", { ...base, width: 14, height: 14, viewBox: "0 0 16 16", "stroke-width": 1.7 },
+        svgEl("path", { d: "M10 3L5 8l5 5" }),
+      );
+    }
+    if (name === "chevrons") {
+      return svgEl("svg", { ...base, width: 10, height: 10, viewBox: "0 0 10 10", "stroke-width": 1.4 },
+        svgEl("path", { d: "M2.5 4L5 1.5 7.5 4M2.5 6L5 8.5 7.5 6" }),
+      );
+    }
     if (name === "folder") {
       return svgEl("svg", { ...base, width: 14, height: 14, viewBox: "0 0 16 16", "stroke-width": 1.5 },
         svgEl("path", { d: "M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z" }),
@@ -236,8 +252,10 @@
   function createController() {
     let host = null;
     let active = false;
+    let initPending = false;
     let overlayEl = null;
     let lastRenderedViewKey = "";
+    let lastRenderedTheme = "";
     let toastEl = null;
     let toastTimer = null;
     let agentTooltipEl = null;
@@ -252,6 +270,12 @@
     let skillsInFlightCount = 0;
     let devicesLoadSeq = 0;
     let cleanupActionSeq = 0;
+    let appReturnSnapshot = null;
+    let savedDevicesListScroll = null;
+    let pendingLanguageFocus = null;
+    let pendingManualUpdateCheck = null;
+    let manualUpdateCheckSeq = 0;
+    let updaterNonCheckingEventSeq = 0;
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
@@ -262,15 +286,18 @@
       obSessionSeq: 0,
       obFinishing: false,
       obFinishError: null,
-      settingsTab: "cli", // 'cli' | 'agents' | 'devices' | 'updates'
+      settingsTab: "general", // 'general' | 'cli' | 'agents' | 'devices' | 'updates'
+      settingsMenuOpen: false,
+      stOpenPop: null, // null | 'lang' | 'theme'
 
       // CLI state
       cliStatus: null,
       cliBusy: false,
       cliActionError: null,
       cliPermissionManualCmd: null,
+      cliManualExpanded: false,
       cliConfirmSwitch: false,
-      cliPendingAction: null, // null | { kind: 'install' | 'repair' | 'switch' }
+      cliPendingAction: null, // null | { kind: 'install' | 'repair' | 'switch' | 'user', elevate?: boolean }
 
       // Agents / Skills state
       skillsSnapshot: null,
@@ -286,6 +313,7 @@
       skillsLastBackups: [], // Array<{ agent, backupPath }>
       skillsLastResult: null, // { installed: [], failed: [] }
       skillsShowAddDrawer: false,
+      stUndetectedExpanded: false,
 
       // Shared Device Presets state
       deviceData: null,
@@ -315,6 +343,7 @@
       obCustomWidth: "",
       stDevicesMode: "list", // 'list' | 'edit'
       stEditingOriginalName: null, // null when creating new
+      stEditorOpenerKey: null,
       stEditName: "",
       stOverwriteConflictName: null,
       stEditTargetCatalog: new Map(),
@@ -326,6 +355,12 @@
       stEditInitialAppDefault: false,
       stEditInitialWebDefault: false,
       stSelectedPresetName: "",
+      stPresetDeleteConfirmName: null,
+      stPresetDeleteLastTriggerName: null,
+
+      // Language persistence error state
+      languageError: null,
+      languageBusy: false,
 
       // Start step (Step 5)
       promptVariant: "ui", // 'ui' | 'logic'
@@ -334,10 +369,12 @@
 
       // Updater state
       updaterStatus: null,
+      updaterManualErrorSeq: 0,
 
       // Settings Cleanup & Reset state
-      cleanupConfirmScope: null, // null | 'cli_and_skills' | 'all'
+      cleanupConfirmScope: null, // null | 'cli_and_skills' | 'all' | 'pending_runs'
       cleanupLastTriggerScope: null,
+      cleanupActiveScope: null,
       cleanupBusy: false,
       cleanupResult: null,
     };
@@ -463,7 +500,16 @@
     function createAgentInfoButton(agent) {
       const helpText = getStep3AgentHelpText(agent);
       if (!helpText) return null;
-      const btn = node("button", "ob-agent-info-btn", "i");
+      const glyphSvg = svgEl(
+        "svg",
+        { viewBox: "0 0 12 12", width: "10", height: "10", fill: "none", "aria-hidden": "true" },
+        svgEl("circle", { cx: "6", cy: "6", r: "5.2", stroke: "currentColor", "stroke-width": "1.2" }),
+        svgEl("circle", { cx: "6", cy: "3.55", r: "0.75", fill: "currentColor" }),
+        svgEl("line", { x1: "6", y1: "5.45", x2: "6", y2: "8.75", stroke: "currentColor", "stroke-width": "1.25", "stroke-linecap": "round" }),
+      );
+      const glyph = node("span", "ob-agent-info-btn__glyph", glyphSvg);
+      glyph.setAttribute("aria-hidden", "true");
+      const btn = node("button", "ob-agent-info-btn", glyph);
       btn.type = "button";
       btn.dataset.agentInfo = agent.id;
       btn.setAttribute("aria-label", t("obAgentsInfoAriaLabel", { name: agent.name }));
@@ -521,12 +567,31 @@
       document.documentElement.dataset.reduceTransparency = enabled ? "true" : "false";
     }
 
+    function cliNeedsPrivilege(cli) {
+      if (state.cliPermissionManualCmd) return true;
+      if (!cli?.requiresAdmin) return false;
+      const status = cli.status ?? "not_installed";
+      if (status === "not_installed" || status === "broken_symlink") return true;
+      if ((status === "existing_npm" || status === "existing_other") && state.cliConfirmSwitch && !cli.pathConflict && cli.canReplaceDirectly) {
+        return true;
+      }
+      return false;
+    }
+
+    function cliIsAdminUser(cli) {
+      return cli?.isAdminUser !== false;
+    }
+
+    function cliManualCommand(cli) {
+      return state.cliPermissionManualCmd || cli?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
+    }
+
     async function loadCliStatus() {
       const seq = ++cliLoadSeq;
       const navToken = state.obNavToken;
       const startMode = state.mode;
       state.cliBusy = true;
-      render();
+      renderForSettingsTabs(["cli"]);
       try {
         const nextStatus = await host.desktopInvoke("get_cli_status");
         if (seq !== cliLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
@@ -537,6 +602,9 @@
         state.cliPermissionManualCmd = null;
         state.cliConfirmSwitch = false;
         state.cliPendingAction = null;
+        if (nextStatus?.status === "installed_bundled") {
+          state.cliManualExpanded = false;
+        }
       } catch (err) {
         if (seq !== cliLoadSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
           return;
@@ -545,23 +613,31 @@
       } finally {
         if (seq === cliLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
           state.cliBusy = false;
-          render();
+          renderForSettingsTabs(["cli"]);
         }
       }
     }
 
-    async function runCliInstall(replaceExisting) {
+    async function runCliInstall(replaceExisting, { elevate = false, scope = null } = {}) {
       const seq = ++cliActionSeq;
       const navToken = state.obNavToken;
       const startMode = state.mode;
       const replacing = Boolean(replaceExisting);
-      state.cliPendingAction = { kind: replacing ? "switch" : "install" };
+      const isUserScope = scope === "user";
+      const isElevated = Boolean(elevate) && !isUserScope;
+      state.cliPendingAction = {
+        kind: isUserScope ? "user" : (replacing ? "switch" : "install"),
+        elevate: isElevated,
+      };
       state.cliBusy = true;
       state.cliActionError = null;
-      state.cliPermissionManualCmd = null;
-      render();
+      if (!isElevated) state.cliPermissionManualCmd = null;
+      renderForSettingsTabs(["cli"]);
       try {
-        const res = await host.desktopInvoke("install_cli_command", { replaceExisting: replacing });
+        const invokeArgs = { replaceExisting: replacing };
+        if (isElevated) invokeArgs.elevate = true;
+        if (isUserScope) invokeArgs.scope = "user";
+        const res = await host.desktopInvoke("install_cli_command", invokeArgs);
         if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
           return;
         }
@@ -569,15 +645,24 @@
         if (res?.outcome === "installed" || res?.outcome === "already_installed") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
+          state.cliPermissionManualCmd = null;
+          state.cliManualExpanded = false;
           showToast(t("obCliToastInstalled", { path: res.status?.linkPath || "/usr/local/bin/alibai" }));
         } else if (res?.outcome === "switched") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
+          state.cliPermissionManualCmd = null;
+          state.cliManualExpanded = false;
           showToast(t("obCliToastSwitched"));
         } else if (res?.outcome === "repaired") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
+          state.cliPermissionManualCmd = null;
+          state.cliManualExpanded = false;
           showToast(t("obCliToastRepaired"));
+        } else if (res?.outcome === "auth_canceled") {
+          // User canceled native macOS authorization: return cleanly to normal neutral state without error.
+          state.cliActionError = null;
         } else if (res?.outcome === "permission_denied") {
           state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
         } else if (res?.outcome === "path_conflict") {
@@ -594,29 +679,36 @@
       } finally {
         if (seq === cliActionSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
           state.cliBusy = false;
-          render();
+          renderForSettingsTabs(["cli"]);
         }
       }
     }
 
-    async function runCliRepair() {
+    async function runCliRepair({ elevate = false } = {}) {
       const seq = ++cliActionSeq;
       const navToken = state.obNavToken;
       const startMode = state.mode;
-      state.cliPendingAction = { kind: "repair" };
+      const isElevated = Boolean(elevate);
+      state.cliPendingAction = { kind: "repair", elevate: isElevated };
       state.cliBusy = true;
       state.cliActionError = null;
-      state.cliPermissionManualCmd = null;
-      render();
+      if (!isElevated) state.cliPermissionManualCmd = null;
+      renderForSettingsTabs(["cli"]);
       try {
-        const res = await host.desktopInvoke("repair_cli_command");
+        const res = isElevated
+          ? await host.desktopInvoke("repair_cli_command", { elevate: true })
+          : await host.desktopInvoke("repair_cli_command");
         if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
           return;
         }
         if (res?.status) state.cliStatus = res.status;
         if (res?.outcome === "repaired" || res?.outcome === "installed") {
           state.cliPendingAction = null;
+          state.cliPermissionManualCmd = null;
+          state.cliManualExpanded = false;
           showToast(t("obCliToastRepaired"));
+        } else if (res?.outcome === "auth_canceled") {
+          state.cliActionError = null;
         } else if (res?.outcome === "permission_denied") {
           state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
         } else if (res?.outcome === "failed" || res?.outcome === "sidecar_missing") {
@@ -630,19 +722,36 @@
       } finally {
         if (seq === cliActionSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
           state.cliBusy = false;
-          render();
+          renderForSettingsTabs(["cli"]);
         }
+      }
+    }
+
+    async function runCliElevatedAction() {
+      const pending = state.cliPendingAction;
+      const status = state.cliStatus?.status ?? "not_installed";
+      if (pending?.kind === "repair" || status === "broken_symlink") {
+        await runCliRepair({ elevate: true });
+      } else if (
+        pending?.kind === "switch" ||
+        ((status === "existing_npm" || status === "existing_other") && state.cliConfirmSwitch)
+      ) {
+        await runCliInstall(true, { elevate: true });
+      } else {
+        await runCliInstall(false, { elevate: true });
       }
     }
 
     async function retryPendingCliAction() {
       const pending = state.cliPendingAction;
       if (pending?.kind === "repair") {
-        await runCliRepair();
+        await runCliRepair({ elevate: Boolean(pending.elevate) });
       } else if (pending?.kind === "switch") {
-        await runCliInstall(true);
+        await runCliInstall(true, { elevate: Boolean(pending.elevate) });
+      } else if (pending?.kind === "user") {
+        await runCliInstall(false, { scope: "user" });
       } else {
-        await runCliInstall(false);
+        await runCliInstall(false, { elevate: Boolean(pending?.elevate) });
       }
     }
 
@@ -654,7 +763,7 @@
       state.skillsLoading = true;
       state.skillsVerified = false;
       state.skillsBusy = true;
-      render();
+      renderForSettingsTabs(["agents", "updates"]);
       try {
         const res = await fetch("./api/skills", { cache: "no-store", headers: skillHeaders() });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -712,7 +821,7 @@
         ) {
           state.skillsLoading = false;
           state.skillsBusy = false;
-          render();
+          renderForSettingsTabs(["agents", "updates"]);
         }
       }
     }
@@ -864,7 +973,7 @@
       if (forcedIds.length) batches.push({ targets: forcedIds, force: true });
 
       state.skillsBusy = true;
-      render();
+      renderForSettingsTabs(["agents", "updates"]);
       const allInstalled = [];
       const allFailed = [];
       let latestSnapshot = null;
@@ -903,7 +1012,7 @@
             state.skillsBusy = false;
           }
           if (isSameStep() || (startMode === "onboarding" && state.obStep === 3)) {
-            render();
+            renderForSettingsTabs(["agents", "updates"]);
           }
         }
       }
@@ -1130,7 +1239,7 @@
       const startMode = state.mode;
       state.devicesBusy = true;
       state.devicesError = null;
-      render();
+      renderForSettingsTabs(["devices"]);
       try {
         const res = await fetch("./api/devices", { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1148,7 +1257,7 @@
       } finally {
         if (seq === devicesLoadSeq && (startMode !== "onboarding" || (state.mode === "onboarding" && state.obNavToken === navToken))) {
           state.devicesBusy = false;
-          render();
+          renderForSettingsTabs(["devices"]);
         }
       }
     }
@@ -1244,21 +1353,87 @@
       } catch {
         // Updater command unavailable in partial mock.
       }
-      render();
+      renderForSettingsTabs(["updates"]);
     }
 
-    async function triggerUpdateCheck() {
+    function settleManualUpdateCheck(nextStatus) {
+      const phase = nextStatus?.phase || "idle";
+      if (phase === "checking" || phase === "downloading" || phase === "installing") {
+        renderForSettingsTabs(["updates"]);
+        return;
+      }
+      const pending = pendingManualUpdateCheck;
+      if (pending) pending.settled = true;
+      pendingManualUpdateCheck = null;
+      if (pending && phase === "error") {
+        state.updaterManualErrorSeq++;
+      }
+      renderForSettingsTabs(["updates"]);
+      if (pending?.sourceFocusKey && state.mode === "settings" && state.settingsTab === "updates" && overlayEl) {
+        if (typeof pending.scrollTop === "number" && pending.scrollTop > 0) {
+          const paneBodyEl = overlayEl.querySelector(".al-settings-pane-body");
+          if (paneBodyEl) {
+            const maxScroll = Math.max(0, paneBodyEl.scrollHeight - paneBodyEl.clientHeight);
+            paneBodyEl.scrollTop = Math.min(pending.scrollTop, maxScroll);
+          }
+        }
+        const ae = document.activeElement;
+        const canRestore =
+          !ae ||
+          ae === document.body ||
+          ae === document.documentElement ||
+          !overlayEl.contains(ae) ||
+          Boolean(ae.matches?.(
+            '[data-focus-key="st-updates-check"], [data-focus-key="st-updates-retry"], [data-settings-tab="updates"], [data-settings-page-trigger="true"], .al-settings-pane-body',
+          ));
+        if (canRestore) {
+          const target =
+            overlayEl.querySelector(`button[data-focus-key="${pending.sourceFocusKey}"]:not([disabled])`) ||
+            overlayEl.querySelector('button[data-focus-key="st-updates-check"]:not([disabled])');
+          if (target && typeof target.focus === "function") {
+            target.focus({ preventScroll: true });
+          }
+        }
+      }
+    }
+
+    async function triggerUpdateCheck(sourceFocusKey = null) {
+      const shouldRestoreFocus = Boolean(
+        sourceFocusKey && state.mode === "settings" && state.settingsTab === "updates",
+      );
+      const scrollBeforeCheck = shouldRestoreFocus
+        ? (overlayEl?.querySelector(".al-settings-pane-body")?.scrollTop ?? null)
+        : null;
+      const checkSeq = ++manualUpdateCheckSeq;
+      const nonCheckingSeqAtStart = updaterNonCheckingEventSeq;
+      const checkReq = {
+        sourceFocusKey: shouldRestoreFocus ? sourceFocusKey : null,
+        scrollTop: scrollBeforeCheck,
+        settled: false,
+      };
+      pendingManualUpdateCheck = checkReq;
+      let nextStatus = null;
       try {
-        state.updaterStatus = await host.desktopInvoke("check_for_updates");
+        nextStatus = await host.desktopInvoke("check_for_updates");
       } catch (err) {
-        state.updaterStatus = {
+        nextStatus = {
           ...(state.updaterStatus ?? {}),
           phase: "error",
           currentVersion: state.appVersion,
           error: String(err?.message ?? err),
         };
       }
-      render();
+      if (checkSeq !== manualUpdateCheckSeq) {
+        return;
+      }
+      if (
+        nextStatus?.phase === "checking" &&
+        (checkReq.settled || updaterNonCheckingEventSeq !== nonCheckingSeqAtStart)
+      ) {
+        return;
+      }
+      state.updaterStatus = nextStatus;
+      settleManualUpdateCheck(state.updaterStatus);
     }
 
     async function triggerUpdateInstall() {
@@ -1272,7 +1447,10 @@
           error: String(err?.message ?? err),
         };
       }
-      render();
+      if (state.updaterStatus?.phase === "error") {
+        state.updaterManualErrorSeq++;
+      }
+      renderForSettingsTabs(["updates"]);
     }
 
     async function toggleAutoCheckUpdates() {
@@ -1282,11 +1460,12 @@
       } catch {
         // Ignore error and keep previous state.
       }
-      render();
+      renderForSettingsTabs(["updates"]);
     }
 
     function resetOnboardingTransientState() {
       state.cliBusy = false;
+      state.cliManualExpanded = false;
       state.skillsBusy = false;
       state.devicesBusy = false;
       state.obFinishing = false;
@@ -1382,22 +1561,257 @@
         return;
       }
       if (state.mode !== "onboarding" || state.obNavToken !== navToken) return;
+      const snapshot = closeActiveOverlay();
+      await host.refreshRuns();
+      if (state.mode === null && snapshot) {
+        const ae = document.activeElement;
+        if (!ae || ae === document.body || ae === document.documentElement || !ae.isConnected) {
+          restoreAppReturnSnapshot(snapshot, { restoreScrollAndDetails: false });
+        }
+      }
+    }
+
+    function setBackgroundAppHidden(hidden) {
+      const appEl = document.getElementById("app");
+      const headerEl = document.querySelector("header.appbar");
+      if (hidden) {
+        if (appEl) appEl.setAttribute("aria-hidden", "true");
+        if (headerEl) headerEl.setAttribute("aria-hidden", "true");
+      } else {
+        if (appEl) appEl.removeAttribute("aria-hidden");
+        if (headerEl) headerEl.removeAttribute("aria-hidden");
+      }
+    }
+
+    function focusSettingsTabButton(tabId, preferNarrow = false) {
+      if (!overlayEl) return;
+      const pageTrigger = overlayEl.querySelector('button[data-settings-page-trigger="true"]');
+      const sidebarBtn = overlayEl.querySelector(`.al-settings-nav button[data-settings-tab="${tabId}"]`);
+      const backBtn = overlayEl.querySelector('button[data-settings-back="true"]');
+      const compactBackBtn = overlayEl.querySelector('button[data-settings-back-compact="true"]');
+      const candidates = preferNarrow
+        ? [pageTrigger, sidebarBtn, compactBackBtn, backBtn]
+        : [sidebarBtn, pageTrigger, backBtn, compactBackBtn];
+      for (const el of candidates) {
+        if (el && !el.disabled && typeof el.focus === "function" && el.offsetParent !== null) {
+          el.focus({ preventScroll: true });
+          return;
+        }
+      }
+      if (backBtn && !backBtn.disabled && typeof backBtn.focus === "function") {
+        backBtn.focus({ preventScroll: true });
+      }
+    }
+
+    function cancelDevicesEditor() {
+      const returnName = state.stEditingOriginalName;
+      const openerKey = state.stEditorOpenerKey;
+      state.stEditorOpenerKey = null;
+      state.stOverwriteConflictName = null;
+      state.devicesError = null;
+      state.stDevicesMode = "list";
+      render();
+      const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
+      const candidates = [];
+      if (openerKey) candidates.push(`button[data-focus-key="${esc(openerKey)}"]`);
+      if (returnName) candidates.push(`button[data-focus-key="st-preset-edit:${esc(returnName)}"]`);
+      candidates.push('button[data-focus-key="st-devices-new"]', 'button[data-focus-key="st-devices-create-first"]');
+      for (const sel of candidates) {
+        const el = overlayEl?.querySelector(sel);
+        if (el && !el.disabled && typeof el.focus === "function") {
+          el.focus({ preventScroll: true });
+          return;
+        }
+      }
+      focusSettingsTabButton("devices");
+    }
+
+    function isLanguageBusy() {
+      return Boolean(state.languageBusy || host?.isLanguageBusy?.());
+    }
+
+    async function selectDesktopLanguage(code) {
+      if (isLanguageBusy()) return;
+      const wasLangPopOpen = state.mode === "settings" && state.stOpenPop === "lang";
+      if (host?.isLocaleSynced ? host.isLocaleSynced(code) : code === host.getLocale()) {
+        const changed = Boolean(state.languageError || wasLangPopOpen);
+        state.languageError = null;
+        if (wasLangPopOpen) state.stOpenPop = null;
+        if (changed) {
+          render();
+          if (wasLangPopOpen) {
+            overlayEl?.querySelector('button[data-st-lang-trigger="true"]')?.focus?.({ preventScroll: true });
+          }
+        }
+        return;
+      }
+      const activeEl = document.activeElement;
+      const interactedSelector = state.mode === "onboarding"
+        ? `button[data-ob-lang="${code}"]`
+        : state.mode === "settings"
+          ? 'button[data-st-lang-trigger="true"]'
+          : null;
+      if (interactedSelector && (
+        !activeEl ||
+        activeEl === document.body ||
+        activeEl.matches?.("button[data-st-lang], button[data-st-lang-trigger], button[data-ob-lang]")
+      )) {
+        pendingLanguageFocus = {
+          targetSelector: state.mode === "settings"
+            ? 'button[data-st-lang-trigger="true"]'
+            : (captureFocusSelector(activeEl) || interactedSelector),
+          fallbackSelector: null,
+        };
+      }
+      if (wasLangPopOpen) state.stOpenPop = null;
+      state.languageBusy = true;
+      state.languageError = null;
+      render();
+      let needsRender = false;
+      try {
+        const result = await host.setLocale(code);
+        if (result && result.ok === false && !result.busy) {
+          state.languageError = result.error || t("stGeneralLangSaveError");
+          showToast(t("stGeneralLangSaveError"), "fail");
+          needsRender = true;
+        }
+      } catch (err) {
+        state.languageError = String(err?.message ?? err ?? t("stGeneralLangSaveError"));
+        showToast(t("stGeneralLangSaveError"), "fail");
+        needsRender = true;
+      } finally {
+        if (state.languageBusy) {
+          state.languageBusy = false;
+          needsRender = true;
+        }
+        if (needsRender) render();
+      }
+    }
+
+    function closeLegacySettingsPopover() {
+      const legacyPopover = document.getElementById("settings");
+      if (typeof hidePopoverSafely === "function") {
+        hidePopoverSafely(legacyPopover);
+        return;
+      }
+      if (!legacyPopover || typeof legacyPopover.matches !== "function" || typeof legacyPopover.hidePopover !== "function") return;
+      try {
+        if (legacyPopover.matches(":popover-open")) legacyPopover.hidePopover();
+      } catch {
+        // Ignore on engines without Popover API support.
+      }
+    }
+
+    function captureAppReturnSnapshot() {
+      // Only capture when transitioning from the main app (state.mode === null) into an overlay.
+      // Internal Settings <-> Onboarding transitions must preserve the original return point.
+      if (state.mode !== null) return;
+      const ae = document.activeElement;
+      const focusEl =
+        ae &&
+        ae !== document.body &&
+        ae !== document.documentElement &&
+        (!overlayEl || !overlayEl.contains(ae))
+          ? ae
+          : document.getElementById("settings-toggle");
+      const focusDescriptor = focusEl
+        ? (host?.captureAppFocus?.(focusEl) ?? null)
+        : null;
+      const caseDetailsEls = document.querySelectorAll("#app .case-detail .summary details");
+      const caseDetails = caseDetailsEls.length > 0
+        ? { hash: location.hash, open: [...caseDetailsEls].map((details) => Boolean(details.open)) }
+        : null;
+      appReturnSnapshot = {
+        focusEl,
+        focusDescriptor,
+        scroll: { x: window.scrollX || 0, y: window.scrollY || 0 },
+        caseDetails,
+      };
+    }
+
+    function restoreAppReturnSnapshot(snapshot, { restoreScrollAndDetails = true } = {}) {
+      if (restoreScrollAndDetails && snapshot?.caseDetails && location.hash === snapshot.caseDetails.hash) {
+        const detailsEls = document.querySelectorAll("#app .case-detail .summary details");
+        detailsEls.forEach((details, index) => {
+          if (index < snapshot.caseDetails.open.length) {
+            details.open = Boolean(snapshot.caseDetails.open[index]);
+          }
+        });
+      }
+      if (restoreScrollAndDetails && snapshot?.scroll) {
+        window.scrollTo(snapshot.scroll.x, snapshot.scroll.y);
+      }
+      const isFocusable = (el) => Boolean(
+        el &&
+        el.isConnected &&
+        !el.disabled &&
+        !el.hidden &&
+        !el.closest?.("[hidden], [aria-hidden='true']") &&
+        typeof el.focus === "function"
+      );
+      let target = null;
+      if (isFocusable(snapshot?.focusEl)) {
+        target = snapshot.focusEl;
+      } else if (snapshot?.focusDescriptor) {
+        const resolved = host?.resolveAppFocus?.(snapshot.focusDescriptor);
+        if (isFocusable(resolved)) target = resolved;
+      }
+      if (!target) {
+        const settingsToggle = document.getElementById("settings-toggle");
+        if (isFocusable(settingsToggle)) target = settingsToggle;
+      }
+      if (!target) {
+        const fallback = document.querySelector(
+          '#app a, #app button:not([disabled]), header.appbar a, header.appbar button:not([disabled])',
+        );
+        if (isFocusable(fallback)) target = fallback;
+      }
+      if (target) {
+        target.focus({ preventScroll: true });
+      }
+    }
+
+    function closeActiveOverlay() {
+      if (!state.mode) return null;
+      if (state.mode === "settings" && state.cleanupBusy) return null;
+      const prevMode = state.mode;
+      const snapshot = appReturnSnapshot;
+      appReturnSnapshot = null;
+      pendingLanguageFocus = null;
+      pendingManualUpdateCheck = null;
       state.obSessionSeq++;
       state.obNavToken++;
-      state.skillsLastResult = null;
-      state.skillsSelected = new Set();
-      state.skillsManualPick = false;
-      state.skillsUndetectedExpanded = false;
-      state.obBlockedDeletedPresetNames = new Set();
-      state.obExternalDeleteNoticeName = null;
+      if (prevMode === "onboarding") {
+        state.skillsLastResult = null;
+        state.skillsSelected = new Set();
+        state.skillsManualPick = false;
+        state.skillsUndetectedExpanded = false;
+        state.obBlockedDeletedPresetNames = new Set();
+        state.obExternalDeleteNoticeName = null;
+      }
       resetSkillsSessionTransient();
       resetOnboardingTransientState();
+      state.settingsMenuOpen = false;
+      state.stOpenPop = null;
+      state.cleanupConfirmScope = null;
+      state.cleanupLastTriggerScope = null;
+      state.cleanupActiveScope = null;
+      state.cleanupResult = null;
+      state.stPresetDeleteConfirmName = null;
+      state.stPresetDeleteLastTriggerName = null;
+      state.languageError = null;
       state.mode = null;
+      // Render first so al-overlay-open and aria-hidden are removed before restoring scroll and focus.
       render();
-      await host.refreshRuns();
+      restoreAppReturnSnapshot(snapshot);
+      return snapshot;
     }
 
     async function openOnboarding() {
+      if (state.cleanupBusy) return;
+      closeLegacySettingsPopover();
+      captureAppReturnSnapshot();
+      pendingLanguageFocus = null;
       state.obSessionSeq++;
       state.obNavToken++;
       resetSkillsSessionTransient();
@@ -1436,45 +1850,136 @@
       render();
     }
 
-    async function openSettings(tab = "cli", triggerCheck = false) {
-      state.obSessionSeq++;
-      state.obNavToken++;
-      resetSkillsSessionTransient();
-      resetOnboardingTransientState();
-      state.mode = "settings";
-      state.settingsTab = ["cli", "agents", "devices", "updates"].includes(tab) ? tab : "cli";
-      state.skillsLastResult = null;
-      state.skillsManualPick = false;
-      state.skillsShowAddDrawer = false;
-      state.stDevicesMode = "list";
-      state.cleanupConfirmScope = null;
-      state.cleanupLastTriggerScope = null;
-      state.cleanupBusy = false;
-      state.cleanupResult = null;
-      render();
+    async function openSettings(tab = "general", triggerCheck = false) {
+      const normalizedTab = ["general", "cli", "agents", "devices", "updates"].includes(tab) ? tab : "general";
+      const wasOpen = state.mode === "settings";
+
+      // Protect in-flight cleanup IPC: never close, reset, or switch away while cleanup is running.
+      if (wasOpen && state.cleanupBusy) {
+        return;
+      }
+
+      // Preserve open pre-write confirmation dialogs (cleanup or preset delete) on repeated tray re-entry.
+      if (wasOpen && (state.cleanupConfirmScope || state.stPresetDeleteConfirmName)) {
+        return;
+      }
+
+      if (!wasOpen) {
+        closeLegacySettingsPopover();
+        captureAppReturnSnapshot();
+        state.obSessionSeq++;
+        state.obNavToken++;
+        resetSkillsSessionTransient();
+        resetOnboardingTransientState();
+        state.mode = "settings";
+        state.settingsTab = normalizedTab;
+        state.settingsMenuOpen = false;
+        state.stOpenPop = null;
+        state.skillsLastResult = null;
+        state.skillsManualPick = false;
+        state.skillsShowAddDrawer = false;
+        state.stUndetectedExpanded = false;
+        state.stDevicesMode = "list";
+        state.cleanupConfirmScope = null;
+        state.cleanupLastTriggerScope = null;
+        state.cleanupActiveScope = null;
+        state.cleanupBusy = false;
+        state.cleanupResult = null;
+        state.stPresetDeleteConfirmName = null;
+        state.stPresetDeleteLastTriggerName = null;
+        state.languageError = null;
+        render();
+        focusSettingsTabButton(state.settingsTab);
+      } else {
+        const tabChanged = state.settingsTab !== normalizedTab;
+        if (tabChanged) {
+          state.skillsForceOverwriteTargets.clear();
+          state.skillsConflictTarget = null;
+          state.settingsTab = normalizedTab;
+          state.settingsMenuOpen = false;
+          state.stOpenPop = null;
+          state.skillsShowAddDrawer = false;
+          render();
+          focusSettingsTabButton(state.settingsTab);
+        }
+      }
+
+      const skipDevicesReload = wasOpen && state.stDevicesMode === "edit";
       await Promise.all([
         loadCliStatus(),
         loadSkills(false),
-        loadDevices(false),
+        skipDevicesReload ? Promise.resolve() : loadDevices(false),
         loadUpdaterStatus(),
       ]);
-      if (triggerCheck) {
+      if (triggerCheck && !state.cleanupBusy) {
         await triggerUpdateCheck();
       }
     }
 
     function closeOverlay() {
       if (state.mode === "settings") {
-        if (state.cleanupBusy) return;
-        state.obSessionSeq++;
-        state.obNavToken++;
-        resetSkillsSessionTransient();
-        resetOnboardingTransientState();
-        state.cleanupConfirmScope = null;
-        state.cleanupLastTriggerScope = null;
-        state.cleanupResult = null;
-        state.mode = null;
+        closeActiveOverlay();
+      }
+    }
+
+    function openPresetDeleteConfirm(name) {
+      if (state.devicesBusy || state.cleanupBusy) return;
+      state.stPresetDeleteConfirmName = name;
+      state.stPresetDeleteLastTriggerName = name;
+      render();
+      const cancelBtn = overlayEl?.querySelector('button[data-preset-delete-cancel="true"]');
+      if (cancelBtn && typeof cancelBtn.focus === "function") {
+        cancelBtn.focus({ preventScroll: true });
+      }
+    }
+
+    function dismissPresetDeleteConfirm() {
+      if (state.devicesBusy) return;
+      const restoreName = state.stPresetDeleteLastTriggerName || state.stPresetDeleteConfirmName;
+      state.stPresetDeleteConfirmName = null;
+      render();
+      if (restoreName) {
+        const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
+        const trigger = overlayEl?.querySelector(`button[data-focus-key="st-preset-delete:${esc(restoreName)}"]`);
+        if (trigger && typeof trigger.focus === "function") {
+          trigger.focus({ preventScroll: true });
+          return;
+        }
+      }
+      focusSettingsTabButton("devices");
+    }
+
+    async function executePresetDelete(name) {
+      if (state.devicesBusy) return;
+      state.devicesBusy = true;
+      state.devicesError = null;
+      render();
+      let deleted = false;
+      try {
+        await sendDeviceChange({ action: "delete", name });
+        state.stPresetDeleteConfirmName = null;
+        state.stPresetDeleteLastTriggerName = null;
+        if (state.stSelectedPresetName === name) state.stSelectedPresetName = "";
+        deleted = true;
+        showToast(t("stDevicesDeletedToast", { name }));
+      } catch (err) {
+        state.stPresetDeleteConfirmName = null;
+        state.devicesError = String(err?.message ?? err);
+      } finally {
+        state.devicesBusy = false;
         render();
+        if (deleted) {
+          const fallback =
+            overlayEl?.querySelector('button[data-focus-key="st-devices-create-first"]') ||
+            overlayEl?.querySelector('button[data-focus-key="st-devices-new"]');
+          if (fallback && typeof fallback.focus === "function") {
+            fallback.focus({ preventScroll: true });
+          } else {
+            focusSettingsTabButton("devices");
+          }
+        } else {
+          focusSettingsTabButton("devices");
+        }
       }
     }
 
@@ -1519,6 +2024,7 @@
       const isPendingOnly = normalizedScope === "pending_runs";
       const seq = ++cleanupActionSeq;
       state.cleanupBusy = true;
+      state.cleanupActiveScope = normalizedScope;
       render();
 
       let cliResult = null;
@@ -1571,6 +2077,7 @@
         : [];
 
       state.cleanupConfirmScope = null;
+      state.cleanupActiveScope = null;
       state.cleanupBusy = false;
       state.cleanupResult = {
         scope: normalizedScope,
@@ -1611,6 +2118,7 @@
       if (normalizedScope === "all") {
         state.devicesError = null;
         state.stDevicesMode = "list";
+        savedDevicesListScroll = null;
         state.stSelectedPresetName = "";
         state.stOverwriteConflictName = null;
         if (sidecarResult?.snapshots?.devices) {
@@ -1942,7 +2450,7 @@
               t("stCleanupPreserveAppPrefsItem"),
             ];
 
-      const cancelBtn = node("button", "al-btn al-btn--outline", t("stCleanupCancelCta"));
+      const cancelBtn = node("button", "al-btn", t("stCleanupCancelCta"));
       cancelBtn.type = "button";
       cancelBtn.disabled = state.cleanupBusy;
       cancelBtn.dataset.cleanupCancel = "true";
@@ -1950,7 +2458,7 @@
 
       const confirmBtn = node(
         "button",
-        `al-btn ${isAll || isPending ? "al-btn--danger-solid" : "al-btn--danger"}`,
+        "al-btn al-btn--danger-solid",
         state.cleanupBusy
           ? t("stCleanupRunningCta")
           : isPending
@@ -1973,26 +2481,27 @@
       );
       titleEl.id = titleId;
 
-      const bodyDesc = node("div", "al-cleanup-dialog__section",
-        node("h3", "al-cleanup-dialog__heading", t("stCleanupWillRemoveHeading")),
-        node("ul", "al-cleanup-dialog__list", ...removeItems.map((item) => node("li", "", item))),
-      );
-      bodyDesc.id = descId;
+      const leadDesc = node("p", "al-cleanup-dialog__desc");
+      if (isPending) {
+        leadDesc.append(node("strong", "", t("stCleanupIrreversibleTitle")), " — ", t("stCleanupPendingIrreversibleDesc"));
+      } else if (isAll) {
+        leadDesc.append(node("strong", "", t("stCleanupIrreversibleTitle")), " — ", t("stCleanupIrreversibleDesc"));
+      } else {
+        leadDesc.textContent = t("stCleanupCliSkillsSub");
+      }
 
-      const preserveSec = node("div", "al-cleanup-dialog__section",
-        node("h3", "al-cleanup-dialog__heading", t("stCleanupWillPreserveHeading")),
-        node("ul", "al-cleanup-dialog__list", ...preserveItems.map((item) => node("li", "", item))),
+      const scopeSummary = node("dl", "al-cleanup-sheet__dl",
+        node("dt", "", t("stCleanupWillRemoveHeading")),
+        node("dd", "", node("ul", "al-cleanup-dialog__list", ...removeItems.map((item) => node("li", "", item)))),
+        node("dt", "", t("stCleanupWillPreserveHeading")),
+        node("dd", "", node("ul", "al-cleanup-dialog__list", ...preserveItems.map((item) => node("li", "", item)))),
       );
+      scopeSummary.id = descId;
 
       const dialog = node("div", "al-cleanup-dialog",
         titleEl,
-        isPending
-          ? buildBanner("fail", "alert", t("stCleanupIrreversibleTitle"), t("stCleanupPendingIrreversibleDesc"))
-          : isAll
-            ? buildBanner("fail", "alert", t("stCleanupIrreversibleTitle"), t("stCleanupIrreversibleDesc"))
-            : null,
-        bodyDesc,
-        preserveSec,
+        leadDesc,
+        scopeSummary,
         node("div", "al-cleanup-dialog__actions", cancelBtn, confirmBtn),
       );
       dialog.setAttribute("role", "alertdialog");
@@ -2001,6 +2510,7 @@
       dialog.setAttribute("aria-describedby", descId);
       dialog.dataset.cleanupDialog = "true";
       dialog.dataset.cleanupDialogScope = scope;
+      dialog.tabIndex = -1;
 
       dialog.addEventListener("keydown", (ev) => {
         if (ev.key !== "Tab") return;
@@ -2021,6 +2531,77 @@
       backdrop.addEventListener("click", (ev) => {
         if (ev.target === backdrop && !state.cleanupBusy) {
           dismissCleanupConfirm();
+        }
+      });
+      return backdrop;
+    }
+
+    function renderPresetDeleteConfirmDialog() {
+      const name = state.stPresetDeleteConfirmName;
+      if (!name) return null;
+      const titleId = "al-preset-delete-dialog-title";
+      const descId = "al-preset-delete-dialog-desc";
+      const defLabel = state.deviceData ? defaultBadgeLabel(state.deviceData, name) : "";
+
+      const cancelBtn = node("button", "al-btn", t("stDevicesCancel"));
+      cancelBtn.type = "button";
+      cancelBtn.disabled = state.devicesBusy;
+      cancelBtn.dataset.presetDeleteCancel = "true";
+      cancelBtn.dataset.focusKey = "st-preset-delete-cancel";
+      cancelBtn.addEventListener("click", () => dismissPresetDeleteConfirm());
+
+      const confirmBtn = node("button", "al-btn al-btn--danger-solid",
+        state.devicesBusy ? t("stDevicesDeletingCta") : t("stDevicesDeleteConfirmCta"),
+      );
+      confirmBtn.type = "button";
+      confirmBtn.disabled = state.devicesBusy;
+      confirmBtn.dataset.presetDeleteConfirm = name;
+      confirmBtn.dataset.focusKey = "st-preset-delete-confirm";
+      confirmBtn.addEventListener("click", () => void executePresetDelete(name));
+
+      const titleEl = node("h2", "al-cleanup-dialog__title", t("stDevicesDeleteConfirmTitle", { name }));
+      titleEl.id = titleId;
+
+      const descEl = node("p", "al-cleanup-dialog__desc", t("stDevicesDeleteConfirmDesc"));
+      descEl.id = descId;
+
+      const defaultNote = defLabel
+        ? node("p", "al-cleanup-dialog__desc", t("stDevicesDeleteConfirmDefaultNote", { scope: defLabel }))
+        : null;
+
+      const dialog = node("div", "al-cleanup-dialog",
+        titleEl,
+        descEl,
+        defaultNote,
+        node("div", "al-cleanup-dialog__actions", cancelBtn, confirmBtn),
+      );
+      dialog.setAttribute("role", "alertdialog");
+      dialog.setAttribute("aria-modal", "true");
+      dialog.setAttribute("aria-labelledby", titleId);
+      dialog.setAttribute("aria-describedby", descId);
+      dialog.dataset.presetDeleteDialog = "true";
+      dialog.dataset.presetDeleteName = name;
+      dialog.tabIndex = -1;
+
+      dialog.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Tab") return;
+        const focusables = [...dialog.querySelectorAll("button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex='-1'])")];
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+        }
+      });
+
+      const backdrop = node("div", "al-cleanup-modal-backdrop", dialog);
+      backdrop.addEventListener("click", (ev) => {
+        if (ev.target === backdrop && !state.devicesBusy) {
+          dismissPresetDeleteConfirm();
         }
       });
       return backdrop;
@@ -2063,14 +2644,94 @@
       return node("span", `al-badge al-badge--${tone}`, iconName ? createIcon(iconName) : null, label);
     }
 
-    function cliStatusBadge(cli, hasPermError, hasActionError) {
-      if (hasPermError) return buildBadge("fail", "alert", t("obCliStatusPermDenied"));
+    function cliStatusBadge(cli, needsPriv, hasActionError) {
       if (hasActionError || cli?.status === "sidecar_missing") return buildBadge("fail", "alert", t("obCliStatusFailed"));
+      if (needsPriv) return buildBadge("skip", null, t("obCliStatusPermDenied"));
       if (!cli || cli.status === "not_installed") return buildBadge("skip", null, t("obCliStatusNotInstalled"));
       if (cli.status === "installed_bundled") return buildBadge("pass", "check", state.mode === "settings" ? t("obCliStatusConnected") : t("obCliStatusInstalled"));
       if (cli.status === "broken_symlink") return buildBadge("fail", "alert", t("obCliStatusBroken"));
       if (cli.status === "existing_npm") return buildBadge("accent", null, state.mode === "settings" ? t("obCliStatusNpmUsing") : t("obCliStatusNpm"));
       return buildBadge("accent", null, t("obCliStatusOther"));
+    }
+
+    function buildManualTerminalDisclosure(cli, panelId) {
+      const expanded = Boolean(state.cliManualExpanded);
+      const toggleBtn = node("button", "ob-disclosure ob-cli-manual-toggle",
+        node("span", "ob-disclosure__chevron", createIcon("chevron")),
+        node("span", "", t("obCliManualDisclosure")),
+      );
+      toggleBtn.type = "button";
+      toggleBtn.dataset.cliManualToggle = "true";
+      toggleBtn.setAttribute("aria-expanded", String(expanded));
+      toggleBtn.setAttribute("aria-controls", panelId);
+      toggleBtn.addEventListener("click", () => {
+        state.cliManualExpanded = !state.cliManualExpanded;
+        render();
+      });
+
+      const checkBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("refresh"), t("obCliCheckConnection"));
+      checkBtn.type = "button";
+      checkBtn.disabled = state.cliBusy;
+      checkBtn.dataset.cliCheckConnection = "true";
+      checkBtn.addEventListener("click", () => void loadCliStatus());
+
+      const panel = node("div", "ob-cli-manual-panel",
+        buildCodeCard(cliManualCommand(cli)),
+        node("div", "ob-cli-manual-panel__actions", checkBtn),
+      );
+      panel.id = panelId;
+      panel.dataset.cliManualPanel = "true";
+      panel.hidden = !expanded;
+
+      return node("div", "ob-cli-manual", toggleBtn, panel);
+    }
+
+    function buildCliPrivilegeNotice(cli, inSettings) {
+      const linkPath = cli?.linkPath || "/usr/local/bin/alibai";
+      const isAdmin = cliIsAdminUser(cli);
+      const userScopeReady = Boolean(cli?.userScopeAvailable && cli?.userScopeLinkPath) && (cli?.status ?? "not_installed") === "not_installed";
+      const actions = [];
+      let title;
+      let desc;
+
+      if (isAdmin) {
+        const adminBtn = node("button", "al-btn al-btn--prominent al-btn--sm", t("obCliInstallAdminCta"));
+        adminBtn.type = "button";
+        adminBtn.disabled = state.cliBusy;
+        adminBtn.dataset.obCliAction = "elevate-install";
+        adminBtn.addEventListener("click", () => void runCliElevatedAction());
+        actions.push(adminBtn);
+
+        if (userScopeReady) {
+          const userBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("obCliUserScopeCta"));
+          userBtn.type = "button";
+          userBtn.disabled = state.cliBusy;
+          userBtn.dataset.obCliAction = "user-install";
+          userBtn.addEventListener("click", () => void runCliInstall(false, { scope: "user" }));
+          actions.push(userBtn);
+        }
+
+        title = t("obCliPermTitle");
+        desc = t("obCliPermDesc", { path: linkPath });
+      } else {
+        title = t("obCliNonAdminTitle");
+        if (userScopeReady) {
+          const userBtn = node("button", "al-btn al-btn--prominent al-btn--sm", t("obCliUserScopeCta"));
+          userBtn.type = "button";
+          userBtn.disabled = state.cliBusy;
+          userBtn.dataset.obCliAction = "user-install";
+          userBtn.addEventListener("click", () => void runCliInstall(false, { scope: "user" }));
+          actions.push(userBtn);
+          desc = t("obCliNonAdminUserScopeDesc", { path: linkPath, userPath: cli.userScopeLinkPath });
+        } else {
+          desc = t("obCliNonAdminDesc", { path: linkPath });
+        }
+      }
+
+      const notice = buildBanner("neutral", "info", title, desc, actions);
+      notice.dataset.cliPrivilegeNotice = "true";
+      const disclosure = buildManualTerminalDisclosure(cli, inSettings ? "al-st-cli-manual-panel" : "al-ob-cli-manual-panel");
+      return [notice, disclosure];
     }
 
     function buildLegacyImportBanner() {
@@ -2084,44 +2745,31 @@
     function renderCliSection(inSettings) {
       const cli = state.cliStatus;
       const status = cli?.status ?? "not_installed";
-      const hasPerm = Boolean(state.cliPermissionManualCmd);
+      const needsPriv = cliNeedsPrivilege(cli);
       const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
-      const badge = cliStatusBadge(cli, hasPerm, hasFail);
+      const badge = cliStatusBadge(cli, needsPriv, hasFail);
       const parts = [];
 
-      if (hasPerm) {
-        const permActions = [];
-        if (inSettings) {
-          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
-          retryBtn.type = "button";
-          retryBtn.disabled = state.cliBusy;
-          retryBtn.addEventListener("click", () => void retryPendingCliAction());
-          permActions.push(retryBtn);
-        }
-        parts.push(buildBanner(
-          "fail",
-          "alert",
-          t("obCliPermTitle"),
-          t("obCliPermDesc", { path: cli?.linkPath || "/usr/local/bin/alibai" }),
-          permActions,
-        ));
-        parts.push(buildCodeCard(state.cliPermissionManualCmd));
-      } else if (hasFail) {
+      if (hasFail) {
         const failActions = [];
-        if (inSettings) {
-          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
-          retryBtn.type = "button";
-          retryBtn.disabled = state.cliBusy;
-          retryBtn.addEventListener("click", () => void retryPendingCliAction());
-          failActions.push(retryBtn);
-        }
+        const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
+        retryBtn.type = "button";
+        retryBtn.disabled = state.cliBusy;
+        retryBtn.dataset.obCliAction = "retry";
+        retryBtn.addEventListener("click", () => void retryPendingCliAction());
+        failActions.push(retryBtn);
         parts.push(buildBanner(
           "fail",
           "alert",
           t("obCliFailTitle"),
-          t("obCliFailDesc"),
+          state.cliActionError || cli?.error || t("obCliFailDesc"),
           failActions,
         ));
+        if (needsPriv) {
+          parts.push(buildManualTerminalDisclosure(cli, inSettings ? "al-st-cli-manual-panel" : "al-ob-cli-manual-panel"));
+        }
+      } else if (needsPriv) {
+        parts.push(...buildCliPrivilegeNotice(cli, inSettings));
       } else if (status === "installed_bundled") {
         if (!inSettings) {
           parts.push(buildBanner("pass", "check", t("obCliInstalledTitle"), t("obCliInstalledDesc")));
@@ -2327,27 +2975,15 @@
     function renderOnboardingCliBanners() {
       const cli = state.cliStatus;
       const status = cli?.status ?? "not_installed";
-      const hasPerm = Boolean(state.cliPermissionManualCmd);
+      const needsPriv = cliNeedsPrivilege(cli);
       const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
       const parts = [];
 
-      if (hasPerm) {
+      if (hasFail) {
         const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
         retryBtn.type = "button";
         retryBtn.disabled = state.cliBusy;
-        retryBtn.addEventListener("click", () => void retryPendingCliAction());
-        parts.push(buildBanner(
-          "fail",
-          "alert",
-          t("obCliPermTitle"),
-          t("obCliPermDesc", { path: cli?.linkPath || "/usr/local/bin/alibai" }),
-          [retryBtn],
-        ));
-        parts.push(buildCodeCard(state.cliPermissionManualCmd));
-      } else if (hasFail) {
-        const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRetry"));
-        retryBtn.type = "button";
-        retryBtn.disabled = state.cliBusy;
+        retryBtn.dataset.obCliAction = "retry";
         retryBtn.addEventListener("click", () => void retryPendingCliAction());
         parts.push(buildBanner(
           "fail",
@@ -2356,6 +2992,11 @@
           state.cliActionError || cli?.error || t("obCliFailDesc"),
           [retryBtn],
         ));
+        if (needsPriv) {
+          parts.push(buildManualTerminalDisclosure(cli, "al-ob-cli-manual-panel"));
+        }
+      } else if (needsPriv) {
+        parts.push(...buildCliPrivilegeNotice(cli, false));
       } else if (status === "installed_bundled") {
         if (cli?.shadowedPath) {
           parts.push(buildBanner("info", "info", null, t("obCliShadowedNote", { path: cli.shadowedPath })));
@@ -2490,17 +3131,43 @@
         return btn;
       };
 
-      // ── Step 1: Welcome (centered card, Proof app icon, restored welcome copy, NO progress bar) ──
+      // ── Step 1: Welcome (centered card, Proof app icon, restored welcome copy, language switcher, NO progress bar) ──
       if (state.obStep === 1) {
         const mark = createAppIcon(69);
         mark.setAttribute("class", "ob-welcome-mark");
+        const langBusy = isLanguageBusy();
+        const langSeg = node("div", "al-seg ob-welcome-lang");
+        langSeg.setAttribute("role", "group");
+        langSeg.setAttribute("aria-label", t("languageLabel"));
+        if (langBusy) langSeg.setAttribute("aria-busy", "true");
+        for (const [code, label] of [["en", "English"], ["ko", "한국어"], ["ja", "日本語"]]) {
+          const btn = node("button", "", label);
+          btn.type = "button";
+          btn.lang = code;
+          btn.dataset.obLang = code;
+          btn.disabled = langBusy;
+          if (langBusy) btn.setAttribute("aria-busy", "true");
+          btn.setAttribute("aria-pressed", String(host.getLocale() === code));
+          btn.addEventListener("click", () => {
+            void selectDesktopLanguage(code);
+          });
+          langSeg.append(btn);
+        }
         content.append(
           node("div", "ob-step-heading",
             mark,
             node("h1", "", t("obWelcomeTitle")),
             node("p", "", t("obWelcomeSub")),
           ),
+          langSeg,
         );
+
+        if (state.languageError) {
+          const langErr = node("div", "al-st-row__err", createIcon("alert"), node("span", "", state.languageError));
+          langErr.setAttribute("role", "alert");
+          langErr.dataset.stLangError = "true";
+          content.append(langErr);
+        }
 
         if (state.obFinishError) {
           const errBanner = buildBanner("fail", "alert", t("obFinishSaveErrorTitle"), state.obFinishError);
@@ -2524,7 +3191,7 @@
       else if (state.obStep === 2) {
         const cli = state.cliStatus;
         const status = cli?.status ?? "not_installed";
-        const hasPerm = Boolean(state.cliPermissionManualCmd);
+        const needsPriv = cliNeedsPrivilege(cli);
         const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
 
         const descParts = t("obCliDesc").split("alibai");
@@ -2542,52 +3209,54 @@
         );
 
         let statusText;
-        if (hasPerm) statusText = t("obCliStatusPermDenied");
-        else if (hasFail) statusText = t("obCliStatusFailed");
+        if (hasFail) statusText = t("obCliStatusFailed");
+        else if (needsPriv) statusText = t("obCliStatusPermDenied");
         else if (status === "installed_bundled") statusText = t("obCliStatusConnected");
         else if (status === "broken_symlink") statusText = t("obCliStatusBroken");
         else if (status === "existing_npm") statusText = t("obCliStatusNpm");
         else if (status === "existing_other") statusText = t("obCliStatusOther");
         else statusText = t("obCliStatusNotInstalled");
 
-        let cliActionBtn = null;
-        if (hasPerm || hasFail) {
-          cliActionBtn = node("button", "ob-btn", createIcon("refresh"), t("obRetry"));
-          cliActionBtn.type = "button";
-          cliActionBtn.disabled = state.cliBusy;
-          cliActionBtn.dataset.obCliAction = "retry";
-          cliActionBtn.addEventListener("click", () => void retryPendingCliAction());
+        let cliRowEnd = null;
+        if (hasFail || needsPriv) {
+          // Single-button discipline: the notice/error banner below owns the single primary CTA or Retry button.
+          cliRowEnd = cliStatusBadge(cli, needsPriv, hasFail);
         } else if (status === "installed_bundled") {
-          cliActionBtn = node("button", "ob-btn", t("obCliInstalledCta"));
-          cliActionBtn.type = "button";
-          cliActionBtn.disabled = true;
-          cliActionBtn.dataset.obCliAction = "installed";
+          const btn = node("button", "ob-btn", t("obCliInstalledCta"));
+          btn.type = "button";
+          btn.disabled = true;
+          btn.dataset.obCliAction = "installed";
+          cliRowEnd = btn;
         } else if (status === "broken_symlink") {
-          cliActionBtn = node("button", "ob-btn", createIcon("link"), t("obCliRepairCta"));
-          cliActionBtn.type = "button";
-          cliActionBtn.disabled = state.cliBusy;
-          cliActionBtn.dataset.obCliAction = "repair";
-          cliActionBtn.addEventListener("click", () => void runCliRepair());
+          const btn = node("button", "ob-btn", createIcon("link"), t("obCliRepairCta"));
+          btn.type = "button";
+          btn.disabled = state.cliBusy;
+          btn.dataset.obCliAction = "repair";
+          btn.addEventListener("click", () => void runCliRepair());
+          cliRowEnd = btn;
         } else if (status === "existing_npm" || status === "existing_other") {
           if (cli.pathConflict || !cli.canReplaceDirectly) {
-            cliActionBtn = node("button", "ob-btn", createIcon("refresh"), t("obRecheck"));
-            cliActionBtn.type = "button";
-            cliActionBtn.disabled = state.cliBusy;
-            cliActionBtn.dataset.obCliAction = "recheck";
-            cliActionBtn.addEventListener("click", () => void loadCliStatus());
+            const btn = node("button", "ob-btn", createIcon("refresh"), t("obRecheck"));
+            btn.type = "button";
+            btn.disabled = state.cliBusy;
+            btn.dataset.obCliAction = "recheck";
+            btn.addEventListener("click", () => void loadCliStatus());
+            cliRowEnd = btn;
           } else if (!state.cliConfirmSwitch) {
-            cliActionBtn = node("button", "ob-btn", t("obCliSwitchCta"));
-            cliActionBtn.type = "button";
-            cliActionBtn.disabled = state.cliBusy;
-            cliActionBtn.dataset.obCliAction = "switch";
-            cliActionBtn.addEventListener("click", () => { state.cliConfirmSwitch = true; render(); });
+            const btn = node("button", "ob-btn", t("obCliSwitchCta"));
+            btn.type = "button";
+            btn.disabled = state.cliBusy;
+            btn.dataset.obCliAction = "switch";
+            btn.addEventListener("click", () => { state.cliConfirmSwitch = true; render(); });
+            cliRowEnd = btn;
           }
         } else {
-          cliActionBtn = node("button", "ob-btn", t("obCliInstallCta"));
-          cliActionBtn.type = "button";
-          cliActionBtn.disabled = state.cliBusy;
-          cliActionBtn.dataset.obCliAction = "install";
-          cliActionBtn.addEventListener("click", () => void runCliInstall(false));
+          const btn = node("button", "ob-btn", t("obCliInstallCta"));
+          btn.type = "button";
+          btn.disabled = state.cliBusy;
+          btn.dataset.obCliAction = "install";
+          btn.addEventListener("click", () => void runCliInstall(false));
+          cliRowEnd = btn;
         }
 
         const linkPathDisplay = cli?.existingPath || cli?.linkPath || "/usr/local/bin/alibai";
@@ -2598,10 +3267,19 @@
               node("span", "ob-row__name", "Alibai CLI"),
               node("span", "ob-row__sub", `${statusText} · ${linkPathDisplay} (${versionTag})`),
             ),
-            cliActionBtn ? node("div", "ob-row__end", cliActionBtn) : null,
+            cliRowEnd ? node("div", "ob-row__end", cliRowEnd) : null,
           ),
         );
         content.append(cliRows, ...renderOnboardingCliBanners());
+
+        if (status !== "installed_bundled") {
+          const laterBtn = node("button", "ob-btn ob-btn--quiet", t("obCliLaterCta"));
+          laterBtn.type = "button";
+          laterBtn.disabled = state.cliBusy;
+          laterBtn.dataset.obCliLater = "true";
+          laterBtn.addEventListener("click", () => void goObStep(3));
+          footer.append(laterBtn);
+        }
 
         footerRight.append(makeBackBtn(1));
         const nextBtn = makePrimaryNextBtn(t("obNext"), () => void goObStep(3), state.cliBusy);
@@ -2634,6 +3312,7 @@
         // Sticky toolbar (top of scrollable list)
         const redetectBtn = node("button", "ob-linkbtn", createIcon("refresh"), t("obAgentsRedetect"));
         redetectBtn.type = "button";
+        redetectBtn.dataset.focusKey = "st-agents-redetect";
         redetectBtn.disabled = state.skillsBusy;
         redetectBtn.dataset.obAgentsRedetect = "true";
         redetectBtn.addEventListener("click", async () => {
@@ -4037,199 +4716,915 @@
     // ------------------------------------------------------------------------
     // 4-Tab Desktop Settings renderer
     // ------------------------------------------------------------------------
+    // Settings renderer (Row-centric macOS System Settings — 5 tabs)
+    // ------------------------------------------------------------------------
 
-    function renderSettings() {
-      const cli = state.cliStatus;
-      const cliAlert = cli?.status === "broken_symlink" || Boolean(state.cliPermissionManualCmd);
+    function middleEllipsisPath(fullPath, maxLen = 42) {
+      if (!fullPath || typeof fullPath !== "string") return "—";
+      if (fullPath.length <= maxLen) return fullPath;
+      const parts = fullPath.split("/").filter(Boolean);
+      if (parts.length >= 4 && fullPath.startsWith("/")) {
+        const compact = `/${parts[0]}/${parts[1]}/…/${parts[parts.length - 1]}`;
+        if (compact.length <= maxLen + 4) return compact;
+      }
+      const head = Math.floor((maxLen - 1) / 2);
+      const tail = Math.ceil((maxLen - 1) / 2);
+      return `${fullPath.slice(0, head)}…${fullPath.slice(-tail)}`;
+    }
+
+    function buildSettingsStatus(tone, label) {
+      const cls = tone && tone !== "idle" ? `al-st-status al-st-status--${tone}` : "al-st-status";
+      return node("span", cls, label);
+    }
+
+    function buildSettingsSection(title, contentEl, opts = {}) {
+      const auxNodes = Array.isArray(opts.aux) ? opts.aux.filter(Boolean) : (opts.aux ? [opts.aux] : []);
+      const head = node("div", "al-st-sec__head",
+        node("h2", "al-st-sec__title", title),
+        auxNodes.length > 0 ? node("div", "al-st-sec__aux", ...auxNodes) : null,
+      );
+      const sec = node("section", `al-st-sec${opts.danger ? " al-st-sec--danger" : ""}`, head, contentEl);
+      if (opts.dataset) {
+        for (const [k, v] of Object.entries(opts.dataset)) sec.dataset[k] = v;
+      }
+      return sec;
+    }
+
+    function buildSettingsFootnote(children) {
+      const textWrap = node("span", "");
+      if (typeof children === "string") textWrap.textContent = children;
+      else textWrap.append(...(Array.isArray(children) ? children : [children]));
+      return node("div", "al-st-footnote", createIcon("info"), textWrap);
+    }
+
+    function buildSettingsSharedPresetFootnote() {
+      const lead = t("obDevicesSharedNoticeLead");
+      const body = t("obDevicesSharedNoticeBody");
+      return buildSettingsFootnote(`${lead} ${body}`);
+    }
+
+    function formatSettingsAgentSub(agent) {
+      const wrap = node("div", "al-st-row__sub");
+      if (agent.usesSharedPathOnly) {
+        const raw = t("obAgentsSharedCoveredOnly");
+        const path = "~/.agents/skills";
+        const idx = raw.indexOf(path);
+        if (idx >= 0) {
+          wrap.append(
+            document.createTextNode(raw.slice(0, idx)),
+            node("code", "", path),
+            document.createTextNode(raw.slice(idx + path.length)),
+          );
+          return wrap;
+        }
+        wrap.textContent = raw;
+        return wrap;
+      }
+      const key = agent.supportsSharedSkills
+        ? (agent.id === "kiro" ? "obAgentsSharedSupportedKiroSub" : "obAgentsSharedSupportedSub")
+        : "obAgentsDedicatedSub";
+      const token = "__ALIBAI_AGENT_PATH__";
+      const parts = t(key, { path: token }).split(token);
+      wrap.append(document.createTextNode(parts[0] || ""));
+      wrap.append(node("code", "", agent.displayPath || ""));
+      if (parts[1]) wrap.append(document.createTextNode(parts[1]));
+      return wrap;
+    }
+
+    function computeSettingsAlerts() {
+      const cliAlert = state.cliStatus?.status === "broken_symlink";
       const outdatedAgents = (state.skillsSnapshot?.agents ?? []).filter((a) => a.status === "outdated");
       const outdatedCount = state.skillsSnapshot?.outdatedCount ?? outdatedAgents.length;
       const failedSkillsCount = state.skillsLastResult?.failed?.length ?? 0;
       const agentAlert = outdatedCount > 0 || failedSkillsCount > 0;
       const updateAlert = state.updaterStatus?.phase === "available" || outdatedCount > 0;
+      return {
+        outdatedAgents,
+        outdatedCount,
+        failedSkillsCount,
+        byId: {
+          general: { alert: false, alertLabel: "" },
+          updates: { alert: updateAlert, alertLabel: t("stBadgeNewVersion") },
+          cli: { alert: cliAlert, alertLabel: t("stBadgeRepair") },
+          agents: { alert: agentAlert, alertLabel: `${outdatedCount || failedSkillsCount}+` },
+          devices: { alert: false, alertLabel: "" },
+        },
+      };
+    }
 
-      const navItems = [
-        { id: "cli", label: t("stNavCli"), icon: "terminal", badge: cliAlert ? buildBadge("fail", null, t("stBadgeRepair")) : null },
-        { id: "agents", label: t("stNavAgents"), icon: "sparkles", badge: agentAlert ? buildBadge("accent", null, `${outdatedCount || failedSkillsCount}+`) : null },
-        { id: "devices", label: t("stNavDevices"), icon: "devices", badge: null },
-        { id: "updates", label: t("stNavUpdates"), icon: "update", badge: updateAlert ? buildBadge("accent", null, t("stBadgeNewVersion")) : null },
+    function syncSettingsNavBadges() {
+      if (!overlayEl || state.mode !== "settings") return;
+      const { byId } = computeSettingsAlerts();
+      const syncBtnBadge = (btn, id, info, setDataAttr) => {
+        if (!btn) return;
+        const existingDot = btn.querySelector(".al-settings-nav__dot");
+        const existingSr = btn.querySelector(".al-sr-only");
+        if (info.alert) {
+          const expectedSr = info.alertLabel ? ` (${info.alertLabel})` : "";
+          if (expectedSr) {
+            if (existingSr) {
+              if (existingSr.textContent !== expectedSr) existingSr.textContent = expectedSr;
+            } else {
+              const sr = node("span", "al-sr-only", expectedSr);
+              if (existingDot) btn.insertBefore(sr, existingDot);
+              else btn.append(sr);
+            }
+          } else if (existingSr) {
+            existingSr.remove();
+          }
+          if (!existingDot) {
+            const dot = node("span", "al-settings-nav__dot");
+            dot.setAttribute("aria-hidden", "true");
+            if (setDataAttr) dot.dataset.alertDot = id;
+            btn.append(dot);
+          }
+        } else {
+          if (existingDot) existingDot.remove();
+          if (existingSr) existingSr.remove();
+        }
+      };
+      for (const [id, info] of Object.entries(byId)) {
+        syncBtnBadge(overlayEl.querySelector(`.al-settings-nav button[data-settings-tab="${id}"]`), id, info, true);
+        syncBtnBadge(overlayEl.querySelector(`#al-settings-page-menu button[data-settings-tab-menu="${id}"]`), id, info, false);
+      }
+    }
+
+    function renderForSettingsTabs(relevantTabs) {
+      if (!active) return;
+      if (state.mode === "settings" && overlayEl && !relevantTabs.includes(state.settingsTab)) {
+        syncSettingsNavBadges();
+        return;
+      }
+      render();
+    }
+
+    function isDomTreeEquivalent(a, b) {
+      if (!a || !b || !a.isEqualNode(b)) return false;
+      const aInputs = a.querySelectorAll("input, textarea, select");
+      const bInputs = b.querySelectorAll("input, textarea, select");
+      if (aInputs.length !== bInputs.length) return false;
+      for (let i = 0; i < aInputs.length; i++) {
+        if (aInputs[i].value !== bInputs[i].value || aInputs[i].checked !== bInputs[i].checked) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function handleSettingsScrollKey(ev) {
+      if (ev.defaultPrevented || ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return false;
+      if (
+        !overlayEl ||
+        state.cleanupConfirmScope ||
+        state.stPresetDeleteConfirmName ||
+        state.settingsMenuOpen ||
+        state.stOpenPop
+      ) {
+        return false;
+      }
+      const key = ev.key;
+      const isPageKey = key === "PageDown" || key === "PageUp";
+      const isSpaceKey = key === " ";
+      const isArrowKey = key === "ArrowDown" || key === "ArrowUp";
+      if (!isPageKey && !isSpaceKey && !isArrowKey) return false;
+      if ((isPageKey || isArrowKey) && ev.shiftKey) return false;
+
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && ae !== document.documentElement) {
+        if (
+          ae.isContentEditable ||
+          ae.matches?.("input:not([type='checkbox']):not([type='radio']):not([type='button']):not([type='submit']):not([type='reset']), textarea, select")
+        ) {
+          return false;
+        }
+        if (isSpaceKey || isArrowKey) {
+          if (
+            ae.matches?.("button, a[href], input, textarea, select, summary, [role='button'], [role='switch'], [role='checkbox'], [role='radio'], [role='menuitem'], [role='menuitemradio'], [role='tab'], [role='option'], [role='slider'], [role='spinbutton']") ||
+            ae.closest?.(".al-settings-nav, .al-settings-page-menu, .al-st-pop-menu, [role='menu'], [role='listbox'], [role='radiogroup'], [role='tablist']")
+          ) {
+            return false;
+          }
+        }
+        if (isPageKey && ae.closest?.(".al-settings-page-menu, .al-st-pop-menu, [role='menu'], [role='listbox']")) {
+          return false;
+        }
+      }
+
+      const paneBody = overlayEl.querySelector(".al-settings-pane-body");
+      if (!paneBody || paneBody.scrollHeight <= paneBody.clientHeight) return false;
+
+      const pageStep = Math.max(40, Math.round(paneBody.clientHeight * 0.85));
+      let delta = 0;
+      if (key === "PageDown") delta = pageStep;
+      else if (key === "PageUp") delta = -pageStep;
+      else if (key === " ") delta = ev.shiftKey ? -pageStep : pageStep;
+      else if (key === "ArrowDown") delta = 56;
+      else if (key === "ArrowUp") delta = -56;
+      if (!delta) return false;
+
+      ev.preventDefault();
+      const maxScroll = Math.max(0, paneBody.scrollHeight - paneBody.clientHeight);
+      paneBody.scrollTop = Math.max(0, Math.min(maxScroll, paneBody.scrollTop + delta));
+      return true;
+    }
+
+    function renderSettings() {
+      const cli = state.cliStatus;
+      const { outdatedAgents, outdatedCount, byId: alertById } = computeSettingsAlerts();
+
+      const navById = {
+        general: { id: "general", label: t("stNavGeneral"), desc: t("stDescGeneral"), icon: "general", ...alertById.general },
+        updates: { id: "updates", label: t("stNavUpdates"), desc: t("stDescUpdates"), icon: "update", ...alertById.updates },
+        cli: { id: "cli", label: t("stNavCli"), desc: t("stDescCli"), icon: "terminal", ...alertById.cli },
+        agents: { id: "agents", label: t("stNavAgents"), desc: t("stDescAgents"), icon: "sparkles", ...alertById.agents },
+        devices: { id: "devices", label: t("stNavDevices"), desc: t("stDescDevices"), icon: "devices", ...alertById.devices },
+      };
+
+      const navGroups = [
+        { id: "app", label: t("stNavGroupApp"), items: [navById.general, navById.updates] },
+        { id: "conn", label: t("stNavGroupConn"), items: [navById.cli, navById.agents] },
+        { id: "check", label: t("stNavGroupCheck"), items: [navById.devices] },
       ];
 
-      const nav = node("nav", "al-settings-nav");
-      for (const item of navItems) {
-        const btn = node("button", "al-settings-nav__item",
-          node("span", "al-settings-nav__left", createIcon(item.icon), node("span", "", item.label)),
-          item.badge,
-        );
-        btn.type = "button";
-        btn.dataset.settingsTab = item.id;
-        if (state.settingsTab === item.id) btn.setAttribute("aria-current", "page");
-        btn.addEventListener("click", () => {
-          if (state.settingsTab !== item.id) {
-            state.skillsForceOverwriteTargets.clear();
-            state.skillsConflictTarget = null;
-          }
-          state.settingsTab = item.id;
-          state.skillsShowAddDrawer = false;
-          state.stDevicesMode = "list";
-          render();
-        });
-        nav.append(btn);
-      }
+      const currentNavItem = navById[state.settingsTab] || navById.general;
 
-      // Sidebar footer: Language, Theme, Launch at login (cleanly synced with viewer.js)
-      const langSeg = node("div", "al-seg al-seg--full");
-      for (const [code, label] of [["en", "EN"], ["ko", "한"], ["ja", "日"]]) {
-        const b = node("button", "", label);
-        b.type = "button";
-        b.setAttribute("aria-pressed", String(host.getLocale() === code));
-        b.addEventListener("click", () => { host.setLocale(code); render(); });
-        langSeg.append(b);
-      }
-
-      const themeSeg = node("div", "al-seg al-seg--full");
-      for (const [val, key] of [["Light", "light"], ["Dark", "dark"], ["System", "system"]]) {
-        const b = node("button", "", t(key));
-        b.type = "button";
-        b.setAttribute("aria-pressed", String(host.getTheme() === val));
-        b.addEventListener("click", () => { host.setTheme(val); render(); });
-        themeSeg.append(b);
-      }
-
-      const autostartSwitch = node("button", "al-switch");
-      autostartSwitch.type = "button";
-      autostartSwitch.setAttribute("role", "switch");
-      autostartSwitch.setAttribute("aria-checked", String(host.getAutostart()));
-      autostartSwitch.setAttribute("aria-label", t("launchAtLogin"));
-      autostartSwitch.addEventListener("click", async () => {
-        await host.toggleAutostart();
+      const switchSettingsTab = (tabId, preferNarrow = false) => {
+        if (state.cleanupBusy || state.cleanupConfirmScope || state.stPresetDeleteConfirmName) return;
+        if (state.settingsTab !== tabId) {
+          state.skillsForceOverwriteTargets.clear();
+          state.skillsConflictTarget = null;
+        }
+        state.settingsTab = tabId;
+        state.settingsMenuOpen = false;
+        state.stOpenPop = null;
+        state.skillsShowAddDrawer = false;
         render();
+        focusSettingsTabButton(tabId, preferNarrow);
+      };
+
+      const backBtn = node("button", "al-settings-back",
+        createIcon("back"),
+        node("span", "al-settings-back__label", t("stBackToApp")),
+        node("kbd", "al-settings-kbd", "esc"),
+      );
+      backBtn.type = "button";
+      backBtn.disabled = state.cleanupBusy;
+      backBtn.dataset.settingsBack = "true";
+      backBtn.dataset.settingsClose = "true";
+      backBtn.setAttribute("aria-label", t("stBackToApp"));
+      backBtn.addEventListener("click", closeOverlay);
+
+      const nav = node("nav", "al-settings-nav");
+      nav.setAttribute("aria-label", t("desktopSettingsTitle"));
+      nav.addEventListener("keydown", (ev) => {
+        if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp" && ev.key !== "Home" && ev.key !== "End") return;
+        const buttons = [...nav.querySelectorAll("button[data-settings-tab]:not(:disabled)")];
+        if (buttons.length === 0) return;
+        const idx = buttons.indexOf(document.activeElement);
+        if (idx === -1) return;
+        ev.preventDefault();
+        let nextIdx = idx;
+        if (ev.key === "ArrowDown") nextIdx = (idx + 1) % buttons.length;
+        else if (ev.key === "ArrowUp") nextIdx = (idx - 1 + buttons.length) % buttons.length;
+        else if (ev.key === "Home") nextIdx = 0;
+        else if (ev.key === "End") nextIdx = buttons.length - 1;
+        buttons[nextIdx].focus({ preventScroll: true });
       });
 
-      const sidebarFooter = node("div", "al-settings-sidebar__footer",
-        node("div", "al-sidebar-pref", node("span", "al-sidebar-pref__label", t("languageLabel")), langSeg),
-        node("div", "al-sidebar-pref", node("span", "al-sidebar-pref__label", t("theme")), themeSeg),
-        node("div", "al-sidebar-pref al-sidebar-pref--row",
-          node("span", "al-sidebar-pref__label", t("launchAtLogin")),
-          autostartSwitch,
-        ),
-      );
+      const pageMenu = node("div", "al-settings-page-menu");
+      pageMenu.id = "al-settings-page-menu";
+      pageMenu.setAttribute("role", "menu");
+      pageMenu.setAttribute("aria-labelledby", "al-settings-page-trigger");
+      pageMenu.dataset.settingsPageMenu = "true";
+      pageMenu.hidden = !state.settingsMenuOpen;
+      pageMenu.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+      });
+      pageMenu.addEventListener("keydown", (ev) => {
+        const items = [...pageMenu.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+        if (items.length === 0) return;
+        const idx = items.indexOf(document.activeElement);
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          items[(idx + 1 + items.length) % items.length].focus({ preventScroll: true });
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          items[(idx - 1 + items.length) % items.length].focus({ preventScroll: true });
+        } else if (ev.key === "Home") {
+          ev.preventDefault();
+          items[0].focus({ preventScroll: true });
+        } else if (ev.key === "End") {
+          ev.preventDefault();
+          items[items.length - 1].focus({ preventScroll: true });
+        }
+      });
 
-      const sidebar = node("aside", "al-settings-sidebar al-glass",
-        node("div", "al-settings-sidebar__brand",
-          createAppIcon(30),
-          node("div", "",
-            node("div", "al-settings-sidebar__title", t("desktopSettingsTitle")),
-            node("div", "al-settings-sidebar__ver", formatVersion(state.appVersion)),
-          ),
-        ),
+      for (const group of navGroups) {
+        const grpLabel = node("div", "al-settings-nav__group", group.label);
+        grpLabel.dataset.settingsNavGroup = group.id;
+        nav.append(grpLabel);
+
+        const menuGrpLabel = node("div", "al-settings-nav__group", group.label);
+        menuGrpLabel.setAttribute("role", "presentation");
+        pageMenu.append(menuGrpLabel);
+
+        for (const item of group.items) {
+          const alertDot = item.alert ? node("span", "al-settings-nav__dot") : null;
+          if (alertDot) {
+            alertDot.setAttribute("aria-hidden", "true");
+            alertDot.dataset.alertDot = item.id;
+          }
+          const alertSr = item.alert && item.alertLabel ? node("span", "al-sr-only", ` (${item.alertLabel})`) : null;
+
+          const btn = node("button", "al-settings-nav__item",
+            createIcon(item.icon),
+            node("span", "al-settings-nav__label", item.label),
+            alertSr,
+            alertDot,
+          );
+          btn.type = "button";
+          btn.disabled = state.cleanupBusy;
+          btn.dataset.settingsTab = item.id;
+          if (state.settingsTab === item.id) btn.setAttribute("aria-current", "page");
+          btn.addEventListener("click", () => switchSettingsTab(item.id, false));
+          nav.append(btn);
+
+          const menuDot = item.alert ? node("span", "al-settings-nav__dot") : null;
+          if (menuDot) menuDot.setAttribute("aria-hidden", "true");
+          const menuBtn = node("button", "al-settings-nav__item al-settings-page-menu__item",
+            createIcon(item.icon),
+            node("span", "al-settings-nav__label", item.label),
+            item.alert && item.alertLabel ? node("span", "al-sr-only", ` (${item.alertLabel})`) : null,
+            menuDot,
+          );
+          menuBtn.type = "button";
+          menuBtn.setAttribute("role", "menuitem");
+          menuBtn.disabled = state.cleanupBusy;
+          menuBtn.dataset.settingsTabMenu = item.id;
+          if (state.settingsTab === item.id) menuBtn.setAttribute("aria-current", "page");
+          menuBtn.addEventListener("click", () => switchSettingsTab(item.id, true));
+          pageMenu.append(menuBtn);
+        }
+      }
+
+      const sidebar = node("aside", "al-settings-sidebar",
+        backBtn,
         nav,
-        sidebarFooter,
+        node("div", "al-settings-sidebar__ver", `Alibai ${formatVersion(state.appVersion)}`),
       );
 
-      let paneTitle = "";
-      const headerActions = [];
+      const compactBackBtn = node("button", "al-settings-back al-settings-back--compact",
+        createIcon("back"),
+        node("span", "", t("stBackShort")),
+      );
+      compactBackBtn.type = "button";
+      compactBackBtn.disabled = state.cleanupBusy;
+      compactBackBtn.dataset.settingsBackCompact = "true";
+      compactBackBtn.setAttribute("aria-label", t("stBackToApp"));
+      compactBackBtn.addEventListener("click", closeOverlay);
+
+      const pageTriggerDot = currentNavItem.alert ? node("span", "al-settings-nav__dot") : null;
+      if (pageTriggerDot) pageTriggerDot.setAttribute("aria-hidden", "true");
+      const pageTrigger = node("button", "al-st-pop al-settings-page-trigger",
+        createIcon(currentNavItem.icon),
+        node("span", "al-settings-page-trigger__label", currentNavItem.label),
+        pageTriggerDot,
+        createIcon("chevrons"),
+      );
+      pageTrigger.id = "al-settings-page-trigger";
+      pageTrigger.type = "button";
+      pageTrigger.disabled = state.cleanupBusy;
+      pageTrigger.dataset.settingsPageTrigger = "true";
+      pageTrigger.setAttribute("aria-haspopup", "menu");
+      pageTrigger.setAttribute("aria-expanded", String(state.settingsMenuOpen));
+      pageTrigger.setAttribute("aria-controls", "al-settings-page-menu");
+      pageTrigger.setAttribute("aria-label", `${t("stPageSelectorLabel")}: ${currentNavItem.label}`);
+      const openPageMenuAndFocus = () => {
+        if (state.cleanupBusy) return;
+        state.stOpenPop = null;
+        state.settingsMenuOpen = true;
+        render();
+        const activeItem = overlayEl?.querySelector(`#al-settings-page-menu button[data-settings-tab-menu="${state.settingsTab}"]`)
+          || overlayEl?.querySelector('#al-settings-page-menu [role="menuitem"]');
+        activeItem?.focus?.({ preventScroll: true });
+      };
+      pageTrigger.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (state.cleanupBusy) return;
+        if (state.settingsMenuOpen) {
+          state.settingsMenuOpen = false;
+          render();
+          overlayEl?.querySelector('button[data-settings-page-trigger="true"]')?.focus?.({ preventScroll: true });
+        } else {
+          openPageMenuAndFocus();
+        }
+      });
+      pageTrigger.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+          ev.preventDefault();
+          openPageMenuAndFocus();
+        }
+      });
+
+      const topbar = node("div", "al-settings-topbar", compactBackBtn, pageTrigger);
+
+      const paneTitle = currentNavItem.label;
+      const paneDesc = currentNavItem.desc;
+      const pageHead = node("header", "al-settings-page-head",
+        node("h1", "al-settings-pane-title", paneTitle),
+        node("p", "al-settings-page-desc", paneDesc),
+      );
       const paneBody = node("div", "al-settings-pane-body");
+      paneBody.tabIndex = -1;
+      const paneCol = node("div", "al-settings-col", pageHead);
+      paneBody.append(paneCol);
+      let paneFooter = null;
 
-      // ── Tab: CLI ──
-      if (state.settingsTab === "cli") {
-        paneTitle = t("stNavCli");
-        paneBody.append(...renderCliSection(true));
+      // Helper for compact macOS popup controls on General tab (Language / Theme)
+      const buildSettingsPopup = ({
+        popKey,
+        triggerId,
+        menuId,
+        triggerDatasetKey,
+        menuDatasetKey,
+        optionDatasetKey,
+        ariaLabel,
+        currentLabel,
+        options,
+        disabled = false,
+        busy = false,
+        onSelect,
+      }) => {
+        const isOpen = state.stOpenPop === popKey;
+        const wrap = node("div", "al-st-pop-wrap");
+        const trigger = node("button", "al-st-pop",
+          node("span", "al-st-pop__label", currentLabel),
+          createIcon("chevrons"),
+        );
+        trigger.id = triggerId;
+        trigger.type = "button";
+        trigger.disabled = disabled;
+        if (busy) trigger.setAttribute("aria-busy", "true");
+        trigger.dataset[triggerDatasetKey] = "true";
+        trigger.setAttribute("aria-haspopup", "menu");
+        trigger.setAttribute("aria-expanded", String(isOpen));
+        trigger.setAttribute("aria-controls", menuId);
+        trigger.setAttribute("aria-label", `${ariaLabel}: ${currentLabel}`);
 
-        const checkBtn = node("button", "al-btn al-btn--outline", t("stCliRecheckCta"));
-        checkBtn.type = "button";
-        checkBtn.disabled = state.cliBusy;
-        checkBtn.addEventListener("click", () => void loadCliStatus());
-
-        const status = cli?.status ?? "not_installed";
-        const hasPermOrFail = Boolean(state.cliPermissionManualCmd) || Boolean(state.cliActionError) || status === "sidecar_missing";
-        const primaryLabel = status === "broken_symlink"
-          ? t("obCliRepairCta")
-          : status === "not_installed"
-            ? t("obCliInstallCta")
-            : t("stCliReinstallCta");
-        const primaryAction = node("button", `al-btn${status === "not_installed" && !hasPermOrFail ? " al-btn--prominent" : ""}`, primaryLabel);
-        primaryAction.type = "button";
-        primaryAction.disabled = state.cliBusy;
-        primaryAction.addEventListener("click", () => {
-          if (hasPermOrFail && state.cliPendingAction) void retryPendingCliAction();
-          else if (status === "broken_symlink") void runCliRepair();
-          else if (status === "not_installed") void runCliInstall(false);
-          else if (status === "installed_bundled") void runCliInstall(true);
-          else {
-            state.cliConfirmSwitch = true;
+        const openPopAndFocus = () => {
+          if (disabled) return;
+          state.settingsMenuOpen = false;
+          state.stOpenPop = popKey;
+          render();
+          const checkedEl = overlayEl?.querySelector(`#${menuId} [aria-checked="true"]`)
+            || overlayEl?.querySelector(`#${menuId} [role="menuitemradio"]`);
+          checkedEl?.focus?.({ preventScroll: true });
+        };
+        trigger.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (disabled) return;
+          if (isOpen) {
+            state.stOpenPop = null;
             render();
+            overlayEl?.querySelector(`#${triggerId}`)?.focus?.({ preventScroll: true });
+          } else {
+            openPopAndFocus();
+          }
+        });
+        trigger.addEventListener("keydown", (ev) => {
+          if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+            ev.preventDefault();
+            openPopAndFocus();
           }
         });
 
-        const onboardingBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stCliRunOnboardingCta"));
+        const menu = node("div", "al-st-pop-menu");
+        menu.id = menuId;
+        menu.setAttribute("role", "menu");
+        menu.setAttribute("aria-labelledby", triggerId);
+        menu.dataset[menuDatasetKey] = "true";
+        if (busy) menu.setAttribute("aria-busy", "true");
+        menu.hidden = !isOpen;
+        menu.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+        });
+        menu.addEventListener("keydown", (ev) => {
+          const items = [...menu.querySelectorAll('[role="menuitemradio"]:not(:disabled)')];
+          if (items.length === 0) return;
+          const idx = items.indexOf(document.activeElement);
+          if (ev.key === "ArrowDown") {
+            ev.preventDefault();
+            items[(idx + 1 + items.length) % items.length].focus({ preventScroll: true });
+          } else if (ev.key === "ArrowUp") {
+            ev.preventDefault();
+            items[(idx - 1 + items.length) % items.length].focus({ preventScroll: true });
+          } else if (ev.key === "Home") {
+            ev.preventDefault();
+            items[0].focus({ preventScroll: true });
+          } else if (ev.key === "End") {
+            ev.preventDefault();
+            items[items.length - 1].focus({ preventScroll: true });
+          }
+        });
+
+        for (const opt of options) {
+          const btn = node("button", "al-st-pop-menu__item",
+            node("span", "al-st-pop-menu__check", opt.selected ? createIcon("check") : null),
+            node("span", "", opt.label),
+          );
+          btn.type = "button";
+          btn.setAttribute("role", "menuitemradio");
+          btn.setAttribute("aria-checked", String(Boolean(opt.selected)));
+          btn.setAttribute("aria-pressed", String(Boolean(opt.selected)));
+          btn.dataset[optionDatasetKey] = opt.value;
+          btn.disabled = disabled;
+          if (busy) btn.setAttribute("aria-busy", "true");
+          if (opt.lang) btn.lang = opt.lang;
+          btn.addEventListener("click", () => onSelect(opt.value));
+          menu.append(btn);
+        }
+
+        wrap.append(trigger, menu);
+        return wrap;
+      };
+
+      // ── Tab: General ──
+      if (state.settingsTab === "general") {
+        const langBusy = isLanguageBusy();
+        const langLabels = { en: "English", ko: "한국어", ja: "日本語" };
+        const currentLangCode = host.getLocale();
+        const langPop = buildSettingsPopup({
+          popKey: "lang",
+          triggerId: "al-st-lang-trigger",
+          menuId: "al-st-lang-menu",
+          triggerDatasetKey: "stLangTrigger",
+          menuDatasetKey: "stLangMenu",
+          optionDatasetKey: "stLang",
+          ariaLabel: t("languageLabel"),
+          currentLabel: langLabels[currentLangCode] || "English",
+          options: [
+            { value: "en", label: "English", lang: "en", selected: currentLangCode === "en" },
+            { value: "ko", label: "한국어", lang: "ko", selected: currentLangCode === "ko" },
+            { value: "ja", label: "日本語", lang: "ja", selected: currentLangCode === "ja" },
+          ],
+          disabled: langBusy,
+          busy: langBusy,
+          onSelect: (code) => { void selectDesktopLanguage(code); },
+        });
+
+        let langErr = null;
+        if (state.languageError) {
+          langErr = node("div", "al-st-row__err", createIcon("alert"), node("span", "", state.languageError));
+          langErr.setAttribute("role", "alert");
+          langErr.dataset.stLangError = "true";
+        }
+
+        const currentTheme = host.getTheme();
+        const themeLabels = {
+          Light: t("light"),
+          Dark: t("dark"),
+          System: t("stThemeSystemOption"),
+        };
+        const themePop = buildSettingsPopup({
+          popKey: "theme",
+          triggerId: "al-st-theme-trigger",
+          menuId: "al-st-theme-menu",
+          triggerDatasetKey: "stThemeTrigger",
+          menuDatasetKey: "stThemeMenu",
+          optionDatasetKey: "stTheme",
+          ariaLabel: t("theme"),
+          currentLabel: themeLabels[currentTheme] || t("stThemeSystemOption"),
+          options: [
+            { value: "Light", label: t("light"), selected: currentTheme === "Light" },
+            { value: "Dark", label: t("dark"), selected: currentTheme === "Dark" },
+            { value: "System", label: t("stThemeSystemOption"), selected: currentTheme === "System" },
+          ],
+          onSelect: (val) => {
+            const wasThemePopOpen = state.stOpenPop === "theme";
+            state.stOpenPop = null;
+            host.setTheme(val);
+            render();
+            if (wasThemePopOpen) {
+              overlayEl?.querySelector('button[data-st-theme-trigger="true"]')?.focus?.({ preventScroll: true });
+            }
+          },
+        });
+
+        const autostartSwitch = node("button", "al-switch");
+        autostartSwitch.type = "button";
+        autostartSwitch.dataset.stAutostart = "true";
+        autostartSwitch.setAttribute("role", "switch");
+        autostartSwitch.setAttribute("aria-checked", String(host.getAutostart()));
+        autostartSwitch.setAttribute("aria-label", t("launchAtLogin"));
+        autostartSwitch.addEventListener("click", async () => {
+          await host.toggleAutostart();
+          render();
+        });
+
+        const appearanceRows = node("div", "al-st-rows",
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("languageLabel"))),
+            node("div", "al-st-row__ctl", langPop),
+            langErr,
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("theme"))),
+            node("div", "al-st-row__ctl", themePop),
+          ),
+        );
+
+        const onboardingBtn = node("button", "al-btn", t("stCliRunOnboardingCta"));
         onboardingBtn.type = "button";
+        onboardingBtn.dataset.stReopenOnboarding = "true";
         onboardingBtn.disabled = state.cleanupBusy;
         onboardingBtn.addEventListener("click", () => void openOnboarding());
 
-        const cleanupCliSkillsBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("stCleanupCliSkillsCta"));
+        const startupRows = node("div", "al-st-rows",
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("launchAtLogin")),
+              node("div", "al-st-row__sub", t("stGeneralLoginSub")),
+            ),
+            node("div", "al-st-row__ctl", autostartSwitch),
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stGeneralOnboardingTitle")),
+              node("div", "al-st-row__sub", t("stGeneralOnboardingSub")),
+            ),
+            node("div", "al-st-row__ctl", onboardingBtn),
+          ),
+        );
+
+        paneCol.append(
+          buildSettingsSection(t("stGeneralAppearanceGroup"), appearanceRows),
+          buildSettingsSection(t("stGeneralStartupGroup"), startupRows),
+        );
+      }
+
+      // ── Tab: CLI ──
+      else if (state.settingsTab === "cli") {
+        const status = cli?.status ?? "not_installed";
+        const needsPriv = cliNeedsPrivilege(cli);
+        const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
+
+        // Build Row 1 status + inline actions + inline error / workflow extras
+        const cmdCtl = node("div", "al-st-row__ctl");
+        let cmdErr = null;
+        let cmdExtra = null;
+
+        if (hasFail) {
+          cmdCtl.append(buildSettingsStatus("bad", t("obCliStatusFailed")));
+          const retryBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obRetry"));
+          retryBtn.type = "button";
+          retryBtn.disabled = state.cliBusy;
+          retryBtn.dataset.obCliAction = "retry";
+          retryBtn.addEventListener("click", () => void retryPendingCliAction());
+          cmdCtl.append(retryBtn);
+          cmdErr = node("div", "al-st-row__err", createIcon("alert"), node("span", "", state.cliActionError || cli?.error || t("obCliFailDesc")));
+          cmdErr.setAttribute("role", "alert");
+          if (needsPriv) {
+            cmdExtra = node("div", "al-st-row__extra", buildManualTerminalDisclosure(cli, "al-st-cli-manual-panel"));
+          }
+        } else if (needsPriv) {
+          const linkPath = cli?.linkPath || "/usr/local/bin/alibai";
+          const isAdmin = cliIsAdminUser(cli);
+          const userScopeReady = Boolean(cli?.userScopeAvailable && cli?.userScopeLinkPath) && status === "not_installed";
+          cmdCtl.append(buildSettingsStatus("idle", t("obCliStatusPermDenied")));
+          const privActions = [];
+          let privDesc;
+          if (isAdmin) {
+            const adminBtn = node("button", "al-btn al-btn--prominent", t("obCliInstallAdminCta"));
+            adminBtn.type = "button";
+            adminBtn.disabled = state.cliBusy;
+            adminBtn.dataset.obCliAction = "elevate-install";
+            adminBtn.addEventListener("click", () => void runCliElevatedAction());
+            privActions.push(adminBtn);
+            if (userScopeReady) {
+              const userBtn = node("button", "al-btn", t("obCliUserScopeCta"));
+              userBtn.type = "button";
+              userBtn.disabled = state.cliBusy;
+              userBtn.dataset.obCliAction = "user-install";
+              userBtn.addEventListener("click", () => void runCliInstall(false, { scope: "user" }));
+              privActions.push(userBtn);
+            }
+            privDesc = `${t("obCliPermTitle")} — ${t("obCliPermDesc", { path: linkPath })}`;
+          } else {
+            if (userScopeReady) {
+              const userBtn = node("button", "al-btn al-btn--prominent", t("obCliUserScopeCta"));
+              userBtn.type = "button";
+              userBtn.disabled = state.cliBusy;
+              userBtn.dataset.obCliAction = "user-install";
+              userBtn.addEventListener("click", () => void runCliInstall(false, { scope: "user" }));
+              privActions.push(userBtn);
+              privDesc = `${t("obCliNonAdminTitle")} — ${t("obCliNonAdminUserScopeDesc", { path: linkPath, userPath: cli.userScopeLinkPath })}`;
+            } else {
+              privDesc = `${t("obCliNonAdminTitle")} — ${t("obCliNonAdminDesc", { path: linkPath })}`;
+            }
+          }
+          cmdCtl.append(...privActions);
+          const privNote = node("div", "al-st-row__sub", privDesc);
+          privNote.dataset.cliPrivilegeNotice = "true";
+          cmdExtra = node("div", "al-st-row__extra", privNote, buildManualTerminalDisclosure(cli, "al-st-cli-manual-panel"));
+        } else if (status === "installed_bundled") {
+          cmdCtl.append(buildSettingsStatus("ok", t("obCliStatusConnected")));
+          if (cli?.shadowedPath) {
+            cmdExtra = node("div", "al-st-row__extra", node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+          }
+        } else if (status === "broken_symlink") {
+          cmdCtl.append(buildSettingsStatus("bad", t("obCliStatusBroken")));
+          const repairBtn = node("button", "al-btn al-btn--prominent", t("obCliRepairCta"));
+          repairBtn.type = "button";
+          repairBtn.disabled = state.cliBusy;
+          repairBtn.dataset.stCliRepair = "true";
+          repairBtn.addEventListener("click", () => void runCliRepair());
+          cmdCtl.append(repairBtn);
+          cmdErr = node("div", "al-st-row__err", createIcon("alert"), node("span", "", cli?.error || t("obCliBrokenDesc")));
+          cmdErr.setAttribute("role", "alert");
+        } else if (status === "existing_npm" || status === "existing_other") {
+          cmdCtl.append(buildSettingsStatus("new", status === "existing_npm" ? t("obCliStatusNpmUsing") : t("obCliStatusOther")));
+          const npmCmd = cli.npmUninstallCommand || "npm uninstall -g alibai";
+          const extraChildren = [];
+          if (cli.pathConflict || !cli.canReplaceDirectly) {
+            const copyBtn = node("button", "al-btn", createIcon("copy"), t("obCliCopyNpmUninstall"));
+            copyBtn.type = "button";
+            copyBtn.addEventListener("click", () => void copyToClipboard(npmCmd));
+            const recheckBtn = node("button", "al-btn", createIcon("refresh"), t("obRecheck"));
+            recheckBtn.type = "button";
+            recheckBtn.disabled = state.cliBusy;
+            recheckBtn.addEventListener("click", () => void loadCliStatus());
+            extraChildren.push(
+              node("div", "al-st-row__sub", t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: "/usr/local/bin/alibai" })),
+              buildCodeCard(npmCmd),
+              node("div", "al-inline-actions", copyBtn, recheckBtn),
+            );
+          } else if (state.cliConfirmSwitch) {
+            const confirmBtn = node("button", "al-btn al-btn--prominent", t("obCliSwitchConfirm"));
+            confirmBtn.type = "button";
+            confirmBtn.disabled = state.cliBusy;
+            confirmBtn.addEventListener("click", () => void runCliInstall(true));
+            const cancelBtn = node("button", "al-btn", t("stDevicesCancel"));
+            cancelBtn.type = "button";
+            cancelBtn.addEventListener("click", () => { state.cliConfirmSwitch = false; render(); });
+            extraChildren.push(
+              node("div", "al-st-row__sub", t("obCliSwitchConfirmHint", { path: cli.existingPath || cli.linkPath })),
+              node("div", "al-inline-actions", confirmBtn, cancelBtn),
+            );
+          } else {
+            const switchBtn = node("button", "al-btn al-btn--prominent", t("obCliSwitchCta"));
+            switchBtn.type = "button";
+            switchBtn.disabled = state.cliBusy;
+            switchBtn.addEventListener("click", () => { state.cliConfirmSwitch = true; render(); });
+            const copyBtn = node("button", "al-btn", createIcon("copy"), t("obCliCopyNpmUninstall"));
+            copyBtn.type = "button";
+            copyBtn.addEventListener("click", () => void copyToClipboard(npmCmd));
+            extraChildren.push(
+              node("div", "al-st-row__sub", t("obCliNpmDesc")),
+              node("div", "al-inline-actions", switchBtn, copyBtn),
+            );
+          }
+          if (cli.isLegacyOutdated) {
+            const legacyCopyBtn = node("button", "al-btn", createIcon("copy"), t("obCliLegacyCopy"));
+            legacyCopyBtn.type = "button";
+            legacyCopyBtn.addEventListener("click", () => void copyToClipboard("alibai runs import"));
+            extraChildren.push(
+              node("div", "al-st-row__sub", `${t("obCliLegacyTitle")} — ${t("obCliLegacyDesc")}`),
+              node("div", "al-inline-actions", legacyCopyBtn),
+            );
+          }
+          cmdExtra = node("div", "al-st-row__extra", ...extraChildren);
+        } else {
+          cmdCtl.append(buildSettingsStatus("idle", t("obCliStatusNotInstalled")));
+        }
+
+        const linkFull = cli?.linkPath || "/usr/local/bin/alibai";
+        const linkVal = node("span", "al-st-row__val al-st-row__val--mono", middleEllipsisPath(linkFull));
+        linkVal.title = linkFull;
+
+        const targetFull = cli?.targetPath || cli?.bundledPath || "—";
+        const targetVal = node("span", "al-st-row__val al-st-row__val--mono", middleEllipsisPath(targetFull));
+        targetVal.title = targetFull;
+
+        const cliStateRows = node("div", "al-st-rows",
+          node("div", "al-st-row",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stCliCommandTitle")),
+              node("div", "al-st-row__sub", t("stCliCommandSub")),
+            ),
+            cmdCtl,
+            cmdErr,
+            cmdExtra,
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("obCliPathRow"))),
+            node("div", "al-st-row__ctl", linkVal),
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("obCliTargetRow"))),
+            node("div", "al-st-row__ctl", targetVal),
+          ),
+        );
+        if (cli?.existingVersion) {
+          cliStateRows.append(
+            node("div", "al-st-row al-st-row--keep",
+              node("div", "al-st-row__main", node("div", "al-st-row__title", t("obCliExistingRow"))),
+              node("div", "al-st-row__ctl", node("span", "al-st-row__val", formatVersion(cli.existingVersion))),
+            ),
+          );
+        }
+        cliStateRows.append(
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("obCliBundledRow"))),
+            node("div", "al-st-row__ctl", node("span", "al-st-row__val", formatVersion(cli?.bundledVersion || "0.10.0"))),
+          ),
+        );
+
+        const checkBtn = node("button", "al-btn al-btn--outline", t("stCliRecheckCta"));
+        checkBtn.type = "button";
+        checkBtn.dataset.stCliRecheck = "true";
+        checkBtn.disabled = state.cliBusy;
+        checkBtn.addEventListener("click", () => void loadCliStatus());
+
+        const manageLabel = status === "not_installed" ? t("obCliInstallCta") : t("stCliReinstallCta");
+        let manageAction = null;
+        if (!needsPriv && !hasFail) {
+          manageAction = node("button", `al-btn${status === "not_installed" ? " al-btn--prominent" : ""}`, manageLabel);
+          manageAction.type = "button";
+          manageAction.dataset.focusKey = "st-cli-manage";
+          manageAction.disabled = state.cliBusy;
+          manageAction.addEventListener("click", () => {
+            if (status === "broken_symlink") void runCliRepair();
+            else if (status === "not_installed") void runCliInstall(false);
+            else if (status === "installed_bundled") void runCliInstall(true);
+            else {
+              state.cliConfirmSwitch = true;
+              render();
+            }
+          });
+        }
+
+        const manageRows = node("div", "al-st-rows",
+          node("div", "al-st-row",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stCliReinstallTitle")),
+              node("div", "al-st-row__sub", t("stCliReinstallSub")),
+            ),
+            node("div", "al-st-row__ctl", checkBtn, manageAction),
+          ),
+        );
+
+        const cliSkillsRunning = state.cleanupBusy && state.cleanupActiveScope === "cli_and_skills";
+        const allRunning = state.cleanupBusy && state.cleanupActiveScope === "all";
+
+        const cleanupCliSkillsBtn = node("button", "al-btn al-btn--danger",
+          cliSkillsRunning ? t("stCleanupRunningCta") : t("stCleanupCliSkillsCta"));
         cleanupCliSkillsBtn.type = "button";
-        cleanupCliSkillsBtn.disabled = state.cleanupBusy;
+        cleanupCliSkillsBtn.disabled = cliSkillsRunning;
         cleanupCliSkillsBtn.dataset.cleanupTrigger = "cli_and_skills";
         cleanupCliSkillsBtn.addEventListener("click", () => openCleanupConfirm("cli_and_skills"));
 
-        const cleanupAllBtn = node("button", "al-btn al-btn--danger-solid al-btn--sm", t("stCleanupAllCta"));
+        const cleanupAllBtn = node("button", "al-btn al-btn--danger",
+          allRunning ? t("stCleanupRunningCta") : t("stCleanupAllCta"));
         cleanupAllBtn.type = "button";
-        cleanupAllBtn.disabled = state.cleanupBusy;
+        cleanupAllBtn.disabled = allRunning;
         cleanupAllBtn.dataset.cleanupTrigger = "all";
         cleanupAllBtn.addEventListener("click", () => openCleanupConfirm("all"));
 
-        const cleanupSection = node("div", "",
-          node("div", "al-group-header", node("p", "al-group-title", t("stCleanupGroupTitle"))),
-          node("div", "al-group",
-            node("div", "al-row al-row--top",
-              node("div", "al-row__main",
-                node("div", "al-row__title", t("stCleanupCliSkillsTitle")),
-                node("div", "al-row__sub", t("stCleanupCliSkillsSub")),
-              ),
-              node("div", "al-row__end", cleanupCliSkillsBtn),
+        const cleanupRows = node("div", "al-st-rows",
+          node("div", "al-st-row",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stCleanupCliSkillsTitle")),
+              node("div", "al-st-row__sub", t("stCleanupCliSkillsSub")),
             ),
-            node("div", "al-row al-row--top",
-              node("div", "al-row__main",
-                node("div", "al-row__title", t("stCleanupAllTitle")),
-                node("div", "al-row__sub", t("stCleanupAllSub")),
-              ),
-              node("div", "al-row__end", cleanupAllBtn),
+            node("div", "al-st-row__ctl", cleanupCliSkillsBtn),
+          ),
+          node("div", "al-st-row",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stCleanupAllTitle")),
+              node("div", "al-st-row__sub", t("stCleanupAllSub")),
             ),
+            node("div", "al-st-row__ctl", cleanupAllBtn),
           ),
         );
-        cleanupSection.dataset.cleanupSectionRoot = "true";
 
-        paneBody.append(
-          node("div", "",
-            node("div", "al-group-header", node("p", "al-group-title", t("stCliManageGroup"))),
-            node("div", "al-group",
-              node("div", "al-row",
-                node("div", "al-row__main",
-                  node("div", "al-row__title", t("stCliReinstallTitle")),
-                  node("div", "al-row__sub", t("stCliReinstallSub")),
-                ),
-                node("div", "al-row__end", checkBtn, primaryAction),
-              ),
-              node("div", "al-row",
-                node("div", "al-row__main",
-                  node("div", "al-row__title", t("obWindowTitle")),
-                  node("div", "al-row__sub", t("obWelcomeSub")),
-                ),
-                node("div", "al-row__end", onboardingBtn),
-              ),
-            ),
-          ),
+        const cleanupSection = buildSettingsSection(t("stCleanupGroupTitle"), cleanupRows, {
+          danger: true,
+          dataset: { cleanupSectionRoot: "true" },
+        });
+
+        paneCol.append(
+          buildSettingsSection(t("stCliStateGroup"), cliStateRows),
+          buildSettingsSection(t("stCliManageGroup"), manageRows),
           cleanupSection,
         );
         const cleanupResultPanel = renderCleanupResultPanel();
         if (cleanupResultPanel) {
-          paneBody.append(cleanupResultPanel);
+          paneCol.append(cleanupResultPanel);
         }
       }
 
       // ── Tab: Agents ──
       else if (state.settingsTab === "agents") {
-        paneTitle = t("stNavAgents");
         const agents = state.skillsSnapshot?.agents ?? [];
         const shared = state.skillsSnapshot?.shared ?? null;
         const bundledVer = state.skillsSnapshot?.bundledVersion || "0.10.0";
@@ -4237,57 +5632,48 @@
         const activeAgents = agents.filter((a) => a.detected || a.status !== "not_installed" || failedMap.has(a.id));
         const undetectedAgents = agents.filter((a) => !activeAgents.includes(a));
 
-        const redetectBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("refresh"), t("obAgentsRedetect"));
+        const redetectBtn = node("button", "al-btn", createIcon("refresh"), t("obAgentsRedetect"));
         redetectBtn.type = "button";
+        redetectBtn.dataset.focusKey = "st-agents-redetect";
         redetectBtn.disabled = state.skillsBusy;
         redetectBtn.addEventListener("click", async () => {
           await loadSkills(true);
           const count = (state.skillsSnapshot?.agents ?? []).filter((a) => a.detected).length;
           showToast(t("obAgentsToastRedetected", { count }));
         });
-        headerActions.push(redetectBtn);
 
         if (state.skillsLastBackups.length > 0) {
           for (const bk of state.skillsLastBackups) {
-            const notice = node("div", "ob-backup-notice",
-              node("span", "ob-backup-notice__icon", createIcon("check")),
-              node("span", "",
-                t("obAgentsBackupNotice", { path: "" }),
-                node("code", "", bk.backupPath),
-              ),
+            const notice = node("div", "al-st-inline-notice al-st-inline-notice--pass",
+              createIcon("check"),
+              node("span", "", t("obAgentsBackupNotice", { path: "" }), node("code", "", bk.backupPath)),
             );
             notice.setAttribute("role", "status");
             notice.dataset.obBackupNotice = bk.agent;
             notice.dataset.backupPath = bk.backupPath;
-            paneBody.append(notice);
+            paneCol.append(notice);
           }
         }
 
         if (failedMap.size > 0) {
-          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"),
+          const retryBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"),
             t("obAgentsRetryFailed", { count: failedMap.size }));
           retryBtn.type = "button";
           retryBtn.disabled = state.skillsBusy;
           retryBtn.addEventListener("click", () => void installSelectedSkills([...failedMap.keys()]));
-          paneBody.append(buildBanner("fail", "alert", t("stAgentsPartialFailTitle"), t("stAgentsPartialFailDesc"), [retryBtn]));
-        } else if (outdatedCount > 0) {
-          paneBody.append(buildBanner(
-            "info",
-            "info",
-            t("stAgentsUpdateBannerTitle", { version: bundledVer }),
-            t("stAgentsUpdateBannerDesc", { count: outdatedCount }),
-          ));
+          const failRow = node("div", "al-st-row",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stAgentsPartialFailTitle")),
+              node("div", "al-st-row__sub", t("stAgentsPartialFailDesc")),
+            ),
+            node("div", "al-st-row__ctl", retryBtn),
+          );
+          failRow.setAttribute("role", "alert");
+          paneCol.append(failRow);
         }
 
-        // Mandatory shared skill path row (always checked & disabled)
+        // Section 1: Shared skill path
         const sharedErr = failedMap.get(SHARED_SKILL_ID) || shared?.error || null;
-        let sharedBadge;
-        if (sharedErr || shared?.status === "error") sharedBadge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
-        else if (shared?.status === "up_to_date") sharedBadge = buildBadge("pass", "check", `${t("obAgentsStatusInstalled")} · ${formatVersion(shared.installedVersion || bundledVer)}`);
-        else if (shared?.status === "outdated") sharedBadge = buildBadge("accent", null, shared.installedVersion ? `${t("obAgentsStatusOutdated")} · ${formatVersion(shared.installedVersion)}` : t("obAgentsStatusOutdated"));
-        else if (shared?.status === "custom") sharedBadge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
-        else sharedBadge = buildBadge("accent", null, t("obAgentsSharedDefaultBadge"));
-
         const sharedCb = node("input", "al-check");
         sharedCb.type = "checkbox";
         sharedCb.checked = true;
@@ -4295,100 +5681,114 @@
         sharedCb.dataset.sharedSkill = "true";
         sharedCb.setAttribute("aria-label", t("obAgentsSharedTitle"));
 
-        const sharedMain = node("div", "al-row__main",
-          node("div", "al-row__title", node("span", "ob-shared-icon", createIcon("sparkles")), t("obAgentsSharedTitle")),
-          node("div", "al-row__sub", node("span", "al-inline-code", shared?.displayPath || "~/.agents/skills")),
+        const sharedSub = node("div", "al-st-row__sub",
+          document.createTextNode(`${t("obAgentsSharedDefaultBadge")} · `),
+          node("code", "", shared?.displayPath || "~/.agents/skills"),
         );
-        if (sharedErr) sharedMain.append(node("div", "al-row__error", sharedErr));
-        else if (shared?.status === "custom") sharedMain.append(node("div", "al-row__sub", t("obAgentsCustomHint")));
+        const sharedMain = node("div", "al-st-row__main",
+          node("div", "al-st-row__title", t("obAgentsSharedTitle")),
+          sharedSub,
+          shared?.status === "custom" ? node("div", "al-st-row__sub", t("obAgentsCustomHint")) : null,
+        );
 
-        const sharedEnd = node("div", "al-row__end", sharedBadge);
+        const sharedCtl = node("div", "al-st-row__ctl");
         if (sharedErr) {
-          const retrySharedBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("obRetry"));
+          sharedCtl.append(buildSettingsStatus("bad", t("obAgentsStatusFailed")));
+          const retrySharedBtn = node("button", "al-btn", t("obRetry"));
           retrySharedBtn.type = "button";
           retrySharedBtn.disabled = state.skillsBusy;
           retrySharedBtn.dataset.retryAgent = SHARED_SKILL_ID;
           retrySharedBtn.addEventListener("click", () => void installSelectedSkills([SHARED_SKILL_ID]));
-          sharedEnd.append(retrySharedBtn);
+          sharedCtl.append(retrySharedBtn);
         } else if (shared && shared.status !== "up_to_date") {
-          const sharedActionBtn = node("button", "al-btn al-btn--outline al-btn--sm",
+          const sharedActionBtn = node("button", "al-btn",
             shared.status === "outdated" ? t("stAgentsUpdateSharedCta") : t("stAgentsInstallSharedCta"));
           sharedActionBtn.type = "button";
+          sharedActionBtn.dataset.focusKey = "st-agents-shared-action";
           sharedActionBtn.disabled = state.skillsBusy;
           sharedActionBtn.addEventListener("click", () => void installSelectedSkills([SHARED_SKILL_ID]));
-          sharedEnd.append(sharedActionBtn);
+          sharedCtl.append(sharedActionBtn);
+        } else {
+          sharedCtl.append(buildSettingsStatus("ok", `${t("obAgentsStatusInstalled")} · ${formatVersion(shared?.installedVersion || bundledVer)}`));
         }
 
-        const sharedRowEl = node("div", "al-row al-row--shared", sharedCb, sharedMain, sharedEnd);
+        const sharedRowEl = node("div", "al-st-row al-st-row--lead",
+          sharedCb,
+          sharedMain,
+          sharedCtl,
+          sharedErr ? node("div", "al-st-row__err", createIcon("alert"), node("span", "", sharedErr)) : null,
+        );
         sharedRowEl.dataset.sharedSkillRow = "true";
-        paneBody.append(
-          node("div", "",
-            node("div", "al-group-header", node("p", "al-group-title", t("stAgentsSharedGroupTitle"))),
-            node("div", "al-group", sharedRowEl),
-          ),
+
+        paneCol.append(
+          buildSettingsSection(t("stAgentsSharedGroupTitle"), node("div", "al-st-rows", sharedRowEl)),
         );
 
-        const formatSettingsSub = (agent) => {
-          if (agent.usesSharedPathOnly) return t("obAgentsSharedCoveredOnly");
-          if (agent.supportsSharedSkills) {
-            return agent.id === "kiro"
-              ? t("obAgentsSharedSupportedKiroSub", { path: agent.displayPath })
-              : t("obAgentsSharedSupportedSub", { path: agent.displayPath });
-          }
-          return t("obAgentsDedicatedSub", { path: agent.displayPath });
-        };
-
         const renderSettingsAgentRow = (agent) => {
-          const checked = state.skillsSelected.has(agent.id);
+          const locked = Boolean(agent.usesSharedPathOnly);
+          const checked = !locked && state.skillsSelected.has(agent.id);
           const rowErr = failedMap.get(agent.id) || agent.error;
-          let badge;
-          if (rowErr || agent.status === "error") badge = buildBadge("fail", "alert", t("obAgentsStatusFailed"));
-          else if (agent.status === "up_to_date") badge = buildBadge("pass", "check", `${t("obAgentsStatusInstalled")} · ${formatVersion(agent.installedVersion || bundledVer)}`);
-          else if (agent.status === "outdated") badge = buildBadge("accent", null, agent.installedVersion ? `${t("obAgentsStatusOutdated")} · ${formatVersion(agent.installedVersion)}` : t("obAgentsStatusOutdated"));
-          else if (agent.status === "custom") badge = buildBadge("fail", "alert", t("obAgentsStatusCustom"));
-          else if (!agent.detected) badge = buildBadge("skip", null, t("obAgentsStatusNotDetected"));
-          else badge = buildBadge("skip", null, t("obAgentsStatusReady"));
+
+          let statusNode;
+          if (rowErr || agent.status === "error") statusNode = buildSettingsStatus("bad", t("obAgentsStatusFailed"));
+          else if (agent.status === "up_to_date") statusNode = buildSettingsStatus("ok", `${t("obAgentsStatusInstalled")} · ${formatVersion(agent.installedVersion || bundledVer)}`);
+          else if (agent.status === "outdated") statusNode = buildSettingsStatus("new", agent.installedVersion ? `${t("obAgentsStatusOutdated")} · ${formatVersion(agent.installedVersion)}` : t("obAgentsStatusOutdated"));
+          else if (agent.status === "custom") statusNode = buildSettingsStatus("bad", t("obAgentsStatusCustom"));
+          else if (!agent.detected) statusNode = buildSettingsStatus("idle", t("obAgentsStatusNotDetected"));
+          else statusNode = buildSettingsStatus("idle", t("obAgentsStatusReady"));
 
           const cb = node("input", "al-check");
           cb.type = "checkbox";
           cb.checked = checked;
+          cb.disabled = locked;
           cb.dataset.agentId = agent.id;
           cb.setAttribute("aria-label", agent.name);
-          cb.addEventListener("change", () => {
-            if (document.activeElement !== cb) {
-              cb.focus({ preventScroll: true });
-            }
-            if (cb.checked) state.skillsSelected.add(agent.id);
-            else {
-              state.skillsSelected.delete(agent.id);
-              state.skillsForceOverwriteTargets.delete(agent.id);
-            }
-            render();
-          });
+          if (!locked) {
+            cb.addEventListener("change", () => {
+              if (document.activeElement !== cb) {
+                cb.focus({ preventScroll: true });
+              }
+              if (cb.checked) state.skillsSelected.add(agent.id);
+              else {
+                state.skillsSelected.delete(agent.id);
+                state.skillsForceOverwriteTargets.delete(agent.id);
+              }
+              render();
+            });
+          }
 
-          const main = node("div", "al-row__main",
-            node("div", "al-row__title", createAgentMark(agent.id), agent.name),
-            node("div", "al-row__sub", formatSettingsSub(agent)),
+          const infoCol = node("div", "al-st-row__main",
+            node("div", "al-st-row__title", agent.name),
+            formatSettingsAgentSub(agent),
+            agent.status === "custom" ? node("div", "al-st-row__sub", t("obAgentsCustomHint")) : null,
           );
-          if (rowErr) main.append(node("div", "al-row__error", rowErr));
-          else if (agent.status === "custom") main.append(node("div", "al-row__sub", t("obAgentsCustomHint")));
 
-          const end = node("div", "al-row__end", badge);
+          const leadIco = node("div", "al-st-lead-ico", createAgentMark(agent.id), infoCol);
+
+          const end = node("div", "al-st-row__ctl", statusNode);
           if (rowErr) {
-            const retryOne = node("button", "al-btn al-btn--outline al-btn--sm", t("obRetry"));
+            const retryOne = node("button", "al-btn", t("obRetry"));
             retryOne.type = "button";
             retryOne.disabled = state.skillsBusy;
             retryOne.dataset.retryAgent = agent.id;
-            retryOne.addEventListener("click", () => void installSelectedSkills([agent.id]));
+            retryOne.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              void installSelectedSkills([agent.id]);
+            });
             end.append(retryOne);
           }
 
-          return node("label", `al-row al-row--selectable${checked ? " al-row--selected" : ""}`, cb, main, end);
+          return node("label", `al-st-row al-st-row--lead${locked ? "" : " al-st-row--interactive"}`,
+            cb,
+            leadIco,
+            end,
+            rowErr ? node("div", "al-st-row__err", createIcon("alert"), node("span", "", rowErr)) : null,
+          );
         };
 
-        const selectableAgents = activeAgents.length > 0 ? activeAgents : agents;
+        const selectableAgents = (activeAgents.length > 0 ? activeAgents : agents).filter((a) => !a.usesSharedPathOnly);
         const allSelected = selectableAgents.length > 0 && selectableAgents.every((a) => state.skillsSelected.has(a.id));
-        const toggleAllBtn = node("button", "al-btn al-btn--quiet al-btn--sm",
+        const toggleAllBtn = node("button", "al-btn al-btn--plain",
           allSelected ? t("obAgentsDeselectAll") : t("obAgentsSelectAll"));
         toggleAllBtn.type = "button";
         toggleAllBtn.dataset.stSelectAllAgents = "true";
@@ -4405,27 +5805,48 @@
         });
 
         if (activeAgents.length > 0) {
-          const activeGroup = node("div", "al-group", ...activeAgents.map(renderSettingsAgentRow));
-          paneBody.append(
-            node("div", "",
-              node("div", "al-group-header",
-                node("p", "al-group-title", t("stAgentsGroupTitle", { count: activeAgents.length, version: bundledVer })),
-                toggleAllBtn,
-              ),
-              activeGroup,
+          paneCol.append(
+            buildSettingsSection(
+              t("stAgentsGroupTitle", { count: activeAgents.length, version: bundledVer }),
+              node("div", "al-st-rows", ...activeAgents.map(renderSettingsAgentRow)),
+              { aux: [toggleAllBtn, redetectBtn] },
             ),
           );
         }
 
         if (undetectedAgents.length > 0) {
-          const undetectedGroup = node("div", "al-group", ...undetectedAgents.map(renderSettingsAgentRow));
-          paneBody.append(
-            node("div", "",
-              node("div", "al-group-header",
-                node("p", "al-group-title", t("obAgentsUndetectedGroup")),
-                activeAgents.length === 0 ? toggleAllBtn : null,
-              ),
-              undetectedGroup,
+          const expanded = Boolean(state.stUndetectedExpanded);
+          const panelId = "al-st-undetected-panel";
+          const moreBtn = node("button", "al-st-more",
+            node("span", "al-st-more__chev", createIcon("chevron")),
+            node("span", "", expanded ? t("stAgentsShowLess") : t("stAgentsShowMore", { count: undetectedAgents.length })),
+          );
+          moreBtn.type = "button";
+          moreBtn.dataset.stUndetectedToggle = "true";
+          moreBtn.setAttribute("aria-expanded", String(expanded));
+          moreBtn.setAttribute("aria-controls", panelId);
+          moreBtn.addEventListener("click", () => {
+            state.stUndetectedExpanded = !state.stUndetectedExpanded;
+            render();
+          });
+
+          const morePanel = node("div", "al-st-more-panel", ...undetectedAgents.map(renderSettingsAgentRow));
+          morePanel.id = panelId;
+          morePanel.hidden = !expanded;
+
+          paneCol.append(
+            buildSettingsSection(
+              t("obAgentsUndetectedGroup"),
+              node("div", "al-st-rows", moreBtn, morePanel),
+              { aux: activeAgents.length === 0 ? [toggleAllBtn, redetectBtn] : null },
+            ),
+          );
+        } else if (activeAgents.length === 0) {
+          paneCol.append(
+            buildSettingsSection(
+              t("stAgentsGroupTitle", { count: 0, version: bundledVer }),
+              node("div", "al-st-rows"),
+              { aux: [redetectBtn] },
             ),
           );
         }
@@ -4457,20 +5878,22 @@
             }
             render();
           });
-          paneBody.append(
-            node("div", "al-group",
-              node("label", "al-row al-row--selectable",
-                forceCheck,
-                node("div", "al-row__main",
-                  node("div", "al-row__title", t("obAgentsForceOverwrite")),
-                  node("div", "al-row__sub", t("obAgentsForceScope", { targets: customConsentTargets.map((i) => i.label).join(", ") })),
+          paneCol.append(
+            node("div", "al-st-sec",
+              node("div", "al-st-rows",
+                node("label", "al-st-row al-st-row--lead al-st-row--interactive",
+                  forceCheck,
+                  node("div", "al-st-row__main",
+                    node("div", "al-st-row__title", t("obAgentsForceOverwrite")),
+                    node("div", "al-st-row__sub", t("obAgentsForceScope", { targets: customConsentTargets.map((i) => i.label).join(", ") })),
+                  ),
                 ),
               ),
             ),
           );
         }
 
-        const selectedIds = agents.filter((a) => state.skillsSelected.has(a.id)).map((a) => a.id);
+        const selectedIds = agents.filter((a) => !a.usesSharedPathOnly && state.skillsSelected.has(a.id)).map((a) => a.id);
         const sharedNeedsInstall = Boolean(shared && shared.status !== "up_to_date");
         const submitTargets = [];
         if (sharedNeedsInstall) submitTargets.push(SHARED_SKILL_ID);
@@ -4480,36 +5903,45 @@
           submitTargets.push(id);
         }
         const hasOutdatedOrMissing = sharedNeedsInstall ||
-          agents.some((a) => state.skillsSelected.has(a.id) && (a.status === "outdated" || a.status === "not_installed"));
-        const useProminent = failedMap.size === 0 && outdatedCount > 0 && submitTargets.length > 0;
-        const submitBtn = node("button", `al-btn${useProminent ? " al-btn--prominent" : ""}`,
+          agents.some((a) => !a.usesSharedPathOnly && state.skillsSelected.has(a.id) && (a.status === "outdated" || a.status === "not_installed"));
+        const submitBtn = node("button", "al-btn al-btn--prominent",
           hasOutdatedOrMissing
             ? t("stAgentsUpdateSelected", { count: submitTargets.length })
             : t("stAgentsReinstallSelected", { count: submitTargets.length }),
         );
         submitBtn.type = "button";
+        submitBtn.dataset.stAgentsApply = "true";
+        submitBtn.dataset.focusKey = "st-agents-submit";
         submitBtn.disabled = state.skillsBusy || submitTargets.length === 0;
         submitBtn.addEventListener("click", () => void installSelectedSkills(submitTargets));
-        paneBody.append(node("div", "al-actions-end", submitBtn));
+
+        paneFooter = node("div", "al-settings-pane-footer",
+          node("span", "al-settings-pane-footer__sel", t("stAgentsSelectedCount", { count: submitTargets.length })),
+          node("div", "al-actions-end", submitBtn),
+        );
       }
 
       // ── Tab: Test Devices ──
       else if (state.settingsTab === "devices") {
-        paneTitle = t("stNavDevices");
         const names = presetNamesFromData();
         const mobiles = mobileTargetsFromData();
 
-        const rescanBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("refresh"), t("stDevicesRescan"));
+        const rescanBtn = node("button", "al-btn", createIcon("refresh"), t("stDevicesRescan"));
         rescanBtn.type = "button";
+        rescanBtn.dataset.focusKey = "st-devices-rescan";
         rescanBtn.disabled = state.devicesBusy;
         rescanBtn.addEventListener("click", async () => {
           await loadDevices(false);
           showToast(t("stDevicesRescanToast"));
         });
-        headerActions.push(rescanBtn);
 
-        const openEditor = (existingName) => {
+        const openEditor = (existingName, openerKey = null) => {
+          if (state.stDevicesMode !== "edit") {
+            const currentPane = overlayEl?.querySelector(".al-settings-pane-body");
+            savedDevicesListScroll = currentPane ? Math.max(0, currentPane.scrollTop) : 0;
+          }
           state.stDevicesMode = "edit";
+          state.stEditorOpenerKey = openerKey;
           state.devicesError = null;
           state.stOverwriteConflictName = null;
           if (existingName && state.deviceData?.presets?.[existingName]) {
@@ -4527,13 +5959,15 @@
             state.stEditInitialAppDefault = state.stEditAppDefault;
             state.stEditInitialWebDefault = state.stEditWebDefault;
           } else {
-            const initialMobiles = mobiles.filter((d) => d.booted).slice(0, 2).map(sanitizePresetTarget);
+            const currentMobiles = mobileTargetsFromData();
+            const currentNames = presetNamesFromData();
+            const initialMobiles = currentMobiles.filter((d) => d.booted).slice(0, 2).map(sanitizePresetTarget);
             state.stEditingOriginalName = null;
             state.stEditName = "";
             state.stEditTargetCatalog = new Map(initialMobiles.map((target) => [targetKey(target), target]));
             state.stEditSelectedTargetKeys = [...state.stEditTargetCatalog.keys()];
             state.stEditWebWidths = [375, 1440];
-            const autoDef = names.length === 0;
+            const autoDef = currentNames.length === 0;
             state.stEditAppDefault = autoDef;
             state.stEditWebDefault = autoDef;
             state.stEditInitialAppDefault = false;
@@ -4541,60 +5975,70 @@
           }
           state.stEditCustomWidth = "";
           render();
+          overlayEl?.querySelector("#al-st-preset-name")?.focus?.({ preventScroll: true });
         };
 
-        if (state.stDevicesMode !== "edit") {
-          const newBtn = node("button", "al-btn al-btn--sm", createIcon("plus"), t("stDevicesNewPreset"));
-          newBtn.type = "button";
-          newBtn.addEventListener("click", () => openEditor(null));
-          headerActions.push(newBtn);
-        }
+        const newBtn = node("button", "al-btn", createIcon("plus"), t("stDevicesNewPreset"));
+        newBtn.type = "button";
+        newBtn.dataset.focusKey = "st-devices-new";
+        newBtn.addEventListener("click", () => openEditor(null, "st-devices-new"));
 
         if (state.devicesError) {
-          paneBody.append(buildBanner("fail", "alert", null, state.devicesError));
+          const errLine = node("div", "al-st-row__err", createIcon("alert"), node("span", "", state.devicesError));
+          errLine.setAttribute("role", "alert");
+          paneCol.append(node("div", "al-st-sec", errLine));
         }
 
         if (state.stDevicesMode === "edit") {
           const saveSettingsPreset = async (allowOverwrite) => {
             const nextName = (state.stEditName || "").trim() || t("obDevicesDefaultPresetName");
             const isNew = state.stEditingOriginalName === null;
+            const isRename = Boolean(state.stEditingOriginalName && state.stEditingOriginalName !== nextName);
             if (isNew && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, nextName)) {
               state.stOverwriteConflictName = nextName;
               state.devicesError = null;
               render();
               return;
             }
+            const editedPreset = buildEditorPresetPayload(
+              state.stEditSelectedTargetKeys,
+              state.stEditTargetCatalog,
+              state.stEditWebWidths,
+            );
+            const defaultScopes = {};
+            if (state.stEditAppDefault !== state.stEditInitialAppDefault) {
+              defaultScopes.app = state.stEditAppDefault;
+            }
+            if (state.stEditWebDefault !== state.stEditInitialWebDefault) {
+              defaultScopes.web = state.stEditWebDefault;
+            }
+            const hasDefaultScopeChanges = Object.keys(defaultScopes).length > 0;
             state.devicesBusy = true;
             state.devicesError = null;
             render();
+            let saved = false;
             try {
-              if (state.stEditingOriginalName && state.stEditingOriginalName !== nextName) {
+              if (isRename) {
                 await sendDeviceChange({
                   action: "rename",
                   name: state.stEditingOriginalName,
                   newName: nextName,
+                  preset: editedPreset,
+                  ...(hasDefaultScopeChanges ? { defaultScopes } : {}),
+                });
+              } else {
+                await sendDeviceChange({
+                  action: "save",
+                  name: nextName,
+                  preset: editedPreset,
+                  createOnly: isNew && !allowOverwrite,
+                  ...(hasDefaultScopeChanges ? { defaultScopes } : {}),
                 });
               }
-              await sendDeviceChange({
-                action: "save",
-                name: nextName,
-                preset: buildEditorPresetPayload(
-                  state.stEditSelectedTargetKeys,
-                  state.stEditTargetCatalog,
-                  state.stEditWebWidths,
-                ),
-                createOnly: isNew && !allowOverwrite,
-              });
-              await applyEditedPlatformDefaults(
-                nextName,
-                state.stEditAppDefault,
-                state.stEditWebDefault,
-                state.stEditInitialAppDefault,
-                state.stEditInitialWebDefault,
-              );
               state.stOverwriteConflictName = null;
               state.stDevicesMode = "list";
               state.stSelectedPresetName = nextName;
+              saved = true;
               showToast(t("obDevicesToastSaved", { name: nextName }));
             } catch (err) {
               if (err?.status === 409 && isNew && !allowOverwrite && Object.hasOwn(state.deviceData?.presets ?? {}, nextName)) {
@@ -4606,22 +6050,17 @@
             } finally {
               state.devicesBusy = false;
               render();
+              if (saved) {
+                const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
+                const editTarget = overlayEl?.querySelector(`button[data-focus-key="st-preset-edit:${esc(nextName)}"]`);
+                if (editTarget && typeof editTarget.focus === "function") {
+                  editTarget.focus({ preventScroll: true });
+                } else {
+                  focusSettingsTabButton("devices");
+                }
+              }
             }
           };
-
-          if (state.stOverwriteConflictName) {
-            const overwriteBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("obDevicesOverwriteCta"));
-            overwriteBtn.type = "button";
-            overwriteBtn.disabled = state.devicesBusy;
-            overwriteBtn.addEventListener("click", () => void saveSettingsPreset(true));
-            paneBody.append(buildBanner(
-              "fail",
-              "alert",
-              null,
-              t("obDevicesNameConflict", { name: state.stOverwriteConflictName }),
-              [overwriteBtn],
-            ));
-          }
 
           const nameInput = node("input", "al-input al-input--name");
           nameInput.id = "al-st-preset-name";
@@ -4635,11 +6074,12 @@
               render();
             }
           });
-          const nameLabel = node("label", "al-row__title", t("obDevicesPresetNameLabel"));
+          const nameLabel = node("label", "al-st-row__title", t("obDevicesPresetNameLabel"));
           nameLabel.htmlFor = "al-st-preset-name";
 
           const appDefSwitch = node("button", "al-switch");
           appDefSwitch.type = "button";
+          appDefSwitch.dataset.focusKey = "st-edit-app-default";
           appDefSwitch.setAttribute("role", "switch");
           appDefSwitch.setAttribute("aria-checked", String(state.stEditAppDefault));
           appDefSwitch.setAttribute("aria-label", t("stDevicesDefaultAppLabel"));
@@ -4647,31 +6087,54 @@
 
           const webDefSwitch = node("button", "al-switch");
           webDefSwitch.type = "button";
+          webDefSwitch.dataset.focusKey = "st-edit-web-default";
           webDefSwitch.setAttribute("role", "switch");
           webDefSwitch.setAttribute("aria-checked", String(state.stEditWebDefault));
           webDefSwitch.setAttribute("aria-label", t("stDevicesDefaultWebLabel"));
           webDefSwitch.addEventListener("click", () => { state.stEditWebDefault = !state.stEditWebDefault; render(); });
 
-          const editGroup = node("div", "al-group",
-            node("div", "al-row",
-              node("div", "al-row__main", nameLabel),
-              node("div", "al-row__end", nameInput),
+          let conflictRow = null;
+          if (state.stOverwriteConflictName) {
+            const overwriteBtn = node("button", "al-btn al-btn--danger", t("obDevicesOverwriteCta"));
+            overwriteBtn.type = "button";
+            overwriteBtn.dataset.focusKey = "st-edit-overwrite";
+            overwriteBtn.disabled = state.devicesBusy;
+            overwriteBtn.addEventListener("click", () => void saveSettingsPreset(true));
+            conflictRow = node("div", "al-st-row",
+              node("div", "al-st-row__err", createIcon("alert"), node("span", "", t("obDevicesNameConflict", { name: state.stOverwriteConflictName }))),
+              node("div", "al-st-row__ctl", overwriteBtn),
+            );
+            conflictRow.setAttribute("role", "alert");
+            conflictRow.dataset.stOverwriteConflict = "true";
+          }
+
+          const editRows = node("div", "al-st-rows",
+            node("div", "al-st-row",
+              node("div", "al-st-row__main", nameLabel),
+              node("div", "al-st-row__ctl", nameInput),
             ),
-            node("div", "al-row",
-              node("div", "al-row__main", node("div", "al-row__title", t("stDevicesDefaultAppLabel"))),
-              node("div", "al-row__end", appDefSwitch),
+            conflictRow,
+            node("div", "al-st-row al-st-row--keep",
+              node("div", "al-st-row__main", node("div", "al-st-row__title", t("stDevicesDefaultAppLabel"))),
+              node("div", "al-st-row__ctl", appDefSwitch),
             ),
-            node("div", "al-row",
-              node("div", "al-row__main", node("div", "al-row__title", t("stDevicesDefaultWebLabel"))),
-              node("div", "al-row__end", webDefSwitch),
+            node("div", "al-st-row al-st-row--keep",
+              node("div", "al-st-row__main", node("div", "al-st-row__title", t("stDevicesDefaultWebLabel"))),
+              node("div", "al-st-row__ctl", webDefSwitch),
             ),
           );
+
+          paneCol.append(buildSettingsSection(
+            state.stEditingOriginalName ? t("stDevicesEdit") : t("stDevicesNewPreset"),
+            editRows,
+            { aux: [rescanBtn] },
+          ));
 
           const discoveredByKey = new Map(mobiles.map((d) => [targetKey(d), d]));
           const offlineSaved = [...state.stEditTargetCatalog.values()].filter((saved) => !discoveredByKey.has(targetKey(saved)));
 
           if (mobiles.length > 0 || offlineSaved.length > 0) {
-            const mChips = node("div", "al-chip-wrap al-chip-wrap--bordered");
+            const mChips = node("div", "al-st-chip-wrap");
             for (const dev of mobiles) {
               const key = targetKey(dev);
               const activeChip = state.stEditSelectedTargetKeys.includes(key);
@@ -4680,6 +6143,7 @@
                 `${dev.device} · ${dev.os}`,
               );
               chip.type = "button";
+              chip.dataset.focusKey = `st-edit-mobile:${key}`;
               chip.setAttribute("aria-pressed", String(activeChip));
               chip.addEventListener("click", () => {
                 if (activeChip) {
@@ -4700,6 +6164,7 @@
                 `${saved.device} · ${saved.os} (${t("stDevicesOfflineBadge")})`,
               );
               chip.type = "button";
+              chip.dataset.focusKey = `st-edit-mobile:${key}`;
               chip.setAttribute("aria-pressed", String(activeChip));
               chip.addEventListener("click", () => {
                 if (activeChip) {
@@ -4711,12 +6176,7 @@
               });
               mChips.append(chip);
             }
-            editGroup.append(
-              node("div", "al-row",
-                node("div", "al-row__main", node("div", "al-row__title", t("obDevicesMobileGroup"))),
-              ),
-              mChips,
-            );
+            paneCol.append(buildSettingsSection(t("obDevicesMobileGroup"), node("div", "al-st-rows", mChips)));
           }
 
           const allWidths = [...new Set([...STANDARD_WIDTHS, ...state.stEditWebWidths])].sort((a, b) => a - b);
@@ -4728,6 +6188,7 @@
               `${w}px`,
             );
             chip.type = "button";
+            chip.dataset.focusKey = `st-edit-web-width:${w}`;
             chip.setAttribute("aria-pressed", String(activeChip));
             chip.addEventListener("click", () => {
               if (activeChip) state.stEditWebWidths = state.stEditWebWidths.filter((x) => x !== w);
@@ -4738,13 +6199,15 @@
           }
           const customInput = node("input", "al-input al-input--sm");
           customInput.type = "number";
+          customInput.dataset.focusKey = "st-edit-custom-width";
           customInput.min = "240";
           customInput.max = "3840";
           customInput.placeholder = t("obDevicesCustomWidthPlaceholder");
           customInput.value = state.stEditCustomWidth;
           customInput.addEventListener("input", () => { state.stEditCustomWidth = customInput.value; });
-          const addBtn = node("button", "al-btn al-btn--outline al-btn--sm", createIcon("plus"), t("obDevicesAddWidth"));
+          const addBtn = node("button", "al-btn", createIcon("plus"), t("obDevicesAddWidth"));
           addBtn.type = "button";
+          addBtn.dataset.focusKey = "st-edit-add-width";
           addBtn.addEventListener("click", () => {
             const val = Number.parseInt(state.stEditCustomWidth, 10);
             if (!Number.isInteger(val) || val < 240 || val > 3840) {
@@ -4758,63 +6221,70 @@
             render();
           });
 
-          editGroup.append(
-            node("div", "al-row",
-              node("div", "al-row__main", node("div", "al-row__title", t("obDevicesWebWidthsGroup"))),
-            ),
-            node("div", "al-chip-bar al-chip-wrap--bordered",
-              wChips,
-              node("div", "al-inline-actions", customInput, addBtn),
+          paneCol.append(
+            buildSettingsSection(
+              t("obDevicesWebWidthsGroup"),
+              node("div", "al-st-rows",
+                node("div", "al-st-chip-bar", wChips, node("div", "al-inline-actions", customInput, addBtn)),
+              ),
             ),
           );
 
           const cancelBtn = node("button", "al-btn", t("stDevicesCancel"));
           cancelBtn.type = "button";
-          cancelBtn.addEventListener("click", () => {
-            state.stOverwriteConflictName = null;
-            state.stDevicesMode = "list";
-            render();
-          });
+          cancelBtn.dataset.focusKey = "st-edit-cancel";
+          cancelBtn.addEventListener("click", () => cancelDevicesEditor());
 
           const totalEditTargets = state.stEditSelectedTargetKeys.length + state.stEditWebWidths.length;
           const saveBtn = node("button", "al-btn al-btn--prominent", t("stDevicesSaveChanges"));
           saveBtn.type = "button";
+          saveBtn.dataset.focusKey = "st-edit-save";
           saveBtn.disabled = state.devicesBusy || totalEditTargets === 0;
           saveBtn.addEventListener("click", () => void saveSettingsPreset(false));
 
-          paneBody.append(editGroup, node("div", "al-actions-end", cancelBtn, saveBtn), buildSharedPresetNotice());
+          paneCol.append(
+            node("div", "al-actions-end al-st-edit-actions", cancelBtn, saveBtn),
+            buildSettingsSharedPresetFootnote(),
+          );
         } else if (state.devicesBusy && !state.deviceData) {
-          paneBody.append(
-            node("div", "al-group",
-              node("div", "al-row",
-                node("div", "al-row__main", node("div", "al-row__title", t("loading"))),
+          paneCol.append(
+            buildSettingsSection(
+              t("stNavDevices"),
+              node("div", "al-st-rows",
+                node("div", "al-st-row", node("div", "al-st-row__main", node("div", "al-st-row__title", t("loading")))),
               ),
+              { aux: [rescanBtn, newBtn] },
             ),
-            buildSharedPresetNotice(),
+            buildSettingsSharedPresetFootnote(),
           );
         } else if (names.length === 0) {
-          const createFirstBtn = node("button", "al-btn al-btn--prominent", createIcon("plus"), t("stDevicesCreateFirst"));
+          const createFirstBtn = node("button", "al-btn al-btn--prominent al-st-empty__cta", createIcon("plus"), t("stDevicesCreateFirst"));
           createFirstBtn.type = "button";
-          createFirstBtn.addEventListener("click", () => openEditor(null));
-          paneBody.append(
-            node("div", "al-empty-box",
-              node("div", "al-empty-box__icon", createIcon("devices")),
-              node("h2", "al-empty-box__title", t("stDevicesEmptyTitle")),
-              node("p", "al-empty-box__desc", t("stDevicesEmptyDesc")),
-              createFirstBtn,
+          createFirstBtn.dataset.focusKey = "st-devices-create-first";
+          createFirstBtn.addEventListener("click", () => openEditor(null, "st-devices-create-first"));
+          paneCol.append(
+            buildSettingsSection(
+              t("obDevicesReuseListLabel"),
+              node("div", "al-st-empty",
+                node("div", "al-st-empty__icon", createIcon("devices")),
+                node("h2", "al-st-empty__title", t("stDevicesEmptyTitle")),
+                node("p", "al-st-empty__desc", t("stDevicesEmptyDesc")),
+                createFirstBtn,
+              ),
+              { aux: [rescanBtn, newBtn] },
             ),
-            buildSharedPresetNotice(),
+            buildSettingsSharedPresetFootnote(),
           );
         } else {
           const config = state.deviceData;
-          const group = node("div", "al-group");
+          const listRows = node("div", "al-st-rows");
           for (const name of names) {
             const p = config.presets[name];
             const defLabel = defaultBadgeLabel(config, name);
             const isDef = Boolean(defLabel);
 
-            const titleEl = node("div", "al-row__title", name);
-            if (defLabel) titleEl.append(buildBadge("accent", null, defLabel));
+            const titleEl = node("div", "al-st-row__title", name);
+            if (defLabel) titleEl.append(buildSettingsStatus("new", defLabel));
 
             const devSummary = p.targets?.length
               ? p.targets.map((d) => `${d.device} · ${d.os}`).join(" · ")
@@ -4824,10 +6294,11 @@
               : "";
             const subText = webSummary ? `${devSummary}  /  ${webSummary}` : devSummary;
 
-            const end = node("div", "al-row__end");
+            const end = node("div", "al-st-row__ctl");
             if (!isDef) {
-              const defBtn = node("button", "al-btn al-btn--outline al-btn--sm", t("stDevicesSetDefault"));
+              const defBtn = node("button", "al-btn", t("stDevicesSetDefault"));
               defBtn.type = "button";
+              defBtn.dataset.focusKey = `st-preset-default:${name}`;
               defBtn.disabled = state.devicesBusy;
               defBtn.addEventListener("click", async (ev) => {
                 ev.stopPropagation();
@@ -4844,50 +6315,41 @@
               });
               end.append(defBtn);
             }
-            const editBtn = node("button", "al-btn al-btn--sm", t("stDevicesEdit"));
+            const editBtn = node("button", "al-btn", t("stDevicesEdit"));
             editBtn.type = "button";
-            editBtn.addEventListener("click", (ev) => { ev.stopPropagation(); openEditor(name); });
+            editBtn.dataset.focusKey = `st-preset-edit:${name}`;
+            editBtn.addEventListener("click", (ev) => { ev.stopPropagation(); openEditor(name, `st-preset-edit:${name}`); });
             end.append(editBtn);
 
-            const delBtn = node("button", "al-btn al-btn--danger al-btn--sm", t("stDevicesDelete"));
+            const delBtn = node("button", "al-btn al-btn--danger", t("stDevicesDelete"));
             delBtn.type = "button";
+            delBtn.dataset.presetDeleteTrigger = name;
+            delBtn.dataset.focusKey = `st-preset-delete:${name}`;
             delBtn.disabled = state.devicesBusy;
-            delBtn.addEventListener("click", async (ev) => {
+            delBtn.addEventListener("click", (ev) => {
               ev.stopPropagation();
-              state.devicesBusy = true;
-              try {
-                await sendDeviceChange({ action: "delete", name });
-                showToast(t("stDevicesDeletedToast", { name }));
-              } catch (err) {
-                state.devicesError = String(err?.message ?? err);
-              } finally {
-                state.devicesBusy = false;
-                render();
-              }
+              openPresetDeleteConfirm(name);
             });
             end.append(delBtn);
 
-            const row = node("div", `al-row al-row--selectable${state.stSelectedPresetName === name ? " al-row--selected" : ""}`,
-              node("div", "al-row__main", titleEl, node("div", "al-row__sub", subText)),
+            const row = node("div", `al-st-row al-st-row--interactive${state.stSelectedPresetName === name ? " al-st-row--selected" : ""}`,
+              node("div", "al-st-row__main", titleEl, node("div", "al-st-row__sub", subText)),
               end,
             );
+            row.dataset.presetRow = name;
             row.addEventListener("click", () => { state.stSelectedPresetName = name; render(); });
-            group.append(row);
+            listRows.append(row);
           }
 
-          paneBody.append(
-            node("div", "",
-              node("div", "al-group-header", node("p", "al-group-title", t("stDevicesListTitle", { count: names.length }))),
-              group,
-            ),
-            buildSharedPresetNotice(),
+          paneCol.append(
+            buildSettingsSection(t("stDevicesListTitle", { count: names.length }), listRows, { aux: [rescanBtn, newBtn] }),
+            buildSettingsSharedPresetFootnote(),
           );
         }
       }
 
       // ── Tab: Updates ──
       else if (state.settingsTab === "updates") {
-        paneTitle = t("stNavUpdates");
         const up = state.updaterStatus ?? {
           phase: "idle",
           currentVersion: state.appVersion,
@@ -4902,48 +6364,75 @@
           ? new Date(up.lastCheckedAt).toLocaleString()
           : t("stUpdatesNeverChecked");
 
-        const checkBtn = node("button", `al-btn${(phase === "idle" || phase === "up_to_date") && outdatedCount === 0 ? " al-btn--prominent" : ""}`,
+        const checkBtn = node("button", "al-btn",
           phase === "checking" ? t("stUpdatesChecking") : t("stUpdatesCheckCta"),
         );
         checkBtn.type = "button";
+        checkBtn.dataset.focusKey = "st-updates-check";
         checkBtn.disabled = phase === "checking" || phase === "downloading" || phase === "installing";
-        checkBtn.addEventListener("click", () => void triggerUpdateCheck());
+        checkBtn.addEventListener("click", () => void triggerUpdateCheck("st-updates-check"));
 
         const autoSwitch = node("button", "al-switch");
         autoSwitch.type = "button";
+        autoSwitch.dataset.stAutoCheckUpdates = "true";
+        autoSwitch.dataset.focusKey = "st-updates-auto-check";
         autoSwitch.setAttribute("role", "switch");
         autoSwitch.setAttribute("aria-checked", String(Boolean(up.autoCheckEnabled)));
         autoSwitch.setAttribute("aria-label", t("stUpdatesAutoTitle"));
         autoSwitch.addEventListener("click", () => void toggleAutoCheckUpdates());
 
-        paneBody.append(
-          node("div", "al-group",
-            node("div", "al-row",
-              node("div", "al-app-identity",
-                createAppIcon(44),
-                node("div", "",
-                  node("div", "al-row__title", "Alibai", node("span", "al-tag", formatVersion(up.currentVersion || state.appVersion))),
-                  node("div", "al-row__sub", t("stUpdatesAppSub", { checked: checkedLabel })),
-                ),
-              ),
-              node("div", "al-row__end",
-                phase === "up_to_date" ? buildBadge("pass", "check", t("stUpdatesLatestBadge")) : null,
-                checkBtn,
-              ),
+        const appIcon = createAppIcon(32);
+        appIcon.setAttribute("class", "al-st-appico");
+
+        const appCtl = node("div", "al-st-row__ctl");
+        if (phase === "up_to_date") {
+          appCtl.append(buildSettingsStatus("ok", t("stUpdatesLatestBadge")));
+        } else if (phase === "available" || phase === "downloading" || phase === "installing") {
+          appCtl.append(buildSettingsStatus("new", t("stBadgeNewVersion")));
+        } else if (phase === "error") {
+          appCtl.append(buildSettingsStatus("bad", t("stUpdatesErrorTitle")));
+        }
+        appCtl.append(checkBtn);
+
+        let appErr = null;
+        if (phase === "error") {
+          const retryBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obRecheck"));
+          retryBtn.type = "button";
+          retryBtn.dataset.stUpdatesRetry = "true";
+          retryBtn.dataset.focusKey = "st-updates-retry";
+          retryBtn.addEventListener("click", () => void triggerUpdateCheck("st-updates-retry"));
+          appErr = node("div", "al-st-row__extra",
+            node("div", "al-st-row__err", createIcon("alert"), node("span", "", up.error || t("stUpdatesErrorDesc"))),
+            node("div", "al-inline-actions", retryBtn),
+          );
+          appErr.setAttribute("role", "alert");
+          appErr.dataset.updaterAlert = "true";
+          appErr.dataset.updaterErrorSeq = String(state.updaterManualErrorSeq);
+        }
+
+        const appRows = node("div", "al-st-rows",
+          node("div", "al-st-row al-st-row--lead",
+            appIcon,
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", `Alibai ${up.currentVersion || state.appVersion}`),
+              node("div", "al-st-row__sub", t("stUpdatesAppSub", { checked: checkedLabel })),
             ),
-            node("div", "al-row",
-              node("div", "al-row__main",
-                node("div", "al-row__title", t("stUpdatesAutoTitle")),
-                node("div", "al-row__sub", t("stUpdatesAutoSub")),
-              ),
-              node("div", "al-row__end", autoSwitch),
+            appCtl,
+            appErr,
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stUpdatesAutoTitle")),
+              node("div", "al-st-row__sub", t("stUpdatesAutoSub")),
             ),
+            node("div", "al-st-row__ctl", autoSwitch),
           ),
         );
 
         if (phase === "available" || phase === "downloading" || phase === "installing") {
           const installBtn = node("button", "al-btn al-btn--prominent", t("stUpdatesInstallRestart"));
           installBtn.type = "button";
+          installBtn.dataset.focusKey = "st-updates-install";
           installBtn.disabled = phase !== "available";
           installBtn.addEventListener("click", () => void triggerUpdateInstall());
 
@@ -4956,14 +6445,14 @@
               ? t("stUpdatesInstalling")
               : t("stUpdatesAvailableSub", { current: up.currentVersion || state.appVersion });
 
-          const availCard = node("div", "al-group",
-            node("div", "al-row",
-              node("div", "al-row__main",
-                node("div", "al-row__title",
+          appRows.append(
+            node("div", "al-st-row",
+              node("div", "al-st-row__main",
+                node("div", "al-st-row__title",
                   t("stUpdatesAvailableTitle", { version: up.availableVersion || "" }),
-                  buildBadge("accent", null, t("stBadgeNewVersion")),
+                  buildSettingsStatus("new", t("stBadgeNewVersion")),
                 ),
-                node("div", "al-row__sub", subText),
+                node("div", "al-st-row__sub", subText),
                 phase === "downloading"
                   ? (() => {
                       const bar = node("progress", "al-progress");
@@ -4973,36 +6462,38 @@
                     })()
                   : null,
               ),
-              node("div", "al-row__end", installBtn),
+              node("div", "al-st-row__ctl", installBtn),
             ),
           );
           if (up.releaseNotes) {
-            availCard.append(
-              node("div", "al-row al-row--top",
-                node("div", "al-row__main",
-                  node("div", "al-row__title", t("stUpdatesNotesTitle")),
+            appRows.append(
+              node("div", "al-st-row",
+                node("div", "al-st-row__main",
+                  node("div", "al-st-row__title", t("stUpdatesNotesTitle")),
                   node("pre", "al-release-notes-pre", up.releaseNotes),
                 ),
               ),
             );
           }
-          paneBody.append(availCard);
-        } else if (phase === "error") {
-          const retryBtn = node("button", "al-btn al-btn--prominent al-btn--sm", createIcon("refresh"), t("obRecheck"));
-          retryBtn.type = "button";
-          retryBtn.addEventListener("click", () => void triggerUpdateCheck());
-          paneBody.append(buildBanner(
-            "fail",
-            "alert",
-            t("stUpdatesErrorTitle"),
-            up.error || t("stUpdatesErrorDesc"),
-            [retryBtn],
-          ));
-        } else if (phase === "unconfigured") {
-          paneBody.append(buildBanner("info", "info", t("stUpdatesUnconfiguredTitle"), t("stUpdatesUnconfiguredDesc")));
         }
 
-        // Outdated skill alert banner -> jumps directly to Agents tab with outdated agents pre-selected!
+        const syncedRows = node("div", "al-st-rows",
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stUpdatesCliCardTitle")),
+              node("div", "al-st-row__sub", t("stUpdatesCliCardSub")),
+            ),
+            node("div", "al-st-row__ctl", node("span", "al-st-row__val", t("stUpdatesCliAutoBadge"))),
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stUpdatesSkillCardTitle")),
+              node("div", "al-st-row__sub", t("stUpdatesSkillCardSub")),
+            ),
+            node("div", "al-st-row__ctl", node("span", "al-st-row__val", formatVersion(state.skillsSnapshot?.bundledVersion || "0.10.0"))),
+          ),
+        );
+
         if (outdatedCount > 0) {
           const bundledVer = state.skillsSnapshot?.bundledVersion || "0.10.0";
           const outdatedNames = [];
@@ -5013,73 +6504,68 @@
             if (!a.usesSharedPathOnly) outdatedNames.push(a.name);
           }
           const jumpBtn = node("button",
-            `al-btn${phase !== "available" && phase !== "error" ? " al-btn--prominent" : " al-btn--outline"} al-btn--sm`,
+            `al-btn${phase !== "available" && phase !== "error" ? " al-btn--prominent" : ""}`,
             t("stUpdatesSkillNoticeCta"),
           );
           jumpBtn.type = "button";
+          jumpBtn.dataset.stUpdatesJumpAgents = "true";
+          jumpBtn.dataset.focusKey = "st-updates-jump-agents";
           jumpBtn.addEventListener("click", () => {
             state.skillsSelected = new Set(outdatedAgents.filter((a) => !a.usesSharedPathOnly).map((a) => a.id));
             state.settingsTab = "agents";
             render();
+            focusSettingsTabButton("agents");
           });
-          paneBody.append(buildBanner(
-            "info",
-            "sparkles",
-            t("stUpdatesSkillNoticeTitle", { version: bundledVer }),
-            t("stUpdatesSkillNoticeDesc", {
-              count: outdatedCount,
-              names: outdatedNames.join(", "),
-            }),
-            [jumpBtn],
-          ));
+          syncedRows.append(
+            node("div", "al-st-row",
+              node("div", "al-st-row__main",
+                node("div", "al-st-row__title",
+                  t("stUpdatesSkillNoticeTitle", { version: bundledVer }),
+                  buildSettingsStatus("new", `${outdatedCount}`),
+                ),
+                node("div", "al-st-row__sub", t("stUpdatesSkillNoticeDesc", {
+                  count: outdatedCount,
+                  names: outdatedNames.join(", "),
+                })),
+              ),
+              node("div", "al-st-row__ctl", jumpBtn),
+            ),
+          );
         }
 
-        // Synced components card (bundled CLI auto-sync + skill notice)
-        paneBody.append(
-          node("div", "",
-            node("div", "al-group-header", node("p", "al-group-title", t("stUpdatesSyncedGroup"))),
-            node("div", "al-group",
-              node("div", "al-row",
-                node("div", "al-row__main",
-                  node("div", "al-row__title", t("stUpdatesCliCardTitle")),
-                  node("div", "al-row__sub", t("stUpdatesCliCardSub")),
-                ),
-                node("div", "al-row__end", buildBadge("pass", null, t("stUpdatesCliAutoBadge"))),
-              ),
-              node("div", "al-row",
-                node("div", "al-row__main",
-                  node("div", "al-row__title", t("stUpdatesSkillCardTitle")),
-                  node("div", "al-row__sub", t("stUpdatesSkillCardSub")),
-                ),
-                node("div", "al-row__end", node("span", "al-tag", formatVersion(state.skillsSnapshot?.bundledVersion || "0.10.0"))),
-              ),
-            ),
-          ),
+        paneCol.append(
+          buildSettingsSection("Alibai", appRows),
+          buildSettingsSection(t("stUpdatesSyncedGroup"), syncedRows),
         );
+
+        if (phase === "unconfigured") {
+          paneCol.append(buildSettingsFootnote(`${t("stUpdatesUnconfiguredTitle")} — ${t("stUpdatesUnconfiguredDesc")}`));
+        }
       }
 
-      const closeBtn = node("button", "al-btn al-btn--quiet al-btn--sm", t("closeSettings"));
-      closeBtn.type = "button";
-      closeBtn.disabled = state.cleanupBusy;
-      closeBtn.addEventListener("click", closeOverlay);
-      headerActions.push(closeBtn);
-
-      const paneHeader = node("div", "al-settings-pane-header al-glass",
-        node("h1", "al-settings-pane-title", paneTitle),
-        node("div", "al-settings-pane-actions", ...headerActions),
-      );
-
-      const main = node("div", "al-settings-main", paneHeader, paneBody);
-      const win = node("section", "al-mac-window al-mac-window--settings", sidebar, main);
-      win.setAttribute("role", "dialog");
-      win.setAttribute("aria-modal", "true");
+      const main = node("div", "al-settings-main", topbar, pageMenu, paneBody, paneFooter);
+      const win = node("section", "al-mac-window al-mac-window--settings al-settings-page", sidebar, main);
+      win.tabIndex = -1;
+      win.setAttribute("role", "region");
       win.setAttribute("aria-label", t("desktopSettingsTitle"));
-
-      const backdrop = node("div", "al-desktop-overlay al-desktop-overlay--modal", win, renderCleanupConfirmDialog());
-      backdrop.addEventListener("click", (ev) => {
-        if (ev.target === backdrop && !state.cleanupConfirmScope && !state.cleanupBusy) closeOverlay();
+      win.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Tab" || state.cleanupConfirmScope || state.stPresetDeleteConfirmName) return;
+        const focusables = [...win.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+          .filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && (document.activeElement === first || document.activeElement === win || !win.contains(document.activeElement))) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && (document.activeElement === last || !win.contains(document.activeElement))) {
+          ev.preventDefault();
+          first.focus();
+        }
       });
-      return backdrop;
+
+      const shell = node("div", "al-settings-shell", win);
+      return node("div", "al-desktop-overlay al-desktop-overlay--settings-page", shell, renderCleanupConfirmDialog(), renderPresetDeleteConfirmDialog());
     }
 
     function captureFocusSelector(el) {
@@ -5087,6 +6573,11 @@
       const esc = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(String(v)) : String(v).replace(/["\\]/g, "\\$&"));
       const d = el.dataset || {};
       if (d.focusKey) return `[data-focus-key="${esc(d.focusKey)}"]`;
+      if (d.obLang) return `button[data-ob-lang="${esc(d.obLang)}"]`;
+      if (d.cliManualToggle) return `button[data-cli-manual-toggle="true"]`;
+      if (d.cliCheckConnection) return `button[data-cli-check-connection="true"]`;
+      if (d.obCliAction) return `button[data-ob-cli-action="${esc(d.obCliAction)}"]`;
+      if (d.obCliLater) return `button[data-ob-cli-later="true"]`;
       if (d.agentId) return `input[data-agent-id="${esc(d.agentId)}"]`;
       if (d.agentInfo) return `button[data-agent-info="${esc(d.agentInfo)}"]`;
       if (d.obSelectAllAgents) return `input[data-ob-select-all-agents="true"]`;
@@ -5123,12 +6614,35 @@
       if (d.cleanupConfirm) return `button[data-cleanup-confirm="${esc(d.cleanupConfirm)}"]`;
       if (d.cleanupPending) return `button[data-cleanup-pending="true"]`;
       if (d.cleanupDismiss) return `button[data-cleanup-dismiss="true"]`;
+      if (d.presetDeleteCancel) return `button[data-preset-delete-cancel="true"]`;
+      if (d.presetDeleteConfirm) return `button[data-preset-delete-confirm="${esc(d.presetDeleteConfirm)}"]`;
+      if (d.presetDeleteTrigger) return `button[data-preset-delete-trigger="${esc(d.presetDeleteTrigger)}"]`;
+      if (d.settingsTab) return `button[data-settings-tab="${esc(d.settingsTab)}"]`;
+      if (d.settingsTabMenu) return `button[data-settings-tab-menu="${esc(d.settingsTabMenu)}"]`;
+      if (d.settingsPageTrigger) return `button[data-settings-page-trigger="true"]`;
+      if (d.settingsBack) return `button[data-settings-back="true"]`;
+      if (d.settingsBackCompact) return `button[data-settings-back-compact="true"]`;
+      if (d.settingsClose) return `button[data-settings-close="true"]`;
+      if (d.stLangTrigger) return `button[data-st-lang-trigger="true"]`;
+      if (d.stThemeTrigger) return `button[data-st-theme-trigger="true"]`;
+      if (d.stLang) return `button[data-st-lang="${esc(d.stLang)}"]`;
+      if (d.stTheme) return `button[data-st-theme="${esc(d.stTheme)}"]`;
+      if (d.stAutostart) return `button[data-st-autostart="true"]`;
+      if (d.stAutoCheckUpdates) return `button[data-st-auto-check-updates="true"]`;
+      if (d.stReopenOnboarding) return `button[data-st-reopen-onboarding="true"]`;
+      if (d.stUndetectedToggle) return `button[data-st-undetected-toggle="true"]`;
+      if (d.stSelectAllAgents) return `button[data-st-select-all-agents="true"]`;
+      if (d.stCliRepair) return `button[data-st-cli-repair="true"]`;
+      if (d.stCliRecheck) return `button[data-st-cli-recheck="true"]`;
+      if (el.classList?.contains("al-settings-pane-body")) return ".al-settings-pane-body";
       if (el.id) return `#${esc(el.id)}`;
       return null;
     }
 
     function render() {
       if (!active) return;
+      setBackgroundAppHidden(state.mode === "settings");
+      document.documentElement.classList.toggle("al-overlay-open", Boolean(state.mode));
       if (toastEl) {
         toastEl.classList.toggle("al-toast--onboarding", state.mode === "onboarding");
       }
@@ -5138,27 +6652,86 @@
           overlayEl = null;
         }
         lastRenderedViewKey = "";
+        lastRenderedTheme = "";
+        savedDevicesListScroll = null;
+        if (!isLanguageBusy()) pendingLanguageFocus = null;
         return;
       }
+      const prevViewKey = lastRenderedViewKey;
       const nextViewKey = state.mode === "onboarding"
         ? (state.obStep === 4 ? `ob:4:${state.obStep4Mode || "init"}` : `ob:${state.obStep}`)
         : state.mode === "settings"
-          ? `st:${state.settingsTab}`
+          ? (state.settingsTab === "devices" ? `st:devices:${state.stDevicesMode || "list"}` : `st:${state.settingsTab}`)
           : "";
-      const sameView = Boolean(overlayEl && nextViewKey && nextViewKey === lastRenderedViewKey);
+      if (!nextViewKey.startsWith("st:devices:")) {
+        savedDevicesListScroll = null;
+      }
+      const sameView = Boolean(overlayEl && nextViewKey && nextViewKey === prevViewKey);
+      const prevSettingsSidebarScroll = state.mode === "settings" && overlayEl?.classList?.contains("al-desktop-overlay--settings-page")
+        ? (overlayEl.querySelector(".al-settings-sidebar")?.scrollTop ?? null)
+        : null;
       const savedScrolls = sameView
         ? [
             [".ob-stage", overlayEl.querySelector(".ob-stage")?.scrollTop ?? null],
             [".al-settings-pane-body", overlayEl.querySelector(".al-settings-pane-body")?.scrollTop ?? null],
+            [".al-settings-sidebar", prevSettingsSidebarScroll],
           ]
         : [];
-      const activeEl = sameView && overlayEl.contains(document.activeElement) ? document.activeElement : null;
+      const prevOverlayHadFocus = Boolean(overlayEl && overlayEl.contains(document.activeElement));
+      const activeEl = sameView && prevOverlayHadFocus ? document.activeElement : null;
       const focusSelector = activeEl ? captureFocusSelector(activeEl) : null;
       const selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
       const selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
 
-      hideAgentTooltip(true);
+      const nextTheme = document.documentElement.dataset.theme || "";
       const next = state.mode === "onboarding" ? renderOnboarding() : renderSettings();
+      if (
+        sameView &&
+        state.mode === "settings" &&
+        nextTheme === lastRenderedTheme
+      ) {
+        if (isDomTreeEquivalent(overlayEl, next)) {
+          if (!isLanguageBusy() && pendingLanguageFocus) {
+            pendingLanguageFocus = null;
+          }
+          return;
+        }
+        if (state.settingsTab === "updates") {
+          const prevAlert = overlayEl.querySelector('[data-updater-alert="true"]');
+          const nextAlert = next.querySelector('[data-updater-alert="true"]');
+          if (
+            prevAlert &&
+            nextAlert &&
+            prevAlert.dataset.updaterErrorSeq !== nextAlert.dataset.updaterErrorSeq
+          ) {
+            const nextSeq = nextAlert.dataset.updaterErrorSeq;
+            nextAlert.dataset.updaterErrorSeq = prevAlert.dataset.updaterErrorSeq;
+            const onlyAlertSeqChanged = isDomTreeEquivalent(overlayEl, next);
+            nextAlert.dataset.updaterErrorSeq = nextSeq;
+            if (onlyAlertSeqChanged) {
+              const alertHadFocus = prevAlert.contains(document.activeElement);
+              prevAlert.replaceWith(nextAlert);
+              if (alertHadFocus && focusSelector) {
+                const focusTarget = nextAlert.querySelector(focusSelector) || overlayEl.querySelector(focusSelector);
+                if (focusTarget && !focusTarget.disabled && typeof focusTarget.focus === "function") {
+                  focusTarget.focus({ preventScroll: true });
+                }
+              }
+              for (const [sel, top] of savedScrolls) {
+                if (typeof top === "number" && top > 0) {
+                  const target = overlayEl.querySelector(sel);
+                  if (target) target.scrollTop = top;
+                }
+              }
+              if (!isLanguageBusy() && pendingLanguageFocus) {
+                pendingLanguageFocus = null;
+              }
+              return;
+            }
+          }
+        }
+      }
+      hideAgentTooltip(true);
       if (overlayEl) {
         overlayEl.replaceWith(next);
       } else {
@@ -5166,6 +6739,7 @@
       }
       overlayEl = next;
       lastRenderedViewKey = nextViewKey;
+      lastRenderedTheme = nextTheme;
 
       if (sameView) {
         for (const [sel, top] of savedScrolls) {
@@ -5189,33 +6763,107 @@
             if (target) target.scrollTop = top;
           }
         }
+      } else if (state.mode === "settings") {
+        if (typeof prevSettingsSidebarScroll === "number" && prevSettingsSidebarScroll > 0) {
+          const sidebarEl = overlayEl.querySelector(".al-settings-sidebar");
+          if (sidebarEl) sidebarEl.scrollTop = prevSettingsSidebarScroll;
+        }
+        if (
+          prevViewKey === "st:devices:edit" &&
+          nextViewKey === "st:devices:list" &&
+          typeof savedDevicesListScroll === "number"
+        ) {
+          const paneBodyEl = overlayEl.querySelector(".al-settings-pane-body");
+          if (paneBodyEl) {
+            const maxScroll = Math.max(0, paneBodyEl.scrollHeight - paneBodyEl.clientHeight);
+            paneBodyEl.scrollTop = Math.min(savedDevicesListScroll, maxScroll);
+          }
+          savedDevicesListScroll = null;
+        }
+      }
+
+      // Guarantee Settings/Onboarding focus never falls back to document.body after a re-render.
+      if (state.mode === "settings" && prevOverlayHadFocus && !overlayEl.contains(document.activeElement)) {
+        if (state.cleanupConfirmScope) {
+          const el = overlayEl.querySelector('button[data-cleanup-cancel="true"]:not([disabled])') ||
+            overlayEl.querySelector('[data-cleanup-dialog="true"]');
+          el?.focus?.({ preventScroll: true });
+        } else if (state.stPresetDeleteConfirmName) {
+          const el = overlayEl.querySelector('button[data-preset-delete-cancel="true"]:not([disabled])') ||
+            overlayEl.querySelector('[data-preset-delete-dialog="true"]');
+          el?.focus?.({ preventScroll: true });
+        } else {
+          focusSettingsTabButton(state.settingsTab);
+        }
+      } else if (state.mode === "onboarding" && prevOverlayHadFocus && !overlayEl.contains(document.activeElement)) {
+        const fallback = overlayEl.querySelector('button[data-ob-nav="next"]:not([disabled]), button:not([disabled])');
+        fallback?.focus?.({ preventScroll: true });
+      }
+
+      if (isLanguageBusy()) {
+        if (pendingLanguageFocus && !pendingLanguageFocus.fallbackSelector) {
+          pendingLanguageFocus.fallbackSelector = captureFocusSelector(document.activeElement);
+        }
+      } else if (pendingLanguageFocus) {
+        const pending = pendingLanguageFocus;
+        pendingLanguageFocus = null;
+        const curSel = captureFocusSelector(document.activeElement);
+        const stillOnFallback = !document.activeElement
+          || document.activeElement === document.body
+          || !overlayEl.contains(document.activeElement)
+          || (pending.fallbackSelector && curSel === pending.fallbackSelector);
+        if (stillOnFallback && pending.targetSelector) {
+          const restoreTarget = overlayEl.querySelector(pending.targetSelector);
+          if (restoreTarget && !restoreTarget.disabled && typeof restoreTarget.focus === "function") {
+            restoreTarget.focus({ preventScroll: true });
+          }
+        }
       }
     }
 
     async function init(options) {
       host = options;
-      if (!host || host.isDemo || !host.desktopInvoke) return;
+      if (!host || host.isDemo || !host.desktopInvoke) {
+        initPending = false;
+        host?.onDesktopInitSettled?.(false);
+        return;
+      }
 
+      initPending = true;
       let desktopState;
       try {
         desktopState = await host.desktopInvoke("get_desktop_state");
       } catch {
         // Minimal mock or non-desktop context: stay cleanly dormant.
+        initPending = false;
+        host.onDesktopInitSettled?.(false);
         return;
       }
-      if (!desktopState || typeof desktopState !== "object") return;
+      if (!desktopState || typeof desktopState !== "object") {
+        initPending = false;
+        host.onDesktopInitSettled?.(false);
+        return;
+      }
 
       active = true;
+      initPending = false;
       state.appVersion = desktopState.appVersion || "0.1.0";
       state.desktopSessionToken = typeof desktopState.desktopSessionToken === "string" ? desktopState.desktopSessionToken : "";
       applyReduceTransparency(Boolean(desktopState.reduceTransparency));
+      host.hydrateDesktopPrefs?.({
+        language: typeof desktopState.language === "string" ? desktopState.language : null,
+        runsTableColumns: desktopState.runsTableColumns && typeof desktopState.runsTableColumns === "object"
+          ? desktopState.runsTableColumns
+          : null,
+      });
+      host.onDesktopInitSettled?.(true);
 
-      // Intercept gear button in desktop mode to open the 2-column Settings window directly.
+      // Intercept gear button in desktop mode to open the Settings window directly.
       const gearBtn = document.getElementById("settings-toggle");
       if (gearBtn) {
         gearBtn.addEventListener("click", (ev) => {
           ev.preventDefault();
-          void openSettings("cli");
+          void openSettings("general");
         });
       }
 
@@ -5226,13 +6874,13 @@
         openBtn.id = "settings-open-desktop";
         openBtn.type = "button";
         openBtn.addEventListener("click", () => {
-          document.getElementById("settings")?.hidePopover?.();
-          void openSettings("cli");
+          closeLegacySettingsPopover();
+          void openSettings("general");
         });
         desktopSection.append(openBtn);
       }
 
-      // Keyboard shortcut: Cmd+, (macOS) / Ctrl+, opens Settings; Escape dismisses agent tooltip first, then closes Settings.
+      // Keyboard shortcuts: Cmd+, / Ctrl+, toggles Settings; Cmd+[ returns to app; layered Escape peels one layer at a time.
       document.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape" && agentTooltipEl && !agentTooltipEl.hidden) {
           ev.preventDefault();
@@ -5240,25 +6888,131 @@
           hideAgentTooltip(true);
           return;
         }
-        if ((ev.metaKey || ev.ctrlKey) && ev.key === ",") {
+        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key === ",") {
           ev.preventDefault();
           if (state.mode === "settings") closeOverlay();
-          else void openSettings("cli");
-        } else if (ev.key === "Escape" && state.mode === "settings" && state.cleanupConfirmScope) {
+          else void openSettings("general");
+          return;
+        }
+        if (ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.key === "[" && state.mode === "settings") {
+          if (state.cleanupBusy || state.cleanupConfirmScope || state.stPresetDeleteConfirmName) return;
+          ev.preventDefault();
+          closeOverlay();
+          return;
+        }
+        if (ev.key === "Tab" && state.mode === "settings" && !state.cleanupConfirmScope && !state.stPresetDeleteConfirmName && overlayEl) {
+          const winEl = overlayEl.querySelector(".al-settings-page");
+          if (winEl && !winEl.contains(document.activeElement)) {
+            const focusables = [...winEl.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+              .filter((el) => el.offsetParent !== null);
+            if (focusables.length > 0) {
+              ev.preventDefault();
+              (ev.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus({ preventScroll: true });
+              return;
+            }
+          }
+        }
+        if (state.mode === "settings" && handleSettingsScrollKey(ev)) {
+          return;
+        }
+        if (ev.key !== "Escape" || state.mode !== "settings") return;
+
+        // Guard: in-flight cleanup blocks Escape completely.
+        if (state.cleanupBusy) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          return;
+        }
+        // Layer 1: Confirmation sheets (cleanup or preset delete).
+        if (state.cleanupConfirmScope) {
           ev.preventDefault();
           ev.stopPropagation();
           dismissCleanupConfirm();
-        } else if (ev.key === "Escape" && state.mode === "settings") {
-          ev.preventDefault();
-          closeOverlay();
+          return;
         }
+        if (state.stPresetDeleteConfirmName) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          dismissPresetDeleteConfirm();
+          return;
+        }
+        // Layer 2a: Narrow top page-selector menu.
+        if (state.settingsMenuOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          state.settingsMenuOpen = false;
+          render();
+          overlayEl?.querySelector('button[data-settings-page-trigger="true"]')?.focus?.({ preventScroll: true });
+          return;
+        }
+        // Layer 2b: Open General tab popup menu (Language / Theme).
+        if (state.stOpenPop) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const closedPop = state.stOpenPop;
+          state.stOpenPop = null;
+          render();
+          const triggerSel = closedPop === "lang"
+            ? 'button[data-st-lang-trigger="true"]'
+            : 'button[data-st-theme-trigger="true"]';
+          overlayEl?.querySelector(triggerSel)?.focus?.({ preventScroll: true });
+          return;
+        }
+        // Layer 2c: Active text/number input or textarea inside Settings.
+        const ae = document.activeElement;
+        if (ae && overlayEl?.contains(ae) && ae.matches?.("input:not([type='checkbox']):not([type='radio']), textarea")) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const escapeTarget =
+            overlayEl.querySelector('button[data-focus-key="st-edit-cancel"]:not([disabled])') ||
+            overlayEl.querySelector(".al-settings-page");
+          if (escapeTarget && typeof escapeTarget.focus === "function") {
+            escapeTarget.focus({ preventScroll: true });
+          } else {
+            ae.blur();
+          }
+          return;
+        }
+        // Layer 2d: Nested Devices preset editor.
+        if (state.settingsTab === "devices" && state.stDevicesMode === "edit") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          cancelDevicesEditor();
+          return;
+        }
+        // Layer 3: Top-level Settings page -> return to main app.
+        ev.preventDefault();
+        closeOverlay();
       });
 
       document.addEventListener("pointerdown", (ev) => {
-        if (!agentTooltipEl || agentTooltipEl.hidden) return;
-        if (agentTooltipEl.contains(ev.target)) return;
-        if (agentTooltipTrigger && agentTooltipTrigger.contains(ev.target)) return;
-        hideAgentTooltip(true);
+        if (agentTooltipEl && !agentTooltipEl.hidden) {
+          const inTip = agentTooltipEl.contains(ev.target);
+          const inTrig = agentTooltipTrigger && agentTooltipTrigger.contains(ev.target);
+          if (!inTip && !inTrig) hideAgentTooltip(true);
+        }
+      });
+
+      document.addEventListener("click", (ev) => {
+        if (state.mode !== "settings") return;
+        let changed = false;
+        if (state.settingsMenuOpen) {
+          const menuEl = overlayEl?.querySelector('[data-settings-page-menu="true"]');
+          const triggerEl = overlayEl?.querySelector('button[data-settings-page-trigger="true"]');
+          if (!menuEl?.contains(ev.target) && !triggerEl?.contains(ev.target)) {
+            state.settingsMenuOpen = false;
+            changed = true;
+          }
+        }
+        if (state.stOpenPop) {
+          const activeMenuId = state.stOpenPop === "lang" ? "al-st-lang-menu" : "al-st-theme-menu";
+          const activeWrap = overlayEl?.querySelector(`#${activeMenuId}`)?.closest?.(".al-st-pop-wrap");
+          if (!activeWrap || !activeWrap.contains(ev.target)) {
+            state.stOpenPop = null;
+            changed = true;
+          }
+        }
+        if (changed) render();
       });
 
       window.addEventListener("resize", () => {
@@ -5270,7 +7024,7 @@
       if (host.desktopListen) {
         host.desktopListen("alibai://open-settings", (event) => {
           const payload = event?.payload ?? {};
-          void openSettings(payload.tab || "cli", Boolean(payload.checkUpdates));
+          void openSettings(payload.tab || "general", Boolean(payload.checkUpdates));
         }).catch(() => {});
 
         host.desktopListen("alibai://accessibility-changed", (event) => {
@@ -5279,14 +7033,21 @@
 
         host.desktopListen("alibai://updater-status", (event) => {
           if (event?.payload && typeof event.payload === "object") {
+            if (event.payload.phase !== "checking") {
+              updaterNonCheckingEventSeq++;
+            }
             state.updaterStatus = event.payload;
-            render();
+            if (pendingManualUpdateCheck) {
+              settleManualUpdateCheck(event.payload);
+            } else {
+              renderForSettingsTabs(["updates"]);
+            }
           }
         }).catch(() => {});
       }
 
       if (desktopState.pendingSettings) {
-        await openSettings(desktopState.pendingSettings.tab || "cli", Boolean(desktopState.pendingSettings.checkUpdates));
+        await openSettings(desktopState.pendingSettings.tab || "general", Boolean(desktopState.pendingSettings.checkUpdates));
       } else if (desktopState.shouldShowOnboarding) {
         await openOnboarding();
       }
@@ -5298,12 +7059,49 @@
       render();
     }
 
+    function setLanguageBusy(busy, { skipRender = false, clearError = false } = {}) {
+      const nextBusy = Boolean(busy);
+      if (nextBusy && !state.languageBusy && !pendingLanguageFocus) {
+        const activeEl = document.activeElement;
+        if (activeEl?.matches?.("button[data-st-lang], button[data-st-lang-trigger], button[data-ob-lang]")) {
+          pendingLanguageFocus = {
+            targetSelector: activeEl.matches("button[data-ob-lang]")
+              ? captureFocusSelector(activeEl)
+              : 'button[data-st-lang-trigger="true"]',
+            fallbackSelector: null,
+          };
+        }
+      }
+      const changed = state.languageBusy !== nextBusy || (clearError && state.languageError !== null);
+      state.languageBusy = nextBusy;
+      if (clearError) state.languageError = null;
+      if (!skipRender && changed) render();
+    }
+
+    function clearLanguageError() {
+      if (state.languageError) {
+        state.languageError = null;
+        render();
+      }
+    }
+
+    function reportLanguageError(error) {
+      state.languageError = error || t("stGeneralLangSaveError");
+      showToast(t("stGeneralLangSaveError"), "fail");
+      render();
+    }
+
     return {
       init,
       openOnboarding,
       openSettings,
       closeOverlay,
       syncExternal,
+      setLanguageBusy,
+      clearLanguageError,
+      reportLanguageError,
+      isLanguageBusy,
+      isInitializing: () => initPending,
       isActive: () => active,
       getState: () => ({ mode: state.mode, obStep: state.obStep, settingsTab: state.settingsTab }),
     };

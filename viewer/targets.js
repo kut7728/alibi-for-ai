@@ -403,7 +403,7 @@ function installPopover(trigger, outlet, commands) {
   });
   panel.append(el("div", "target-actions",
     targetButton(t("closeTargetPopover"), "evidence-button", () => {
-      panel.parentElement.hidePopover();
+      hidePopoverSafely(panel.parentElement);
       trigger.focus({ preventScroll: true });
     }), rescan));
   targetPopover(trigger, outlet, panel);

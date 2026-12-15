@@ -61,6 +61,8 @@ let selectedProject = null;
 let projectInitialized = false;
 let refreshView;
 let activeComments;
+let currentCaseId = null;
+let captureListState = null;
 const selections = new Map();
 const exhibitGroups = { width: "screenWidth", device: "deviceLabel", os: "osLabel" };
 
@@ -68,12 +70,54 @@ const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informati
 const t = (key, values) => translate(locale, key, values);
 const sameData = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+const RUNS_TABLE_NARROW_MAX_WIDTH = 820;
+const RUNS_COL_STORAGE_KEY = "alibai-runs-columns";
+const RUNS_COL_MIN_TITLE = 170;
+const RUNS_COL_MIN_BRANCH = 188;
+const RUNS_COL_SELECT_W = 48;
+const RUNS_COL_EXHIBITS_W = 112;
+const RUNS_COL_STARTED_W = 134;
+const RUNS_COL_VERDICT_W = 112;
+const RUNS_COL_DEFAULT_TITLE_RATIO = 0.54;
+const GIT_BRANCH_ICON_PATH = "M230,64a30,30,0,1,0-36,29.4V112a10,10,0,0,1-10,10H96a21.84,21.84,0,0,0-10,2.42v-31a30,30,0,1,0-12,0v69.2a30,30,0,1,0,12,0V144a10,10,0,0,1,10-10h88a22,22,0,0,0,22-22V93.4A30.05,30.05,0,0,0,230,64ZM62,64A18,18,0,1,1,80,82,18,18,0,0,1,62,64ZM98,192a18,18,0,1,1-18-18A18,18,0,0,1,98,192ZM200,82a18,18,0,1,1,18-18A18,18,0,0,1,200,82Z";
+
+let savedRunsColumns = parseRunsColumns(readPreference(RUNS_COL_STORAGE_KEY));
+let applyRunsColumnsNow = null;
+
 function readPreference(key) {
   try { return localStorage.getItem(key); } catch { return null; }
 }
 
 function savePreference(key, value) {
   try { localStorage.setItem(key, value); } catch { /* The current page still works. */ }
+}
+
+function removePreference(key) {
+  try { localStorage.removeItem(key); } catch { /* The current page still works. */ }
+}
+
+function parseRunsColumns(raw) {
+  let obj = raw;
+  if (typeof raw === "string") {
+    try { obj = JSON.parse(raw); } catch { return null; }
+  }
+  if (!obj || typeof obj !== "object") return null;
+  const title = Number(obj.title);
+  const branch = Number(obj.branch);
+  if (!Number.isFinite(title) || !Number.isFinite(branch)) return null;
+  const roundedTitle = Math.round(title);
+  const roundedBranch = Math.round(branch);
+  if (roundedTitle < 100 || roundedTitle > 2400 || roundedBranch < 100 || roundedBranch > 2400) return null;
+  return { title: roundedTitle, branch: roundedBranch };
+}
+
+function persistRunsColumns(nextCols, { syncDesktop = true } = {}) {
+  savedRunsColumns = nextCols ? parseRunsColumns(nextCols) : null;
+  if (savedRunsColumns) savePreference(RUNS_COL_STORAGE_KEY, JSON.stringify(savedRunsColumns));
+  else removePreference(RUNS_COL_STORAGE_KEY);
+  if (syncDesktop && desktopInvoke) {
+    desktopInvoke("set_runs_table_columns", { columns: savedRunsColumns }).catch(() => {});
+  }
 }
 
 function el(tag, className, ...children) {
@@ -186,11 +230,115 @@ function targetIcon(web, hint) {
   return svg;
 }
 
-function platformBadge(platform) {
+function platformLabel(platform) {
   const web = platform === "web";
   const label = web ? t("webPlatform") : t("appPlatform");
   const os = { ios: "iOS", android: "Android", flutter: "Flutter" }[platform];
-  return el("span", `platform-badge ${web ? "web" : "app"}`, platformIcon(web), os ? `${label} · ${os}` : label);
+  return os ? `${label} · ${os}` : label;
+}
+
+function platformOutlineGlyph(web) {
+  const glyph = el("i", `platform-glyph ${web ? "browser" : "phone"}`);
+  glyph.setAttribute("aria-hidden", "true");
+  return glyph;
+}
+
+function runsPlatformIcon(platform) {
+  const web = platform === "web";
+  const label = platformLabel(platform);
+  const node = el("span", `run-platform ${web ? "web" : "app"}`, platformOutlineGlyph(web));
+  node.setAttribute("role", "img");
+  node.setAttribute("aria-label", label);
+  node.title = label;
+  node.dataset.platform = platform ?? "app";
+  node.dataset.platformKind = web ? "web" : "app";
+  return node;
+}
+
+function emptyStateMascot() {
+  const ns = "http://www.w3.org/2000/svg";
+  const node = (tag, attrs) => {
+    const elNode = document.createElementNS(ns, tag);
+    for (const [key, val] of Object.entries(attrs)) elNode.setAttribute(key, String(val));
+    return elNode;
+  };
+  const svg = node("svg", {
+    viewBox: "0 0 160 160",
+    width: "160",
+    height: "160",
+    "aria-hidden": "true",
+    focusable: "false",
+  });
+  const eyes = node("g", { class: "al-mascot-eyes" });
+  eyes.append(
+    node("ellipse", { cx: 68, cy: 80, rx: 4.2, ry: 5.6, class: "al-mascot-ink" }),
+    node("ellipse", { cx: 92, cy: 80, rx: 4.2, ry: 5.6, class: "al-mascot-ink" }),
+    node("circle", { cx: 69.6, cy: 78, r: 1.5, fill: "#fff" }),
+    node("circle", { cx: 93.6, cy: 78, r: 1.5, fill: "#fff" }),
+  );
+  svg.append(
+    node("ellipse", { cx: 80, cy: 148, rx: 40, ry: 5, class: "al-mascot-shadow" }),
+    node("ellipse", { cx: 66, cy: 141, rx: 10, ry: 6.5, class: "al-mascot-body" }),
+    node("ellipse", { cx: 94, cy: 141, rx: 10, ry: 6.5, class: "al-mascot-body" }),
+    node("ellipse", { cx: 80, cy: 88, rx: 46, ry: 49, class: "al-mascot-body" }),
+    node("ellipse", { cx: 60, cy: 62, rx: 13, ry: 7, transform: "rotate(-28 60 62)", fill: "#fff", opacity: ".24" }),
+    node("polyline", { points: "69,30 77,38 92,22", fill: "none", class: "al-mascot-body-stroke", "stroke-width": 6, "stroke-linecap": "round", "stroke-linejoin": "round" }),
+    eyes,
+    node("ellipse", { cx: 57, cy: 92, rx: 6.5, ry: 3.8, class: "al-mascot-cheek", opacity: ".55" }),
+    node("ellipse", { cx: 103, cy: 92, rx: 6.5, ry: 3.8, class: "al-mascot-cheek", opacity: ".55" }),
+    node("path", { d: "M75.5 90.5q4.5 4.5 9 0", fill: "none", class: "al-mascot-ink-stroke", "stroke-width": 2.4, "stroke-linecap": "round" }),
+    node("path", { d: "M50 104a5 5 0 0 1 5-5h14l4 4h32a5 5 0 0 1 5 5v30H50z", class: "al-mascot-paper-back" }),
+    node("rect", { x: 46, y: 108, width: 68, height: 34, rx: 5, class: "al-mascot-paper" }),
+    node("rect", { x: 56, y: 118, width: 22, height: 3.4, rx: 1.7, class: "al-mascot-paper-line" }),
+    node("circle", { cx: 47, cy: 123, r: 6.5, class: "al-mascot-body" }),
+    node("circle", { cx: 113, cy: 123, r: 6.5, class: "al-mascot-body" }),
+  );
+  return el("div", "empty-mascot", svg);
+}
+
+function gitBranchIcon() {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("class", "branch-glyph");
+  svg.setAttribute("viewBox", "0 0 256 256");
+  svg.setAttribute("fill", "currentColor");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const path = document.createElementNS(namespace, "path");
+  path.setAttribute("d", GIT_BRANCH_ICON_PATH);
+  svg.append(path);
+  return svg;
+}
+
+function splitMiddleEllipsis(text) {
+  if (!text || text.length < 16) return [text ?? "", ""];
+  const maxTail = Math.min(10, Math.floor(text.length * 0.4));
+  const minTail = 4;
+  let splitAt = -1;
+  for (let index = text.length - minTail; index >= text.length - maxTail; index--) {
+    const ch = text[index];
+    if (ch === "-" || ch === "_" || ch === "/" || ch === ".") {
+      splitAt = index;
+      break;
+    }
+  }
+  if (splitAt === -1 || splitAt < 6) {
+    splitAt = text.length - Math.min(7, maxTail);
+  }
+  return [text.slice(0, splitAt), text.slice(splitAt)];
+}
+
+function setMiddleEllipsis(element, text) {
+  const [start, end] = splitMiddleEllipsis(text);
+  const head = el("span", "name-start", start);
+  element.replaceChildren(head);
+  if (end) element.append(el("span", "name-end", end));
+  return element;
+}
+
+function platformBadge(platform) {
+  const web = platform === "web";
+  return el("span", `platform-badge ${web ? "web" : "app"}`, platformIcon(web), platformLabel(platform));
 }
 
 function evidenceTargetLabel(platform, item) {
@@ -220,6 +368,37 @@ function timestamp(value, compact = false) {
   const node = el("time", "mono", (compact ? formats.compact : formats.timestamp).format(new Date(value)));
   node.title = value;
   node.dateTime = value;
+  return node;
+}
+
+function pad2(number) {
+  return String(number).padStart(2, "0");
+}
+
+function formatRunsStarted(value, now = new Date()) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const year = date.getFullYear();
+  const mm = pad2(date.getMonth() + 1);
+  const dd = pad2(date.getDate());
+  const hh = pad2(date.getHours());
+  const min = pad2(date.getMinutes());
+  const sec = pad2(date.getSeconds());
+  const text = year === now.getFullYear()
+    ? `${mm}/${dd} ${hh}:${min}`
+    : `${pad2(year % 100)}/${mm}/${dd} ${hh}:${min}`;
+  const precise = `${year}-${mm}-${dd} ${hh}:${min}:${sec}`;
+  return { text, precise };
+}
+
+function runsStartedTimestamp(value) {
+  const formatted = formatRunsStarted(value);
+  if (!formatted) return el("span", "muted", t("notRecorded"));
+  const node = el("time", "mono run-started-time", formatted.text);
+  node.dateTime = value;
+  node.title = formatted.precise;
+  node.setAttribute("aria-label", formatted.precise);
   return node;
 }
 
@@ -367,9 +546,13 @@ function applyLocale() {
   renderDesktopSettings();
   refreshDownloadToastLocale();
   showStorageUsage();
+  const locked = isLanguageControlsLocked();
   for (const button of languageButtons) {
     button.setAttribute("aria-label", translate(button.dataset.lang, "languageName"));
     button.setAttribute("aria-pressed", String(button.dataset.lang === locale));
+    button.disabled = locked;
+    if (locked) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
   }
   for (const button of themeButtons) button.textContent = t(button.dataset.theme.toLowerCase());
   if (demoFiles) files = localizeDemoFiles(demoFiles);
@@ -391,14 +574,123 @@ function localizeDemoFiles(data) {
   return { ...data, runs };
 }
 
-for (const button of languageButtons) {
-  button.addEventListener("click", () => {
-    locale = button.dataset.lang;
+let languageSaveInFlight = false;
+let desktopInitState = desktopInvoke && window.AlibaiDesktopUI ? "pending" : "none";
+let desktopPersistedLocale = null;
+
+function isLanguageControlsLocked() {
+  return languageSaveInFlight || desktopInitState === "pending";
+}
+
+function parseSupportedUrlLang(searchParams) {
+  const raw = searchParams.get("lang");
+  if (!raw) return null;
+  try {
+    const parsed = new Intl.Locale(raw).language;
+    return Object.hasOwn(messages, parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function syncUrlLang(nextLocale, { forceSet = false } = {}) {
+  const current = new URL(location.href);
+  if (!forceSet && !current.searchParams.has("lang")) return;
+  if (current.searchParams.get("lang") === nextLocale) return;
+  current.searchParams.set("lang", nextLocale);
+  history.replaceState(history.state, "", current);
+}
+
+function isDesktopLocaleSynced(next) {
+  if (next !== locale || next !== desktopPersistedLocale) return false;
+  const currentUrlLang = parseSupportedUrlLang(new URL(location.href).searchParams);
+  return !currentUrlLang || currentUrlLang === next;
+}
+
+function syncLanguageControlsBusy() {
+  const locked = isLanguageControlsLocked();
+  for (const button of languageButtons) {
+    button.disabled = locked;
+    if (locked) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+  }
+  window.AlibaiDesktopUI?.setLanguageBusy?.(locked);
+}
+
+function settleDesktopInit(ready) {
+  if (desktopInitState !== "pending") return;
+  desktopInitState = ready ? "ready" : "failed";
+  syncLanguageControlsBusy();
+}
+
+async function setViewerLocale(next, { updateUrl = false, persistDesktop = true } = {}) {
+  if (!Object.hasOwn(messages, next)) return { ok: false, error: "Unsupported language." };
+  if (languageSaveInFlight) return { ok: false, busy: true };
+  if (persistDesktop && desktopInitState === "pending") {
+    return { ok: false, busy: true };
+  }
+  const desktopPrefsActive = Boolean(
+    persistDesktop && desktopInvoke && desktopInitState === "ready" && window.AlibaiDesktopUI?.isActive?.(),
+  );
+  if (desktopPrefsActive) {
+    if (isDesktopLocaleSynced(next)) {
+      syncUrlLang(locale, { forceSet: updateUrl });
+      window.AlibaiDesktopUI?.clearLanguageError?.();
+      return { ok: true };
+    }
+    const prevActive = document.activeElement;
+    const prevLangButton = prevActive && [...languageButtons].includes(prevActive) ? prevActive : null;
+    languageSaveInFlight = true;
+    syncLanguageControlsBusy();
+    let saved = false;
+    let saveError = null;
+    try {
+      await desktopInvoke("set_desktop_language", { language: next });
+      saved = true;
+    } catch (err) {
+      saveError = String(err?.message ?? err ?? "Failed to save language.");
+    } finally {
+      languageSaveInFlight = false;
+      const locked = isLanguageControlsLocked();
+      for (const button of languageButtons) {
+        button.disabled = locked;
+        if (locked) button.setAttribute("aria-busy", "true");
+        else button.removeAttribute("aria-busy");
+      }
+    }
+    if (!saved) {
+      window.AlibaiDesktopUI?.setLanguageBusy?.(isLanguageControlsLocked());
+      if (prevLangButton && prevLangButton.isConnected && document.activeElement === document.body) {
+        prevLangButton.focus({ preventScroll: true });
+      }
+      return { ok: false, error: saveError };
+    }
+    desktopPersistedLocale = next;
+    locale = next;
     savePreference("alibai-lang", locale);
-    const current = new URL(location.href);
-    current.searchParams.set("lang", locale);
-    history.replaceState(history.state, "", current);
+    syncUrlLang(locale, { forceSet: updateUrl });
+    window.AlibaiDesktopUI?.setLanguageBusy?.(isLanguageControlsLocked(), { skipRender: true, clearError: true });
     applyLocale();
+    if (prevLangButton && prevLangButton.isConnected && document.activeElement === document.body) {
+      prevLangButton.focus({ preventScroll: true });
+    }
+    return { ok: true };
+  }
+  locale = next;
+  savePreference("alibai-lang", locale);
+  if (updateUrl) {
+    syncUrlLang(locale, { forceSet: true });
+  }
+  applyLocale();
+  return { ok: true };
+}
+
+for (const button of languageButtons) {
+  button.addEventListener("click", async () => {
+    const result = await setViewerLocale(button.dataset.lang, { updateUrl: true, persistDesktop: true });
+    if (result && !result.ok && !result.busy) {
+      window.AlibaiDesktopUI?.reportLanguageError?.(result.error);
+    }
   });
 }
 applyTheme();
@@ -539,7 +831,7 @@ function commitDeletedRuns(ids) {
     runs: remaining,
     ...(projects !== undefined ? { projects, unassignedCount, totalCount: remaining.length } : {}),
   };
-  if (settings.matches(":popover-open")) refreshStorageUsage();
+  if (isPopoverOpen(settings)) refreshStorageUsage();
 }
 
 function runDeletionDialog(trigger, runs, finish) {
@@ -613,26 +905,61 @@ function runDeletionDialog(trigger, runs, finish) {
   }
 }
 
-function showList() {
+function showList(preservedState = null) {
   const controls = el("div", "filters");
   const search = el("input", "search");
   search.type = "search";
   search.value = query;
   search.placeholder = t("search");
   search.setAttribute("aria-label", search.placeholder);
-  const table = el("table", "");
+  const table = el("table", "runs-table");
   table.setAttribute("aria-label", t("caseFiles"));
   table.setAttribute("role", "table");
+  const selectCol = el("col", "col-select");
+  const titleCol = el("col", "col-title");
+  const branchCol = el("col", "col-branch");
+  const exhibitsCol = el("col", "col-exhibits");
+  const startedCol = el("col", "col-started");
+  const verdictCol = el("col", "col-verdict");
+  const colgroup = el("colgroup", "", titleCol, branchCol, exhibitsCol, startedCol, verdictCol);
   const header = el("tr", "");
   header.setAttribute("role", "row");
+  let titleHeader;
   let branchHeader;
+  let branchHeaderLabel;
   for (const key of ["title", "branch", "exhibits", "started", "verdict"]) {
-    const cell = el("th", "", t(key));
+    const cell = el("th", `col-header-${key}`);
     cell.scope = "col";
     cell.setAttribute("role", "columnheader");
-    if (key === "branch") branchHeader = cell;
+    if (key === "title") {
+      titleHeader = cell;
+      cell.append(el("span", "col-header-label", t(key)));
+    } else if (key === "branch") {
+      branchHeader = cell;
+      branchHeaderLabel = el("span", "col-header-label", t(key));
+      cell.append(branchHeaderLabel);
+    } else {
+      cell.textContent = t(key);
+    }
     header.append(cell);
   }
+  const colResizer = el("div", "col-resizer");
+  colResizer.setAttribute("role", "separator");
+  colResizer.tabIndex = 0;
+  colResizer.setAttribute("aria-orientation", "vertical");
+  colResizer.setAttribute("aria-label", t("resizeTitleBranchColumns"));
+  colResizer.title = t("resizeColumnsHint");
+  colResizer.dataset.colResize = "title-branch";
+  titleHeader.append(colResizer);
+
+  const resetColsBtn = el("button", "col-reset-btn", icon("M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5"));
+  resetColsBtn.type = "button";
+  resetColsBtn.setAttribute("aria-label", t("resetColumnWidths"));
+  resetColsBtn.title = t("resetColumnWidths");
+  resetColsBtn.dataset.colReset = "true";
+  resetColsBtn.hidden = !savedRunsColumns;
+  branchHeader.append(resetColsBtn);
+
   const selectVisible = el("input", "run-select");
   selectVisible.type = "checkbox";
   selectVisible.setAttribute("aria-label", t("selectVisibleRuns"));
@@ -643,8 +970,274 @@ function showList() {
   thead.setAttribute("role", "rowgroup");
   const rows = el("tbody", "");
   rows.setAttribute("role", "rowgroup");
-  table.append(thead, rows);
+  table.append(colgroup, thead, rows);
   const tableBox = el("div", "table-box", table);
+
+  function computeColumnMetrics(overrideTitle = null) {
+    const narrow = window.innerWidth <= RUNS_TABLE_NARROW_MAX_WIDTH;
+    const containerWidth = Math.round(tableBox.getBoundingClientRect().width || tableBox.clientWidth || 0);
+    if (narrow || containerWidth <= 0) return { narrow: true };
+    const selectW = cleaning ? RUNS_COL_SELECT_W : 0;
+    const fixedRightW = RUNS_COL_EXHIBITS_W + RUNS_COL_STARTED_W + RUNS_COL_VERDICT_W;
+    const flexWidth = Math.max(200, containerWidth - selectW - fixedRightW);
+    const minTitle = Math.min(RUNS_COL_MIN_TITLE, Math.floor(flexWidth * 0.45));
+    const minBranch = Math.min(RUNS_COL_MIN_BRANCH, Math.floor(flexWidth * 0.45));
+    const maxTitle = Math.max(minTitle, flexWidth - minBranch);
+    let titleW;
+    if (typeof overrideTitle === "number" && Number.isFinite(overrideTitle)) {
+      titleW = Math.round(overrideTitle);
+    } else if (savedRunsColumns) {
+      const savedTotal = savedRunsColumns.title + savedRunsColumns.branch;
+      titleW = savedTotal === flexWidth
+        ? savedRunsColumns.title
+        : Math.round(flexWidth * (savedRunsColumns.title / savedTotal));
+    } else {
+      titleW = Math.round(flexWidth * RUNS_COL_DEFAULT_TITLE_RATIO);
+    }
+    titleW = Math.min(maxTitle, Math.max(minTitle, titleW));
+    const branchW = Math.max(minBranch, flexWidth - titleW);
+    return { narrow: false, flexWidth, minTitle, maxTitle, titleW, branchW };
+  }
+
+  function applyColumnWidths(overrideTitle = null) {
+    resetColsBtn.hidden = !savedRunsColumns;
+    const metrics = computeColumnMetrics(overrideTitle);
+    if (metrics.narrow) {
+      selectCol.style.width = "";
+      titleCol.style.width = "";
+      branchCol.style.width = "";
+      exhibitsCol.style.width = "";
+      startedCol.style.width = "";
+      verdictCol.style.width = "";
+      return metrics;
+    }
+    selectCol.style.width = `${RUNS_COL_SELECT_W}px`;
+    titleCol.style.width = `${metrics.titleW}px`;
+    branchCol.style.width = `${metrics.branchW}px`;
+    exhibitsCol.style.width = `${RUNS_COL_EXHIBITS_W}px`;
+    startedCol.style.width = `${RUNS_COL_STARTED_W}px`;
+    verdictCol.style.width = `${RUNS_COL_VERDICT_W}px`;
+    colResizer.setAttribute("aria-valuemin", String(metrics.minTitle));
+    colResizer.setAttribute("aria-valuemax", String(metrics.maxTitle));
+    colResizer.setAttribute("aria-valuenow", String(metrics.titleW));
+    return metrics;
+  }
+
+  function commitColumnWidths(nextTitle) {
+    const metrics = applyColumnWidths(nextTitle);
+    if (metrics.narrow) return;
+    persistRunsColumns({ title: metrics.titleW, branch: metrics.branchW });
+    resetColsBtn.hidden = false;
+  }
+
+  function resetColumnWidths() {
+    persistRunsColumns(null);
+    applyColumnWidths();
+  }
+
+  let dragState = null;
+  colResizer.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    const metrics = computeColumnMetrics();
+    if (metrics.narrow) return;
+    ev.preventDefault();
+    dragState = { pointerId: ev.pointerId, startX: ev.clientX, startTitle: metrics.titleW, lastTitle: metrics.titleW };
+    table.classList.add("is-resizing-cols");
+    colResizer.classList.add("is-active");
+    try { colResizer.setPointerCapture(ev.pointerId); } catch { /* ignore in synthetic events */ }
+  });
+  colResizer.addEventListener("pointermove", (ev) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    const dx = ev.clientX - dragState.startX;
+    const metrics = applyColumnWidths(dragState.startTitle + dx);
+    if (!metrics.narrow) dragState.lastTitle = metrics.titleW;
+  });
+  const finishDrag = (ev, commit) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    const finalTitle = dragState.lastTitle;
+    dragState = null;
+    table.classList.remove("is-resizing-cols");
+    colResizer.classList.remove("is-active");
+    try { colResizer.releasePointerCapture(ev.pointerId); } catch { /* ignore */ }
+    if (commit) commitColumnWidths(finalTitle);
+    else applyColumnWidths();
+  };
+  colResizer.addEventListener("pointerup", (ev) => finishDrag(ev, true));
+  colResizer.addEventListener("pointercancel", (ev) => finishDrag(ev, false));
+  colResizer.addEventListener("dblclick", (ev) => {
+    ev.preventDefault();
+    resetColumnWidths();
+  });
+  colResizer.addEventListener("keydown", (ev) => {
+    const metrics = computeColumnMetrics();
+    if (metrics.narrow) return;
+    const step = ev.shiftKey ? 48 : 16;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      commitColumnWidths(metrics.titleW - step);
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      commitColumnWidths(metrics.titleW + step);
+    } else if (ev.key === "Home") {
+      ev.preventDefault();
+      resetColumnWidths();
+    }
+  });
+  resetColsBtn.addEventListener("click", () => {
+    resetColumnWidths();
+    colResizer.focus({ preventScroll: true });
+  });
+
+  applyRunsColumnsNow = () => {
+    if (table.isConnected) applyColumnWidths();
+  };
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(() => {
+      if (!table.isConnected) {
+        observer.disconnect();
+        return;
+      }
+      if (!dragState) applyColumnWidths();
+    });
+    observer.observe(tableBox);
+  }
+  const branchMetaPopover = el("div", "branch-metadata");
+  branchMetaPopover.id = "branch-metadata-popover";
+  branchMetaPopover.setAttribute("popover", "auto");
+  branchMetaPopover.setAttribute("role", "dialog");
+  branchMetaPopover.setAttribute("aria-label", t("branchMetadataLabel"));
+  const branchMetaTitle = el("strong", "", t("branchWorktree"));
+  const branchMetaClose = el("button", "branch-meta-close", "×");
+  branchMetaClose.type = "button";
+  branchMetaClose.setAttribute("aria-label", t("closeBranchMetadata"));
+  const branchMetaHeader = el("div", "branch-meta-header", branchMetaTitle, branchMetaClose);
+  const branchMetaStatus = el("span", "sr-only");
+  branchMetaStatus.setAttribute("role", "status");
+
+  function createBranchMetaField(name, labelKey, copyAriaKey) {
+    const label = el("span", "branch-meta-label", t(labelKey));
+    const code = el("code", "branch-meta-code");
+    const copyBtn = el("button", "branch-meta-copy", t("copyText"));
+    copyBtn.type = "button";
+    copyBtn.setAttribute("aria-label", t(copyAriaKey));
+    const field = el("div", "branch-meta-field", label, el("div", "branch-meta-value", code, copyBtn));
+    field.dataset.field = name;
+    let resetTimer = 0;
+    copyBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      clearTimeout(resetTimer);
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+        await navigator.clipboard.writeText(code.textContent);
+        copyBtn.textContent = t("copiedText");
+        branchMetaStatus.textContent = t("copiedStatus");
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        copyBtn.textContent = t("selectedText");
+        branchMetaStatus.textContent = t("selectedStatus");
+      }
+      resetTimer = setTimeout(() => { copyBtn.textContent = t("copyText"); }, 1300);
+    });
+    return {
+      field,
+      code,
+      copyBtn,
+      reset: () => {
+        clearTimeout(resetTimer);
+        copyBtn.textContent = t("copyText");
+      },
+    };
+  }
+
+  const branchField = createBranchMetaField("branch", "branch", "copyBranch");
+  const worktreeField = createBranchMetaField("worktree", "worktreePath", "copyWorktreePath");
+  branchMetaPopover.append(branchMetaHeader, branchField.field, worktreeField.field, branchMetaStatus);
+
+  let activeBranchDisclosure = null;
+  let returnFocusOnClose = false;
+  let suppressNextBranchClick = null;
+
+  function positionBranchMetadata(button) {
+    if (!button?.isConnected) return;
+    const anchor = button.getBoundingClientRect();
+    const { width, height } = branchMetaPopover.getBoundingClientRect();
+    const left = Math.max(8, Math.min(anchor.right - width, window.innerWidth - width - 8));
+    const below = anchor.bottom + 6;
+    const top = below + height + 8 <= window.innerHeight ? below : Math.max(8, anchor.top - height - 6);
+    branchMetaPopover.style.left = `${Math.round(left)}px`;
+    branchMetaPopover.style.top = `${Math.round(top)}px`;
+  }
+
+  function openBranchMetadata(run, button) {
+    if (isPopoverOpen(branchMetaPopover)) {
+      const sameButton = activeBranchDisclosure === button;
+      returnFocusOnClose = sameButton;
+      hidePopoverSafely(branchMetaPopover);
+      if (sameButton) return;
+    }
+    activeBranchDisclosure = button;
+    const branchText = run.git?.branch ?? "";
+    const worktreeText = run.project?.worktree ?? "";
+    branchMetaTitle.textContent = worktreeText ? t("branchWorktree") : t("branch");
+    branchField.field.hidden = !branchText;
+    branchField.code.textContent = branchText;
+    branchField.reset();
+    worktreeField.field.hidden = !worktreeText;
+    worktreeField.code.textContent = worktreeText;
+    worktreeField.reset();
+    branchMetaStatus.textContent = "";
+    if (typeof branchMetaPopover.showPopover === "function") {
+      try { branchMetaPopover.showPopover({ source: button }); } catch { branchMetaPopover.showPopover(); }
+    }
+    button.setAttribute("aria-expanded", "true");
+    positionBranchMetadata(button);
+    const firstAction = [branchField, worktreeField].find((item) => !item.field.hidden)?.copyBtn ?? branchMetaClose;
+    firstAction.focus({ preventScroll: true });
+  }
+
+  branchMetaPopover.addEventListener("click", (ev) => ev.stopPropagation());
+  branchMetaPopover.addEventListener("beforetoggle", (ev) => {
+    if (ev.newState === "closed") {
+      const prev = activeBranchDisclosure;
+      if (prev) prev.setAttribute("aria-expanded", "false");
+      const shouldReturn = returnFocusOnClose || branchMetaPopover.contains(document.activeElement);
+      returnFocusOnClose = false;
+      activeBranchDisclosure = null;
+      if (shouldReturn && prev?.isConnected) {
+        queueMicrotask(() => prev.focus({ preventScroll: true }));
+      }
+    }
+  });
+  branchMetaClose.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    returnFocusOnClose = true;
+    hidePopoverSafely(branchMetaPopover);
+  });
+  branchMetaPopover.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && isPopoverOpen(branchMetaPopover)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      returnFocusOnClose = true;
+      hidePopoverSafely(branchMetaPopover);
+    }
+  });
+
+  const onWindowResize = () => {
+    if (!table.isConnected) {
+      window.removeEventListener("resize", onWindowResize);
+      return;
+    }
+    if (!dragState) applyColumnWidths();
+    if (isPopoverOpen(branchMetaPopover)) {
+      if (activeBranchDisclosure?.isConnected) positionBranchMetadata(activeBranchDisclosure);
+      else hidePopoverSafely(branchMetaPopover);
+    }
+  };
+  window.addEventListener("resize", onWindowResize);
   const selection = new Map();
   const cachedRows = new Map();
   let cleaning = false;
@@ -656,7 +1249,7 @@ function showList() {
       selectedProject = nextProject;
       cachedRows.clear();
     }
-    projectPopover?.hidePopover();
+    hidePopoverSafely(projectPopover);
     refreshView();
     projectTrigger.focus({ preventScroll: true });
   }
@@ -700,6 +1293,12 @@ function showList() {
   projectTrigger.hidden = true;
   const manage = targetButton("", "run-cleanup-toggle", () => setCleanup(true));
   manage.append(emptyCheckboxIcon(), el("span", "", t("selectRecords")));
+  const platformLegend = el("div", "platform-legend",
+    el("span", "platform-legend-item", platformOutlineGlyph(false), t("appPlatform")),
+    el("span", "platform-legend-item", platformOutlineGlyph(true), t("webPlatform")),
+  );
+  platformLegend.setAttribute("aria-label", t("platformLegend"));
+  const runsListRegion = el("div", "runs-list-region", tableBox, platformLegend);
   const listHeading = el("header", "case-list-heading", title, projectTrigger, projectOutlet);
   const selectedCount = el("strong", "run-cleanup-count");
   const selectedSep = el("span", "run-cleanup-sep");
@@ -749,13 +1348,16 @@ function showList() {
   }
 
   function setCleanup(active, focus = true) {
+    hidePopoverSafely(branchMetaPopover);
     cleaning = active;
     cleanup.hidden = !active;
     manage.hidden = active;
     if (active) {
+      colgroup.prepend(selectCol);
       header.prepend(selectionHeader);
       receipt.textContent = "";
     } else {
+      selectCol.remove();
       selectionHeader.remove();
       selection.clear();
       failedSelection.clear();
@@ -773,6 +1375,7 @@ function showList() {
   const buttons = Object.entries({ all: "all", fail: "broken", pass: "holds" }).map(([key, label]) => {
     const button = el("button", "chip");
     button.type = "button";
+    button.dataset.filterKey = key;
     button.addEventListener("click", () => {
       filter = key;
       updateRows();
@@ -821,42 +1424,82 @@ function showList() {
 
   function updateRows() {
     for (const { key, button } of buttons) button.setAttribute("aria-pressed", String(key === filter));
+    const activeProjectCount = (files?.projects ?? []).filter((project) => (project.count ?? 0) > 0).length;
+    const showMultiProjectPrefix = selectedProject === null && activeProjectCount > 1;
     const matching = visibleRuns();
     const nextRows = matching.map((run) => {
       const cached = cachedRows.get(run.id);
-      if (cached && sameData(cached.run, run)) return cached.row;
+      if (cached && cached.showMultiProjectPrefix === showMultiProjectPrefix && sameData(cached.run, run)) return cached.row;
       const result = run.verdict;
       const exhibits = [...run.steps, ...run.checks];
-      const marks = el("span", "ex-bar", ...exhibits.slice(0, 8).map(({ result }) => el("i", result)));
-      marks.setAttribute("aria-hidden", "true");
       const caseLink = link(run.title, `#case/${run.id}`);
       const titleId = `run-title-${run.id}`;
       const caseName = cleaning ? el(result ? "label" : "strong", "", run.title) : caseLink;
+      caseName.title = run.title;
       if (result && cleaning) caseName.htmlFor = titleId;
       const web = run.platform === "web";
-      const targetCount = web ? caseTargetLabels(run.platform, exhibits).length : new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
-      const targetMetric = targetCount ? t(web ? "widthCount" : "deviceCount", { count: formats.count.format(targetCount) }) : "";
-      const branchStack = el("div", "branch-stack", branchChip(run.git.branch));
+      const targetLabels = caseTargetLabels(run.platform, exhibits);
+      const targetCount = web ? targetLabels.length : new Set(exhibits.map(({ device }) => device).filter(Boolean)).size;
+      const targetMetric = targetCount
+        ? t(web ? (targetCount === 1 ? "widthCountOne" : "widthCount") : (targetCount === 1 ? "deviceCountOne" : "deviceCount"), {
+          count: formats.count.format(targetCount),
+        })
+        : "";
+      const exhibitTotal = el("strong", "exhibit-total mono",
+        t(exhibits.length === 1 ? "evidenceCountOne" : "evidenceCountMany", { count: formats.count.format(exhibits.length) }));
+      const exhibitCell = el("td", "exhibit-cell", exhibitTotal,
+        ...(targetMetric ? [el("span", "case-target-count", targetMetric)] : []));
+      if (targetLabels.length) exhibitCell.title = targetLabels.join(" · ");
+
+      const branchText = run.git.branch ?? "";
+      const branchLabel = el("span", "branch branch-label");
+      setMiddleEllipsis(branchLabel, branchText || "—");
+      if (branchText) branchLabel.title = branchText;
+      const branchLine = el("div", "branch-line", gitBranchIcon(), branchLabel);
+      const branchValues = el("div", "branch-values", branchLine);
       const worktreeName = runWorktreeName(run);
       if (worktreeName) {
-        const meta = el("span", "worktree-meta");
+        const meta = el("span", "worktree-meta worktree-label");
         const projectName = run.project?.name;
-        if (selectedProject === null && projectName) {
-          meta.append(el("span", "worktree-project", projectName));
-          if (projectName !== worktreeName) meta.append(` · ${worktreeName}`);
-          meta.title = projectName !== worktreeName ? `${projectName} · ${run.project.worktree}` : run.project.worktree;
-        } else {
-          meta.textContent = worktreeName;
-          meta.title = run.project.worktree;
-        }
-        branchStack.append(meta);
+        const showProjectPrefix = showMultiProjectPrefix && projectName && projectName !== worktreeName;
+        const displayWorktree = showProjectPrefix ? `${projectName} · ${worktreeName}` : worktreeName;
+        setMiddleEllipsis(meta, displayWorktree);
+        meta.title = showProjectPrefix ? `${projectName} · ${run.project.worktree}` : run.project.worktree;
+        branchValues.append(meta);
       }
+      const branchWrap = el("div", "branch-wrap", branchValues);
+      if (branchText || run.project?.worktree) {
+        const openMetaBtn = el("button", "branch-open", el("span", "branch-open-dots", "···"));
+        openMetaBtn.type = "button";
+        openMetaBtn.firstChild.setAttribute("aria-hidden", "true");
+        openMetaBtn.setAttribute("aria-label", t("branchMetadataOpen"));
+        openMetaBtn.title = t("branchMetadataOpen");
+        openMetaBtn.setAttribute("aria-haspopup", "dialog");
+        openMetaBtn.setAttribute("aria-expanded", "false");
+        openMetaBtn.setAttribute("aria-controls", branchMetaPopover.id);
+        openMetaBtn.addEventListener("pointerdown", () => {
+          if (isPopoverOpen(branchMetaPopover) && activeBranchDisclosure === openMetaBtn) {
+            suppressNextBranchClick = openMetaBtn;
+          }
+        });
+        openMetaBtn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (suppressNextBranchClick === openMetaBtn) {
+            suppressNextBranchClick = null;
+            return;
+          }
+          suppressNextBranchClick = null;
+          openBranchMetadata(run, openMetaBtn);
+        });
+        branchWrap.append(openMetaBtn);
+      }
+      const titleLine = el("div", "case-title-line", runsPlatformIcon(run.platform), caseName);
       const row = el("tr", "",
-        el("td", "case-title", platformBadge(run.platform), caseName),
-        el("td", "branch-cell", branchStack),
-        el("td", "exhibit-cell", marks, el("span", "mono", formats.count.format(exhibits.length)),
-          ...(targetMetric ? [el("span", "case-target-count muted", targetMetric)] : [])),
-        el("td", "time-cell", timestamp(run.createdAt, true)),
+        el("td", "case-title", titleLine),
+        el("td", "branch-cell", branchWrap),
+        exhibitCell,
+        el("td", "time-cell", runsStartedTimestamp(run.createdAt)),
         el("td", "result-cell", result ? badge(result, verdicts[result]) : el("span", "run-progress", t("inProgress"))));
       row.dataset.runId = run.id;
       if (cleaning) {
@@ -882,15 +1525,20 @@ function showList() {
       });
       row.setAttribute("role", "row");
       for (const cell of row.cells) cell.setAttribute("role", "cell");
-      cachedRows.set(run.id, { run, row });
+      cachedRows.set(run.id, { run, row, showMultiProjectPrefix });
       return row;
     });
     if (nextRows.length !== rows.children.length || nextRows.some((row, index) => row !== rows.children[index])) {
       const focused = document.activeElement;
       rows.replaceChildren(...nextRows);
       if (rows.contains(focused)) focused.focus({ preventScroll: true });
+      if (isPopoverOpen(branchMetaPopover) && !activeBranchDisclosure?.isConnected) {
+        hidePopoverSafely(branchMetaPopover);
+      }
     }
     table.hidden = matching.length === 0;
+    runsListRegion.hidden = table.hidden;
+    platformLegend.hidden = table.hidden;
     status.hidden = matching.length > 0;
     status.textContent = t("noMatchingCases");
     if (cleaning) updateSelection();
@@ -905,13 +1553,12 @@ function showList() {
   const warningList = el("ul", "");
   const warning = el("details", "warning", warningTitle, warningList);
   const empty = el("section", "empty-state",
+    emptyStateMascot(),
     el("h2", "", t("noCases")),
-    el("p", "", t("startCase")),
-    el("pre", "", el("code", "", 'alibai run start --title "..."')),
-    link(t("readme"), "https://github.com/kut7728/alibi-for-ai#readme"));
+    el("p", "", t("startCase")));
   app.append(warning, controls);
   if (!demoRunsUrl) app.append(receipt, cleanup);
-  app.append(tableBox, status, empty);
+  app.append(runsListRegion, branchMetaPopover, status, empty);
   refreshView = () => {
     const previousProject = selectedProject;
     syncProjectSelection();
@@ -936,7 +1583,7 @@ function showList() {
         chevron,
       );
     }
-    branchHeader.textContent = scopedRuns.some((run) => run.project?.worktree) ? t("branchWorktree") : t("branch");
+    branchHeaderLabel.textContent = scopedRuns.some((run) => run.project?.worktree) ? t("branchWorktree") : t("branch");
     const byId = new Map(files.runs.map((run) => [run.id, run]));
     for (const id of cachedRows.keys()) if (!byId.has(id)) cachedRows.delete(id);
     for (const id of selection.keys()) {
@@ -955,12 +1602,36 @@ function showList() {
       const count = scopedRuns.filter((run) => key === "all" || run.verdict === key).length;
       button.textContent = t("filterCount", { label: t(label), count: formats.count.format(count) });
     }
-    controls.hidden = !(scopedRuns.length);
-    empty.hidden = !controls.hidden;
+    const hasNoRuns = files.runs.length === 0;
+    controls.hidden = scopedRuns.length === 0;
+    empty.hidden = !hasNoRuns;
+    app.classList.toggle("is-empty-list", hasNoRuns);
     updateRows();
-    if (controls.hidden) status.hidden = true;
+    if (hasNoRuns) status.hidden = true;
+    applyColumnWidths();
   };
-  refreshView();
+  captureListState = () => ({
+    cleaning,
+    selectedIds: [...selection.keys()],
+    warningOpen: warning.open,
+  });
+  if (preservedState) {
+    if (preservedState.warningOpen) warning.open = true;
+    if (preservedState.cleaning) {
+      setCleanup(true, false);
+      const byId = new Map(files.runs.map((run) => [run.id, run]));
+      for (const id of preservedState.selectedIds ?? []) {
+        const run = byId.get(id);
+        if (run?.verdict) selection.set(id, run);
+      }
+      updateSelection();
+    } else {
+      refreshView();
+    }
+  } else {
+    refreshView();
+  }
+  requestAnimationFrame(() => applyRunsColumnsNow?.());
   return title;
 }
 
@@ -1041,7 +1712,7 @@ function renderCaseSummary(run, exhibits, back) {
   return { summary, title };
 }
 
-function showCase(run, params = new URLSearchParams()) {
+function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = null) {
   let exhibits = timeline(run);
   const navigation = el("nav", "case-navigation");
   navigation.setAttribute("aria-label", t("caseNavigation"));
@@ -1071,6 +1742,11 @@ function showCase(run, params = new URLSearchParams()) {
     iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7"));
   const { summary: initialSummary, title } = makeSummary();
   let summary = initialSummary;
+  if (Array.isArray(preservedDetailsOpen)) {
+    summary.querySelectorAll("details").forEach((details, index) => {
+      details.open = Boolean(preservedDetailsOpen[index]);
+    });
+  }
   const evidence = el("section", "evidence");
   let updateEvidence;
   function mountEvidence() {
@@ -1963,10 +2639,19 @@ function onTargets() {
 }
 
 function render(moveFocus = false) {
+  const previousCaseId = currentCaseId;
+  const previousListState = !moveFocus && captureListState ? captureListState() : null;
+  const previousCaseDetailsOpen = !moveFocus && previousCaseId
+    ? [...app.querySelectorAll(".case-detail .summary details")].map((details) => details.open)
+    : null;
+  const previousScroll = !moveFocus ? { x: window.scrollX || 0, y: window.scrollY || 0 } : null;
+  currentCaseId = null;
+  captureListState = null;
   activeComments?.stop();
   activeComments = undefined;
   refreshView = undefined;
   copyStatus.textContent = "";
+  app.classList.remove("is-empty-list");
   clearGroupedLayout();
   const targets = onTargets();
   caseFilesTab.toggleAttribute("aria-current", !targets);
@@ -2004,7 +2689,8 @@ function render(moveFocus = false) {
       caseParams.delete("hiddenColumns");
       history.replaceState(history.state, "", `#case/${id}${caseParams.size ? `?${caseParams}` : ""}`);
     }
-    title = showCase(run, caseParams);
+    currentCaseId = run.id;
+    title = showCase(run, caseParams, previousCaseId === run.id ? previousCaseDetailsOpen : null);
   }
   else if (id) {
     title = heading(t("unavailable"));
@@ -2012,10 +2698,12 @@ function render(moveFocus = false) {
     refreshView = () => {
       if (files.runs.some((run) => run.id === id)) render();
     };
-  } else title = showList();
+  } else title = showList(previousListState);
   if (moveFocus) {
     title.focus({ preventScroll: true });
     window.scrollTo(0, 0);
+  } else if (previousScroll && ((run && previousCaseId === run.id) || (!run && !id && previousListState))) {
+    window.scrollTo(previousScroll.x, previousScroll.y);
   }
 }
 
@@ -2066,7 +2754,7 @@ async function refreshRunsNow() {
           runsEtag = snapshot.etag;
           loadFailed = false;
           if (!targets) preservePageScroll(view ?? render);
-          if (settings.matches(":popover-open") && storageUsage) refreshStorageUsage();
+          if (isPopoverOpen(settings) && storageUsage) refreshStorageUsage();
         }
       } catch { /* Retain the last successful view and retry on the next refresh. */ }
       if (!targets && location.hash === route) await activeComments?.refresh();
@@ -2224,16 +2912,136 @@ if (desktopListen) {
   }).catch(() => {});
 }
 
+function escapeAttrSelector(value) {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(String(value))
+    : String(value).replace(/["\\]/g, "\\$&");
+}
+
+function captureAppFocus(target) {
+  if (!target || target === document.body || typeof target.matches !== "function") return null;
+  const row = target.closest?.("tr[data-run-id]");
+  if (row && app.contains(row)) {
+    const runId = row.dataset.runId;
+    if (target.matches("input.run-select")) return { kind: "run-select", runId };
+    if (target.matches("button.branch-open")) return { kind: "run-branch-open", runId };
+    if (target.closest(".case-title")) return { kind: "run-link", runId };
+  }
+  if (app.contains(target)) {
+    if (target.matches("summary")) {
+      const parentDetails = target.closest("details");
+      const caseSummary = target.closest(".case-detail .summary");
+      if (parentDetails && caseSummary) {
+        const allDetails = [...caseSummary.querySelectorAll("details")];
+        return {
+          kind: "case-summary-details",
+          index: allDetails.indexOf(parentDetails),
+          isMetadata: parentDetails.classList.contains("case-metadata"),
+        };
+      }
+      if (parentDetails?.classList.contains("warning")) {
+        return { kind: "selector", selector: "#app details.warning > summary" };
+      }
+    }
+    if (target.dataset?.targetFocus) {
+      return { kind: "selector", selector: `#app [data-target-focus="${escapeAttrSelector(target.dataset.targetFocus)}"]` };
+    }
+    if (target.dataset?.filterKey) {
+      return { kind: "selector", selector: `#app button.chip[data-filter-key="${escapeAttrSelector(target.dataset.filterKey)}"]` };
+    }
+    if (target.dataset?.colResize) {
+      return { kind: "selector", selector: `#app [data-col-resize="${escapeAttrSelector(target.dataset.colResize)}"]` };
+    }
+    if (target.dataset?.colReset) {
+      return { kind: "selector", selector: '#app [data-col-reset="true"]' };
+    }
+    if (target.matches("input.search")) return { kind: "selector", selector: "#app input.search" };
+    if (target.matches("button.project-selector")) return { kind: "selector", selector: "#app button.project-selector" };
+    if (target.matches("button.run-cleanup-toggle")) return { kind: "selector", selector: "#app button.run-cleanup-toggle" };
+    if (target.matches("button.run-cleanup-cancel")) return { kind: "selector", selector: "#app button.run-cleanup-cancel" };
+    if (target.matches("button.run-delete-bulk")) return { kind: "selector", selector: "#app button.run-delete-bulk" };
+    if (target.matches("thead input.run-select")) return { kind: "selector", selector: "#app thead input.run-select" };
+    if (target.matches("a.case-back")) return { kind: "selector", selector: "#app a.case-back" };
+    if (target.closest(".case-navigation")) {
+      const navControls = [...app.querySelectorAll(".case-navigation > a, .case-navigation > button")];
+      const index = navControls.indexOf(target);
+      if (index >= 0) return { kind: "indexed", selector: "#app .case-navigation > a, #app .case-navigation > button", index };
+    }
+    if (target.matches(".select-all input")) return { kind: "selector", selector: "#app .select-all input" };
+    if (target.matches("button.clear-selection")) return { kind: "selector", selector: "#app button.clear-selection" };
+    if (target.matches("button.report-html")) return { kind: "selector", selector: "#app button.report-html" };
+    if (target.matches("button.report-pdf")) return { kind: "selector", selector: "#app button.report-pdf" };
+    if (target.matches("h1")) return { kind: "selector", selector: "#app h1" };
+  }
+  if (target.id) return { kind: "selector", selector: `#${escapeAttrSelector(target.id)}` };
+  if (target.matches("header.appbar a.logo")) return { kind: "selector", selector: "header.appbar a.logo" };
+  return null;
+}
+
+function resolveAppFocus(descriptor) {
+  if (!descriptor || typeof descriptor !== "object") return null;
+  if (descriptor.kind === "run-select" && descriptor.runId) {
+    const id = escapeAttrSelector(descriptor.runId);
+    return app.querySelector(`tr[data-run-id="${id}"] input.run-select:not(:disabled)`)
+      || app.querySelector(`tr[data-run-id="${id}"] .case-title a`);
+  }
+  if (descriptor.kind === "run-branch-open" && descriptor.runId) {
+    const id = escapeAttrSelector(descriptor.runId);
+    return app.querySelector(`tr[data-run-id="${id}"] button.branch-open`)
+      || app.querySelector(`tr[data-run-id="${id}"] .case-title a`);
+  }
+  if (descriptor.kind === "run-link" && descriptor.runId) {
+    const id = escapeAttrSelector(descriptor.runId);
+    return app.querySelector(`tr[data-run-id="${id}"] .case-title a`)
+      || app.querySelector(`tr[data-run-id="${id}"] input.run-select:not(:disabled)`);
+  }
+  if (descriptor.kind === "case-summary-details") {
+    if (descriptor.isMetadata) {
+      const metaSummary = app.querySelector(".case-detail details.case-metadata > summary");
+      if (metaSummary) return metaSummary;
+    }
+    const allDetails = [...app.querySelectorAll(".case-detail .summary details")];
+    const matched = allDetails[descriptor.index];
+    return matched?.querySelector(":scope > summary") ?? null;
+  }
+  if (descriptor.kind === "indexed" && descriptor.selector) {
+    const nodes = [...document.querySelectorAll(descriptor.selector)];
+    const candidate = nodes[descriptor.index];
+    return candidate && !candidate.disabled ? candidate : null;
+  }
+  if (descriptor.kind === "selector" && descriptor.selector) {
+    const candidate = document.querySelector(descriptor.selector);
+    return candidate && !candidate.disabled ? candidate : null;
+  }
+  return null;
+}
+
 if (desktopInvoke && window.AlibaiDesktopUI) {
-  void window.AlibaiDesktopUI.init({
+  window.AlibaiDesktopUI.init({
     t,
     getLocale: () => locale,
-    setLocale: (next) => {
-      if (!Object.hasOwn(messages, next)) return;
-      locale = next;
-      savePreference("alibai-lang", locale);
-      applyLocale();
-      if (!onTargets()) render();
+    isLocaleSynced: (next) => isDesktopLocaleSynced(next),
+    setLocale: (next) => setViewerLocale(next, { updateUrl: false, persistDesktop: true }),
+    isLanguageBusy: () => isLanguageControlsLocked(),
+    onDesktopInitSettled: (ready) => settleDesktopInit(ready),
+    captureAppFocus,
+    resolveAppFocus,
+    hydrateDesktopPrefs: ({ language, runsTableColumns } = {}) => {
+      const parsedCols = parseRunsColumns(runsTableColumns);
+      if (parsedCols) {
+        savedRunsColumns = parsedCols;
+        savePreference(RUNS_COL_STORAGE_KEY, JSON.stringify(parsedCols));
+        applyRunsColumnsNow?.();
+      }
+      desktopPersistedLocale = language && Object.hasOwn(messages, language) ? language : null;
+      const explicitUrlLang = parseSupportedUrlLang(new URL(location.href).searchParams);
+      if (!explicitUrlLang && desktopPersistedLocale) {
+        if (desktopPersistedLocale !== locale) {
+          void setViewerLocale(desktopPersistedLocale, { updateUrl: false, persistDesktop: false });
+        } else {
+          savePreference("alibai-lang", desktopPersistedLocale);
+        }
+      }
     },
     getTheme: () => theme,
     setTheme: (next) => {
@@ -2272,6 +3080,8 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
     desktopInvoke,
     desktopListen,
     isDemo: Boolean(demoRunsUrl),
+  }).catch(() => {
+    settleDesktopInit(false);
   });
 }
 

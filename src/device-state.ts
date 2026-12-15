@@ -66,10 +66,11 @@ export function compatibleAndroidTarget(target: Device, minimum?: number | null)
 
 export type Preset = { targets: PresetTarget[]; web?: { widths: number[] } };
 export type TargetScreen = "app" | "web";
+export type PresetDefaultScopes = Partial<Record<TargetScreen, boolean>>;
 export type Config = { presets: Record<string, Preset>; defaultPreset?: string; defaultPresets?: Partial<Record<TargetScreen, string>> };
 export type PresetChange =
-  | { action: "save"; name: string; preset: Preset; setDefault?: boolean; createOnly?: boolean; screen?: TargetScreen }
-  | { action: "rename"; name: string; newName: string; screen?: TargetScreen }
+  | { action: "save"; name: string; preset: Preset; setDefault?: boolean; defaultScopes?: PresetDefaultScopes; createOnly?: boolean; screen?: TargetScreen }
+  | { action: "rename"; name: string; newName: string; preset?: Preset; defaultScopes?: PresetDefaultScopes; screen?: TargetScreen }
   | { action: "delete"; name: string; screen?: TargetScreen }
   | { action: "set-default"; name: string | null; screen?: TargetScreen };
 
@@ -117,16 +118,26 @@ function isPreset(value: unknown): value is Preset {
   return widths.every(isWebWidth) && new Set(widths).size === widths.length;
 }
 
+function isDefaultScopes(value: unknown): value is PresetDefaultScopes {
+  return object(value) && keys(value, ["app", "web"]) && Object.values(value).every((v) => typeof v === "boolean");
+}
+
 export function isPresetChange(value: unknown): value is PresetChange {
   if (!object(value)) return false;
-  const { action, name, preset, setDefault, createOnly, screen } = value;
+  const { action, name, preset, setDefault, defaultScopes, createOnly, screen } = value;
   if (screen !== undefined && screen !== "app" && screen !== "web") return false;
   if (action === "set-default") return keys(value, ["action", "name", "screen"]) && (name === null || isPresetName(name));
   if (!isPresetName(name)) return false;
-  if (action === "rename") return keys(value, ["action", "name", "newName", "screen"]) && isPresetName(value.newName);
+  if (action === "rename") {
+    return keys(value, ["action", "name", "newName", "preset", "defaultScopes", "screen"]) &&
+      isPresetName(value.newName) &&
+      (preset === undefined || (screen === undefined && isPreset(preset))) &&
+      (defaultScopes === undefined || (screen === undefined && isDefaultScopes(defaultScopes)));
+  }
   if (action === "delete") return keys(value, ["action", "name", "screen"]);
-  return action === "save" && keys(value, ["action", "name", "preset", "setDefault", "createOnly", "screen"]) &&
+  return action === "save" && keys(value, ["action", "name", "preset", "setDefault", "defaultScopes", "createOnly", "screen"]) &&
     isPreset(preset) && (setDefault === undefined || typeof setDefault === "boolean") &&
+    (defaultScopes === undefined || (screen === undefined && isDefaultScopes(defaultScopes))) &&
     (createOnly === undefined || typeof createOnly === "boolean");
 }
 
@@ -160,6 +171,23 @@ function setDefault(config: Config, name: string | null, screen?: TargetScreen) 
   else delete config.defaultPresets;
 }
 
+function applyDefaultScopes(config: Config, targetName: string, scopes: PresetDefaultScopes) {
+  const curApp = defaultForScreen(config, "app");
+  const curWeb = defaultForScreen(config, "web");
+  const nextApp = scopes.app !== undefined
+    ? (scopes.app ? targetName : (curApp === targetName ? undefined : curApp))
+    : curApp;
+  const nextWeb = scopes.web !== undefined
+    ? (scopes.web ? targetName : (curWeb === targetName ? undefined : curWeb))
+    : curWeb;
+  delete config.defaultPreset;
+  const defaults: Partial<Record<TargetScreen, string>> = {};
+  if (nextApp !== undefined) defaults.app = nextApp;
+  if (nextWeb !== undefined) defaults.web = nextWeb;
+  if (Object.keys(defaults).length) config.defaultPresets = defaults;
+  else delete config.defaultPresets;
+}
+
 function withScreenTargets(screen: TargetScreen, scoped: Preset, other: Preset): Preset {
   const { web } = screen === "web" ? scoped : other;
   return { targets: (screen === "app" ? scoped : other).targets, ...(web ? { web } : {}) };
@@ -173,6 +201,7 @@ export function applyPresetChange(config: Config, change: PresetChange): Config 
     if (screen && !change.createOnly && !current) return null;
     config.presets[name] = screen ? withScreenTargets(screen, change.preset, current ?? { targets: [] }) : change.preset;
     if (change.setDefault) setDefault(config, name, screen);
+    else if (change.defaultScopes && !screen) applyDefaultScopes(config, name, change.defaultScopes);
   } else if (screen && (action === "rename" || action === "delete")) {
     if (!current) return null;
     const replacement = action === "rename" ? change.newName : null;
@@ -182,9 +211,9 @@ export function applyPresetChange(config: Config, change: PresetChange): Config 
   } else if (action === "rename" || action === "delete") {
     if (!Object.hasOwn(config.presets, name)) return null;
     const replacement = action === "rename" ? change.newName : null;
-    if (replacement !== null) {
-      if (Object.hasOwn(config.presets, replacement)) return null;
-      config.presets[replacement] = config.presets[name];
+    if (action === "rename") {
+      if (Object.hasOwn(config.presets, change.newName)) return null;
+      config.presets[change.newName] = change.preset ?? config.presets[name];
     }
     delete config.presets[name];
     if (config.defaultPreset === name) {
@@ -193,6 +222,9 @@ export function applyPresetChange(config: Config, change: PresetChange): Config 
     }
     for (const screen of ["app", "web"] as const) {
       if (config.defaultPresets?.[screen] === name) setDefault(config, replacement, screen);
+    }
+    if (action === "rename" && change.defaultScopes) {
+      applyDefaultScopes(config, change.newName, change.defaultScopes);
     }
   } else {
     if (name !== null && !Object.hasOwn(config.presets, name)) return null;

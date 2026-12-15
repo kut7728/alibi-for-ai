@@ -1,6 +1,6 @@
 [package]
 name = "alibai-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "Alibai macOS desktop viewer"
 edition = "2021"
 license = "MIT"
@@ -8,6 +8,11 @@ license = "MIT"
 [lib]
 name = "alibai_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# Local QA preview builds only: allows elevated CLI install against an isolated
+# /private/tmp/.../alibai path via ALIBAI_CLI_LINK_PATH without touching /usr/local/bin.
+qa-elevated-link-override = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

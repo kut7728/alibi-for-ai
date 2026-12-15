@@ -13,6 +13,8 @@
     "allow-set-autostart-enabled",
     "allow-get-desktop-state",
     "allow-set-onboarding-state",
+    "allow-set-desktop-language",
+    "allow-set-runs-table-columns",
     "allow-get-cli-status",
     "allow-install-cli-command",
     "allow-repair-cli-command",

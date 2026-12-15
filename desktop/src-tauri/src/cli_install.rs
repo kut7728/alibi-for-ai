@@ -147,6 +147,10 @@ pub struct CliStatus {
     pub path_conflict: bool,
     pub can_replace_directly: bool,
     pub is_legacy_outdated: bool,
+    pub requires_admin: bool,
+    pub is_admin_user: bool,
+    pub user_scope_available: bool,
+    pub user_scope_link_path: Option<String>,
     pub manual_install_command: String,
     pub npm_uninstall_command: String,
     pub error: Option<String>,
@@ -162,8 +166,16 @@ pub enum CliActionOutcomeKind {
     ExistingCommandFound,
     PathConflict,
     PermissionDenied,
+    AuthCanceled,
     SidecarMissing,
     Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElevatedExecResult {
+    Succeeded,
+    Canceled,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -245,6 +257,514 @@ pub fn format_manual_install_command_with_force(
         shell_quote(parent),
         shell_quote(target),
         shell_quote(link_path),
+    )
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn access(path: *const std::ffi::c_char, amode: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+#[cfg(unix)]
+pub fn is_path_writable(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    const W_OK: std::ffi::c_int = 2;
+
+    let Some(existing) = dir.ancestors().find(|ancestor| ancestor.exists()) else {
+        return false;
+    };
+    let Ok(c_path) = CString::new(existing.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated C string for the duration of the syscall.
+    unsafe { access(c_path.as_ptr(), W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+pub fn is_path_writable(_dir: &Path) -> bool {
+    true
+}
+
+pub fn target_link_requires_admin(target_link: &Path) -> bool {
+    target_link
+        .parent()
+        .map(|parent| !is_path_writable(parent))
+        .unwrap_or(true)
+}
+
+pub fn parse_admin_groups(groups_output: &str) -> bool {
+    groups_output
+        .split_whitespace()
+        .any(|group| group == "admin")
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_user_is_admin() -> bool {
+    Command::new("/usr/bin/id")
+        .arg("-Gn")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_admin_groups(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn current_user_is_admin() -> bool {
+    true
+}
+
+fn current_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn normalize_dir_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+pub fn path_contains_dir(path_dirs: &[PathBuf], target_dir: &Path) -> bool {
+    let target_norm = normalize_dir_path(target_dir);
+    let target_canon = fs::canonicalize(target_dir).ok();
+    path_dirs.iter().any(|dir| {
+        if normalize_dir_path(dir) == target_norm {
+            return true;
+        }
+        if let (Some(ref tc), Ok(dc)) = (&target_canon, fs::canonicalize(dir)) {
+            return &dc == tc;
+        }
+        false
+    })
+}
+
+pub fn user_scope_bin_dir(home: Option<&Path>) -> Option<PathBuf> {
+    let home_dir = home?;
+    if !home_dir.is_absolute() {
+        return None;
+    }
+    Some(home_dir.join(".local").join("bin"))
+}
+
+/// Returns `~/.local/bin/alibai` ONLY when `~/.local/bin` is genuinely present on
+/// the active `PATH`, writable by the current user, distinct from `target_link`,
+/// and not shadowed by an earlier non-bundled `alibai` entry on `PATH`.
+pub fn detect_user_scope_option(
+    target_link: &Path,
+    path_dirs: &[PathBuf],
+    home: Option<&Path>,
+    sidecar_canonical: Option<&Path>,
+) -> Option<PathBuf> {
+    let user_bin = user_scope_bin_dir(home)?;
+    if !path_contains_dir(path_dirs, &user_bin) {
+        return None;
+    }
+    if !is_path_writable(&user_bin) {
+        return None;
+    }
+    let user_link = user_bin.join("alibai");
+    if paths_refer_to_same_slot(&user_link, target_link) {
+        return None;
+    }
+
+    let user_bin_norm = normalize_dir_path(&user_bin);
+    let user_bin_canon = fs::canonicalize(&user_bin).ok();
+    for dir in path_dirs {
+        let same_as_user_bin = normalize_dir_path(dir) == user_bin_norm
+            || user_bin_canon
+                .as_ref()
+                .zip(fs::canonicalize(dir).ok())
+                .is_some_and(|(a, b)| *a == b);
+        if same_as_user_bin {
+            break;
+        }
+        let candidate = dir.join("alibai");
+        if fs::symlink_metadata(&candidate).is_ok()
+            && !sidecar_canonical
+                .is_some_and(|canonical| points_to_canonical_target(&candidate, canonical))
+        {
+            return None;
+        }
+    }
+
+    Some(user_link)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElevatedTargetExpectation {
+    Absent,
+    Symlink { raw_target: PathBuf },
+    RegularFile { dev: u64, ino: u64 },
+}
+
+pub fn allow_elevated_override_path() -> bool {
+    cfg!(feature = "qa-elevated-link-override")
+}
+
+/// Normalizes a macOS `/tmp/...` path to `/private/tmp/...` ONLY for QA override validation
+/// (since `/tmp` is an OS symlink to `/private/tmp` on macOS). Rejects any path with `.` or `..`
+/// or prefix components so relative traversal can never sneak past prefix matching.
+fn normalize_strict_absolute_path(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let raw = path.to_string_lossy();
+    if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return Err("CLI link path contains forbidden control characters.".to_owned());
+    }
+    if !path.is_absolute() {
+        return Err("CLI link path must be absolute.".to_owned());
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "." || seg == "..") {
+        return Err(format!(
+            "Refusing elevated install for path containing relative segments: {}",
+            path.display()
+        ));
+    }
+    let mut rebuilt = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => rebuilt.push(Path::new("/")),
+            Component::Normal(part) => rebuilt.push(part),
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Refusing elevated install for path containing relative or non-normal components: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(rebuilt)
+}
+
+fn collect_parent_prefixes(parent: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+
+    let mut prefixes = Vec::new();
+    let mut acc = PathBuf::new();
+    for component in parent.components() {
+        match component {
+            Component::RootDir => acc.push(Path::new("/")),
+            Component::Normal(part) => {
+                acc.push(part);
+                prefixes.push(acc.clone());
+            }
+            _ => {}
+        }
+    }
+    prefixes
+}
+
+fn ensure_no_symlinked_ancestors(parent: &Path) -> Result<(), String> {
+    for prefix in collect_parent_prefixes(parent) {
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing elevated install through symlinked parent directory: {}",
+                        prefix.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Parent path component is not a directory: {}",
+                        prefix.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(format!(
+                    "Failed to verify parent directory {}: {err}",
+                    prefix.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates and normalizes the target link path for elevated privilege escalation.
+/// - In production builds (`allow_override_for_qa == false`), elevation is strictly restricted
+///   to `DEFAULT_CLI_LINK_PATH` (`/usr/local/bin/alibai`).
+/// - In QA builds (`allow_override_for_qa == true`), elevation also allows an isolated path
+///   strictly under `/private/tmp/...` (normalizing macOS `/tmp/...` -> `/private/tmp/...`).
+/// - In both modes: rejects `.`/`..` components, non-`alibai` filenames, control characters,
+///   symlinked parent/ancestor directories, and existing directories at the target slot.
+pub fn validate_elevated_link_path_with_policy(
+    link_path: &Path,
+    allow_override_for_qa: bool,
+) -> Result<PathBuf, String> {
+    let strict = normalize_strict_absolute_path(link_path)?;
+    if strict.file_name().and_then(|n| n.to_str()) != Some("alibai") {
+        return Err(format!(
+            "Refusing to run elevated install for unexpected filename: {}",
+            strict.display()
+        ));
+    }
+
+    let default_path = Path::new(DEFAULT_CLI_LINK_PATH);
+    let resolved = if strict == default_path {
+        strict
+    } else if allow_override_for_qa {
+        let qa_path = if let Ok(rel) = strict.strip_prefix("/tmp") {
+            Path::new("/private/tmp").join(rel)
+        } else {
+            strict
+        };
+        let rel_under_tmp = qa_path.strip_prefix("/private/tmp").map_err(|_| {
+            format!(
+                "QA elevated install only permits {DEFAULT_CLI_LINK_PATH} or an isolated path under /private/tmp/ (got {}).",
+                qa_path.display()
+            )
+        })?;
+        // Require at least one isolated subdirectory under /private/tmp/<subdir>/alibai
+        if rel_under_tmp.components().count() < 2 {
+            return Err(format!(
+                "QA elevated install requires an isolated subdirectory under /private/tmp/ (got {}).",
+                qa_path.display()
+            ));
+        }
+        qa_path
+    } else {
+        return Err(format!(
+            "Elevated installation is restricted to the default system path ({DEFAULT_CLI_LINK_PATH})."
+        ));
+    };
+
+    let parent = resolved
+        .parent()
+        .ok_or_else(|| "CLI link path has no parent directory.".to_owned())?;
+    if parent == Path::new("/") || parent.as_os_str().is_empty() {
+        return Err("Refusing to link directly inside root directory.".to_owned());
+    }
+    ensure_no_symlinked_ancestors(parent)?;
+
+    if let Ok(meta) = fs::symlink_metadata(&resolved) {
+        if meta.file_type().is_dir() {
+            return Err(format!(
+                "Refusing to overwrite directory at {}.",
+                resolved.display()
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(unix)]
+pub fn capture_elevated_target_expectation(
+    link_path: &Path,
+    force: bool,
+) -> Result<ElevatedTargetExpectation, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::symlink_metadata(link_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if force {
+                Ok(ElevatedTargetExpectation::Absent)
+            } else {
+                Ok(ElevatedTargetExpectation::Absent)
+            }
+        }
+        Err(err) => Err(format!(
+            "Failed to inspect target {} before authorization: {err}",
+            link_path.display()
+        )),
+        Ok(meta) => {
+            if !force {
+                return Err(format!(
+                    "Target {} already exists; refusing to overwrite without explicit confirmation.",
+                    link_path.display()
+                ));
+            }
+            if meta.file_type().is_symlink() {
+                let raw_target = fs::read_link(link_path).map_err(|err| {
+                    format!(
+                        "Failed to read existing symlink target at {}: {err}",
+                        link_path.display()
+                    )
+                })?;
+                let raw_str = raw_target.to_string_lossy();
+                if raw_str.contains('\0') || raw_str.contains('\n') || raw_str.contains('\r') {
+                    return Err(
+                        "Existing symlink target contains forbidden control characters.".to_owned(),
+                    );
+                }
+                Ok(ElevatedTargetExpectation::Symlink { raw_target })
+            } else if meta.is_file() {
+                Ok(ElevatedTargetExpectation::RegularFile {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                })
+            } else {
+                Err(format!(
+                    "Refusing to overwrite non-file entry at {}.",
+                    link_path.display()
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn capture_elevated_target_expectation(
+    _link_path: &Path,
+    _force: bool,
+) -> Result<ElevatedTargetExpectation, String> {
+    Err("Elevated CLI installation is only supported on Unix systems.".to_owned())
+}
+
+pub fn build_elevated_install_shell_command_with_policy(
+    link_path: &Path,
+    sidecar_canonical: &Path,
+    expectation: &ElevatedTargetExpectation,
+    unique_suffix: &str,
+    allow_override_for_qa: bool,
+) -> Result<String, String> {
+    let validated_link = validate_elevated_link_path_with_policy(link_path, allow_override_for_qa)?;
+    let validated_sidecar = normalize_strict_absolute_path(sidecar_canonical)?;
+    let parent = validated_link
+        .parent()
+        .ok_or_else(|| "CLI link path has no parent directory.".to_owned())?;
+
+    let mut script_parts: Vec<String> = Vec::new();
+    // Execution-time parent/ancestor symlink guard (defends against parent swapped during auth wait).
+    for prefix in collect_parent_prefixes(parent) {
+        let qp = shell_quote(&prefix);
+        script_parts.push(format!(
+            "if [ -L {qp} ] || {{ [ -e {qp} ] && [ ! -d {qp} ]; }}; then echo 'Parent path is not a real directory' >&2; exit 73; fi"
+        ));
+    }
+    let q_parent = shell_quote(parent);
+    let q_sidecar = shell_quote(&validated_sidecar);
+    let q_link = shell_quote(&validated_link);
+    script_parts.push(format!("/bin/mkdir -p {q_parent}"));
+    script_parts.push(format!(
+        "if [ -L {q_parent} ] || [ ! -d {q_parent} ]; then echo 'Parent directory changed during authorization' >&2; exit 73; fi"
+    ));
+
+    match expectation {
+        ElevatedTargetExpectation::Absent => {
+            // Fresh install: refuse if anything appeared at target while waiting for auth.
+            script_parts.push(format!(
+                "if [ -e {q_link} ] || [ -L {q_link} ]; then echo 'Target appeared during authorization; refusing to overwrite' >&2; exit 75; fi"
+            ));
+            script_parts.push(format!("/bin/ln -s {q_sidecar} {q_link}"));
+        }
+        ElevatedTargetExpectation::Symlink { raw_target } => {
+            let raw_str = raw_target.to_string_lossy();
+            if raw_str.contains('\0') || raw_str.contains('\n') || raw_str.contains('\r') {
+                return Err("Expected symlink target contains forbidden control characters.".to_owned());
+            }
+            if unique_suffix.is_empty()
+                || !unique_suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err("Invalid temporary link suffix.".to_owned());
+            }
+            let tmp_link = parent.join(format!(".alibai-link-tmp-{unique_suffix}"));
+            let q_tmp = shell_quote(&tmp_link);
+            let q_expected = shell_quote(raw_target);
+            // Re-verify symlink still points to the exact pre-auth target before atomic swap.
+            script_parts.push(format!(
+                "if [ ! -L {q_link} ] || [ \"$(/usr/bin/readlink {q_link})\" != {q_expected} ]; then echo 'Target changed during authorization; refusing to overwrite' >&2; exit 75; fi"
+            ));
+            script_parts.push(format!(
+                "/bin/ln -s {q_sidecar} {q_tmp} && if [ -L {q_link} ] && [ \"$(/usr/bin/readlink {q_link})\" = {q_expected} ]; then /bin/mv -f {q_tmp} {q_link}; else /bin/rm -f {q_tmp}; echo 'Target changed during authorization; refusing to overwrite' >&2; exit 75; fi || {{ /bin/rm -f {q_tmp}; exit 1; }}"
+            ));
+        }
+        ElevatedTargetExpectation::RegularFile { dev, ino } => {
+            if unique_suffix.is_empty()
+                || !unique_suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err("Invalid temporary link suffix.".to_owned());
+            }
+            let tmp_link = parent.join(format!(".alibai-link-tmp-{unique_suffix}"));
+            let q_tmp = shell_quote(&tmp_link);
+            let stat_fmt = if cfg!(target_os = "macos") {
+                "-f '%d:%i'"
+            } else {
+                "-c '%d:%i'"
+            };
+            let expected_id = format!("{dev}:{ino}");
+            script_parts.push(format!(
+                "if [ -L {q_link} ] || [ ! -f {q_link} ] || [ \"$(/usr/bin/stat {stat_fmt} {q_link})\" != '{expected_id}' ]; then echo 'Target changed during authorization; refusing to overwrite' >&2; exit 75; fi"
+            ));
+            script_parts.push(format!(
+                "/bin/ln -s {q_sidecar} {q_tmp} && if [ ! -L {q_link} ] && [ -f {q_link} ] && [ \"$(/usr/bin/stat {stat_fmt} {q_link})\" = '{expected_id}' ]; then /bin/mv -f {q_tmp} {q_link}; else /bin/rm -f {q_tmp}; echo 'Target changed during authorization; refusing to overwrite' >&2; exit 75; fi || {{ /bin/rm -f {q_tmp}; exit 1; }}"
+            ));
+        }
+    }
+
+    Ok(script_parts.join(" && "))
+}
+
+pub fn is_macos_auth_canceled(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    stderr.contains("(-128)")
+        || lower.contains("error number -128")
+        || lower.contains("user canceled")
+        || lower.contains("user cancelled")
+}
+
+pub fn classify_osascript_output(
+    success: bool,
+    exit_code: Option<i32>,
+    stderr: &str,
+) -> ElevatedExecResult {
+    if success {
+        return ElevatedExecResult::Succeeded;
+    }
+    if is_macos_auth_canceled(stderr) {
+        return ElevatedExecResult::Canceled;
+    }
+    let detail = stderr.trim();
+    if !detail.is_empty() {
+        ElevatedExecResult::Failed(detail.to_owned())
+    } else if let Some(code) = exit_code {
+        ElevatedExecResult::Failed(format!("Administrator authorization failed (exit code {code})."))
+    } else {
+        ElevatedExecResult::Failed("Administrator authorization failed.".to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_elevated_macos_install(shell_cmd: &str) -> ElevatedExecResult {
+    const PROMPT: &str = "Alibai needs administrator permission to install the 'alibai' command.";
+    match Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg("on run argv")
+        .arg("-e")
+        .arg("do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges")
+        .arg("-e")
+        .arg("end run")
+        .arg("--")
+        .arg(shell_cmd)
+        .arg(PROMPT)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(output) => classify_osascript_output(
+            output.status.success(),
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Err(err) => ElevatedExecResult::Failed(format!(
+            "Failed to launch macOS authorization dialog: {err}"
+        )),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_elevated_macos_install(_shell_cmd: &str) -> ElevatedExecResult {
+    ElevatedExecResult::Failed(
+        "Elevated CLI installation is only supported on macOS.".to_owned(),
     )
 }
 
@@ -585,10 +1105,34 @@ pub fn inspect_cli_status(
     extra_dirs: &[PathBuf],
     probe_versions: bool,
 ) -> CliStatus {
+    let home = current_home_dir();
+    inspect_cli_status_with_context(
+        target_link,
+        sidecar_bin,
+        path_dirs,
+        extra_dirs,
+        home.as_deref(),
+        current_user_is_admin(),
+        probe_versions,
+    )
+}
+
+pub fn inspect_cli_status_with_context(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    home: Option<&Path>,
+    is_admin_user: bool,
+    probe_versions: bool,
+) -> CliStatus {
+    let requires_admin = target_link_requires_admin(target_link);
     let (sidecar_canonical, bundled_version) =
         match validate_bundled_sidecar(sidecar_bin, probe_versions) {
             Ok(validated) => validated,
             Err(reason) => {
+                let user_scope_link =
+                    detect_user_scope_option(target_link, path_dirs, home, None);
                 return CliStatus {
                     status: CliStatusKind::SidecarMissing,
                     link_path: target_link.display().to_string(),
@@ -602,6 +1146,10 @@ pub fn inspect_cli_status(
                     path_conflict: false,
                     can_replace_directly: false,
                     is_legacy_outdated: false,
+                    requires_admin,
+                    is_admin_user,
+                    user_scope_available: user_scope_link.is_some(),
+                    user_scope_link_path: user_scope_link.map(|p| p.display().to_string()),
                     manual_install_command: format_manual_install_command(
                         target_link,
                         Path::new("/Applications/Alibai.app/Contents/MacOS/alibai-sidecar"),
@@ -611,6 +1159,15 @@ pub fn inspect_cli_status(
                 };
             }
         };
+
+    let user_scope_link = detect_user_scope_option(
+        target_link,
+        path_dirs,
+        home,
+        Some(&sidecar_canonical),
+    );
+    let user_scope_available = user_scope_link.is_some();
+    let user_scope_link_path = user_scope_link.map(|p| p.display().to_string());
 
     // Walk PATH directories first, then standard extra directories, preserving exact
     // executable precedence: the FIRST matching `alibai` entry wins.
@@ -671,6 +1228,10 @@ pub fn inspect_cli_status(
             path_conflict,
             can_replace_directly: same_slot,
             is_legacy_outdated,
+            requires_admin: target_link_requires_admin(&candidate),
+            is_admin_user,
+            user_scope_available: false,
+            user_scope_link_path: None,
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -702,6 +1263,10 @@ pub fn inspect_cli_status(
             path_conflict: false,
             can_replace_directly: true,
             is_legacy_outdated: false,
+            requires_admin: target_link_requires_admin(&existing_ours),
+            is_admin_user,
+            user_scope_available: false,
+            user_scope_link_path: None,
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -728,6 +1293,10 @@ pub fn inspect_cli_status(
                 path_conflict: false,
                 can_replace_directly: true,
                 is_legacy_outdated: false,
+                requires_admin,
+                is_admin_user,
+                user_scope_available: false,
+                user_scope_link_path: None,
                 manual_install_command: format_manual_install_command_with_force(
                     target_link,
                     &sidecar_canonical,
@@ -765,6 +1334,10 @@ pub fn inspect_cli_status(
             path_conflict: false,
             can_replace_directly: true,
             is_legacy_outdated,
+            requires_admin,
+            is_admin_user,
+            user_scope_available: false,
+            user_scope_link_path: None,
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -788,23 +1361,275 @@ pub fn inspect_cli_status(
         path_conflict: false,
         can_replace_directly: true,
         is_legacy_outdated: false,
+        requires_admin,
+        is_admin_user,
+        user_scope_available,
+        user_scope_link_path,
         manual_install_command: format_manual_install_command(target_link, &sidecar_canonical),
         npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
         error: None,
     }
 }
 
-pub fn install_or_switch_cli(
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CliInstallOptions {
+    pub replace_existing: bool,
+    pub repair_only: bool,
+    pub elevate: bool,
+    pub user_scope: bool,
+}
+
+fn perform_elevated_link<F>(
+    link_to_update: &Path,
+    sidecar_canonical: &Path,
     target_link: &Path,
     sidecar_bin: Option<&Path>,
     path_dirs: &[PathBuf],
     extra_dirs: &[PathBuf],
-    replace_existing: bool,
-    repair_only: bool,
-    _probe_versions: bool,
-) -> CliActionResult {
+    home: Option<&Path>,
+    is_admin_user: bool,
+    force: bool,
+    allow_override_for_qa: bool,
+    success_outcome: CliActionOutcomeKind,
+    run_elevated: F,
+) -> CliActionResult
+where
+    F: FnOnce(&str) -> ElevatedExecResult,
+{
+    if !is_admin_user {
+        let status = inspect_cli_status_with_context(
+            target_link,
+            sidecar_bin,
+            path_dirs,
+            extra_dirs,
+            home,
+            is_admin_user,
+            true,
+        );
+        return CliActionResult {
+            outcome: CliActionOutcomeKind::PermissionDenied,
+            manual_command: Some(format_manual_install_command_with_force(
+                link_to_update,
+                sidecar_canonical,
+                force,
+            )),
+            message: Some(
+                "This macOS account does not have administrator privileges.".to_owned(),
+            ),
+            status,
+        };
+    }
+
+    let validated_link =
+        match validate_elevated_link_path_with_policy(link_to_update, allow_override_for_qa) {
+            Ok(path) => path,
+            Err(reason) => {
+                let status = inspect_cli_status_with_context(
+                    target_link,
+                    sidecar_bin,
+                    path_dirs,
+                    extra_dirs,
+                    home,
+                    is_admin_user,
+                    true,
+                );
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::Failed,
+                    manual_command: Some(format_manual_install_command_with_force(
+                        link_to_update,
+                        sidecar_canonical,
+                        force,
+                    )),
+                    message: Some(reason),
+                    status,
+                };
+            }
+        };
+
+    let expectation = match capture_elevated_target_expectation(&validated_link, force) {
+        Ok(exp) => exp,
+        Err(reason) => {
+            let status = inspect_cli_status_with_context(
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                is_admin_user,
+                true,
+            );
+            return CliActionResult {
+                outcome: CliActionOutcomeKind::Failed,
+                manual_command: Some(format_manual_install_command_with_force(
+                    &validated_link,
+                    sidecar_canonical,
+                    force,
+                )),
+                message: Some(reason),
+                status,
+            };
+        }
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unique_suffix = format!("{}-{nanos}", std::process::id());
+    let shell_cmd = match build_elevated_install_shell_command_with_policy(
+        &validated_link,
+        sidecar_canonical,
+        &expectation,
+        &unique_suffix,
+        allow_override_for_qa,
+    ) {
+        Ok(cmd) => cmd,
+        Err(reason) => {
+            let status = inspect_cli_status_with_context(
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                is_admin_user,
+                true,
+            );
+            return CliActionResult {
+                outcome: CliActionOutcomeKind::Failed,
+                manual_command: None,
+                message: Some(reason),
+                status,
+            };
+        }
+    };
+
+    match run_elevated(&shell_cmd) {
+        ElevatedExecResult::Canceled => {
+            let refreshed = inspect_cli_status_with_context(
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                is_admin_user,
+                true,
+            );
+            CliActionResult {
+                outcome: CliActionOutcomeKind::AuthCanceled,
+                status: refreshed,
+                manual_command: None,
+                message: None,
+            }
+        }
+        ElevatedExecResult::Failed(reason) => {
+            let refreshed = inspect_cli_status_with_context(
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                is_admin_user,
+                true,
+            );
+            CliActionResult {
+                outcome: CliActionOutcomeKind::Failed,
+                status: refreshed,
+                manual_command: Some(format_manual_install_command_with_force(
+                    link_to_update,
+                    sidecar_canonical,
+                    force,
+                )),
+                message: Some(reason),
+            }
+        }
+        ElevatedExecResult::Succeeded => {
+            // Re-verify actual CLI status from disk/filesystem BEFORE reporting success.
+            let verified_link = points_to_canonical_target(link_to_update, sidecar_canonical);
+            let updated = inspect_cli_status_with_context(
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                is_admin_user,
+                true,
+            );
+            if verified_link && updated.status == CliStatusKind::InstalledBundled {
+                CliActionResult {
+                    outcome: success_outcome,
+                    status: updated,
+                    manual_command: None,
+                    message: None,
+                }
+            } else {
+                CliActionResult {
+                    outcome: CliActionOutcomeKind::Failed,
+                    status: updated,
+                    manual_command: Some(format_manual_install_command_with_force(
+                        link_to_update,
+                        sidecar_canonical,
+                        force,
+                    )),
+                    message: Some(format!(
+                        "Administrator authorization completed, but {} could not be verified on disk.",
+                        link_to_update.display()
+                    )),
+                }
+            }
+        }
+    }
+}
+
+pub fn install_cli_with_runner<F>(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    home: Option<&Path>,
+    is_admin_user: bool,
+    options: CliInstallOptions,
+    run_elevated: F,
+) -> CliActionResult
+where
+    F: FnOnce(&str) -> ElevatedExecResult,
+{
+    install_cli_with_runner_and_policy(
+        target_link,
+        sidecar_bin,
+        path_dirs,
+        extra_dirs,
+        home,
+        is_admin_user,
+        options,
+        allow_elevated_override_path(),
+        run_elevated,
+    )
+}
+
+pub fn install_cli_with_runner_and_policy<F>(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    home: Option<&Path>,
+    is_admin_user: bool,
+    options: CliInstallOptions,
+    allow_override_for_qa: bool,
+    run_elevated: F,
+) -> CliActionResult
+where
+    F: FnOnce(&str) -> ElevatedExecResult,
+{
     // ALWAYS require a valid executable bundled sidecar + version probe before writing any symlink.
-    let initial = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
+    let initial = inspect_cli_status_with_context(
+        target_link,
+        sidecar_bin,
+        path_dirs,
+        extra_dirs,
+        home,
+        is_admin_user,
+        true,
+    );
 
     let Some(bundled_str) = initial.bundled_path.clone() else {
         return CliActionResult {
@@ -816,9 +1641,70 @@ pub fn install_or_switch_cli(
     };
     let sidecar_canonical = PathBuf::from(&bundled_str);
 
+    // User-scope install (~/.local/bin/alibai) is strictly gated on PATH confirmation.
+    if options.user_scope {
+        if initial.status != CliStatusKind::NotInstalled {
+            return CliActionResult {
+                outcome: if initial.status == CliStatusKind::InstalledBundled {
+                    CliActionOutcomeKind::AlreadyInstalled
+                } else {
+                    CliActionOutcomeKind::ExistingCommandFound
+                },
+                status: initial,
+                manual_command: None,
+                message: None,
+            };
+        }
+        let Some(user_link) = detect_user_scope_option(
+            target_link,
+            path_dirs,
+            home,
+            Some(&sidecar_canonical),
+        ) else {
+            return CliActionResult {
+                outcome: CliActionOutcomeKind::Failed,
+                status: initial,
+                manual_command: None,
+                message: Some(
+                    "~/.local/bin is not currently on PATH or is not writable.".to_owned(),
+                ),
+            };
+        };
+        if let Err(err) = ensure_parent_and_create_symlink(&sidecar_canonical, &user_link) {
+            return handle_link_error(err, &user_link, &sidecar_canonical, initial, false);
+        }
+        let verified = points_to_canonical_target(&user_link, &sidecar_canonical);
+        let updated = inspect_cli_status_with_context(
+            target_link,
+            sidecar_bin,
+            path_dirs,
+            extra_dirs,
+            home,
+            is_admin_user,
+            true,
+        );
+        if verified && updated.status == CliStatusKind::InstalledBundled {
+            return CliActionResult {
+                outcome: CliActionOutcomeKind::Installed,
+                status: updated,
+                manual_command: None,
+                message: None,
+            };
+        }
+        return CliActionResult {
+            outcome: CliActionOutcomeKind::Failed,
+            status: updated,
+            manual_command: None,
+            message: Some(format!(
+                "Created link at {}, but it could not be verified on PATH.",
+                user_link.display()
+            )),
+        };
+    }
+
     match initial.status {
         CliStatusKind::InstalledBundled => {
-            if !replace_existing && !repair_only {
+            if !options.replace_existing && !options.repair_only {
                 return CliActionResult {
                     outcome: CliActionOutcomeKind::AlreadyInstalled,
                     status: initial,
@@ -827,16 +1713,41 @@ pub fn install_or_switch_cli(
                 };
             }
             let link_to_update = PathBuf::from(&initial.link_path);
+            let success_outcome = if options.repair_only {
+                CliActionOutcomeKind::Repaired
+            } else {
+                CliActionOutcomeKind::Installed
+            };
+            if options.elevate {
+                return perform_elevated_link(
+                    &link_to_update,
+                    &sidecar_canonical,
+                    target_link,
+                    sidecar_bin,
+                    path_dirs,
+                    extra_dirs,
+                    home,
+                    is_admin_user,
+                    true,
+                    allow_override_for_qa,
+                    success_outcome,
+                    run_elevated,
+                );
+            }
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &link_to_update) {
                 return handle_link_error(err, &link_to_update, &sidecar_canonical, initial, true);
             }
-            let updated = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
+            let updated = inspect_cli_status_with_context(
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                is_admin_user,
+                true,
+            );
             CliActionResult {
-                outcome: if repair_only {
-                    CliActionOutcomeKind::Repaired
-                } else {
-                    CliActionOutcomeKind::Installed
-                },
+                outcome: success_outcome,
                 status: updated,
                 manual_command: None,
                 message: None,
@@ -844,7 +1755,7 @@ pub fn install_or_switch_cli(
         }
         CliStatusKind::BrokenSymlink => {
             let broken_link = PathBuf::from(&initial.link_path);
-            if !replace_existing && !repair_only {
+            if !options.replace_existing && !options.repair_only {
                 return CliActionResult {
                     outcome: CliActionOutcomeKind::ExistingCommandFound,
                     status: initial,
@@ -852,10 +1763,34 @@ pub fn install_or_switch_cli(
                     message: None,
                 };
             }
+            if options.elevate {
+                return perform_elevated_link(
+                    &broken_link,
+                    &sidecar_canonical,
+                    target_link,
+                    sidecar_bin,
+                    path_dirs,
+                    extra_dirs,
+                    home,
+                    is_admin_user,
+                    true,
+                    allow_override_for_qa,
+                    CliActionOutcomeKind::Repaired,
+                    run_elevated,
+                );
+            }
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &broken_link) {
                 return handle_link_error(err, &broken_link, &sidecar_canonical, initial, true);
             }
-            let updated = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
+            let updated = inspect_cli_status_with_context(
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                is_admin_user,
+                true,
+            );
             CliActionResult {
                 outcome: CliActionOutcomeKind::Repaired,
                 status: updated,
@@ -864,7 +1799,7 @@ pub fn install_or_switch_cli(
             }
         }
         CliStatusKind::ExistingNpm | CliStatusKind::ExistingOther => {
-            if !replace_existing {
+            if !options.replace_existing {
                 return CliActionResult {
                     outcome: CliActionOutcomeKind::ExistingCommandFound,
                     status: initial,
@@ -886,10 +1821,34 @@ pub fn install_or_switch_cli(
                     status: initial,
                 };
             }
+            if options.elevate {
+                return perform_elevated_link(
+                    target_link,
+                    &sidecar_canonical,
+                    target_link,
+                    sidecar_bin,
+                    path_dirs,
+                    extra_dirs,
+                    home,
+                    is_admin_user,
+                    true,
+                    allow_override_for_qa,
+                    CliActionOutcomeKind::Switched,
+                    run_elevated,
+                );
+            }
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, initial, true);
             }
-            let updated = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
+            let updated = inspect_cli_status_with_context(
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                is_admin_user,
+                true,
+            );
             CliActionResult {
                 outcome: CliActionOutcomeKind::Switched,
                 status: updated,
@@ -898,10 +1857,34 @@ pub fn install_or_switch_cli(
             }
         }
         CliStatusKind::NotInstalled => {
+            if options.elevate {
+                return perform_elevated_link(
+                    target_link,
+                    &sidecar_canonical,
+                    target_link,
+                    sidecar_bin,
+                    path_dirs,
+                    extra_dirs,
+                    home,
+                    is_admin_user,
+                    false,
+                    allow_override_for_qa,
+                    CliActionOutcomeKind::Installed,
+                    run_elevated,
+                );
+            }
             if let Err(err) = ensure_parent_and_create_symlink(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, initial, false);
             }
-            let updated = inspect_cli_status(target_link, sidecar_bin, path_dirs, extra_dirs, true);
+            let updated = inspect_cli_status_with_context(
+                target_link,
+                sidecar_bin,
+                path_dirs,
+                extra_dirs,
+                home,
+                is_admin_user,
+                true,
+            );
             CliActionResult {
                 outcome: CliActionOutcomeKind::Installed,
                 status: updated,
@@ -916,6 +1899,34 @@ pub fn install_or_switch_cli(
             status: initial,
         },
     }
+}
+
+#[cfg(test)]
+pub fn install_or_switch_cli(
+    target_link: &Path,
+    sidecar_bin: Option<&Path>,
+    path_dirs: &[PathBuf],
+    extra_dirs: &[PathBuf],
+    replace_existing: bool,
+    repair_only: bool,
+    _probe_versions: bool,
+) -> CliActionResult {
+    let home = current_home_dir();
+    install_cli_with_runner(
+        target_link,
+        sidecar_bin,
+        path_dirs,
+        extra_dirs,
+        home.as_deref(),
+        current_user_is_admin(),
+        CliInstallOptions {
+            replace_existing,
+            repair_only,
+            elevate: false,
+            user_scope: false,
+        },
+        run_elevated_macos_install,
+    )
 }
 
 fn ensure_parent_and_create_symlink(target: &Path, link_path: &Path) -> std::io::Result<()> {
@@ -1100,19 +2111,22 @@ pub fn inspect_current_cli_status(probe_versions: bool) -> CliStatus {
     )
 }
 
-pub fn install_current_cli(replace_existing: bool, repair_only: bool) -> CliActionResult {
+pub fn install_current_cli_with_options(options: CliInstallOptions) -> CliActionResult {
     let target_link = configured_target_link_path();
     let path_dirs = current_path_dirs();
     let extra_dirs = configured_extra_search_dirs();
     let sidecar = resolve_sidecar_path().ok();
-    let result = install_or_switch_cli(
+    let home = current_home_dir();
+    let is_admin_user = current_user_is_admin();
+    let result = install_cli_with_runner(
         &target_link,
         sidecar.as_deref(),
         &path_dirs,
         &extra_dirs,
-        replace_existing,
-        repair_only,
-        true,
+        home.as_deref(),
+        is_admin_user,
+        options,
+        run_elevated_macos_install,
     );
     if matches!(
         result.outcome,
@@ -2209,6 +3223,618 @@ mod tests {
         assert!(!res.already_absent);
         assert!(fs::symlink_metadata(&aux_link).is_ok(), "unreadable auxiliary link remains until reconfirmed");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn make_private_tmp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = if Path::new("/private/tmp").exists() {
+            PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!(
+            "alibai-cli-elevated-{prefix}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn builds_strictly_scoped_elevated_shell_commands_and_rejects_unsafe_paths() {
+        let root = make_private_tmp_dir("elevated-cmd");
+        let sidecar = create_fake_binary(
+            &root.join("App With 'Quotes' & $(whoami).app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let link = root.join("bin dir/alibai");
+
+        // Production policy (allow_override_for_qa = false) strictly restricts elevation to /usr/local/bin/alibai.
+        assert!(
+            validate_elevated_link_path_with_policy(&link, false).is_err(),
+            "production policy must refuse elevated install outside /usr/local/bin/alibai"
+        );
+        assert!(
+            validate_elevated_link_path_with_policy(Path::new("/usr/local/bin/../bin/alibai"), false)
+                .is_err(),
+            "must reject '..' path components even when resolving to default path"
+        );
+        assert!(
+            validate_elevated_link_path_with_policy(Path::new("/usr/local/./bin/alibai"), false)
+                .is_err(),
+            "must reject '.' path components"
+        );
+        assert_eq!(
+            validate_elevated_link_path_with_policy(Path::new(DEFAULT_CLI_LINK_PATH), false)
+                .unwrap(),
+            PathBuf::from(DEFAULT_CLI_LINK_PATH)
+        );
+
+        // QA policy permits isolated /private/tmp/<subdir>/alibai and normalizes /tmp/... -> /private/tmp/...
+        let fresh = build_elevated_install_shell_command_with_policy(
+            &link,
+            &sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "1-2",
+            true,
+        )
+        .unwrap();
+        assert!(fresh.contains("/bin/mkdir -p '"));
+        assert!(fresh.contains("/bin/ln -s '"));
+        assert!(fresh.contains("'\\''Quotes'\\''"));
+        assert!(fresh.contains("$(whoami)")); // safely inside single quotes!
+        assert!(fresh.contains("if [ -L "));
+        assert!(fresh.contains("if [ -e "));
+
+        let atomic = build_elevated_install_shell_command_with_policy(
+            &link,
+            &sidecar,
+            &ElevatedTargetExpectation::Symlink {
+                raw_target: PathBuf::from("/old/Alibai.app/Contents/MacOS/alibai-sidecar"),
+            },
+            "42-99",
+            true,
+        )
+        .unwrap();
+        assert!(atomic.contains("/usr/bin/readlink"));
+        assert!(atomic.contains(".alibai-link-tmp-42-99"));
+        assert!(atomic.contains("/bin/mv -f '"));
+        assert!(atomic.contains("|| { /bin/rm -f '"));
+
+        // Reject relative paths, .. traversal, top-level /private/tmp/alibai, outside /private/tmp,
+        // unexpected filenames, root parent, control chars, bad suffix, symlinked parent, and existing dir.
+        assert!(build_elevated_install_shell_command_with_policy(
+            Path::new("usr/local/bin/alibai"),
+            &sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "1",
+            true
+        )
+        .is_err());
+        assert!(build_elevated_install_shell_command_with_policy(
+            Path::new("/private/tmp/sub/../alibai"),
+            &sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "1",
+            true
+        )
+        .is_err());
+        assert!(build_elevated_install_shell_command_with_policy(
+            Path::new("/private/tmp/alibai"),
+            &sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "1",
+            true
+        )
+        .is_err());
+        assert!(build_elevated_install_shell_command_with_policy(
+            Path::new("/var/tmp/sub/alibai"),
+            &sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "1",
+            true
+        )
+        .is_err());
+        assert!(build_elevated_install_shell_command_with_policy(
+            &root.join("bin/other"),
+            &sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "1",
+            true
+        )
+        .is_err());
+        assert!(build_elevated_install_shell_command_with_policy(
+            Path::new("/alibai"),
+            &sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "1",
+            true
+        )
+        .is_err());
+        assert!(build_elevated_install_shell_command_with_policy(
+            Path::new("/private/tmp/bad\nline/alibai"),
+            &sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "1",
+            true
+        )
+        .is_err());
+        assert!(build_elevated_install_shell_command_with_policy(
+            &link,
+            &sidecar,
+            &ElevatedTargetExpectation::Symlink {
+                raw_target: PathBuf::from("/old/a"),
+            },
+            "bad;rm",
+            true
+        )
+        .is_err());
+
+        // Reject symlinked parent directory in pre-flight check!
+        #[cfg(unix)]
+        {
+            let real_dir = root.join("real-parent");
+            let sym_dir = root.join("sym-parent");
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(validate_elevated_link_path_with_policy(&sym_dir.join("alibai"), true).is_err());
+        }
+
+        // Reject if target link path is an existing directory.
+        let dir_link = root.join("dir-target/alibai");
+        fs::create_dir_all(&dir_link).unwrap();
+        assert!(validate_elevated_link_path_with_policy(&dir_link, true).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_shell_script_blocks_toctou_target_and_parent_changes_at_execution_time() {
+        let root = make_private_tmp_dir("elevated-toctou");
+        let sidecar = create_fake_binary(
+            &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let canonical_sidecar = fs::canonicalize(&sidecar).unwrap();
+
+        let run_sh = |cmd: &str| {
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(cmd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap()
+        };
+
+        // Case 1: Absent expectation -> another file appears during auth wait -> MUST refuse (exit 75) & preserve file!
+        let dir1 = root.join("case-absent");
+        fs::create_dir_all(&dir1).unwrap();
+        let link1 = dir1.join("alibai");
+        let cmd1 = build_elevated_install_shell_command_with_policy(
+            &link1,
+            &canonical_sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "1-1",
+            true,
+        )
+        .unwrap();
+        fs::write(&link1, "appeared-during-auth").unwrap();
+        let out1 = run_sh(&cmd1);
+        assert_eq!(out1.status.code(), Some(75));
+        assert_eq!(fs::read_to_string(&link1).unwrap(), "appeared-during-auth");
+
+        // Case 2: Symlink expectation -> symlink repointed during auth wait -> MUST refuse (exit 75) & preserve new target!
+        let dir2 = root.join("case-symlink");
+        fs::create_dir_all(&dir2).unwrap();
+        let link2 = dir2.join("alibai");
+        let orig_target = root.join("old/Alibai.app/Contents/MacOS/alibai-sidecar");
+        let swapped_target = root.join("other-cli/alibai");
+        std::os::unix::fs::symlink(&orig_target, &link2).unwrap();
+        let exp2 = capture_elevated_target_expectation(&link2, true).unwrap();
+        let cmd2 = build_elevated_install_shell_command_with_policy(
+            &link2,
+            &canonical_sidecar,
+            &exp2,
+            "2-1",
+            true,
+        )
+        .unwrap();
+        fs::remove_file(&link2).unwrap();
+        std::os::unix::fs::symlink(&swapped_target, &link2).unwrap();
+        let out2 = run_sh(&cmd2);
+        assert_eq!(out2.status.code(), Some(75));
+        assert_eq!(fs::read_link(&link2).unwrap(), swapped_target);
+
+        // Case 3: RegularFile expectation -> file replaced with new inode during auth wait -> MUST refuse (exit 75)!
+        let dir3 = root.join("case-regfile");
+        fs::create_dir_all(&dir3).unwrap();
+        let link3 = create_fake_binary(&dir3.join("alibai"), "#!/bin/sh\necho v1\n");
+        let exp3 = capture_elevated_target_expectation(&link3, true).unwrap();
+        let cmd3 = build_elevated_install_shell_command_with_policy(
+            &link3,
+            &canonical_sidecar,
+            &exp3,
+            "3-1",
+            true,
+        )
+        .unwrap();
+        fs::remove_file(&link3).unwrap();
+        create_fake_binary(&link3, "#!/bin/sh\necho v2-replaced\n");
+        let out3 = run_sh(&cmd3);
+        assert_eq!(out3.status.code(), Some(75));
+        assert!(fs::read_to_string(&link3).unwrap().contains("v2-replaced"));
+
+        // Case 4: Parent swapped to a symlink during auth wait -> MUST refuse (exit 73) & touch nothing!
+        let dir4 = root.join("case-parent-swap");
+        let decoy = root.join("decoy-target");
+        fs::create_dir_all(&dir4).unwrap();
+        fs::create_dir_all(&decoy).unwrap();
+        let link4 = dir4.join("alibai");
+        let cmd4 = build_elevated_install_shell_command_with_policy(
+            &link4,
+            &canonical_sidecar,
+            &ElevatedTargetExpectation::Absent,
+            "4-1",
+            true,
+        )
+        .unwrap();
+        fs::remove_dir(&dir4).unwrap();
+        std::os::unix::fs::symlink(&decoy, &dir4).unwrap();
+        let out4 = run_sh(&cmd4);
+        assert_eq!(out4.status.code(), Some(73));
+        assert!(fs::symlink_metadata(decoy.join("alibai")).is_err());
+
+        // Case 5: Unchanged broken symlink -> atomic replacement succeeds cleanly!
+        let dir5 = root.join("case-happy-swap");
+        fs::create_dir_all(&dir5).unwrap();
+        let link5 = dir5.join("alibai");
+        std::os::unix::fs::symlink(&orig_target, &link5).unwrap();
+        let exp5 = capture_elevated_target_expectation(&link5, true).unwrap();
+        let cmd5 = build_elevated_install_shell_command_with_policy(
+            &link5,
+            &canonical_sidecar,
+            &exp5,
+            "5-1",
+            true,
+        )
+        .unwrap();
+        let out5 = run_sh(&cmd5);
+        assert!(out5.status.success(), "stderr: {}", String::from_utf8_lossy(&out5.stderr));
+        assert_eq!(fs::canonicalize(&link5).unwrap(), canonical_sidecar);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifies_macos_osascript_cancel_and_failure_outputs_across_locales() {
+        assert_eq!(
+            classify_osascript_output(true, Some(0), ""),
+            ElevatedExecResult::Succeeded
+        );
+        assert_eq!(
+            classify_osascript_output(false, Some(1), "36:98: execution error: User canceled. (-128)\n"),
+            ElevatedExecResult::Canceled
+        );
+        assert_eq!(
+            classify_osascript_output(false, Some(1), "36:98: execution error: 사용자가 취소했습니다. (-128)\n"),
+            ElevatedExecResult::Canceled
+        );
+        assert_eq!(
+            classify_osascript_output(false, Some(1), "36:98: execution error: ユーザによってキャンセルされました。 (-128)\n"),
+            ElevatedExecResult::Canceled
+        );
+        assert_eq!(
+            classify_osascript_output(false, Some(1), "execution error: ln: /usr/local/bin/alibai: Read-only file system (1)"),
+            ElevatedExecResult::Failed("execution error: ln: /usr/local/bin/alibai: Read-only file system (1)".to_owned())
+        );
+        assert_eq!(
+            classify_osascript_output(false, Some(1), ""),
+            ElevatedExecResult::Failed("Administrator authorization failed (exit code 1).".to_owned())
+        );
+    }
+
+    #[test]
+    fn detects_admin_group_membership_accurately() {
+        assert!(parse_admin_groups("staff everyone localaccounts admin _developer"));
+        assert!(!parse_admin_groups("staff everyone localaccounts _lpadmin"));
+        assert!(!parse_admin_groups(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_install_handles_cancel_real_failure_disk_reverification_and_policies() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_private_tmp_dir("elevated-flow");
+        let sidecar = create_fake_binary(
+            &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let bin_dir = root.join("priv-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target_link = bin_dir.join("alibai");
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        // 0. Status proactively reports requires_admin=true when parent dir is read-only.
+        let status = inspect_cli_status_with_context(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            true,
+            true,
+        );
+        assert_eq!(status.status, CliStatusKind::NotInstalled);
+        assert!(status.requires_admin);
+        assert!(status.is_admin_user);
+        assert!(!status.user_scope_available);
+        assert_eq!(status.user_scope_link_path, None);
+
+        // 0b. Production policy (allow_override_for_qa = false) refuses elevation for non-default link path!
+        let mut invoked_in_prod = false;
+        let prod_blocked = install_cli_with_runner_and_policy(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            true,
+            CliInstallOptions {
+                elevate: true,
+                ..Default::default()
+            },
+            false,
+            |_cmd| {
+                invoked_in_prod = true;
+                ElevatedExecResult::Succeeded
+            },
+        );
+        assert!(!invoked_in_prod);
+        assert_eq!(prod_blocked.outcome, CliActionOutcomeKind::Failed);
+        assert!(prod_blocked
+            .message
+            .as_deref()
+            .unwrap()
+            .contains(DEFAULT_CLI_LINK_PATH));
+
+        // 1. User cancels macOS auth dialog -> AuthCanceled (not Failed!), link untouched.
+        let canceled = install_cli_with_runner_and_policy(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            true,
+            CliInstallOptions {
+                elevate: true,
+                ..Default::default()
+            },
+            true,
+            |_cmd| ElevatedExecResult::Canceled,
+        );
+        assert_eq!(canceled.outcome, CliActionOutcomeKind::AuthCanceled);
+        assert_eq!(canceled.status.status, CliStatusKind::NotInstalled);
+        assert!(fs::symlink_metadata(&target_link).is_err());
+
+        // 2. Real elevation error -> Failed with exact reason.
+        let failed = install_cli_with_runner_and_policy(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            true,
+            CliInstallOptions {
+                elevate: true,
+                ..Default::default()
+            },
+            true,
+            |_cmd| ElevatedExecResult::Failed("Read-only volume".to_owned()),
+        );
+        assert_eq!(failed.outcome, CliActionOutcomeKind::Failed);
+        assert_eq!(failed.message.as_deref(), Some("Read-only volume"));
+
+        // 3. Elevated runner reports Succeeded without actually creating symlink -> disk re-verification catches it!
+        let unverified = install_cli_with_runner_and_policy(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            true,
+            CliInstallOptions {
+                elevate: true,
+                ..Default::default()
+            },
+            true,
+            |_cmd| ElevatedExecResult::Succeeded,
+        );
+        assert_eq!(unverified.outcome, CliActionOutcomeKind::Failed);
+        assert!(unverified
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("could not be verified on disk"));
+
+        // 4. Non-admin account NEVER invokes elevated runner!
+        let mut invoked_for_non_admin = false;
+        let non_admin = install_cli_with_runner_and_policy(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            false,
+            CliInstallOptions {
+                elevate: true,
+                ..Default::default()
+            },
+            true,
+            |_cmd| {
+                invoked_for_non_admin = true;
+                ElevatedExecResult::Succeeded
+            },
+        );
+        assert!(!invoked_for_non_admin);
+        assert_eq!(non_admin.outcome, CliActionOutcomeKind::PermissionDenied);
+        assert!(!non_admin.status.is_admin_user);
+
+        // 5. Successful elevated runner executes the generated shell command -> disk re-verification succeeds!
+        let canonical_sidecar = fs::canonicalize(&sidecar).unwrap();
+        let succeeded = install_cli_with_runner_and_policy(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&bin_dir),
+            &[],
+            Some(&home),
+            true,
+            CliInstallOptions {
+                elevate: true,
+                ..Default::default()
+            },
+            true,
+            |cmd| {
+                assert!(cmd.contains("/bin/mkdir -p '"));
+                assert!(cmd.contains("/bin/ln -s '"));
+                fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+                let out = Command::new("/bin/sh").arg("-c").arg(cmd).output().unwrap();
+                fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o555)).unwrap();
+                assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+                ElevatedExecResult::Succeeded
+            },
+        );
+        assert_eq!(succeeded.outcome, CliActionOutcomeKind::Installed);
+        assert_eq!(succeeded.status.status, CliStatusKind::InstalledBundled);
+        assert_eq!(fs::canonicalize(&target_link).unwrap(), canonical_sidecar);
+
+        // 6. Existing higher-precedence npm CLI on PATH -> elevated switch still enforces PathConflict!
+        let higher_bin = root.join("homebrew-bin");
+        let npm_cli = create_fake_binary(
+            &root.join("node_modules/alibai/dist/cli.js"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        fs::create_dir_all(&higher_bin).unwrap();
+        std::os::unix::fs::symlink(&npm_cli, higher_bin.join("alibai")).unwrap();
+        let mut invoked_on_conflict = false;
+        let conflict = install_cli_with_runner_and_policy(
+            &target_link,
+            Some(&sidecar),
+            &[higher_bin.clone(), bin_dir.clone()],
+            &[],
+            Some(&home),
+            true,
+            CliInstallOptions {
+                replace_existing: true,
+                elevate: true,
+                ..Default::default()
+            },
+            true,
+            |_cmd| {
+                invoked_on_conflict = true;
+                ElevatedExecResult::Succeeded
+            },
+        );
+        assert!(!invoked_on_conflict);
+        assert_eq!(conflict.outcome, CliActionOutcomeKind::PathConflict);
+
+        let _ = fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gates_user_scope_install_strictly_on_confirmed_path_membership() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_temp_dir("user-scope");
+        let sidecar = create_fake_binary(
+            &root.join("Alibai.app/Contents/MacOS/alibai-sidecar"),
+            "#!/bin/sh\necho 0.10.0\n",
+        );
+        let home = root.join("home");
+        let user_bin = home.join(".local/bin");
+        fs::create_dir_all(&home).unwrap();
+        let priv_bin = root.join("priv-bin");
+        fs::create_dir_all(&priv_bin).unwrap();
+        fs::set_permissions(&priv_bin, fs::Permissions::from_mode(0o555)).unwrap();
+        let target_link = priv_bin.join("alibai");
+
+        // Case 1: ~/.local/bin is NOT in PATH (even if in extra_dirs) -> MUST NOT offer or allow user-scope install!
+        let not_on_path = inspect_cli_status_with_context(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&priv_bin),
+            std::slice::from_ref(&user_bin),
+            Some(&home),
+            false,
+            true,
+        );
+        assert!(!not_on_path.user_scope_available);
+        assert_eq!(not_on_path.user_scope_link_path, None);
+
+        let refused = install_cli_with_runner(
+            &target_link,
+            Some(&sidecar),
+            std::slice::from_ref(&priv_bin),
+            std::slice::from_ref(&user_bin),
+            Some(&home),
+            false,
+            CliInstallOptions {
+                user_scope: true,
+                ..Default::default()
+            },
+            |_cmd| ElevatedExecResult::Failed("must not run".to_owned()),
+        );
+        assert_eq!(refused.outcome, CliActionOutcomeKind::Failed);
+        assert!(fs::symlink_metadata(user_bin.join("alibai")).is_err());
+
+        // Case 2: ~/.local/bin IS on PATH -> offered AND installs cleanly without admin privileges!
+        let on_path = inspect_cli_status_with_context(
+            &target_link,
+            Some(&sidecar),
+            &[user_bin.clone(), priv_bin.clone()],
+            &[],
+            Some(&home),
+            false,
+            true,
+        );
+        assert!(on_path.user_scope_available);
+        assert_eq!(
+            on_path.user_scope_link_path.as_deref(),
+            Some(user_bin.join("alibai").to_string_lossy().as_ref())
+        );
+
+        let installed = install_cli_with_runner(
+            &target_link,
+            Some(&sidecar),
+            &[user_bin.clone(), priv_bin.clone()],
+            &[],
+            Some(&home),
+            false,
+            CliInstallOptions {
+                user_scope: true,
+                ..Default::default()
+            },
+            |_cmd| ElevatedExecResult::Failed("must not run".to_owned()),
+        );
+        assert_eq!(installed.outcome, CliActionOutcomeKind::Installed);
+        assert_eq!(installed.status.status, CliStatusKind::InstalledBundled);
+        assert_eq!(
+            fs::canonicalize(user_bin.join("alibai")).unwrap(),
+            fs::canonicalize(&sidecar).unwrap()
+        );
+
+        let _ = fs::set_permissions(&priv_bin, fs::Permissions::from_mode(0o755));
         let _ = fs::remove_dir_all(&root);
     }
 }
