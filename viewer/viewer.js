@@ -2060,9 +2060,9 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
   const miniPass = el("span", "mini-pass");
   const miniFail = el("span", "mini-fail");
   const collapsedSummary = el("span", "case-collapsed-summary", miniPass, miniFail);
-  collapsedSummary.setAttribute("aria-hidden", "true");
 
   const totalCountBadge = el("span", "case-total-count mono");
+  const headerCounts = el("div", "case-header-counts", totalCountBadge, collapsedSummary);
 
   const menuTrigger = demoRunsUrl ? null : el("button", "case-menu-trigger", moreVerticalIcon());
   if (menuTrigger) {
@@ -2079,8 +2079,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
   const editRight = el("div", "case-edit-right", editPendingLabel, editDoneBtn);
 
   const headerRight = el("div", "case-header-right",
-    collapsedSummary,
-    totalCountBadge,
+    headerCounts,
     ...(menuTrigger ? [menuTrigger] : []),
     editRight);
 
@@ -2090,16 +2089,14 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
   title.classList.add("case-title-heading");
   const identityRow = el("div", "case-header case-header-meta-top");
   const progressBox = el("p", "case-progress");
-  const targetsBox = el("p", "case-targets");
   const noteNode = el("p", "note");
-  const countsRow = el("div", "counts case-card-counts");
-  const compactMetaRow = el("div", "case-meta-row");
-  const detailsEl = el("details", "case-metadata", el("summary", "", t("details")));
+  const detailsSummary = el("summary", "case-meta-row");
+  const detailsEl = el("details", "case-metadata", detailsSummary);
   const metaList = el("dl", "meta");
   detailsEl.append(metaList);
 
   const headerBody = el("div", "case-header-body",
-    identityRow, title, countsRow, compactMetaRow, detailsEl);
+    identityRow, title, detailsEl);
   const headerClip = el("div", "case-header-clip", headerBody);
   const summary = el("section", "summary case-sticky-header", headerTopRow, headerClip);
   const headerSpacer = el("div", "case-header-spacer");
@@ -2119,10 +2116,10 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     });
 
     miniPass.textContent = t("collapsedPassed", { count: formats.count.format(passCount) });
-    miniPass.hidden = passCount === 0 && failCount === 0;
+    miniPass.classList.toggle("is-zero", passCount === 0);
     miniFail.textContent = t("collapsedFailed", { count: formats.count.format(failCount) });
-    miniFail.hidden = failCount === 0;
-    collapsedSummary.hidden = passCount === 0 && failCount === 0;
+    miniFail.classList.toggle("is-zero", failCount === 0);
+    collapsedSummary.hidden = totalCount === 0;
 
     const caseIdentity = el("div", "case-identity",
       el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })),
@@ -2140,43 +2137,43 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
       progressBox.remove();
     }
 
-    const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
-    if (targets.length || run.preset) {
-      targetsBox.replaceChildren();
-      if (targets.length) {
-        const targetLabel = run.platform === "web" ? t("screenWidth") : t("deviceLabel");
-        targetsBox.append(el("span", "muted", targetLabel), " ", el("b", "", targets.join(" · ")));
-      }
-      if (run.preset) targetsBox.append(targets.length ? " · " : "", t("casePreset", { name: run.preset }));
-      if (!targetsBox.isConnected) (progressBox.isConnected ? progressBox : title).after(targetsBox);
-    } else {
-      targetsBox.remove();
-    }
-
     if (run.summary) {
       noteNode.textContent = run.summary;
       if (!noteNode.isConnected) {
-        const anchor = targetsBox.isConnected ? targetsBox : progressBox.isConnected ? progressBox : title;
+        const anchor = progressBox.isConnected ? progressBox : title;
         anchor.after(noteNode);
       }
     } else {
       noteNode.remove();
     }
 
-    const countNodes = [
-      ["passed", passCount, "pass"],
-      ["failed", failCount, "fail"],
-    ].map(([label, number, tone]) => el("div", tone && number ? `count ${tone}` : "count",
-      el("b", "", formats.count.format(number)),
-      el("span", "", t(label))));
-    countsRow.replaceChildren(...countNodes);
-
     const compactItems = [];
     if (run.git?.branch) compactItems.push(el("span", "case-meta-item", `${t("branch")} `, el("code", "", run.git.branch)));
     if (run.createdAt) compactItems.push(el("span", "case-meta-item", runsStartedTimestamp(run.createdAt)));
     if (run.agent) compactItems.push(el("span", "case-meta-item", run.agent));
-    compactMetaRow.replaceChildren(...compactItems);
-    compactMetaRow.hidden = compactItems.length === 0;
+
+    const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
+    let deviceItem = null;
+    if (targets.length || run.preset) {
+      deviceItem = el("span", "case-meta-item case-meta-device");
+      if (targets.length) {
+        const targetLabel = run.platform === "web" ? t("screenWidth") : t("deviceLabel");
+        deviceItem.append(el("span", "muted", targetLabel), " ", el("strong", "", targets.join(" · ")));
+      }
+      if (run.preset) deviceItem.append(targets.length ? " · " : "", t("casePreset", { name: run.preset }));
+    }
+
+    const chevron = el("span", "case-meta-chevron", chevronRightIcon());
+    chevron.setAttribute("aria-hidden", "true");
+    const detailsLabel = compactItems.length || deviceItem
+      ? el("span", "sr-only", t("details"))
+      : el("span", "case-meta-item", t("details"));
+    detailsSummary.replaceChildren(
+      chevron,
+      detailsLabel,
+      ...compactItems,
+      ...(deviceItem ? [deviceItem] : []),
+    );
 
     const sha = (value) => {
       const code = el("code", "", value?.slice(0, 12) ?? "—");
@@ -2652,7 +2649,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     const padX = lerp(20, 16, p);
     const bodyOp = 1 - clamp01((p - 0.08) / 0.37);
     const titleOp = clamp01((p - 0.25) / 0.35);
-    const miniOp = vw >= 720 ? clamp01((p - 0.6) / 0.4) : 0;
+    const miniOp = vw >= 720 ? 1 : 1 - clamp01((p - 0.15) / 0.3);
 
     summary.style.setProperty("--hdr-x", `${x.toFixed(2)}px`);
     summary.style.setProperty("--hdr-y", `${y.toFixed(2)}px`);
@@ -2670,6 +2667,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     summary.classList.toggle("is-collapsing", p > 0);
     summary.classList.toggle("is-collapsed", p >= 1);
     summary.classList.toggle("is-narrow-hdr", vw < 720);
+    summary.classList.toggle("is-narrow-collapsed", vw < 720 && p >= 0.35);
 
     const bodyHidden = p >= 0.45 || bodyOp <= 0.01;
     if (bodyHidden && headerClip.contains(document.activeElement)) {
@@ -3648,10 +3646,14 @@ function renderScreenshots(runId, step, reportImages, platform) {
   };
   const groups = screenshotGroups(sides, ([, path]) => Boolean(imageEntry(path)?.src));
   const ordered = groups.flatMap(({ sides }) => sides);
-  const availableCount = ordered.filter(([, path]) => Boolean(imageEntry(path)?.src)).length;
+  const loadedEntries = ordered.map(([, path]) => imageEntry(path)).filter((entry) => Boolean(entry?.src));
+  const availableCount = loadedEntries.length;
+  const allPortrait = availableCount > 0 && loadedEntries.every((entry) => Boolean(entry.portrait));
   const stills = el("div", "screenshot-pair capture-stills");
   stills.classList.toggle("capture-trio", ordered.length === 3);
   stills.classList.toggle("single", availableCount < 2);
+  stills.classList.toggle("is-portrait-pair", ordered.length === 2 && allPortrait);
+  stills.classList.toggle("is-portrait-single", ordered.length === 1 && allPortrait);
   for (const [side, path] of ordered) {
     const label = t(side);
     const entry = imageEntry(path);
@@ -3776,9 +3778,13 @@ function renderLiveScreenshots(runId, step, sides, platform) {
       return figure;
     }
 
+    const loadedImages = ordered.map((side) => pictures.get(side)).filter(Boolean);
+    const allPortrait = loadedImages.length > 0 && loadedImages.every((img) => img.naturalWidth < img.naturalHeight);
     const stills = el("div", "screenshot-pair capture-stills", ...ordered.map(still));
     stills.classList.toggle("capture-trio", ordered.length === 3);
     stills.classList.toggle("single", pictures.size < 2);
+    stills.classList.toggle("is-portrait-pair", ordered.length === 2 && allPortrait);
+    stills.classList.toggle("is-portrait-single", ordered.length === 1 && allPortrait);
     loading.replaceWith(stills);
     const note = step.note ? el("p", "note", step.note) : null;
     if (!pair) {
