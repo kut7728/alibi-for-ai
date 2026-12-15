@@ -32,6 +32,27 @@ const tauriDir = join(desktopDir, "src-tauri");
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
+// Strict stable MAJOR.MINOR.PATCH semver policy — aligned identically with
+// desktop/src-tauri/src/cli_updater.rs (`parse_strict_stable_version`).
+export const STRICT_STABLE_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+export const STRICT_MACOS_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$/;
+
+export function assertStrictStableVersion(value, fieldName) {
+  assert.ok(
+    typeof value === "string" && STRICT_STABLE_SEMVER_RE.test(value),
+    `Invalid ${fieldName} '${value}': must be a strict stable MAJOR.MINOR.PATCH version (prerelease/build metadata rejected).`,
+  );
+  return value;
+}
+
+export function assertStrictMacosVersion(value, fieldName = "minMacosVersion") {
+  assert.ok(
+    typeof value === "string" && STRICT_MACOS_VERSION_RE.test(value),
+    `Invalid ${fieldName} '${value}': must be a strict macOS version such as '12.0' or '15.3.1'.`,
+  );
+  return value;
+}
+
 function parseArgs(argv) {
   const opts = {
     bin: "",
@@ -268,8 +289,12 @@ export async function verifyCliReleaseDir(outDir, pubkey, { skipSmokeProbe = fal
 
   const manifest = JSON.parse(manifestBytes.toString("utf8"));
   assert.equal(manifest.schemaVersion, 1, "Expected schemaVersion === 1");
-  assert.match(manifest.version, /^\d+\.\d+\.\d+/, "Expected semver manifest.version");
-  assert.match(manifest.minAppVersion, /^\d+\.\d+\.\d+/, "Expected semver manifest.minAppVersion");
+  assertStrictStableVersion(manifest.version, "manifest.version");
+  assertStrictStableVersion(manifest.minAppVersion, "manifest.minAppVersion");
+  if (manifest.maxAppVersion !== null && manifest.maxAppVersion !== undefined) {
+    assertStrictStableVersion(manifest.maxAppVersion, "manifest.maxAppVersion");
+  }
+  assertStrictMacosVersion(manifest.minMacosVersion, "manifest.minMacosVersion");
   assert.ok(manifest.platforms && typeof manifest.platforms === "object");
 
   const entries = Object.entries(manifest.platforms);
@@ -316,11 +341,13 @@ export async function verifyCliReleaseDir(outDir, pubkey, { skipSmokeProbe = fal
       if (!skipSmokeProbe) {
         const cleanEnv = { ...process.env };
         delete cleanEnv.ALIBAI_ASSETS_DIR;
-        const verOut = execFileSync(extractedBin, ["--version"], {
+        const verRaw = execFileSync(extractedBin, ["--version"], {
           encoding: "utf8",
           env: cleanEnv,
           stdio: ["ignore", "pipe", "pipe"],
-        }).trim();
+        });
+        const verOut = verRaw.replace(/[\r\n]+$/, "");
+        assertStrictStableVersion(verOut, "CLI --version output");
         assert.equal(verOut, manifest.version, `CLI --version (${verOut}) != manifest.version (${manifest.version})`);
       }
     } finally {
@@ -346,8 +373,18 @@ async function main() {
     return;
   }
 
-  const version = opts.version || pkg.version;
-  const minAppVersion = opts.minAppVersion || tauriConf.version;
+  const version = assertStrictStableVersion(opts.version || pkg.version, "version");
+  const minAppVersion = assertStrictStableVersion(
+    opts.minAppVersion || tauriConf.version,
+    "minAppVersion",
+  );
+  const maxAppVersion = opts.maxAppVersion
+    ? assertStrictStableVersion(opts.maxAppVersion, "maxAppVersion")
+    : null;
+  const minMacosVersion = assertStrictMacosVersion(
+    opts.minMacosVersion || "12.0",
+    "minMacosVersion",
+  );
   const tag = opts.tag || `cli-v${version}`;
   const srcBin = resolve(opts.bin || defaultSidecarBin(opts.arch));
   const srcResources = resolve(opts.resourcesDir);
@@ -431,8 +468,8 @@ async function main() {
     pubDate: new Date().toISOString(),
     notes: opts.notes || `Alibai CLI v${version}`,
     minAppVersion,
-    maxAppVersion: opts.maxAppVersion || null,
-    minMacosVersion: opts.minMacosVersion || "12.0",
+    maxAppVersion,
+    minMacosVersion,
     platforms,
   };
 

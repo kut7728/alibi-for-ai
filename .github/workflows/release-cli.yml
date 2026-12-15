@@ -61,6 +61,11 @@ jobs:
           echo "min_app_version=${min_app_version}" >> "$GITHUB_OUTPUT"
           echo "max_app_version=${max_app_version}" >> "$GITHUB_OUTPUT"
 
+          if [[ ! "$cli_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Standalone CLI version '${cli_version}' must be a strict stable MAJOR.MINOR.PATCH version."
+            exit 1
+          fi
+
           if [[ "$is_tag_release" == "true" ]]; then
             tag_version="${GITHUB_REF_NAME#cli-v}"
             if [[ "$tag_version" != "$cli_version" ]]; then
@@ -282,11 +287,6 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           archive_asset="alibai-cli-${CLI_VERSION}-darwin-universal.tar.gz"
 
-          prerelease_flag=""
-          if [[ "$CLI_VERSION" == *-* ]]; then
-            prerelease_flag="--prerelease"
-          fi
-
           # Publish versioned release (cli-v<version>) with make_latest=false (never disturbs desktop-latest or npm releases)
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" \
@@ -307,25 +307,22 @@ jobs:
               --title "Alibai CLI v${CLI_VERSION}" \
               --notes "Standalone macOS Universal CLI v${CLI_VERSION} (signed and verified)." \
               --latest=false \
-              ${prerelease_flag} \
               --repo "$GITHUB_REPOSITORY"
           fi
 
           # Mirror ONLY cli-latest.json and cli-latest.json.sig to rolling cli-latest release (make_latest=false)
-          if [[ "$CLI_VERSION" != *-* ]]; then
-            if gh release view "cli-latest" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release upload "cli-latest" \
-                "${out_dir}/cli-latest.json" \
-                "${out_dir}/cli-latest.json.sig" \
-                --clobber \
-                --repo "$GITHUB_REPOSITORY"
-            else
-              gh release create "cli-latest" \
-                "${out_dir}/cli-latest.json" \
-                "${out_dir}/cli-latest.json.sig" \
-                --title "Alibai CLI Latest Feed" \
-                --notes "Rolling signed manifest feed for standalone Alibai CLI updates." \
-                --latest=false \
-                --repo "$GITHUB_REPOSITORY"
-            fi
+          if gh release view "cli-latest" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "cli-latest" \
+              "${out_dir}/cli-latest.json" \
+              "${out_dir}/cli-latest.json.sig" \
+              --clobber \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "cli-latest" \
+              "${out_dir}/cli-latest.json" \
+              "${out_dir}/cli-latest.json.sig" \
+              --title "Alibai CLI Latest Feed" \
+              --notes "Rolling signed manifest feed for standalone Alibai CLI updates." \
+              --latest=false \
+              --repo "$GITHUB_REPOSITORY"
           fi
