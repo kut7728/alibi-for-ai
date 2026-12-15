@@ -726,7 +726,7 @@ async function exportReport(run, exhibits, selected, print, groupBy) {
     download.download = filename;
     download.click();
     setTimeout(() => URL.revokeObjectURL(href), 30_000);
-    return { filename };
+    return { filename, confirmed: false };
   }
 
   if (typeof desktopInvoke === "function") {

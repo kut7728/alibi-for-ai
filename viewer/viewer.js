@@ -68,6 +68,7 @@ let projectInitialized = false;
 let refreshView;
 let activeComments;
 let currentCaseId = null;
+let lastOpenedListRunId = null;
 let captureListState = null;
 const selections = new Map();
 const preservedExportBarStates = new Map();
@@ -808,13 +809,28 @@ async function requestRunDeletion(action, runs) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, runs: batch }),
       });
-      if (!response.ok) throw new Error(String(response.status));
-      results.push(...(await response.json()).results);
+      let data = null;
+      try { data = await response.json(); } catch { /* Non-JSON response */ }
+      if (Array.isArray(data?.results)) {
+        results.push(...data.results);
+      } else {
+        throw new Error(String(response.status));
+      }
     } catch {
-      results.push(...batch.map((run) => ({ id: typeof run === "string" ? run : run.id, error: "" })));
+      results.push(...batch.map((run) => ({ id: typeof run === "string" ? run : run.id, error: "", code: "failed" })));
     }
   }
   return results;
+}
+
+async function requestPendingCleanup() {
+  const response = await fetch("./api/runs/cleanup-pending", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
 }
 
 async function requestRunItemsDeletion(payload) {
@@ -920,7 +936,8 @@ function runDeletionDialog(trigger, runs, finish) {
 
   async function deleteRecords() {
     cancel.disabled = remove.disabled = true;
-    const results = await requestRunDeletion("delete", ready);
+    const payload = ready.map(({ id, comments, revision }) => ({ id, comments, revision }));
+    const results = await requestRunDeletion("delete", payload);
     const deleted = results.filter((result) => result.deleted).map(({ id }) => id);
     const failed = skipped.concat(results.filter((result) => "error" in result));
     finish(deleted, failed, runs);
@@ -1467,6 +1484,9 @@ function showList(preservedState = null) {
       const result = run.verdict;
       const exhibits = [...run.steps, ...run.checks];
       const caseLink = link(run.title, `#case/${run.id}`);
+      caseLink.addEventListener("click", () => {
+        lastOpenedListRunId = run.id;
+      });
       const titleId = `run-title-${run.id}`;
       const caseName = cleaning ? el(result ? "label" : "strong", "", run.title) : caseLink;
       caseName.title = run.title;
@@ -1586,11 +1606,38 @@ function showList(preservedState = null) {
   const warningTitle = el("summary", "");
   const warningList = el("ul", "");
   const warning = el("details", "warning", warningTitle, warningList);
+  const pendingTitle = el("strong", "");
+  const pendingList = el("ul", "");
+  const pendingRetryBtn = el("button", "evidence-button", t("pendingLeftoverRetry"));
+  pendingRetryBtn.type = "button";
+  pendingRetryBtn.addEventListener("click", async () => {
+    pendingRetryBtn.disabled = true;
+    pendingRetryBtn.textContent = t("pendingLeftoverRetrying");
+    try {
+      const cleanupResult = await requestPendingCleanup();
+      await refreshRunsNow();
+      if (cleanupResult.failed?.length || cleanupResult.pendingLeftovers?.length) {
+        showToast({ message: t("pendingLeftoverFailed"), tone: "error", key: "pendingLeftoverFailed" });
+      } else {
+        showToast({ message: t("pendingLeftoverCleaned"), tone: "success", key: "pendingLeftoverCleaned" });
+      }
+    } catch {
+      showToast({ message: t("pendingLeftoverFailed"), tone: "error", key: "pendingLeftoverFailed" });
+    } finally {
+      pendingRetryBtn.disabled = false;
+      pendingRetryBtn.textContent = t("pendingLeftoverRetry");
+    }
+  });
+  const pendingBanner = el("section", "pending-cleanup-banner",
+    el("div", "pending-cleanup-banner-copy", pendingTitle, pendingList),
+    pendingRetryBtn);
+  pendingBanner.setAttribute("role", "status");
+  pendingBanner.hidden = true;
   const empty = el("section", "empty-state",
     emptyStateMascot(),
     el("h2", "", t("noCases")),
     el("p", "", t("startCase")));
-  app.append(warning, controls);
+  app.append(warning, ...(!demoRunsUrl ? [pendingBanner] : []), controls);
   if (!demoRunsUrl) app.append(receipt, cleanup);
   app.append(runsListRegion, branchMetaPopover, status, empty);
   refreshView = () => {
@@ -1632,6 +1679,15 @@ function showList(preservedState = null) {
     warningTitle.textContent = t(count === 1 ? "invalidRun" : "invalidRuns", { count: formats.count.format(count) });
     warningList.replaceChildren(...files.invalidRuns.map(({ path, error }) =>
       el("li", "", el("code", "", path), el("p", "", error))));
+    const leftovers = demoRunsUrl ? [] : (files.pendingLeftovers ?? []);
+    pendingBanner.hidden = leftovers.length === 0;
+    if (leftovers.length > 0) {
+      pendingTitle.textContent = t(leftovers.length === 1 ? "pendingLeftoverOne" : "pendingLeftoverMany", {
+        count: formats.count.format(leftovers.length),
+      });
+      pendingList.replaceChildren(...leftovers.map((item) => el("li", "", item.title || item.id)));
+      if (!pendingRetryBtn.disabled) pendingRetryBtn.textContent = t("pendingLeftoverRetry");
+    }
     for (const { key, label, button } of buttons) {
       const count = scopedRuns.filter((run) => key === "all" || run.verdict === key).length;
       button.textContent = t("filterCount", { label: t(label), count: formats.count.format(count) });
@@ -1855,6 +1911,31 @@ function openConfirmSheet({ container, trigger, titleText, confirmLabel, onLoad,
     errorBox.hidden = !message;
   };
 
+  const runLoad = async () => {
+    if (!onLoad) return true;
+    confirmBtn.disabled = true;
+    try {
+      const result = await onLoad({ body, setError, confirmBtn });
+      if (!dialog.open) return false;
+      if (result && result.ready) {
+        loadedData = result.data;
+        confirmBtn.hidden = false;
+        confirmBtn.disabled = false;
+        return true;
+      }
+      loadedData = null;
+      confirmBtn.disabled = true;
+      if (result?.error) setError(result.error);
+      return false;
+    } catch (error) {
+      if (!dialog.open) return false;
+      loadedData = null;
+      confirmBtn.disabled = true;
+      setError(error?.message || t("runDeleteUnavailable"));
+      return false;
+    }
+  };
+
   cancel.addEventListener("click", () => {
     if (!busy) dialog.close("cancel");
   });
@@ -1871,21 +1952,29 @@ function openConfirmSheet({ container, trigger, titleText, confirmLabel, onLoad,
     cancel.disabled = true;
     confirmBtn.disabled = true;
     setError("");
+    let outcome = false;
     try {
-      const ok = await onConfirm({
+      outcome = await onConfirm({
         data: loadedData,
         setError,
         close: () => dialog.close("confirm"),
+        reload: runLoad,
       });
-      if (ok && dialog.open) dialog.close("confirm");
+      if (outcome === true && dialog.open) dialog.close("confirm");
     } catch (error) {
       setError(error?.message || t("caseRecordDeleteFailed"));
     } finally {
       busy = false;
       if (dialog.open) {
         cancel.disabled = false;
-        confirmBtn.hidden = true;
-        cancel.textContent = t("closeAction");
+        if (outcome === "retry") {
+          confirmBtn.hidden = false;
+          confirmBtn.disabled = loadedData === null;
+          cancel.textContent = t("cancel");
+        } else {
+          confirmBtn.hidden = true;
+          cancel.textContent = t("closeAction");
+        }
         cancel.focus({ preventScroll: true });
       }
     }
@@ -1906,20 +1995,7 @@ function openConfirmSheet({ container, trigger, titleText, confirmLabel, onLoad,
   cancel.focus({ preventScroll: true });
 
   if (onLoad) {
-    Promise.resolve(onLoad({ body, setError, confirmBtn })).then((result) => {
-      if (!dialog.open) return;
-      if (result && result.ready) {
-        loadedData = result.data;
-        confirmBtn.disabled = false;
-      } else {
-        confirmBtn.disabled = true;
-        if (result?.error) setError(result.error);
-      }
-    }).catch((error) => {
-      if (!dialog.open) return;
-      confirmBtn.disabled = true;
-      setError(error?.message || t("runDeleteUnavailable"));
-    });
+    void runLoad();
   }
   return { dialog, body, cancel, confirmBtn, setError };
 }
@@ -2185,24 +2261,27 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
       trigger: () => menuTrigger,
       titleText: t("confirmDeleteCaseTitle"),
       confirmLabel: t("deleteAction"),
-      onLoad: async ({ body, setError }) => {
+      onLoad: async ({ body }) => {
         body.replaceChildren(
           el("p", "confirm-sheet-quote", `“${run.title}”`),
           el("p", "confirm-sheet-status", t("countingRunComments")),
         );
         const previews = await requestRunDeletion("preview", [run.id]);
         const preview = previews[0];
-        if (!preview || "error" in preview) {
+        if (!preview || "error" in preview || typeof preview.revision !== "string") {
           return { ready: false, error: preview?.error || t("runDeleteUnavailable") };
         }
-        const exhibitCount = run.steps.length + run.checks.length;
-        const screenshotPaths = new Set();
-        for (const step of run.steps) {
-          for (const [, path] of Object.values(screenshotSides(step))) {
-            if (path) screenshotPaths.add(path);
+        const displayTitle = preview.title || run.title;
+        const exhibitCount = preview.exhibits ?? (run.steps.length + run.checks.length);
+        const screenshotCount = preview.screenshots ?? (() => {
+          const screenshotPaths = new Set();
+          for (const step of run.steps) {
+            for (const [, path] of Object.values(screenshotSides(step))) {
+              if (path) screenshotPaths.add(path);
+            }
           }
-        }
-        const screenshotCount = screenshotPaths.size;
+          return screenshotPaths.size;
+        })();
         const commentCount = preview.comments ?? 0;
         const list = el("ul", "confirm-sheet-list",
           el("li", "", t("confirmDeleteCaseCounts", {
@@ -2214,16 +2293,29 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
             ? t("confirmDeleteCaseBranchNote", { branch: run.git.branch })
             : t("confirmDeleteCaseNoBranchNote")));
         body.replaceChildren(
-          el("p", "confirm-sheet-quote", `“${run.title}”`),
+          el("p", "confirm-sheet-quote", `“${displayTitle}”`),
           list,
           el("p", "confirm-sheet-irreversible", t("runDeleteIrreversible")),
         );
-        return { ready: true, data: { comments: commentCount } };
+        return { ready: true, data: { comments: commentCount, revision: preview.revision } };
       },
-      onConfirm: async ({ data, setError, close }) => {
-        const results = await requestRunDeletion("delete", [{ id: run.id, comments: data.comments }]);
+      onConfirm: async ({ data, setError, close, reload }) => {
+        const results = await requestRunDeletion("delete", [{
+          id: run.id,
+          comments: data.comments,
+          revision: data.revision,
+        }]);
         const result = results[0];
         if (!result || !result.deleted) {
+          if (result?.code === "conflict") {
+            void refreshRunsNow();
+            const reloaded = await reload();
+            setError(t("caseRecordDeleteConflict"));
+            return reloaded ? "retry" : false;
+          }
+          if (result?.code === "pending_leftover") {
+            void refreshRunsNow();
+          }
           setError(result?.error || t("caseRecordDeleteFailed"));
           return false;
         }
@@ -2305,14 +2397,38 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
           scheduleHeaderLayout(true);
           close();
           const deletedCount = result.deletedIds.length;
-          showToast({
-            message: t(deletedCount === 1 ? "timelineItemsDeletedOne" : "timelineItemsDeleted", {
+          const failedScreenshots = Array.isArray(result.failedScreenshots) ? result.failedScreenshots : [];
+          if (result.partialCleanupFailure || failedScreenshots.length > 0) {
+            const fileNames = failedScreenshots.map(pathBasename).filter(Boolean).join(", ");
+            const key = deletedCount === 1 && failedScreenshots.length === 1
+              ? "timelineItemsDeletedPartialWarningOne"
+              : "timelineItemsDeletedPartialWarning";
+            const values = {
               count: formats.count.format(deletedCount),
-            }),
-            tone: "success",
-            key: deletedCount === 1 ? "timelineItemsDeletedOne" : "timelineItemsDeleted",
-            values: { count: formats.count.format(deletedCount) },
-          });
+              failed: formats.count.format(failedScreenshots.length),
+              files: fileNames || formats.count.format(failedScreenshots.length),
+            };
+            const detailTitle = Array.isArray(result.failedScreenshotDetails) && result.failedScreenshotDetails.length
+              ? result.failedScreenshotDetails.map(({ path, error }) => `${path}: ${error}`).join("\n")
+              : result.warning || "";
+            showToast({
+              message: t(key, values),
+              tone: "warning",
+              key,
+              values,
+              title: detailTitle,
+              timeoutMs: DOWNLOAD_TOAST_TIMEOUT_MS,
+            });
+          } else {
+            showToast({
+              message: t(deletedCount === 1 ? "timelineItemsDeletedOne" : "timelineItemsDeleted", {
+                count: formats.count.format(deletedCount),
+              }),
+              tone: "success",
+              key: deletedCount === 1 ? "timelineItemsDeletedOne" : "timelineItemsDeleted",
+              values: { count: formats.count.format(deletedCount) },
+            });
+          }
           return true;
         } catch (error) {
           if (error?.code === "conflict") void refreshRunsNow();
@@ -2368,10 +2484,16 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     menuEl = el("div", "case-menu", editBtn, el("hr", ""), deleteBtn);
     menuEl.setAttribute("role", "menu");
     menuEl.setAttribute("aria-label", t("caseActions"));
+    menuEl.tabIndex = -1;
     menuEl.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
+        closeMenu({ restoreFocus: true });
+        return;
+      }
+      if (event.key === "Tab") {
+        // Close menu and release scroll-lock cleanly before Tab advances from the trigger.
         closeMenu({ restoreFocus: true });
         return;
       }
@@ -2395,7 +2517,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     caseDetail.append(menuEl);
     positionMenu();
     const firstEnabled = items.find((item) => !item.disabled);
-    if (firstEnabled) firstEnabled.focus({ preventScroll: true });
+    (firstEnabled ?? menuEl).focus({ preventScroll: true });
   }
 
   menuTrigger?.addEventListener("click", (event) => {
@@ -2415,9 +2537,18 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
   document.addEventListener("pointerdown", (event) => {
     if (!menuOpen || !menuEl) return;
     if (!menuEl.contains(event.target) && !menuTrigger?.contains(event.target)) {
-      closeMenu({ restoreFocus: true });
+      const interactive = event.target?.closest?.("a, button, input, textarea, select, summary, [tabindex]");
+      if (!interactive) event.preventDefault();
+      closeMenu({ restoreFocus: !interactive });
     }
   }, { capture: true, signal });
+
+  document.addEventListener("focusin", (event) => {
+    if (!menuOpen || !menuEl) return;
+    if (!menuEl.contains(event.target) && event.target !== menuTrigger) {
+      closeMenu({ restoreFocus: false });
+    }
+  }, { signal });
 
   window.addEventListener("keydown", (event) => {
     if (!caseDetail.isConnected || event.defaultPrevented) return;
@@ -2499,7 +2630,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     const r = lerp(16, 0, p);
     const rowTop = lerp(16, 12, p);
     const padX = lerp(20, 16, p);
-    const bodyOp = 1 - clamp01((p - 0.1) / 0.45);
+    const bodyOp = 1 - clamp01((p - 0.08) / 0.37);
     const titleOp = clamp01((p - 0.25) / 0.35);
     const miniOp = vw >= 720 ? clamp01((p - 0.6) / 0.4) : 0;
 
@@ -2520,8 +2651,17 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     summary.classList.toggle("is-collapsed", p >= 1);
     summary.classList.toggle("is-narrow-hdr", vw < 720);
 
-    const shouldInert = p >= 0.98 && !headerClip.contains(document.activeElement);
-    if ("inert" in headerClip) headerClip.inert = shouldInert;
+    const bodyHidden = p >= 0.45 || bodyOp <= 0.01;
+    if (bodyHidden && headerClip.contains(document.activeElement)) {
+      const fallbackControl = editMode
+        ? (editCancelBtn.isConnected ? editCancelBtn : editDoneBtn)
+        : (backLink.isConnected ? backLink : menuTrigger);
+      fallbackControl?.focus({ preventScroll: true });
+    }
+    headerClip.classList.toggle("is-body-hidden", bodyHidden);
+    if ("inert" in headerClip) headerClip.inert = bodyHidden;
+    if (bodyHidden) headerClip.setAttribute("aria-hidden", "true");
+    else headerClip.removeAttribute("aria-hidden");
 
     if (menuOpen) positionMenu();
   }
@@ -2834,6 +2974,7 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
     feedbackBox.replaceChildren();
     feedbackBox.hidden = true;
     remote.removeAttribute("data-bar-state");
+    remote.removeAttribute("data-failure-reason");
     remote.classList.remove("is-success", "is-failure", "is-preparing");
   }
 
@@ -2874,6 +3015,7 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
     remote.classList.remove("is-preparing");
 
     if (barMode === "success") {
+      remote.removeAttribute("data-failure-reason");
       const iconEl = el("span", "bar-icon ok");
       iconEl.setAttribute("aria-hidden", "true");
       const titleKey = barData?.kind === "pdf" ? "pdfExportReady" : "downloadSavedTitle";
@@ -2918,8 +3060,14 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
     // Failure state inside bar: Retry + Close, preserving selection.
     const iconEl = el("span", "bar-icon bad");
     iconEl.setAttribute("aria-hidden", "true");
-    const failKey = barData?.kind === "pdf" ? "pdfExportFailed" : "downloadFailedTitle";
+    const failKey = barData?.kind === "pdf"
+      ? "pdfExportFailed"
+      : barData?.timedOut
+        ? "downloadTimeoutTitle"
+        : "downloadFailedTitle";
     const failText = t(failKey);
+    if (barData?.timedOut) remote.dataset.failureReason = "timeout";
+    else remote.removeAttribute("data-failure-reason");
     const labelWrap = el("div", "remote-feedback-label", iconEl, el("b", "remote-feedback-title", failText));
     const retryBtn = el("button", "evidence-button remote-retry", t("retryAction"));
     retryBtn.type = "button";
@@ -3055,19 +3203,15 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
         const eventResult = await waitForDownload;
         exporting = false;
         preparingKind = null;
-        if (eventResult) {
-          if (eventResult.success) {
-            showBarSuccess({
-              kind: "html",
-              path: eventResult.path || "",
-              displayPath: eventResult.displayPath || eventResult.path || "",
-              filename: result?.filename || "",
-            });
-          } else {
-            showBarFailure({ kind: "html" });
-          }
-        } else if (!downloadEventPayload) {
-          showBarSuccess({ kind: "html", filename: result?.filename || "" });
+        if (eventResult?.success) {
+          showBarSuccess({
+            kind: "html",
+            path: eventResult.path || "",
+            displayPath: eventResult.displayPath || eventResult.path || "",
+            filename: result?.filename || "",
+          });
+        } else {
+          showBarFailure({ kind: "html", timedOut: !eventResult && !downloadEventPayload });
         }
         return;
       }
@@ -3075,10 +3219,19 @@ function showEvidence(evidence, run, exhibits, state, hooks = {}) {
       const result = await exportReport(run, exhibits, snapshotSelected, print, group);
       exporting = false;
       preparingKind = null;
-      showBarSuccess({
-        kind: print ? "pdf" : "html",
-        filename: result?.filename || "",
-      });
+      if (print || result?.confirmed === true) {
+        showBarSuccess({
+          kind: print ? "pdf" : "html",
+          path: result?.path || "",
+          displayPath: result?.displayPath || result?.path || "",
+          filename: result?.filename || "",
+        });
+      } else {
+        // Browser `<a download>` has no verified save-completion signal: preserve selection without fake saved success.
+        clearBarFeedback();
+        updateSelection();
+        exportStatus.textContent = t("downloadStartedStatus");
+      }
     } catch {
       if (pendingDownloadTimer) {
         clearTimeout(pendingDownloadTimer);
@@ -4138,6 +4291,7 @@ function render(moveFocus = false) {
   (targets ? targetsTab : caseFilesTab).setAttribute("aria-current", "page");
   document.title = `${t(targets ? "testTargets" : "caseFiles")} · alibai`;
   if (targets) {
+    lastOpenedListRunId = null;
     if (location.hash === "#targets") history.replaceState(history.state, "", "#targets/app");
     const { page, title } = renderTargets();
     app.replaceChildren(page);
@@ -4180,8 +4334,20 @@ function render(moveFocus = false) {
     };
   } else title = showList(previousListState);
   if (moveFocus) {
-    title.focus({ preventScroll: true });
-    window.scrollTo(0, 0);
+    const returnRunId = !run && !id && previousCaseId && lastOpenedListRunId === previousCaseId
+      ? previousCaseId
+      : null;
+    if (!run && !id) lastOpenedListRunId = null;
+    const returnLink = returnRunId
+      ? app.querySelector(`tr[data-run-id="${escapeAttrSelector(returnRunId)}"] .case-title a`)
+      : null;
+    if (returnLink) {
+      returnLink.focus({ preventScroll: true });
+      returnLink.scrollIntoView?.({ block: "nearest" });
+    } else {
+      title.focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    }
   } else if (previousScroll && ((run && previousCaseId === run.id) || (!run && !id && previousListState))) {
     window.scrollTo(previousScroll.x, previousScroll.y);
   }
@@ -4317,20 +4483,25 @@ function refreshDownloadToastLocale() {
   if (actionButton && actionKey) actionButton.textContent = t(actionKey);
 }
 
-function showToast({ message, tone = "info", key = null, values = null, action = null, timeoutMs = GENERAL_TOAST_TIMEOUT_MS } = {}) {
+function showToast({ message, tone = "info", key = null, values = null, action = null, title = "", timeoutMs = GENERAL_TOAST_TIMEOUT_MS } = {}) {
   dismissToast();
   const isError = tone === "error";
-  const toast = el("div", `viewer-toast glass${isError ? " is-error" : tone === "success" ? " is-success" : ""}`);
-  toast.setAttribute("role", isError ? "alert" : "status");
-  toast.setAttribute("aria-live", isError ? "assertive" : "polite");
+  const isWarning = tone === "warning";
+  const isAlert = isError || isWarning;
+  const toneClass = isError ? " is-error" : isWarning ? " is-warning" : tone === "success" ? " is-success" : "";
+  const toast = el("div", `viewer-toast glass${toneClass}`);
+  toast.setAttribute("role", isAlert ? "alert" : "status");
+  toast.setAttribute("aria-live", isAlert ? "assertive" : "polite");
   toast.setAttribute("aria-atomic", "true");
 
-  if (tone === "success" || tone === "error") {
-    const iconEl = el("span", `bar-icon ${tone === "success" ? "ok" : "bad"}`);
+  if (tone === "success" || tone === "error" || tone === "warning") {
+    const iconKind = tone === "success" ? "ok" : tone === "warning" ? "warn" : "bad";
+    const iconEl = el("span", `bar-icon ${iconKind}`);
     iconEl.setAttribute("aria-hidden", "true");
     toast.append(iconEl);
   }
   const textNode = el("span", "viewer-toast-text", message);
+  if (title) textNode.title = title;
   toast.append(textNode);
 
   let actionButton = null;
