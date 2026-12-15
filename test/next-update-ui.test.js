@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { chmod, copyFile, link: hardlink, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } = require("node:fs/promises");
+const { chmod, copyFile, link: hardlink, mkdir, mkdtemp, readFile, rm, rmdir, stat, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const test = require("node:test");
@@ -2017,4 +2017,387 @@ test("Re-Review Finding 2: full case deletion pre-check rollback failure preserv
   assert.equal(listedAfterRecovery.pendingLeftovers.length, 0);
   assert.equal(listedAfterRecovery.runs.some((r) => r.id === RUN_A), true);
   assert.equal(listedAfterRecovery.runs.some((r) => r.id === RUN_B), true);
+});
+
+test("Concurrent partial timeline deletions register both locked screenshots cleanly across lock contention and registration errors never silently drop leftovers", async (t) => {
+  if (process.platform === "win32") return;
+
+  const runA = makeRichRun(RUN_A, { completed: true, title: "Concurrent Partial Delete Run A" });
+  const runB = makeRichRun(RUN_B, { completed: true, title: "Concurrent Partial Delete Run B", branch: "feat/concurrent-b" });
+  const initialCommentsA = {
+    [STEP_2]: [{ id: COMMENT_1, text: "Run A step 2 comment", createdAt: "2026-12-10T10:10:00.000Z" }],
+  };
+  const { server, url, root, dataDir } = await createIsolatedViewer(t, [
+    {
+      run: runA,
+      comments: initialCommentsA,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+    {
+      run: runB,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+  ]);
+
+  const shotsDirA = join(dataDir, "runs", RUN_A, "screenshots");
+  const shotsDirB = join(dataDir, "runs", RUN_B, "screenshots");
+  const pendingRoot = join(dataDir, "runs", ".cleanup-pending");
+  const manifestPath = join(pendingRoot, "manifest.json");
+  const manifestLockPath = join(pendingRoot, ".manifest.lock");
+
+  const apiPost = (baseUrl, path, body) => {
+    const origin = new URL(baseUrl).origin;
+    return fetch(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  };
+
+  // ── Part 1: Two concurrent partial timeline deletions on Run A & Run B contending on `.cleanup-pending/.manifest.lock` ──
+  const [prevA, prevB] = await Promise.all([
+    apiPost(url, "api/runs/items/delete", { action: "preview", runId: RUN_A, items: [STEP_3] }).then((r) => r.json()),
+    apiPost(url, "api/runs/items/delete", { action: "preview", runId: RUN_B, items: [STEP_3] }).then((r) => r.json()),
+  ]);
+
+  // Simulate an external writer briefly holding `.cleanup-pending/.manifest.lock` while BOTH partial deletions run concurrently.
+  await mkdir(manifestLockPath, { recursive: true });
+  const releaseLockTimer = setTimeout(() => {
+    void rmdir(manifestLockPath).catch(() => {});
+  }, 80);
+
+  await chmod(shotsDirA, 0o500);
+  await chmod(shotsDirB, 0o500);
+  let resA;
+  let resB;
+  try {
+    [resA, resB] = await Promise.all([
+      apiPost(url, "api/runs/items/delete", {
+        action: "delete",
+        runId: RUN_A,
+        items: [STEP_3],
+        revision: prevA.revision,
+      }),
+      apiPost(url, "api/runs/items/delete", {
+        action: "delete",
+        runId: RUN_B,
+        items: [STEP_3],
+        revision: prevB.revision,
+      }),
+    ]);
+  } finally {
+    clearTimeout(releaseLockTimer);
+    await rmdir(manifestLockPath).catch(() => {});
+    await chmod(shotsDirA, 0o700);
+    await chmod(shotsDirB, 0o700);
+  }
+
+  assert.equal(resA.status, 200);
+  assert.equal(resB.status, 200);
+  const bodyA = await resA.json();
+  const bodyB = await resB.json();
+  assert.equal(bodyA.partialCleanupFailure, true);
+  assert.equal(bodyB.partialCleanupFailure, true);
+  assert.deepEqual(bodyA.failedScreenshots, ["screenshots/step3-only.webp"]);
+  assert.deepEqual(bodyB.failedScreenshots, ["screenshots/step3-only.webp"]);
+  assert.equal(bodyA.pendingLeftovers.length, 1);
+  assert.equal(bodyB.pendingLeftovers.length, 1);
+
+  // Immediately after concurrent completion, BOTH pending screenshot entries MUST exist in `.cleanup-pending/manifest.json`.
+  const keyA = `${RUN_A}/screenshots/step3-only.webp`;
+  const keyB = `${RUN_B}/screenshots/step3-only.webp`;
+  const manifestImmediate = JSON.parse(await readFile(manifestPath, "utf8"));
+  assert.equal(manifestImmediate.version, 2);
+  assert.ok(manifestImmediate.screenshots?.[keyA], "Run A locked screenshot must be registered in manifest.json");
+  assert.ok(manifestImmediate.screenshots?.[keyB], "Run B locked screenshot must be registered in manifest.json");
+  assert.equal(await exists(join(shotsDirA, "step3-only.webp")), true);
+  assert.equal(await exists(join(shotsDirB, "step3-only.webp")), true);
+
+  // Simulate a full server restart and verify BOTH entries remain tracked in manifest.json and `/api/runs`.
+  await new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  });
+  const restarted = await startViewer(root);
+  t.after(() => new Promise((resolve) => {
+    restarted.server.close(resolve);
+    restarted.server.closeAllConnections();
+  }));
+
+  const listedAfterRestart = await (await fetch(`${restarted.url}api/runs`)).json();
+  const leftoverIds = listedAfterRestart.pendingLeftovers.map((item) => item.id).sort();
+  assert.deepEqual(leftoverIds, [keyA, keyB].sort(), "Both concurrent leftovers must survive restart");
+
+  // Permissions are now unlocked: calling POST /api/runs/cleanup-pending MUST remove BOTH leftover files cleanly.
+  const retryRes = await apiPost(restarted.url, "api/runs/cleanup-pending", {});
+  assert.equal(retryRes.status, 200);
+  const retryBody = await retryRes.json();
+  assert.equal(retryBody.failed.length, 0);
+  assert.equal(retryBody.pendingLeftovers.length, 0);
+  assert.equal(retryBody.removed.length, 2);
+  assert.deepEqual(retryBody.removed.map((item) => item.id).sort(), [keyA, keyB].sort());
+  assert.equal(await exists(join(shotsDirA, "step3-only.webp")), false, "Run A leftover screenshot must be removed");
+  assert.equal(await exists(join(shotsDirB, "step3-only.webp")), false, "Run B leftover screenshot must be removed");
+  assert.equal(await exists(join(shotsDirA, "step4-healthy.webp")), true, "Unrelated Run A screenshot must remain intact");
+  assert.equal(await exists(join(shotsDirB, "step4-healthy.webp")), true, "Unrelated Run B screenshot must remain intact");
+  assert.equal(await exists(pendingRoot), false, "Empty .cleanup-pending directory should be pruned after cleanup");
+
+  // ── Part 2: Registration-failure boundary NEVER silently drops a leftover file into an untrackable state ──
+  const runJsonPathA = join(dataDir, "runs", RUN_A, "run.json");
+  const commentsJsonPathA = join(dataDir, "runs", RUN_A, "comments.json");
+  const prevStep2 = await (await apiPost(restarted.url, "api/runs/items/delete", {
+    action: "preview",
+    runId: RUN_A,
+    items: [STEP_2],
+  })).json();
+
+  // 2A: Real filesystem manifest error (corrupt `.cleanup-pending/manifest.json`) via HTTP endpoint.
+  await mkdir(pendingRoot, { recursive: true });
+  await writeFile(manifestPath, "{corrupt-manifest-json", "utf8");
+  await chmod(shotsDirA, 0o500);
+  try {
+    const failedRegRes = await apiPost(restarted.url, "api/runs/items/delete", {
+      action: "delete",
+      runId: RUN_A,
+      items: [STEP_2],
+      revision: prevStep2.revision,
+    });
+    assert.equal(failedRegRes.status, 500, "Manifest registration failure must fail the request instead of silently continuing");
+    const errBody = await failedRegRes.json();
+    assert.equal(errBody.code, "failed");
+    assert.match(errBody.error, /no timeline items were deleted/i);
+  } finally {
+    await chmod(shotsDirA, 0o700);
+    await rm(pendingRoot, { recursive: true, force: true });
+  }
+
+  // Verify run.json, comments.json, and step2-after.webp were NOT diverged or silently orphaned!
+  const runAfterHttpRegFail = JSON.parse(await readFile(runJsonPathA, "utf8"));
+  const commentsAfterHttpRegFail = JSON.parse(await readFile(commentsJsonPathA, "utf8"));
+  assert.equal(runAfterHttpRegFail.steps.some((s) => s.id === STEP_2), true, "STEP_2 must remain in run.json when manifest registration fails");
+  assert.deepEqual(commentsAfterHttpRegFail, initialCommentsA, "comments.json must remain untouched when manifest registration fails");
+  assert.equal(await exists(join(shotsDirA, "step2-after.webp")), true, "Exclusive screenshot must remain intact and referenced");
+
+  // 2B: Fault-injected manifest registration failure on RunStore subclass.
+  class FailingManifestStore extends RunStore {
+    async updatePendingCleanupManifest() {
+      throw new Error("Simulated pending manifest registration failure");
+    }
+  }
+  const faultStore = new FailingManifestStore(dataDir);
+  await chmod(shotsDirA, 0o500);
+  try {
+    await assert.rejects(
+      () => faultStore.deleteItems(RUN_A, [STEP_2], prevStep2.revision),
+      (err) => err.code === "failed" && err.status === 500 && /Simulated pending manifest registration failure/.test(err.message),
+    );
+  } finally {
+    await chmod(shotsDirA, 0o700);
+  }
+
+  const runAfterSubRegFail = JSON.parse(await readFile(runJsonPathA, "utf8"));
+  const commentsAfterSubRegFail = JSON.parse(await readFile(commentsJsonPathA, "utf8"));
+  assert.equal(runAfterSubRegFail.steps.some((s) => s.id === STEP_2), true, "STEP_2 must remain in run.json after fault-injected registration failure");
+  assert.deepEqual(commentsAfterSubRegFail, initialCommentsA, "comments.json must remain untouched after fault-injected registration failure");
+  assert.equal(await exists(join(shotsDirA, "step2-after.webp")), true, "Exclusive screenshot must never be silently orphaned");
+});
+
+test("Displaced-file restoration preserves staged original and tracking entry when original path is occupied by a directory or file, then restores cleanly once cleared", async (t) => {
+  const runA = makeRichRun(RUN_A, { completed: true, title: "Displaced Path Conflict Run A" });
+  const runB = makeRichRun(RUN_B, { completed: true, title: "Untouched Neighbor Run B", branch: "feat/untouched-b" });
+  const { url, dataDir } = await createIsolatedViewer(t, [
+    {
+      run: runA,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+    {
+      run: runB,
+      screenshots: {
+        "shared-design.webp": sampleImg1,
+        "step1-before.webp": sampleImg1,
+        "step1-after.webp": sampleImg2,
+        "step2-after.webp": sampleImg3,
+        "step3-only.webp": sampleImg1,
+        "step4-healthy.webp": sampleImg2,
+      },
+    },
+  ]);
+
+  const firstSortedOriginal = join(dataDir, "runs", RUN_A, "screenshots", "shared-design.webp");
+  const originalBytes = await readFile(firstSortedOriginal);
+  const runBSharedPath = join(dataDir, "runs", RUN_B, "screenshots", "shared-design.webp");
+  const runBRunJsonPath = join(dataDir, "runs", RUN_B, "run.json");
+  const runBSharedBytes = await readFile(runBSharedPath);
+  const runBRunJsonBytes = await readFile(runBRunJsonPath);
+  const manifestPath = join(dataDir, "runs", ".cleanup-pending", "manifest.json");
+
+  const apiPost = (path, body) => {
+    const origin = new URL(url).origin;
+    return fetch(`${url}${path}`, {
+      method: "POST",
+      headers: { Origin: origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  };
+
+  // Trigger a displaced file recovery entry via deterministic fault injection.
+  class DisplacedFaultStore extends RunStore {
+    constructor(dir) {
+      super(dir);
+      this.stageMoveCount = 0;
+    }
+
+    async renamePath(from, to) {
+      if (to.includes(".delete-check-")) {
+        this.stageMoveCount++;
+        if (this.stageMoveCount === 2) {
+          throw Object.assign(new Error("EACCES: simulated failure on file #2 move"), { code: "EACCES" });
+        }
+      }
+      if (from.includes(".delete-check-")) {
+        throw Object.assign(new Error("EACCES: simulated rollback restore failure on file #1"), { code: "EACCES" });
+      }
+      return super.renamePath(from, to);
+    }
+  }
+
+  const faultStore = new DisplacedFaultStore(dataDir);
+  const preview = await faultStore.deletionPreview(RUN_A);
+  let caughtError = null;
+  try {
+    await faultStore.deleteRun(RUN_A, { revision: preview.revision, comments: preview.comments });
+  } catch (error) {
+    caughtError = error;
+  }
+  assert.ok(caughtError);
+  assert.equal(caughtError.code, "pending_leftover");
+  const recoveryId = caughtError.pendingLeftover.id;
+  const stagedCopyPath = caughtError.pendingLeftover.stagedPath;
+  const stageDir = caughtError.pendingLeftover.path;
+  assert.equal(await exists(firstSortedOriginal), false);
+  assert.equal(await exists(stagedCopyPath), true);
+
+  // ── Case 1: Original path is occupied by a DIRECTORY (with a nested sentinel file) ──
+  const sentinelInDir = join(firstSortedOriginal, "keep-me.txt");
+  await mkdir(firstSortedOriginal, { recursive: true });
+  await writeFile(sentinelInDir, "do-not-delete-occupying-directory", "utf8");
+
+  const dirConflictRes = await apiPost("api/runs/cleanup-pending", {});
+  assert.equal(dirConflictRes.status, 200);
+  const dirConflictBody = await dirConflictRes.json();
+  assert.equal(dirConflictBody.restored.length, 0);
+  assert.equal(dirConflictBody.removed.length, 0);
+  assert.equal(dirConflictBody.failed.length, 1, "Occupied directory must be reported as a conflict failure");
+  assert.equal(dirConflictBody.failed[0].id, recoveryId);
+  assert.equal(dirConflictBody.failed[0].code, "conflict");
+  assert.equal(dirConflictBody.failed[0].path, firstSortedOriginal);
+  assert.match(dirConflictBody.failed[0].error, /occupied.*directory|conflict/i);
+  assert.equal(dirConflictBody.pendingLeftovers.length, 1, "Pending leftover must remain tracked on directory conflict");
+  assert.equal(dirConflictBody.pendingLeftovers[0].id, recoveryId);
+  assert.equal(dirConflictBody.pendingLeftovers[0].kind, "displaced_recovery");
+
+  // Staged original, manifest entry, AND the occupying directory must all stay completely intact!
+  assert.equal(await exists(stagedCopyPath), true, "Staged original file must remain intact on directory conflict");
+  assert.deepEqual(await readFile(stagedCopyPath), originalBytes);
+  assert.equal(await exists(sentinelInDir), true, "Occupying directory and its contents must NOT be overwritten or removed");
+  assert.equal(await readFile(sentinelInDir, "utf8"), "do-not-delete-occupying-directory");
+  const manifestAfterDirConflict = JSON.parse(await readFile(manifestPath, "utf8"));
+  assert.ok(manifestAfterDirConflict.displaced?.[recoveryId], "displaced entry must stay intact in manifest.json after directory conflict");
+  const listedAfterDirConflict = await (await fetch(`${url}api/runs`)).json();
+  assert.ok(listedAfterDirConflict.pendingLeftovers.some((item) => item.id === recoveryId && item.kind === "displaced_recovery"));
+
+  // ── Case 2: Original path is occupied by an EXISTING FILE (different bytes, AND identical bytes) ──
+  await rm(firstSortedOriginal, { recursive: true, force: true });
+  const occupyingBytes = Buffer.from("existing-file-must-not-be-overwritten");
+  await writeFile(firstSortedOriginal, occupyingBytes);
+
+  const fileConflictRes = await apiPost("api/runs/cleanup-pending", {});
+  assert.equal(fileConflictRes.status, 200);
+  const fileConflictBody = await fileConflictRes.json();
+  assert.equal(fileConflictBody.restored.length, 0);
+  assert.equal(fileConflictBody.removed.length, 0);
+  assert.equal(fileConflictBody.failed.length, 1, "Occupied file must be reported as a conflict failure");
+  assert.equal(fileConflictBody.failed[0].id, recoveryId);
+  assert.equal(fileConflictBody.failed[0].code, "conflict");
+  assert.equal(fileConflictBody.failed[0].path, firstSortedOriginal);
+  assert.match(fileConflictBody.failed[0].error, /occupied.*file|conflict/i);
+  assert.equal(fileConflictBody.pendingLeftovers.length, 1);
+  assert.equal(fileConflictBody.pendingLeftovers[0].id, recoveryId);
+
+  assert.equal(await exists(stagedCopyPath), true, "Staged original file must remain intact on file conflict");
+  assert.deepEqual(await readFile(stagedCopyPath), originalBytes);
+  assert.deepEqual(await readFile(firstSortedOriginal), occupyingBytes, "Occupying file must NOT be overwritten");
+  const manifestAfterFileConflict = JSON.parse(await readFile(manifestPath, "utf8"));
+  assert.ok(manifestAfterFileConflict.displaced?.[recoveryId], "displaced entry must stay intact in manifest.json after file conflict");
+
+  // Also verify an occupying file with identical bytes still reports conflict and does NOT delete the staged copy or entry.
+  await writeFile(firstSortedOriginal, originalBytes);
+  const sameBytesConflictBody = await (await apiPost("api/runs/cleanup-pending", {})).json();
+  assert.equal(sameBytesConflictBody.restored.length, 0);
+  assert.equal(sameBytesConflictBody.removed.length, 0);
+  assert.equal(sameBytesConflictBody.failed.length, 1);
+  assert.equal(sameBytesConflictBody.failed[0].code, "conflict");
+  assert.equal(sameBytesConflictBody.pendingLeftovers.length, 1);
+  assert.equal(await exists(stagedCopyPath), true, "Staged original must NOT be deleted even when occupying file has identical bytes");
+  const manifestAfterSameBytes = JSON.parse(await readFile(manifestPath, "utf8"));
+  assert.ok(manifestAfterSameBytes.displaced?.[recoveryId]);
+
+  // Verify Run B's files were NEVER touched throughout all conflict attempts!
+  assert.deepEqual(await readFile(runBSharedPath), runBSharedBytes, "Other run screenshot must remain 100% untouched");
+  assert.deepEqual(await readFile(runBRunJsonPath), runBRunJsonBytes, "Other run run.json must remain 100% untouched");
+
+  // ── Case 3: Restore occupying directory, then clear it -> exact same POST /api/runs/cleanup-pending restores original byte-for-byte ──
+  await rm(firstSortedOriginal, { force: true });
+  await mkdir(firstSortedOriginal, { recursive: true });
+  const secondDirConflict = await (await apiPost("api/runs/cleanup-pending", {})).json();
+  assert.equal(secondDirConflict.failed.length, 1);
+  assert.equal(secondDirConflict.failed[0].code, "conflict");
+  assert.equal(await exists(stagedCopyPath), true);
+
+  // Clear the occupying directory and call the exact same endpoint.
+  await rm(firstSortedOriginal, { recursive: true, force: true });
+  const recoverRes = await apiPost("api/runs/cleanup-pending", {});
+  assert.equal(recoverRes.status, 200);
+  const recoverBody = await recoverRes.json();
+  assert.equal(recoverBody.failed.length, 0);
+  assert.equal(recoverBody.pendingLeftovers.length, 0);
+  assert.equal(recoverBody.restored.length, 1);
+  assert.equal(recoverBody.restored[0].id, recoveryId);
+  assert.equal(recoverBody.restored[0].originalPath, firstSortedOriginal);
+  assert.equal(recoverBody.restored[0].stagedPath, stagedCopyPath);
+
+  // Original file is restored byte-for-byte, staged copy & empty staging dir are gone, and manifest entry is cleared!
+  assert.equal(await exists(firstSortedOriginal), true);
+  assert.deepEqual(await readFile(firstSortedOriginal), originalBytes, "Restored file must match original bytes 100%");
+  assert.equal(await exists(stagedCopyPath), false);
+  assert.equal(await exists(stageDir), false);
+  assert.equal(await exists(manifestPath), false, "Empty pending manifest should be cleared after final recovery");
+  assert.deepEqual(await readFile(runBSharedPath), runBSharedBytes);
+  assert.deepEqual(await readFile(runBRunJsonPath), runBRunJsonBytes);
+
+  const listedAfterRestore = await (await fetch(`${url}api/runs`)).json();
+  assert.equal(listedAfterRestore.pendingLeftovers.length, 0);
+  assert.equal(listedAfterRestore.runs.some((r) => r.id === RUN_A), true);
+  assert.equal(listedAfterRestore.runs.some((r) => r.id === RUN_B), true);
 });
