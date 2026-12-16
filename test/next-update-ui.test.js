@@ -893,7 +893,7 @@ test("Chromium E2E: all 4 next-update UI pillars (toasts, export bar stability, 
 
   // ── Pillar 3C: In-progress run menu disables destructive actions ──
   await send("Page.navigate", { url: `${url}?lang=ko#case/${RUN_OPEN}` });
-  await waitFor('Boolean(document.querySelector(".case-progress")) && Boolean(document.querySelector(".case-menu-trigger"))');
+  await waitFor('Boolean(document.querySelector(".case-header .status-chip--live")) && !document.querySelector(".case-progress") && Boolean(document.querySelector(".case-menu-trigger"))');
   await evaluate('document.querySelector(".case-menu-trigger").click()');
   await waitFor('Boolean(document.querySelector(".case-menu"))');
   const openMenuState = await evaluate(`({
@@ -3641,6 +3641,373 @@ test("Chromium E2E regression: mixed shot-pair centering, composer Escape/focus-
   assert.ok(focus1to0.rectCount > 0, `1->0 activeElement not visible: ${JSON.stringify(focus1to0)}`);
   assert.equal(focus1to0.insideHidden, false, `1->0 activeElement inside [hidden]: ${JSON.stringify(focus1to0)}`);
   assert.equal(await evaluate('document.activeElement === document.querySelectorAll(".timeline .exhibit")[1].querySelector(".comment-trigger")'), true);
+
+  assert.deepEqual(await evaluate("window.__cspViolations"), []);
+});
+
+test("case detail live testing chip, header spacing polish, centered 0-evidence empty state, live transitions, and static export", {
+  skip: !chromium,
+  timeout: 60000,
+}, async (t) => {
+  const RUN_LIVE = "11111111-1111-4111-8111-111111111101";
+  const RUN_FIN_ZERO = "11111111-1111-4111-8111-111111111102";
+  const RUN_LIVE_TO_FIN_ZERO = "11111111-1111-4111-8111-111111111103";
+  const RUN_REDUCED = "11111111-1111-4111-8111-111111111104";
+  const STEP_1 = "22222222-2222-4222-8222-222222222201";
+  const STEP_2 = "22222222-2222-4222-8222-222222222202";
+  const STEP_3 = "22222222-2222-4222-8222-222222222203";
+  const STEP_R = "22222222-2222-4222-8222-222222222204";
+
+  const makeBaseRun = (id, title, createdAt, extra = {}) => ({
+    formatVersion: 1,
+    id,
+    title,
+    createdAt,
+    git: { branch: "feat/checkout-flow", baseSha: "1".repeat(40), headSha: "2".repeat(40), dirty: false },
+    agent: "Test Agent",
+    platform: "flutter",
+    steps: [],
+    checks: [],
+    ...extra,
+  });
+
+  const liveRun = makeBaseRun(RUN_LIVE, "결제 화면 레이아웃 및 버튼 상태 검수", "2026-12-15T10:00:00.000Z");
+  const finZeroRun = makeBaseRun(RUN_FIN_ZERO, "종료된 빈 사건 검수", "2026-12-15T09:00:00.000Z", {
+    verdict: "pass",
+    summary: "증거 없이 정상 종료됨",
+    endedAt: "2026-12-15T09:05:00.000Z",
+  });
+  const liveToFinZeroRun = makeBaseRun(RUN_LIVE_TO_FIN_ZERO, "진행 중 종료 빈 사건", "2026-12-15T08:00:00.000Z");
+  const reducedRun = makeBaseRun(RUN_REDUCED, "동작 축소 전환 검수", "2026-12-15T07:00:00.000Z");
+
+  const { root, dataDir, url } = await createIsolatedViewer(t, [
+    { run: liveRun, screenshots: { "before.webp": sampleImg1, "after.webp": sampleImg2 } },
+    { run: finZeroRun },
+    { run: liveToFinZeroRun },
+    { run: reducedRun, screenshots: { "before.webp": sampleImg1, "after.webp": sampleImg2 } },
+  ]);
+
+  const writeRun = async (run) => {
+    const dir = join(dataDir, "runs", run.id);
+    await mkdir(join(dir, "screenshots"), { recursive: true });
+    await writeFile(join(dir, "run.json"), JSON.stringify(run, null, 2));
+  };
+
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `window.__cspViolations = []; document.addEventListener("securitypolicyviolation", (e) => window.__cspViolations.push(e.violatedDirective + ":" + e.blockedURI));`,
+  });
+
+  // 1. Wide 1280x840 Dark + Light: Coral chip, header spacing polish, centered 0-evidence empty card
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${RUN_LIVE}` });
+  await waitFor('Boolean(document.querySelector(".case-header .status-chip--live")) && Boolean(document.querySelector(".evidence .empty-state"))');
+
+  const wideAudit = await evaluate(`(() => {
+    const hdr = document.querySelector(".case-sticky-header");
+    const body = hdr.querySelector(".case-header-body");
+    const meta = hdr.querySelector("details.case-metadata");
+    const metaRow = meta.querySelector(":scope > summary.case-meta-row");
+    const chip = hdr.querySelector(".case-header .status-chip.status-chip--live");
+    const dot = chip.querySelector(".live-dot");
+    const dotAfter = getComputedStyle(dot, "::after");
+    const empty = document.querySelector(".evidence .empty-state");
+    const mascot = empty.querySelector(".empty-mascot");
+    const hdrR = hdr.getBoundingClientRect();
+    const emptyR = empty.getBoundingClientRect();
+    const mascotR = mascot.getBoundingClientRect();
+    const metaRowR = metaRow.getBoundingClientRect();
+    const remainingTop = hdrR.bottom;
+    const remainingCenterY = remainingTop + (window.innerHeight - remainingTop) / 2;
+    const emptyCenterY = emptyR.top + emptyR.height / 2;
+    const emptyCenterX = emptyR.left + emptyR.width / 2;
+    const inlineStyledNew = [...document.querySelectorAll(".status-chip, .live-dot, .empty-state, .empty-state *")].filter((n) => n.hasAttribute("style")).length;
+
+    const collapsedPadBottom = parseFloat(getComputedStyle(body).paddingBottom);
+    const metaPadTop = parseFloat(getComputedStyle(meta).paddingTop);
+    meta.open = true;
+    const expandedPadBottom = parseFloat(getComputedStyle(body).paddingBottom);
+    meta.open = false;
+
+    const emptyChildCount = [...body.children].filter((n) => !n.textContent.trim()).length;
+
+    return {
+      hasOldBanner: Boolean(document.querySelector(".case-progress")),
+      hasTimelineHeading: Boolean(document.querySelector(".evidence-head, .evidence > h2")),
+      hasTimelineList: Boolean(document.querySelector(".evidence .timeline")),
+      chipText: chip.textContent,
+      chipHeight: Math.round(chip.getBoundingClientRect().height),
+      dotW: Math.round(dot.getBoundingClientRect().width),
+      dotH: Math.round(dot.getBoundingClientRect().height),
+      dotAnimName: dotAfter.animationName,
+      collapsedChipText: hdr.querySelector(".case-collapsed-status .status-chip--live")?.textContent,
+      collapsedPadBottom,
+      expandedPadBottom,
+      metaPadTop,
+      emptyChildCount,
+      metaRowHeight: Math.round(metaRowR.height),
+      cardWidth: Math.round(emptyR.width),
+      mascotW: Math.round(mascotR.width),
+      mascotH: Math.round(mascotR.height),
+      centeredX: Math.abs(emptyCenterX - window.innerWidth / 2) <= 2,
+      centeredY: Math.abs(emptyCenterY - remainingCenterY) <= 24,
+      belowHeader: emptyR.top >= hdrR.bottom,
+      emptyTitle: empty.querySelector("h2").textContent,
+      emptyBody: empty.querySelector("p").textContent,
+      hasNavArrows: document.querySelectorAll(".case-navigation .icon-control").length === 2,
+      inlineStyledNew,
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    };
+  })()`);
+  assert.deepEqual(wideAudit, {
+    hasOldBanner: false,
+    hasTimelineHeading: false,
+    hasTimelineList: false,
+    chipText: "테스트 중",
+    chipHeight: 23,
+    dotW: 7,
+    dotH: 7,
+    dotAnimName: "live-dot-pulse",
+    collapsedChipText: "테스트 중",
+    collapsedPadBottom: 8,
+    expandedPadBottom: 14,
+    metaPadTop: 6,
+    emptyChildCount: 0,
+    metaRowHeight: 34,
+    cardWidth: 440,
+    mascotW: 128,
+    mascotH: 128,
+    centeredX: true,
+    centeredY: true,
+    belowHeader: true,
+    emptyTitle: "아직 기록된 증거가 없어요",
+    emptyBody: "테스트가 진행 중이에요. 증거가 기록되면 여기에 자동으로 표시돼요.",
+    hasNavArrows: true,
+    inlineStyledNew: 0,
+    overflowX: false,
+  });
+
+  // 2. WCAG AA contrast >= 4.5:1 in BOTH Light and Dark themes for coral Testing chip
+  for (const theme of ["light", "dark"]) {
+    await evaluate(`document.documentElement.dataset.theme = "${theme}";`);
+    const contrast = await evaluate(`(() => {
+      const parseRgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).map(Number);
+      const lum = ([r, g, b]) => [r, g, b].map((c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const chip = document.querySelector(".case-header .status-chip--live");
+      const st = getComputedStyle(chip);
+      const l1 = lum(parseRgb(st.color));
+      const l2 = lum(parseRgb(st.backgroundColor));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    })()`);
+    assert.ok(contrast >= 4.5, `${theme} live testing chip contrast ${contrast.toFixed(2)} < 4.5`);
+  }
+  await evaluate(`delete document.documentElement.dataset.theme;`);
+
+  // 3. prefers-reduced-motion: reduce -> static dot & instant 0 -> 1 transition
+  await send("Emulation.setEmulatedMedia", {
+    features: [
+      { name: "prefers-color-scheme", value: "dark" },
+      { name: "prefers-reduced-motion", value: "reduce" },
+    ],
+  });
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${RUN_REDUCED}` });
+  await waitFor('Boolean(document.querySelector(".case-header .status-chip--live")) && Boolean(document.querySelector(".evidence .empty-state"))');
+  const reducedDotAnim = await evaluate('getComputedStyle(document.querySelector(".case-header .status-chip--live .live-dot"), "::after").animationName');
+  assert.equal(reducedDotAnim, "none");
+  await evaluate(`window.__reducedSawEntering = false;
+    const obs = new MutationObserver(() => {
+      if (document.querySelector(".evidence.is-entering")) window.__reducedSawEntering = true;
+    });
+    obs.observe(document.querySelector(".evidence"), { attributes: true, attributeFilter: ["class"] });`);
+  reducedRun.steps = [
+    { id: STEP_R, order: 1, action: "즉시 전환 확인", before: "screenshots/before.webp", after: "screenshots/after.webp", note: "모션 없음", result: "pass", createdAt: "2026-12-15T07:01:00.000Z" },
+  ];
+  await writeRun(reducedRun);
+  await waitFor('document.querySelectorAll(".timeline .exhibit").length === 1 && !document.querySelector(".evidence .empty-state")');
+  assert.equal(await evaluate("window.__reducedSawEntering"), false);
+
+  await send("Emulation.setEmulatedMedia", {
+    features: [
+      { name: "prefers-color-scheme", value: "dark" },
+      { name: "prefers-reduced-motion", value: "no-preference" },
+    ],
+  });
+
+  // 4. Narrow 390x844 and Short 800x460 & 390x480 viewports: 96px mascot at <= 520px, zero clipping/overlap, natural scroll, nav preserved
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${RUN_LIVE}` });
+  await waitFor('Boolean(document.querySelector(".evidence .empty-state"))');
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+  const narrowAudit = await evaluate(`(() => {
+    const hdrR = document.querySelector(".case-sticky-header").getBoundingClientRect();
+    const navR = document.querySelector(".case-navigation").getBoundingClientRect();
+    const emptyR = document.querySelector(".evidence .empty-state").getBoundingClientRect();
+    const mascotR = document.querySelector(".evidence .empty-mascot").getBoundingClientRect();
+    return {
+      mascotW: Math.round(mascotR.width),
+      mascotH: Math.round(mascotR.height),
+      cardFits: emptyR.width <= 440 && emptyR.left >= 0 && emptyR.right <= 390 + 1,
+      navAboveHeader: navR.bottom <= hdrR.top + 1,
+      emptyBelowHeader: emptyR.top >= hdrR.bottom - 1,
+      overflowX: document.documentElement.scrollWidth > 390,
+    };
+  })()`);
+  assert.deepEqual(narrowAudit, {
+    mascotW: 96,
+    mascotH: 96,
+    cardFits: true,
+    navAboveHeader: true,
+    emptyBelowHeader: true,
+    overflowX: false,
+  });
+
+  for (const [w, h] of [[800, 460], [390, 480]]) {
+    await send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: w <= 520 });
+    await evaluate("window.scrollTo(0, 0); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    const shortAudit = await evaluate(`(() => {
+      const hdrR = document.querySelector(".case-sticky-header").getBoundingClientRect();
+      const emptyR = document.querySelector(".evidence .empty-state").getBoundingClientRect();
+      return {
+        noOverlapWithHeader: emptyR.top >= hdrR.bottom - 1,
+        scrollable: document.documentElement.scrollHeight >= ${h},
+        overflowX: document.documentElement.scrollWidth > ${w},
+      };
+    })()`);
+    assert.deepEqual(shortAudit, { noOverlapWithHeader: true, scrollable: true, overflowX: false }, `${w}x${h}`);
+  }
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
+
+  // 5. i18n coverage (ko / en / ja) for live 0-item, finished 0-item, and static HTML export (buildReport)
+  const expectedLocales = [
+    ["ko", "테스트 중", "아직 기록된 증거가 없어요", "테스트가 진행 중이에요. 증거가 기록되면 여기에 자동으로 표시돼요.", "내보낸 시점에는 테스트가 진행 중이었어요.", "기록된 증거가 없어요", "이 사건에는 저장된 증거가 없어요."],
+    ["en", "Testing", "No evidence yet", "Testing is in progress. Evidence will appear here automatically as it is recorded.", "Testing was in progress when this report was exported.", "No evidence recorded", "No evidence was saved for this case."],
+    ["ja", "テスト中", "まだ記録された証拠がありません", "テストが進行中です。証拠が記録されると、ここに自動で表示されます。", "書き出した時点ではテストが進行中でした。", "記録された証拠がありません", "この事件には保存された証拠がありません。"],
+  ];
+  for (const [loc, chipLabel, liveTitle, liveBody, staticBody, finTitle, finBody] of expectedLocales) {
+    await send("Page.navigate", { url: `${url}?lang=${loc}#case/${RUN_LIVE}` });
+    await waitFor(`document.documentElement.lang === "${loc}" && document.querySelector(".case-header .status-chip--live")?.textContent === ${JSON.stringify(chipLabel)}`);
+    const liveTexts = await evaluate(`(async () => {
+      const html = await buildReport(files.runs.find((r) => r.id === ${JSON.stringify(RUN_LIVE)}), [], new Set());
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      return {
+        chip: document.querySelector(".case-header .status-chip--live")?.textContent,
+        liveTitle: document.querySelector(".evidence .empty-state h2")?.textContent,
+        liveBody: document.querySelector(".evidence .empty-state p")?.textContent,
+        exportHasBanner: Boolean(doc.querySelector(".case-progress")),
+        exportHasHeading: Boolean(doc.querySelector(".report-evidence > h2")),
+        exportChip: doc.querySelector(".case-header .status-chip--live")?.textContent,
+        exportMascot: Boolean(doc.querySelector(".report-evidence .empty-mascot svg")),
+        exportTitle: doc.querySelector(".report-evidence .empty-state h2")?.textContent,
+        exportBody: doc.querySelector(".report-evidence .empty-state p")?.textContent,
+      };
+    })()`);
+    assert.deepEqual(liveTexts, {
+      chip: chipLabel,
+      liveTitle,
+      liveBody,
+      exportHasBanner: false,
+      exportHasHeading: false,
+      exportChip: chipLabel,
+      exportMascot: true,
+      exportTitle: liveTitle,
+      exportBody: staticBody,
+    }, `locale ${loc} live & static export`);
+
+    await send("Page.navigate", { url: `${url}?lang=${loc}#case/${RUN_FIN_ZERO}` });
+    await waitFor(`document.documentElement.lang === "${loc}" && Boolean(document.querySelector(".case-header .badge.pass")) && document.querySelector(".evidence .empty-state h2")?.textContent === ${JSON.stringify(finTitle)}`);
+    const finTexts = await evaluate(`({
+      hasLiveChip: Boolean(document.querySelector(".status-chip--live")),
+      finTitle: document.querySelector(".evidence .empty-state h2")?.textContent,
+      finBody: document.querySelector(".evidence .empty-state p")?.textContent,
+    })`);
+    assert.deepEqual(finTexts, { hasLiveChip: false, finTitle, finBody }, `locale ${loc} finished 0`);
+  }
+
+  // 6. Live in-progress 0 -> finished 0: chip swaps in same slot AND empty card copy updates in-place while preserving focus
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${RUN_LIVE_TO_FIN_ZERO}` });
+  await waitFor('document.querySelector(".case-header .status-chip--live")?.textContent === "테스트 중" && document.querySelector(".evidence .empty-state h2")?.textContent === "아직 기록된 증거가 없어요"');
+  await evaluate('window.__metaRow = document.querySelector("summary.case-meta-row"); window.__metaRow.focus();');
+  await writeRun({ ...liveToFinZeroRun, verdict: "pass", summary: "증거 없이 완료", endedAt: "2026-12-15T08:10:00.000Z" });
+  await waitFor('Boolean(document.querySelector(".case-header .badge.pass")) && document.querySelector(".evidence .empty-state h2")?.textContent === "기록된 증거가 없어요"');
+  const finZeroLive = await evaluate(`({
+    sameFocus: document.activeElement === window.__metaRow,
+    noLiveChip: !document.querySelector(".status-chip--live"),
+    collapsedBadge: Boolean(document.querySelector(".case-collapsed-status .badge.pass")),
+    emptyBody: document.querySelector(".evidence .empty-state p")?.textContent,
+    announced: document.querySelector('.case-detail [role="status"]')?.textContent,
+  })`);
+  assert.deepEqual(finZeroLive, {
+    sameFocus: true,
+    noLiveChip: true,
+    collapsedBadge: true,
+    emptyBody: "이 사건에는 저장된 증거가 없어요.",
+    announced: "통과",
+  });
+
+  // 7. Live 0 -> first evidence (with transition & focus preservation) -> collapsed sticky header chip -> run completes (verdict badge in same slot)
+  await send("Page.navigate", { url: `${url}?lang=ko#case/${RUN_LIVE}` });
+  await waitFor('document.querySelector(".case-header .status-chip--live")?.textContent === "테스트 중" && Boolean(document.querySelector(".evidence .empty-state"))');
+  await evaluate('window.__backLink = document.querySelector(".case-sticky-header .case-back"); window.__backLink.focus();');
+  await evaluate(`window.__sawEntering = false;
+    const obs = new MutationObserver(() => {
+      if (document.querySelector(".evidence.is-entering")) {
+        window.__sawEntering = true;
+        obs.disconnect();
+      }
+    });
+    obs.observe(document.querySelector(".evidence"), { attributes: true, attributeFilter: ["class"] });`);
+
+  liveRun.steps = [
+    { id: STEP_1, order: 1, action: "결제 화면 열기", before: "screenshots/before.webp", after: "screenshots/after.webp", note: "버튼 확인", result: "pass", createdAt: "2026-12-15T10:01:00.000Z" },
+    { id: STEP_2, order: 2, action: "카드 선택", before: "screenshots/before.webp", after: "screenshots/after.webp", note: "포커스 확인", result: "pass", createdAt: "2026-12-15T10:02:00.000Z" },
+    { id: STEP_3, order: 3, action: "결제 승인", before: "screenshots/before.webp", after: "screenshots/after.webp", note: "완료 확인", result: "pass", createdAt: "2026-12-15T10:03:00.000Z" },
+  ];
+  await writeRun(liveRun);
+  await waitFor('document.querySelectorAll(".timeline .exhibit").length === 3 && !document.querySelector(".evidence .empty-state")');
+
+  const afterFirstEvidence = await evaluate(`(async () => {
+    const focusPreserved = document.activeElement === window.__backLink;
+    window.scrollTo(0, 700);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const hdr = document.querySelector(".case-sticky-header");
+    const collapsedChip = hdr.querySelector(".case-collapsed-status .status-chip--live");
+    return {
+      focusPreserved,
+      sawEntering: window.__sawEntering,
+      hasTimelineHeading: Boolean(document.querySelector(".evidence-head h2")),
+      isCollapsed: hdr.classList.contains("is-collapsed"),
+      collapsedChipText: collapsedChip?.textContent,
+      collapsedStatusOpacity: Number(getComputedStyle(hdr.querySelector(".case-collapsed-status")).opacity),
+    };
+  })()`);
+  assert.deepEqual(afterFirstEvidence, {
+    focusPreserved: true,
+    sawEntering: true,
+    hasTimelineHeading: true,
+    isCollapsed: true,
+    collapsedChipText: "테스트 중",
+    collapsedStatusOpacity: 1,
+  });
+
+  // Now complete the run live -> BOTH header & collapsed sticky header swap to Passed badge in same slot
+  await writeRun({ ...liveRun, verdict: "pass", summary: "모든 결제 검수 완료", endedAt: "2026-12-15T10:05:00.000Z" });
+  await waitFor('Boolean(document.querySelector(".case-header .badge.pass")) && Boolean(document.querySelector(".case-collapsed-status .badge.pass"))');
+  const afterComplete = await evaluate(`({
+    noLiveChip: !document.querySelector(".status-chip--live"),
+    headerBadge: document.querySelector(".case-header .badge.pass")?.textContent,
+    collapsedBadge: document.querySelector(".case-collapsed-status .badge.pass")?.textContent,
+    focusPreserved: document.activeElement === window.__backLink,
+  })`);
+  assert.deepEqual(afterComplete, {
+    noLiveChip: true,
+    headerBadge: "통과",
+    collapsedBadge: "통과",
+    focusPreserved: true,
+  });
 
   assert.deepEqual(await evaluate("window.__cspViolations"), []);
 });

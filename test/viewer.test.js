@@ -1448,7 +1448,7 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
   await waitFor('app.querySelector(".exhibit-cell .mono")?.textContent === "1건"');
   assert.equal(await evaluate("document.activeElement === searchField"), true);
   await evaluate(`window.originalDocument = document.documentElement; location.hash = ${caseHash}`);
-  await waitFor('document.querySelector(".case-progress")?.textContent.includes("아직 테스트 중이에요. 끝나면 자동으로 바뀌어요.")');
+  await waitFor('document.querySelector(".case-header .status-chip--live")?.textContent === "테스트 중" && !document.querySelector(".case-progress")');
   assert.equal(await evaluate('Boolean(document.querySelector(".case-header .badge"))'), false);
   open.steps = steps.slice(0, 2);
   await saveJson(directory, "run.json", open);
@@ -1521,7 +1521,7 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
   await saveJson(directory, "run.json", { ...open, verdict, endedAt, summary });
   await waitFor('app.querySelector(".case-header .badge.fail")');
   assert.deepEqual(await evaluate(`[
-    !app.querySelector(".case-progress"), modal.open && modal.isConnected, range.value,
+    !app.querySelector(".case-progress") && !app.querySelector(".case-header .status-chip--live"), modal.open && modal.isConnected, range.value,
     document.activeElement === range, draft.value, originalDocument === document.documentElement,
   ]`), [true, true, "77", true, "Keep this unfinished comment.", true]);
 
@@ -1555,8 +1555,8 @@ test("live grouped view keeps the grid scroll and open comparison while evidence
   await send("Emulation.setDeviceMetricsOverride", { width: 800, height: 640, deviceScaleFactor: 1, mobile: false });
   await send("Page.navigate", { url: `${url}?lang=ja#case/${run.id}?view=grouped` });
   await waitFor('document.querySelector(".grouped-cell")');
-  assert.match(await evaluate('document.querySelector(".case-progress").textContent'),
-    /テストはまだ実行中です。完了すると自動で更新されます。/);
+  assert.equal(await evaluate('document.querySelector(".case-header .status-chip--live")?.textContent'), "テスト中");
+  assert.equal(await evaluate('Boolean(document.querySelector(".case-progress"))'), false);
   await evaluate(`window.grid = document.querySelector(".grouped-scroll");
     grid.scrollLeft = 64;
     scrollTo(0, 115);
@@ -1575,7 +1575,7 @@ test("live grouped view keeps the grid scroll and open comparison while evidence
   await waitFor('app.querySelector(".case-header .badge.fail") && grid.textContent.includes("Capture a new screen")');
   assert.deepEqual(await evaluate(`[
     grid.isConnected, gridScroll > 0 && grid.scrollLeft === gridScroll, pageScroll > 0 && scrollY === pageScroll,
-    modal.open && modal.isConnected, range.value, document.activeElement === range, !app.querySelector(".case-progress"),
+    modal.open && modal.isConnected, range.value, document.activeElement === range, !app.querySelector(".case-progress") && !app.querySelector(".case-header .status-chip--live"),
   ]`), [true, true, true, true, "29", true, true]);
 });
 
@@ -2775,8 +2775,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
         app.replaceChildren();
         showCase({ ...run, verdict, checks: [],
           endedAt: verdict ? run.endedAt : undefined, summary: verdict ? "No exhibits recorded." : undefined });
-        const status = app.querySelector(verdict ? ".case-header" : ".case-progress");
-        const badge = status.querySelector(verdict ? ".badge" : ".run-progress");
+        const status = app.querySelector(".case-header");
+        const badge = status.querySelector(verdict ? ".badge" : ".status-chip.status-chip--live");
         const bounds = status.getBoundingClientRect();
         const text = document.createRange();
         text.selectNodeContents(badge);
@@ -2801,7 +2801,7 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
       assert.equal(result.enlargedOverflow, false, JSON.stringify(result));
     }
     if (result.locale === "en" && result.viewport <= 390) {
-      assert.deepEqual(result.enlargedBadges, ["Informational", "In progress"].map((label) => ({
+      assert.deepEqual(result.enlargedBadges, ["Informational", "Testing"].map((label) => ({
         label, fits: true, width: result.viewport,
       })));
     }
