@@ -13320,10 +13320,14 @@ mod tests {
                 String::from_utf8_lossy(&cmd_out.stderr)
             );
             let cmd_stdout = String::from_utf8_lossy(&cmd_out.stdout);
-            assert!(
-                cmd_stdout
-                    .to_ascii_lowercase()
-                    .contains(&clean_windows_path_display(&isolated_shim).to_ascii_lowercase()),
+            let resolved_where = cmd_stdout
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .expect("where alibai must output resolved path");
+            assert_eq!(
+                fs::canonicalize(resolved_where).expect("canonicalize where alibai result"),
+                fs::canonicalize(&isolated_shim).expect("canonicalize isolated_shim"),
                 "where alibai must resolve to managed shim, got: {cmd_stdout}"
             );
             assert!(
@@ -13411,6 +13415,17 @@ mod tests {
                 live_store.read_user_path().unwrap().unwrap(),
                 baseline_value,
                 "uninstall must preserve all pre-existing user PATH entries and registry value type"
+            );
+            let post_uninst_path = build_fresh_registry_path();
+            let post_uninst_where = Command::new("cmd.exe")
+                .args(["/d", "/c", "where alibai"])
+                .env("PATH", &post_uninst_path)
+                .output()
+                .expect("spawn post-uninstall cmd.exe");
+            assert!(
+                !post_uninst_where.status.success(),
+                "fresh cmd.exe must no longer resolve uninstalled alibai, got: {}",
+                String::from_utf8_lossy(&post_uninst_where.stdout)
             );
 
             // 8. Third-party file conflict -> non-Alibai file & unrelated PATH entries NOT overwritten or deleted!
