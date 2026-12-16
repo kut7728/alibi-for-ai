@@ -1760,6 +1760,33 @@ function appendGitChanges(meta, git) {
   }
 }
 
+function liveTestingChip() {
+  const dot = el("span", "live-dot");
+  dot.setAttribute("aria-hidden", "true");
+  return el("span", "status-chip status-chip--live", dot, el("span", "", t("testingChip")));
+}
+
+function caseEmptyStateCopy(run, { isStatic = false } = {}) {
+  if (!run.verdict) {
+    return {
+      title: t("emptyEvidenceInProgressTitle"),
+      body: t(isStatic ? "emptyEvidenceStaticExportBody" : "emptyEvidenceInProgressBody"),
+    };
+  }
+  return {
+    title: t("emptyEvidenceFinishedTitle"),
+    body: t("emptyEvidenceFinishedBody"),
+  };
+}
+
+function renderCaseEmptyState(run, options = {}) {
+  const copy = caseEmptyStateCopy(run, options);
+  return el("section", "empty-state case-empty-state",
+    emptyStateMascot(),
+    el("h2", "", copy.title),
+    el("p", "", copy.body));
+}
+
 function renderCaseSummary(run, exhibits, back) {
   const title = heading(run.title);
   const result = run.verdict;
@@ -1793,10 +1820,11 @@ function renderCaseSummary(run, exhibits, back) {
   }
   if (back) appendGitChanges(meta, run.git);
   const caseIdentity = el("div", "case-identity", el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })), platformBadge(run.platform));
+  const statusNode = result ? badge(result, verdicts[result]) : liveTestingChip();
   const caseHeader = el("header", "case-header", el("div", "case-heading", ...(back ? [back] : []), caseIdentity),
-    el("div", "counts", ...(result ? [badge(result, verdicts[result])] : []), ...counts));
+    el("div", "counts", statusNode, ...counts));
   const summary = el("section", "summary", caseHeader, title);
-  if (!result) {
+  if (!result && exhibits.length > 0) {
     summary.append(el("p", "case-progress",
       el("strong", "run-progress", t("inProgress")), " ", t(back && !demoRunsUrl ? "testingNow" : "testingAtExport")));
   }
@@ -2056,6 +2084,9 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
 
   const collapsedTitle = el("span", "case-collapsed-title", run.title);
   collapsedTitle.setAttribute("aria-hidden", "true");
+  const collapsedStatus = el("span", "case-collapsed-status");
+  collapsedStatus.setAttribute("aria-hidden", "true");
+  const collapsedMeta = el("div", "case-collapsed-meta", collapsedTitle, collapsedStatus);
 
   const miniPass = el("span", "mini-pass");
   const miniFail = el("span", "mini-fail");
@@ -2083,12 +2114,11 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     ...(menuTrigger ? [menuTrigger] : []),
     editRight);
 
-  const headerTopRow = el("div", "case-header-top", backLink, editLeft, collapsedTitle, headerRight);
+  const headerTopRow = el("div", "case-header-top", backLink, editLeft, collapsedMeta, headerRight);
 
   const title = heading(run.title);
   title.classList.add("case-title-heading");
   const identityRow = el("div", "case-header case-header-meta-top");
-  const progressBox = el("p", "case-progress");
   const noteNode = el("p", "note");
   const detailsSummary = el("summary", "case-meta-row");
   const detailsEl = el("details", "case-metadata", detailsSummary);
@@ -2124,24 +2154,14 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     const caseIdentity = el("div", "case-identity",
       el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })),
       platformBadge(run.platform));
-    identityRow.replaceChildren(caseIdentity, ...(result ? [badge(result, verdicts[result])] : []));
-
-    if (!result) {
-      progressBox.replaceChildren(
-        el("strong", "run-progress", t("inProgress")),
-        " ",
-        t(!demoRunsUrl ? "testingNow" : "testingAtExport"),
-      );
-      if (!progressBox.isConnected) title.after(progressBox);
-    } else {
-      progressBox.remove();
-    }
+    const statusChip = result ? badge(result, verdicts[result]) : liveTestingChip();
+    identityRow.replaceChildren(caseIdentity, statusChip);
+    collapsedStatus.replaceChildren(result ? badge(result, verdicts[result]) : liveTestingChip());
 
     if (run.summary) {
       noteNode.textContent = run.summary;
       if (!noteNode.isConnected) {
-        const anchor = progressBox.isConnected ? progressBox : title;
-        anchor.after(noteNode);
+        title.after(noteNode);
       }
     } else {
       noteNode.remove();
@@ -2615,7 +2635,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     }
     const topH = headerTopRow.offsetHeight || 28;
     const bodyH = headerBody.scrollHeight || 140;
-    const nextH = Math.max(120, Math.ceil(topH + bodyH + 34));
+    const nextH = Math.max(120, Math.ceil(topH + bodyH + 24));
     if (nextH !== measuredFullH) {
       measuredFullH = nextH;
       headerSpacer.style.setProperty("--hdr-spacer-h", `${measuredFullH}px`);
@@ -2678,8 +2698,13 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     }
     headerClip.classList.toggle("is-body-hidden", bodyHidden);
     if ("inert" in headerClip) headerClip.inert = bodyHidden;
-    if (bodyHidden) headerClip.setAttribute("aria-hidden", "true");
-    else headerClip.removeAttribute("aria-hidden");
+    if (bodyHidden) {
+      headerClip.setAttribute("aria-hidden", "true");
+      collapsedStatus.removeAttribute("aria-hidden");
+    } else {
+      headerClip.removeAttribute("aria-hidden");
+      collapsedStatus.setAttribute("aria-hidden", "true");
+    }
 
     if (menuOpen) positionMenu();
   }
@@ -2698,11 +2723,42 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     ? new ResizeObserver(() => scheduleHeaderLayout(true))
     : null;
 
-  function mountEvidence() {
+  let emptyEvidenceCard = null;
+  let enterTimer = null;
+
+  function syncEmptyEvidenceCard() {
+    if (!emptyEvidenceCard) return;
+    const copy = caseEmptyStateCopy(run, { isStatic: Boolean(demoRunsUrl) });
+    const h2 = emptyEvidenceCard.querySelector("h2");
+    const p = emptyEvidenceCard.querySelector("p");
+    if (h2) h2.textContent = copy.title;
+    if (p) p.textContent = copy.body;
+  }
+
+  function clearEvidenceEnter() {
+    if (enterTimer) {
+      clearTimeout(enterTimer);
+      enterTimer = null;
+    }
+    evidence.classList.remove("is-entering");
+  }
+
+  function mountEvidence({ animate = false } = {}) {
+    clearEvidenceEnter();
     if (!exhibits.length) {
-      evidence.replaceChildren(el("h2", "", t("timeline")), el("p", "empty", t("noExhibits")));
+      caseDetail.classList.add("is-empty-evidence");
+      evidence.classList.add("is-empty-evidence");
+      if (!emptyEvidenceCard || !emptyEvidenceCard.isConnected) {
+        emptyEvidenceCard = renderCaseEmptyState(run, { isStatic: Boolean(demoRunsUrl) });
+        evidence.replaceChildren(emptyEvidenceCard);
+      } else {
+        syncEmptyEvidenceCard();
+      }
       return;
     }
+    caseDetail.classList.remove("is-empty-evidence");
+    evidence.classList.remove("is-empty-evidence");
+    emptyEvidenceCard = null;
     const by = params.get("by");
     const groupBy = run.platform === "web" ? "width" : by === "os" ? "os" : "device";
     const rawValue = params.get("value");
@@ -2725,6 +2781,12 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
         updateEditPending();
       },
     });
+    if (animate && !reducedMotionQuery.matches) {
+      evidence.classList.add("is-entering");
+      const finish = () => clearEvidenceEnter();
+      evidence.addEventListener("animationend", finish, { once: true, signal });
+      enterTimer = setTimeout(finish, 260);
+    }
   }
 
   updateNavigation();
@@ -2767,6 +2829,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
   }
   const announcement = el("span", "sr-only");
   announcement.setAttribute("role", "status");
+  announcement.setAttribute("aria-live", "polite");
   caseDetail.append(headerSpacer, summary, navigation, evidence, announcement);
   syncCasePendingBanner();
   app.append(caseDetail);
@@ -2775,6 +2838,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
   applyHeaderCollapse(true);
 
   cleanupCurrentView = () => {
+    clearEvidenceEnter();
     cleanup.abort();
     resizeObserver?.disconnect();
     closeMenu();
@@ -2789,12 +2853,10 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     updateNavigation();
     syncCasePendingBanner();
     if (sameData(run, latest)) return;
+    const prevVerdict = run.verdict;
+    const hadExhibits = exhibits.length > 0;
     const exhibitsChanged = run.platform !== latest.platform ||
       !sameData(run.steps, latest.steps) || !sameData(run.checks, latest.checks);
-    if (run.verdict !== latest.verdict) {
-      announcement.textContent = t(verdicts[latest.verdict] ?? "inProgress");
-      announcement.lang = locale;
-    }
     run = latest;
     if (exhibitsChanged) {
       exhibits = timeline(run);
@@ -2807,14 +2869,31 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     syncSummaryContent();
     scheduleHeaderLayout(true);
     document.title = `${run.title} · alibai`;
-    if (evidenceCtrl && exhibits.length) {
+    if (prevVerdict !== run.verdict) {
+      announcement.textContent = t(verdicts[run.verdict] ?? "testingChip");
+      announcement.lang = locale;
+    } else if (!hadExhibits && exhibits.length > 0) {
+      announcement.textContent = totalCountBadge.textContent;
+      announcement.lang = locale;
+    }
+    if (!exhibits.length) {
+      if (evidenceCtrl) {
+        activeComments?.stop();
+        activeComments = undefined;
+        evidenceCtrl.destroy?.();
+        evidenceCtrl = null;
+        mountEvidence();
+      } else if (emptyEvidenceCard) {
+        syncEmptyEvidenceCard();
+      } else {
+        mountEvidence();
+      }
+    } else if (evidenceCtrl) {
       evidenceCtrl.update(run, exhibits, exhibitsChanged);
-    } else if (exhibitsChanged) {
+    } else {
       activeComments?.stop();
       activeComments = undefined;
-      evidenceCtrl?.destroy?.();
-      evidenceCtrl = null;
-      mountEvidence();
+      mountEvidence({ animate: !hadExhibits });
     }
   };
   return title;
