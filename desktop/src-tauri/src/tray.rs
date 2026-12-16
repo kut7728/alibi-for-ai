@@ -27,7 +27,10 @@ const MAX_TITLE_CHARS_WITH_PROJECT: usize = 40;
 const MAX_TITLE_CHARS_WITHOUT_PROJECT: usize = 56;
 const MAX_PROJECT_CHARS: usize = 20;
 
+#[cfg(target_os = "macos")]
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray-icon.png");
+#[cfg(not(target_os = "macos"))]
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -362,8 +365,13 @@ pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
     let icon = Image::from_bytes(TRAY_ICON_PNG)?;
 
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon_templated(icon)
+    let builder = TrayIconBuilder::with_id(TRAY_ID);
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(icon);
+
+    builder
         .tooltip("Alibai")
         .menu(&menu)
         .show_menu_on_left_click(true)
@@ -646,6 +654,7 @@ mod tests {
         assert_eq!(parse_recent_case_menu_id(MENU_OPEN_ALIBAI), None);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn embedded_tray_icon_decodes_at_36x36() {
         let image = Image::from_bytes(TRAY_ICON_PNG).expect("embedded tray PNG should decode");
@@ -653,6 +662,7 @@ mod tests {
         assert_eq!(image.height(), 36);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn embedded_tray_icon_uses_pure_black_template_pixels() {
         let image = Image::from_bytes(TRAY_ICON_PNG).expect("embedded tray PNG should decode");
@@ -676,5 +686,32 @@ mod tests {
         }
         assert!(visible_pixels > 0, "tray icon must contain visible pixels");
         assert!(transparent_pixels > 0, "tray icon must have transparent background");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn embedded_non_macos_tray_icon_decodes_with_visible_colored_pixels() {
+        let image = Image::from_bytes(TRAY_ICON_PNG).expect("embedded tray PNG should decode");
+        assert_eq!(image.width(), 32);
+        assert_eq!(image.height(), 32);
+        let rgba = image.rgba();
+        assert_eq!(rgba.len(), (image.width() * image.height() * 4) as usize);
+
+        let mut visible_pixels = 0usize;
+        let mut non_black_visible_pixels = 0usize;
+        for px in rgba.chunks_exact(4) {
+            let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+            if a > 0 {
+                visible_pixels += 1;
+                if (r, g, b) != (0, 0, 0) {
+                    non_black_visible_pixels += 1;
+                }
+            }
+        }
+        assert!(visible_pixels > 0, "tray icon must contain visible pixels");
+        assert!(
+            non_black_visible_pixels > 0,
+            "non-macOS tray icon must not be pure black so it stays visible on dark taskbars"
+        );
     }
 }

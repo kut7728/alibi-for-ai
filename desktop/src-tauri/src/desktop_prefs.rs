@@ -206,10 +206,34 @@ pub fn save_desktop_prefs_to(path: &Path, prefs: &DesktopPrefs) -> Result<(), St
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
 
-    fs::rename(&tmp, path).map_err(|err| {
+    rename_with_windows_retry(&tmp, path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         format!("Failed to save {}: {err}", path.display())
     })
+}
+
+fn rename_with_windows_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..5u64 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
 }
 
 /// Serialized read-modify-write for desktop preferences so concurrent onboarding

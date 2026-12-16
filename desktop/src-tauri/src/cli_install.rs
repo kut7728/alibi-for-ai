@@ -689,8 +689,17 @@ pub fn current_user_is_admin() -> bool {
     true
 }
 
+fn resolve_home_dir_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    home.filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
 pub(crate) fn current_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    resolve_home_dir_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
 }
 
 pub fn managed_cli_root_dir_from(
@@ -2856,7 +2865,7 @@ pub(crate) fn configured_extra_search_dirs() -> Vec<PathBuf> {
             .filter(|dir| !dir.as_os_str().is_empty())
             .collect();
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = current_home_dir();
     default_extra_search_dirs(home.as_deref())
 }
 
@@ -9143,6 +9152,7 @@ pub fn install_cli_command_with_dialog<R: Runtime>(app: &AppHandle<R>) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn make_temp_dir(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -9156,6 +9166,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn create_fake_binary(path: &Path, content: &str) -> PathBuf {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
@@ -9904,6 +9915,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "macos")]
     fn make_private_tmp_dir(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -9922,6 +9934,7 @@ mod tests {
         dir
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn builds_strictly_scoped_elevated_shell_commands_and_rejects_unsafe_paths() {
         let root = make_private_tmp_dir("elevated-cmd");
@@ -10070,7 +10083,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn elevated_shell_script_blocks_toctou_target_and_parent_changes_at_execution_time() {
         let root = make_private_tmp_dir("elevated-toctou");
@@ -10225,7 +10238,26 @@ mod tests {
         assert!(!parse_admin_groups(""));
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn resolves_home_dir_with_userprofile_fallback() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            resolve_home_dir_from(Some(OsString::from("/Users/alice")), Some(OsString::from("C:\\Users\\alice"))),
+            Some(PathBuf::from("/Users/alice"))
+        );
+        assert_eq!(
+            resolve_home_dir_from(None, Some(OsString::from("C:\\Users\\alice"))),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            resolve_home_dir_from(Some(OsString::from("")), Some(OsString::from("C:\\Users\\bob"))),
+            Some(PathBuf::from("C:\\Users\\bob"))
+        );
+        assert_eq!(resolve_home_dir_from(None, None), None);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn elevated_install_handles_cancel_real_failure_disk_reverification_and_policies() {
         use std::os::unix::fs::PermissionsExt;
@@ -10517,7 +10549,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn standalone_cli_supports_reinstall_broken_repair_fallback_and_cleanup_preserving_third_party() {
         let root = make_temp_dir("standalone-lifecycle");
@@ -10646,7 +10678,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn global_scope_classification_root_ownership_validation_and_elevated_uninstall_slot_guard() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
