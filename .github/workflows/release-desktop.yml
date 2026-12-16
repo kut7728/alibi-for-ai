@@ -227,7 +227,7 @@ jobs:
 
       - name: Build, sign, and notarize Universal macOS bundle (signed mode, build-only)
         if: steps.secrets_check.outputs.signing_enabled == 'true'
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
