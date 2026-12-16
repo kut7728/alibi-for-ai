@@ -1016,11 +1016,10 @@ jobs:
             echo "published_id=${draft_id}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Mirror latest.json and Alibai_universal.dmg to rolling desktop-latest release (make_latest=false)
+      - name: Mirror latest.json to rolling desktop-latest release (make_latest=false)
         if: steps.secrets_check.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APP_VERSION: ${{ steps.secrets_check.outputs.app_version }}
           PUBLISHED_RELEASE_ID: ${{ steps.publish_release.outputs.published_id }}
         run: |
           set -euo pipefail
@@ -1394,68 +1393,30 @@ jobs:
           fi
 
           updater_dir="$RUNNER_TEMP/updater"
-          rm -rf "$updater_dir"
           mkdir -p "$updater_dir"
           latest_json="${updater_dir}/latest.json"
-          dmg_asset="Alibai_${APP_VERSION}_universal.dmg"
-          local_dmg_path="desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/${dmg_asset}"
-          rolling_dmg="${updater_dir}/Alibai_universal.dmg"
-
-          if ! test -s "$local_dmg_path"; then
-            echo "::error::Verified Universal DMG not found or empty before desktop-latest mirror: ${local_dmg_path}"
-            exit 1
-          fi
 
           src_assets_json="$(mktemp)"
           list_release_assets "${PUBLISHED_RELEASE_ID}" "$src_assets_json"
 
-          src_check="$(
+          source_asset_id="$(
             python3 -c '
-          import json, os, sys
+          import json, sys
           items = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-          dmg_name = sys.argv[2]
-          local_size = os.path.getsize(sys.argv[3])
-          latest_id = ""
-          dmg_size = None
           for item in items:
-              if not isinstance(item, dict):
-                  continue
-              name = item.get("name")
-              if name == "latest.json":
+              if isinstance(item, dict) and item.get("name") == "latest.json":
                   aid = item.get("id")
                   if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
-                      latest_id = str(aid)
-              elif name == dmg_name:
-                  sz = item.get("size")
-                  if isinstance(sz, int) and not isinstance(sz, bool) and sz > 0:
-                      dmg_size = sz
-          if not latest_id:
-              print("error:missing_latest_json")
-          elif dmg_size is None:
-              print("error:missing_dmg_asset")
-          elif dmg_size != local_size:
-              print(f"error:dmg_size_mismatch:remote={dmg_size}:local={local_size}")
-          else:
-              print("ok")
-              print(latest_id)
-          ' "$src_assets_json" "$dmg_asset" "$local_dmg_path"
+                      print(aid)
+                      raise SystemExit(0)
+          ' "$src_assets_json"
           )"
           rm -f "$src_assets_json"
 
-          src_status=""
-          source_asset_id=""
-          {
-            IFS= read -r src_status || true
-            IFS= read -r source_asset_id || true
-          } <<< "$src_check"
-
-          if [[ "$src_status" != "ok" || -z "$source_asset_id" || ! "$source_asset_id" =~ ^[0-9]+$ ]]; then
-            echo "::error::Could not verify latest.json and ${dmg_asset} on published release id=${PUBLISHED_RELEASE_ID} (${src_status:-unknown})."
+          if [[ -z "$source_asset_id" || ! "$source_asset_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not locate numeric latest.json asset ID on published release id=${PUBLISHED_RELEASE_ID}."
             exit 1
           fi
-
-          cp "$local_dmg_path" "$rolling_dmg"
-          test -s "$rolling_dmg"
 
           dl_raw="$(mktemp)"
           dl_err="$(mktemp)"
@@ -1555,8 +1516,8 @@ jobs:
               -X POST \
               -f tag_name="desktop-latest" \
               -f target_commitish="${GITHUB_SHA}" \
-              -f name="Alibai Desktop (Latest)" \
-              -f body='Rolling auto-updater manifest (`latest.json`) and latest signed Universal macOS installer (`Alibai_universal.dmg`) for Alibai Desktop.' \
+              -f name="Alibai Desktop (Latest Updater Manifest)" \
+              -f body='Rolling auto-updater manifest (`latest.json`) for Alibai Desktop. Download DMG installers from the versioned `desktop-v*` releases.' \
               -F draft=true \
               -f make_latest="false" >"$post_out" 2>"$post_err" || post_rc=$?
 
@@ -1647,56 +1608,50 @@ jobs:
             fi
             rm -f "$post_out" "$post_err"
 
-            upload_release_asset "$mirror_upload_base" "$rolling_dmg" "$mirror_id"
             upload_release_asset "$mirror_upload_base" "$latest_json" "$mirror_id"
 
             gh api "repos/${GITHUB_REPOSITORY}/releases/${mirror_id}" \
               -X PATCH \
               -F draft=false \
               -f make_latest="false" \
-              --jq '"Mirrored Alibai_universal.dmg and latest.json to desktop-latest release id=\(.id) tag=\(.tag_name) draft=\(.draft) (make_latest=false)"'
+              --jq '"Mirrored latest.json to desktop-latest release id=\(.id) tag=\(.tag_name) draft=\(.draft) (make_latest=false)"'
           else
             if [[ ! "$desktop_latest_id" =~ ^[0-9]+$ || "$desktop_latest_upload_base" != https://* ]]; then
               echo "::error::Invalid desktop-latest GitHub Release metadata (id='${desktop_latest_id}', upload_url='${desktop_latest_upload_base}')."
               exit 1
             fi
-            echo "Reusing existing desktop-latest release id=${desktop_latest_id}; replacing Alibai_universal.dmg and latest.json by release ID and enforcing make_latest=false."
+            echo "Reusing existing desktop-latest release id=${desktop_latest_id}; replacing latest.json by release ID and enforcing make_latest=false."
 
             mirror_assets_json="$(mktemp)"
             list_release_assets "$desktop_latest_id" "$mirror_assets_json"
 
-            # Replace Alibai_universal.dmg before latest.json so updater metadata remains live during the DMG upload.
-            for mirror_asset_path in "$rolling_dmg" "$latest_json"; do
-              mirror_asset_name="$(basename "$mirror_asset_path")"
-              matching_mirror_ids="$(
-                python3 -c '
+            matching_mirror_ids="$(
+              python3 -c '
           import json, sys
           items = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-          target = sys.argv[2]
           for item in items:
-              if isinstance(item, dict) and item.get("name") == target:
+              if isinstance(item, dict) and item.get("name") == "latest.json":
                   aid = item.get("id")
                   if not (isinstance(aid, int) and not isinstance(aid, bool) and aid > 0):
-                      raise SystemExit(f"Invalid asset id for {target!r}: {aid!r}")
+                      raise SystemExit(f"Invalid asset id for latest.json: {aid!r}")
                   print(aid)
-          ' "$mirror_assets_json" "$mirror_asset_name"
-              )"
-
-              if [[ -n "$matching_mirror_ids" ]]; then
-                while IFS= read -r old_asset_id; do
-                  [[ -z "$old_asset_id" ]] && continue
-                  delete_release_asset "$old_asset_id"
-                done <<< "$matching_mirror_ids"
-              fi
-
-              upload_release_asset "$desktop_latest_upload_base" "$mirror_asset_path" "$desktop_latest_id"
-            done
+          ' "$mirror_assets_json"
+            )"
             rm -f "$mirror_assets_json"
+
+            if [[ -n "$matching_mirror_ids" ]]; then
+              while IFS= read -r old_asset_id; do
+                [[ -z "$old_asset_id" ]] && continue
+                delete_release_asset "$old_asset_id"
+              done <<< "$matching_mirror_ids"
+            fi
+
+            upload_release_asset "$desktop_latest_upload_base" "$latest_json" "$desktop_latest_id"
 
             gh api "repos/${GITHUB_REPOSITORY}/releases/${desktop_latest_id}" \
               -X PATCH \
               -f make_latest="false" \
-              --jq '"Mirrored Alibai_universal.dmg and latest.json to desktop-latest release id=\(.id) tag=\(.tag_name) draft=\(.draft) (make_latest=false)"'
+              --jq '"Mirrored latest.json to desktop-latest release id=\(.id) tag=\(.tag_name) draft=\(.draft) (make_latest=false)"'
           fi
 
       - name: Clean up draft release on failure
