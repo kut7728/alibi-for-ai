@@ -9211,6 +9211,7 @@ pub(crate) mod windows_cli {
     use super::*;
 
     pub const WINDOWS_SHIM_MARKER: &str = "rem ALIBAI-MANAGED-CLI-SHIM v1";
+    pub const WINDOWS_PATH_OWNERSHIP_FILE: &str = ".alibai-path-ownership.json";
     const WINDOWS_SHIM_TARGET_PREFIX: &str = "rem TARGET: ";
     const WINDOWS_CLI_CANDIDATE_NAMES: &[&str] = &[
         "alibai.exe",
@@ -9219,6 +9220,15 @@ pub(crate) mod windows_cli {
         "alibai.com",
     ];
     const MAX_SHIM_BYTES: u64 = 64 * 1024;
+    const MAX_OWNERSHIP_FILE_BYTES: u64 = 16 * 1024;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct WindowsPathOwnershipRecord {
+        pub version: u32,
+        pub bin_dir: String,
+        pub path_added_by_alibai: bool,
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct WindowsRegistryPathValue {
@@ -9720,6 +9730,108 @@ pub(crate) mod windows_cli {
         Ok(())
     }
 
+    pub fn windows_path_ownership_file_path(target_shim: &Path) -> Option<PathBuf> {
+        target_shim
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|dir| dir.join(WINDOWS_PATH_OWNERSHIP_FILE))
+    }
+
+    pub fn load_windows_path_ownership<F>(target_shim: &Path, lookup: &F) -> Option<bool>
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let bin_dir = target_shim.parent().filter(|p| !p.as_os_str().is_empty())?;
+        let path = bin_dir.join(WINDOWS_PATH_OWNERSHIP_FILE);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_OWNERSHIP_FILE_BYTES
+        {
+            return None;
+        }
+        let bytes = fs::read(&path).ok()?;
+        let parsed: WindowsPathOwnershipRecord = serde_json::from_slice(&bytes).ok()?;
+        if parsed.version != 1 {
+            return None;
+        }
+        let expected_norm =
+            normalize_windows_path_for_compare(&clean_windows_path_display(bin_dir), lookup);
+        let recorded_norm = normalize_windows_path_for_compare(&parsed.bin_dir, lookup);
+        if expected_norm.is_empty() || recorded_norm != expected_norm {
+            return None;
+        }
+        Some(parsed.path_added_by_alibai)
+    }
+
+    pub fn save_windows_path_ownership(
+        target_shim: &Path,
+        path_added_by_alibai: bool,
+    ) -> Result<(), String> {
+        let bin_dir = target_shim
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "CLI launcher path has no parent directory: {}",
+                    clean_windows_path_display(target_shim)
+                )
+            })?;
+        fs::create_dir_all(bin_dir).map_err(|err| {
+            format!(
+                "Failed to create CLI bin directory {}: {err}",
+                clean_windows_path_display(bin_dir)
+            )
+        })?;
+        let ownership_path = bin_dir.join(WINDOWS_PATH_OWNERSHIP_FILE);
+        if let Ok(meta) = fs::symlink_metadata(&ownership_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Refusing to overwrite non-regular PATH ownership metadata at {}",
+                    clean_windows_path_display(&ownership_path)
+                ));
+            }
+        }
+        let record = WindowsPathOwnershipRecord {
+            version: 1,
+            bin_dir: clean_windows_path_display(bin_dir),
+            path_added_by_alibai,
+        };
+        let serialized = serde_json::to_string_pretty(&record)
+            .map_err(|err| format!("Failed to serialize PATH ownership metadata: {err}"))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = bin_dir.join(format!(
+            ".alibai-path-ownership.tmp.{}.{nanos}",
+            std::process::id()
+        ));
+        fs::write(&tmp_path, format!("{serialized}\n")).map_err(|err| {
+            format!(
+                "Failed to write temporary PATH ownership metadata {}: {err}",
+                clean_windows_path_display(&tmp_path)
+            )
+        })?;
+        if let Err(err) = fs::rename(&tmp_path, &ownership_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to finalize PATH ownership metadata {}: {err}",
+                clean_windows_path_display(&ownership_path)
+            ));
+        }
+        Ok(())
+    }
+
+    fn remove_windows_path_ownership_if_regular(target_shim: &Path) {
+        let Some(ownership_path) = windows_path_ownership_file_path(target_shim) else {
+            return;
+        };
+        if let Ok(meta) = fs::symlink_metadata(&ownership_path) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                let _ = fs::remove_file(&ownership_path);
+            }
+        }
+    }
+
     pub fn inspect_windows_cli_status_with_store<F>(
         target_shim: &Path,
         sidecar_bin: Option<&Path>,
@@ -9977,6 +10089,7 @@ pub(crate) mod windows_cli {
             normalize_windows_path_for_compare(&r.link_path, lookup)
                 == normalize_windows_path_for_compare(&link_display, lookup)
         });
+        let path_ownership = load_windows_path_ownership(target_shim, lookup);
 
         match shim_state {
             WindowsShimOnDisk::ManagedValid { target } => {
@@ -10085,7 +10198,7 @@ pub(crate) mod windows_cli {
                 )),
             },
             WindowsShimOnDisk::Absent => {
-                if in_path || receipt_matches_slot {
+                if receipt_matches_slot || path_ownership.is_some() {
                     return CliStatus {
                         status: CliStatusKind::BrokenSymlink,
                         link_path: link_display,
@@ -10141,7 +10254,7 @@ pub(crate) mod windows_cli {
                     is_admin_user: true,
                     user_scope_available: false,
                     user_scope_link_path: None,
-                    in_path: false,
+                    in_path,
                     manual_install_command: manual_cmd,
                     npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                     error: path_read_error,
@@ -10166,6 +10279,7 @@ pub(crate) mod windows_cli {
         F: Fn(&str) -> Option<String> + ?Sized,
     {
         let receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
+        let prior_path_ownership = load_windows_path_ownership(target_shim, lookup);
         let initial = inspect_windows_cli_status_with_store(
             target_shim,
             sidecar_bin,
@@ -10287,6 +10401,27 @@ pub(crate) mod windows_cli {
             lookup,
         );
         if changed {
+            // Durably record PATH ownership BEFORE mutating HKCU\Environment\Path so even a crash
+            // or partial failure preserves knowledge that Alibai added this PATH entry.
+            if let Err(err) = save_windows_path_ownership(target_shim, true) {
+                let updated_receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
+                let refreshed = inspect_windows_cli_status_with_store(
+                    target_shim,
+                    sidecar_bin,
+                    store,
+                    updated_receipt.as_ref(),
+                    probe_versions,
+                    lookup,
+                );
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::Failed,
+                    status: refreshed,
+                    manual_command: Some(initial.manual_install_command),
+                    message: Some(format!(
+                        "Wrote CLI launcher, but failed to record PATH ownership metadata: {err}"
+                    )),
+                };
+            }
             let is_expand_sz = current_path.as_ref().map(|v| v.is_expand_sz).unwrap_or(true);
             if let Err(err) = store.write_user_path(&WindowsRegistryPathValue {
                 raw: next_raw,
@@ -10311,6 +10446,32 @@ pub(crate) mod windows_cli {
                 };
             }
             store.broadcast_change();
+        } else {
+            // bin_dir was already present in HKCU\Environment\Path: preserve true across repair
+            // or reinstall if Alibai originally added it; otherwise record false so uninstall
+            // never removes a pre-existing user PATH entry.
+            let next_owned = prior_path_ownership == Some(true);
+            if prior_path_ownership != Some(next_owned) {
+                if let Err(err) = save_windows_path_ownership(target_shim, next_owned) {
+                    let updated_receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
+                    let refreshed = inspect_windows_cli_status_with_store(
+                        target_shim,
+                        sidecar_bin,
+                        store,
+                        updated_receipt.as_ref(),
+                        probe_versions,
+                        lookup,
+                    );
+                    return CliActionResult {
+                        outcome: CliActionOutcomeKind::Failed,
+                        status: refreshed,
+                        manual_command: Some(initial.manual_install_command),
+                        message: Some(format!(
+                            "Wrote CLI launcher, but failed to record PATH ownership metadata: {err}"
+                        )),
+                    };
+                }
+            }
         }
 
         let updated_receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
@@ -10365,6 +10526,8 @@ pub(crate) mod windows_cli {
 
         let mut foreign_owns_bin_dir = false;
         let mut shim_removed_or_absent = false;
+        let path_owned_by_alibai =
+            matches!(load_windows_path_ownership(target_shim, lookup), Some(true));
 
         match inspect_windows_shim(target_shim) {
             WindowsShimOnDisk::ManagedValid { target } => match fs::remove_file(target_shim) {
@@ -10465,7 +10628,7 @@ pub(crate) mod windows_cli {
             });
         }
 
-        if !foreign_owns_bin_dir && failed.is_empty() {
+        if path_owned_by_alibai && !foreign_owns_bin_dir && failed.is_empty() {
             match store.read_user_path() {
                 Ok(Some(val)) => {
                     let (next_raw, changed) = windows_path_remove_dir(&val.raw, bin_dir, lookup);
@@ -10515,6 +10678,7 @@ pub(crate) mod windows_cli {
                     let _ = fs::remove_file(rpath);
                 }
             }
+            remove_windows_path_ownership_if_regular(target_shim);
             // Remove empty bin directory only (never remove_dir_all).
             let _ = fs::remove_dir(bin_dir);
         }
@@ -12851,6 +13015,11 @@ mod tests {
             assert_eq!(partial1.status.status, CliStatusKind::BrokenSymlink);
             assert!(!partial1.status.in_path);
             assert!(target_shim.is_file(), "shim was written before PATH failed");
+            assert_eq!(
+                load_windows_path_ownership(&target_shim, &no_env),
+                Some(true),
+                "path_added_by_alibai=true must be durably recorded before mutating HKCU\\Environment\\Path"
+            );
             assert_eq!(store.broadcast_count.get(), 0);
 
             // Re-running install recovers cleanly and preserves REG_EXPAND_SZ + pre-existing entries!
@@ -12916,6 +13085,11 @@ mod tests {
             );
             assert_eq!(repaired_missing.outcome, CliActionOutcomeKind::Repaired);
             assert_eq!(repaired_missing.status.status, CliStatusKind::InstalledBundled);
+            assert_eq!(
+                load_windows_path_ownership(&target_shim, &no_env),
+                Some(true),
+                "repair must preserve path_added_by_alibai=true"
+            );
             assert_eq!(store.write_count.get(), 1, "PATH already contained bin_dir; must not duplicate");
 
             // 5. Partial failure #3: sidecar moved (v1 -> v2) -> BrokenSymlink -> reinstall updates shim.
@@ -12972,6 +13146,8 @@ mod tests {
             assert_eq!(uninst.status.status, CliStatusKind::NotInstalled);
             assert!(!uninst.status.in_path);
             assert!(!target_shim.exists());
+            assert_eq!(load_windows_path_ownership(&target_shim, &no_env), None);
+            assert!(!bin_dir.exists(), "empty bin_dir should be removed on clean uninstall");
             assert_eq!(
                 store.current_user_path().unwrap(),
                 WindowsRegistryPathValue {
@@ -13108,6 +13284,192 @@ mod tests {
             assert_eq!(ext_res.status.status, CliStatusKind::ExistingNpm);
             assert!(!target_shim.exists());
             assert_eq!(ext_store.write_count.get(), 0);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn windows_preexisting_path_entry_preserved_across_install_reinstall_repair_and_uninstall() {
+            let root = make_win_test_dir("preexisting-path");
+            let sidecar_v1 = root.join("app-v1").join("alibai-sidecar.exe");
+            let sidecar_v2 = root.join("app-v2").join("alibai-sidecar.exe");
+            create_mock_sidecar(&sidecar_v1);
+            create_mock_sidecar(&sidecar_v2);
+
+            let bin_dir = root.join("LocalAppData").join("Alibai").join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let other_tool = bin_dir.join("other-user-tool.exe");
+            fs::write(&other_tool, b"USER-TOOL-KEEP").unwrap();
+
+            let target_shim = bin_dir.join("alibai.cmd");
+            let receipt_path = root.join("config").join("cli-install-receipt.json");
+            let pre_existing_path = format!(
+                r"%USERPROFILE%\.cargo\bin;{};C:\Custom Tools\bin",
+                clean_windows_path_display(&bin_dir)
+            );
+            let initial_reg = WindowsRegistryPathValue {
+                raw: pre_existing_path,
+                is_expand_sz: true,
+            };
+            let store = MockWindowsPathStore::new(Some(initial_reg.clone()), None);
+            let no_env = |_: &str| None;
+
+            // 1. Before install: bin_dir is already in PATH, no shim/receipt/ownership -> NotInstalled (in_path = true).
+            let st0 = inspect_windows_cli_status_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                None,
+                false,
+                &no_env,
+            );
+            assert_eq!(st0.status, CliStatusKind::NotInstalled);
+            assert!(st0.in_path);
+
+            // 2. Fresh install sees bin_dir already in PATH -> records path_added_by_alibai = false and does NOT mutate PATH.
+            let inst = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions::default(),
+                false,
+                &no_env,
+            );
+            assert_eq!(inst.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(inst.status.status, CliStatusKind::InstalledBundled);
+            assert!(inst.status.in_path);
+            assert_eq!(load_windows_path_ownership(&target_shim, &no_env), Some(false));
+            assert_eq!(store.write_count.get(), 0);
+            assert_eq!(store.broadcast_count.get(), 0);
+            assert_eq!(store.current_user_path().unwrap(), initial_reg);
+
+            // 3. Reinstall preserves path_added_by_alibai = false and does not touch PATH.
+            let reinstall = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions::default(),
+                false,
+                &no_env,
+            );
+            assert_eq!(reinstall.outcome, CliActionOutcomeKind::AlreadyInstalled);
+            assert_eq!(load_windows_path_ownership(&target_shim, &no_env), Some(false));
+            assert_eq!(store.write_count.get(), 0);
+
+            // 4. Repair (missing shim & sidecar upgrade) preserves path_added_by_alibai = false.
+            fs::remove_file(&target_shim).unwrap();
+            let missing_st = inspect_windows_cli_status_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                load_cli_install_receipt_from_path(&receipt_path).as_ref(),
+                false,
+                &no_env,
+            );
+            assert_eq!(missing_st.status, CliStatusKind::BrokenSymlink);
+
+            let repaired = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v2),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions::default(),
+                false,
+                &no_env,
+            );
+            assert_eq!(repaired.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(repaired.status.status, CliStatusKind::InstalledBundled);
+            assert_eq!(load_windows_path_ownership(&target_shim, &no_env), Some(false));
+            assert_eq!(store.write_count.get(), 0);
+
+            // 5. Uninstall removes ONLY alibai.cmd + metadata/receipt, NEVER removes pre-existing PATH entry or other files!
+            let uninst = uninstall_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v2),
+                &store,
+                Some(&receipt_path),
+                false,
+                &no_env,
+            );
+            assert!(!uninst.already_absent);
+            assert_eq!(uninst.removed.len(), 1);
+            assert!(uninst.skipped.is_empty());
+            assert!(uninst.failed.is_empty());
+            assert_eq!(uninst.status.status, CliStatusKind::NotInstalled);
+            assert!(uninst.status.in_path, "pre-existing PATH entry must remain intact");
+            assert!(!target_shim.exists());
+            assert_eq!(load_windows_path_ownership(&target_shim, &no_env), None);
+            assert!(!receipt_path.exists());
+            assert_eq!(fs::read(&other_tool).unwrap(), b"USER-TOOL-KEEP");
+            assert_eq!(store.write_count.get(), 0, "uninstall must never modify pre-existing PATH");
+            assert_eq!(store.broadcast_count.get(), 0);
+            assert_eq!(store.current_user_path().unwrap(), initial_reg);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn windows_legacy_install_without_ownership_metadata_uninstalls_non_destructively() {
+            let root = make_win_test_dir("legacy-no-ownership");
+            let sidecar = root.join("app").join("alibai-sidecar.exe");
+            create_mock_sidecar(&sidecar);
+            let sidecar_canon = fs::canonicalize(&sidecar).unwrap();
+
+            let bin_dir = root.join("LocalAppData").join("Alibai").join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let target_shim = bin_dir.join("alibai.cmd");
+            let legacy_shim_content = format_windows_shim_content(&sidecar_canon).unwrap();
+            fs::write(&target_shim, legacy_shim_content.as_bytes()).unwrap();
+
+            let receipt_path = root.join("config").join("cli-install-receipt.json");
+            save_cli_install_receipt_to_path(&receipt_path, &target_shim, &sidecar_canon).unwrap();
+
+            let legacy_path = WindowsRegistryPathValue {
+                raw: format!(
+                    r"C:\Tools\bin;{}",
+                    clean_windows_path_display(&bin_dir)
+                ),
+                is_expand_sz: true,
+            };
+            let store = MockWindowsPathStore::new(Some(legacy_path.clone()), None);
+            let no_env = |_: &str| None;
+
+            // Confirm no ownership metadata exists yet.
+            assert_eq!(load_windows_path_ownership(&target_shim, &no_env), None);
+
+            let st0 = inspect_windows_cli_status_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &store,
+                load_cli_install_receipt_from_path(&receipt_path).as_ref(),
+                false,
+                &no_env,
+            );
+            assert_eq!(st0.status, CliStatusKind::InstalledBundled);
+            assert!(st0.in_path);
+
+            // Uninstall must remove ONLY the managed shim (and receipt) and leave HKCU\Environment\Path untouched!
+            let uninst = uninstall_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &store,
+                Some(&receipt_path),
+                false,
+                &no_env,
+            );
+            assert!(!uninst.already_absent);
+            assert_eq!(uninst.removed.len(), 1);
+            assert!(uninst.skipped.is_empty());
+            assert!(uninst.failed.is_empty());
+            assert_eq!(uninst.status.status, CliStatusKind::NotInstalled);
+            assert!(uninst.status.in_path);
+            assert!(!target_shim.exists());
+            assert!(!receipt_path.exists());
+            assert_eq!(store.write_count.get(), 0, "legacy uninstall without ownership must preserve PATH");
+            assert_eq!(store.broadcast_count.get(), 0);
+            assert_eq!(store.current_user_path().unwrap(), legacy_path);
 
             let _ = fs::remove_dir_all(&root);
         }
@@ -13446,6 +13808,87 @@ mod tests {
             assert_eq!(conflict_uninst.skipped.len(), 1);
             assert_eq!(fs::read(&isolated_shim).unwrap(), third_party_bytes);
             assert_eq!(live_store.read_user_path().unwrap().unwrap(), baseline_value);
+
+            // 9. Pre-existing bin_dir in HKCU\Environment\Path -> install -> reinstall -> uninstall
+            //    removes ONLY alibai.cmd & metadata while preserving pre-existing PATH & non-Alibai files!
+            fs::remove_file(&isolated_shim).unwrap();
+            let bin_dir = isolated_shim.parent().unwrap();
+            let non_alibai_tool = bin_dir.join("other-user-tool.cmd");
+            fs::write(&non_alibai_tool, b"@echo off\r\necho OTHER-TOOL\r\n").unwrap();
+            let bin_dir_display = clean_windows_path_display(bin_dir);
+            let pre_existing_with_bin = WindowsRegistryPathValue {
+                raw: if baseline_value.raw.ends_with(';') {
+                    format!("{}{bin_dir_display}", baseline_value.raw)
+                } else {
+                    format!("{};{bin_dir_display}", baseline_value.raw)
+                },
+                is_expand_sz: baseline_value.is_expand_sz,
+            };
+            live_store.write_user_path(&pre_existing_with_bin).unwrap();
+
+            let pre_st = inspect_current_cli_status(true);
+            assert_eq!(pre_st.status, CliStatusKind::NotInstalled);
+            assert!(pre_st.in_path);
+
+            let pre_inst = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(pre_inst.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(pre_inst.status.status, CliStatusKind::InstalledBundled);
+            assert!(pre_inst.status.in_path);
+            assert_eq!(
+                load_windows_path_ownership(&isolated_shim, &default_env_lookup),
+                Some(false)
+            );
+            assert_eq!(
+                live_store.read_user_path().unwrap().unwrap(),
+                pre_existing_with_bin
+            );
+
+            let pre_reinst = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(pre_reinst.outcome, CliActionOutcomeKind::AlreadyInstalled);
+            assert_eq!(
+                load_windows_path_ownership(&isolated_shim, &default_env_lookup),
+                Some(false)
+            );
+
+            let pre_uninst = uninstall_current_cli_with_elevation(false);
+            assert!(!pre_uninst.already_absent);
+            assert_eq!(pre_uninst.removed.len(), 1);
+            assert!(pre_uninst.failed.is_empty());
+            assert_eq!(pre_uninst.status.status, CliStatusKind::NotInstalled);
+            assert!(pre_uninst.status.in_path);
+            assert!(!isolated_shim.exists());
+            assert_eq!(
+                load_windows_path_ownership(&isolated_shim, &default_env_lookup),
+                None
+            );
+            assert!(non_alibai_tool.is_file(), "non-Alibai file in bin_dir must be preserved");
+            assert_eq!(
+                live_store.read_user_path().unwrap().unwrap(),
+                pre_existing_with_bin,
+                "uninstall must preserve pre-existing bin_dir entry in HKCU\\Environment\\Path"
+            );
+
+            // 10. Legacy managed shim without ownership metadata -> uninstall removes ONLY shim and preserves PATH!
+            let sidecar_canon = fs::canonicalize(&sidecar_path).unwrap();
+            let legacy_shim = format_windows_shim_content(&sidecar_canon).unwrap();
+            fs::write(&isolated_shim, legacy_shim.as_bytes()).unwrap();
+            assert_eq!(
+                load_windows_path_ownership(&isolated_shim, &default_env_lookup),
+                None
+            );
+            let legacy_uninst = uninstall_current_cli_with_elevation(false);
+            assert!(!legacy_uninst.already_absent);
+            assert_eq!(legacy_uninst.removed.len(), 1);
+            assert!(legacy_uninst.failed.is_empty());
+            assert_eq!(legacy_uninst.status.status, CliStatusKind::NotInstalled);
+            assert!(legacy_uninst.status.in_path);
+            assert!(!isolated_shim.exists());
+            assert!(non_alibai_tool.is_file());
+            assert_eq!(
+                live_store.read_user_path().unwrap().unwrap(),
+                pre_existing_with_bin,
+                "legacy uninstall without ownership metadata must preserve HKCU\\Environment\\Path"
+            );
 
             let _ = fs::remove_dir_all(&root);
         }
