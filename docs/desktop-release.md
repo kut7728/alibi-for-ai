@@ -107,18 +107,16 @@ Open **Repository → Settings → Secrets and variables → Actions** and creat
 - Publishing a `desktop-v*` release or updating `desktop-latest` **never** runs `publish-npm.yml`.
 - Publishing an npm `v*` release **never** runs `release-desktop.yml`.
 
-### Collision-Free Auto-Updater & Stable DMG Endpoint (`desktop-latest`)
+### Collision-Free Auto-Updater Endpoint (`desktop-latest/latest.json`)
 
-Because this repository has historically published both npm (`v*`) and desktop (`desktop-v*`) GitHub Releases, GitHub's `/releases/latest/download/...` URL would return `404` whenever an npm `v*` release is marked as the repository's Latest release.
+Because this repository publishes both npm (`v*`) and desktop (`desktop-v*`) GitHub Releases, GitHub's `/releases/latest/download/latest.json` URL would return `404` whenever an npm `v*` release becomes the repository's Latest release.
 
 To prevent collisions:
 1. `tauri-apps/tauri-action` always runs in **build-only** mode (no GitHub Release upload before verification), so failing builds or re-runs never touch existing published releases or leave unverified assets public.
-2. Only after post-build signature, entitlement, Universal `lipo`, and Gatekeeper (`spctl`) verification passes does `release-desktop.yml` generate `latest.json` from the verified Universal `.app.tar.gz` + `.sig`, upload `Alibai_<version>_universal.dmg`, `Alibai_universal.app.tar.gz`, `Alibai_universal.app.tar.gz.sig`, and `latest.json` (via draft-then-publish on fresh tags or `--clobber` on re-runs, always enforcing `draft: false` and `make_latest: "false"`), and mirror both `Alibai_universal.dmg` (verified copy of the notarized Universal DMG) and `latest.json` to the dedicated rolling GitHub Release tag **`desktop-latest`** (always enforcing `make_latest: "false"`). If upload or publication fails partway through, any incomplete draft `desktop-v*` release is deleted while preserving the git tag and any pre-existing published release.
+2. Only after post-build signature, entitlement, Universal `lipo`, and Gatekeeper (`spctl`) verification passes does `release-desktop.yml` generate `latest.json` from the verified Universal `.app.tar.gz` + `.sig`, upload `.dmg`, `.app.tar.gz`, `.app.tar.gz.sig`, and `latest.json` (via draft-then-publish on fresh tags or `--clobber` on re-runs, always enforcing `draft: false` and `make_latest: "false"`), and mirror `latest.json` to the dedicated rolling GitHub Release tag **`desktop-latest`** (always enforcing `make_latest: "false"`). If upload or publication fails partway through, any incomplete draft `desktop-v*` release is deleted while preserving the git tag and any pre-existing published release.
 3. `desktop/src-tauri/tauri.conf.json` points `plugins.updater.endpoints` to:
    `https://github.com/kut7728/alibi-for-ai/releases/download/desktop-latest/latest.json`
-4. The stable unversioned installer download URL is:
-   `https://github.com/kut7728/alibi-for-ai/releases/download/desktop-latest/Alibai_universal.dmg`
-5. The URLs inside `latest.json` point directly to the immutable versioned `desktop-v*` assets, and `tauri-plugin-updater` cryptographically verifies every downloaded archive against `plugins.updater.pubkey` before installing.
+4. The URLs inside `latest.json` point directly to the immutable versioned `desktop-v*` assets, and `tauri-plugin-updater` cryptographically verifies every downloaded archive against `plugins.updater.pubkey` before installing.
 
 ### Why `createUpdaterArtifacts` is `false` in base `tauri.conf.json`
 
@@ -168,13 +166,15 @@ git tag desktop-v0.1.0
 git push origin desktop-v0.1.0
 ```
 
-4. Monitor **Actions → Release Desktop (macOS)** until signing, notarization, verification, and `desktop-latest` mirroring (`Alibai_universal.dmg` and `latest.json`) all succeed.
-5. Verify the published download URLs and auto-updater feed live:
+4. Monitor **Actions → Release Desktop (macOS)** until signing, notarization, verification, and `desktop-latest/latest.json` mirroring all succeed.
+5. Verify the published versioned Universal DMG and auto-updater feed live:
 
 ```sh
 curl -fsIL "https://github.com/kut7728/alibi-for-ai/releases/download/desktop-v<version>/Alibai_<version>_universal.dmg"
-curl -fsIL "https://github.com/kut7728/alibi-for-ai/releases/download/desktop-latest/Alibai_universal.dmg"
 curl -fsSL "https://github.com/kut7728/alibi-for-ai/releases/download/desktop-latest/latest.json"
 ```
 
-6. Verify that existing `Alibai.app` installs detect the update via **Settings → Updates** (or **Menubar → Check for Updates…**), and once `desktop-latest/Alibai_universal.dmg` returns HTTP 200, confirm the download CTA in `README.md`, `README.ko.md`, and `README.ja.md` points to a live Universal DMG URL.
+6. Verify that existing `Alibai.app` installs detect the update via **Settings → Updates** (or **Menubar → Check for Updates…**) and that the repo's **Latest** release badge still points to the latest npm `v*` release.
+7. Update the versioned official DMG links in `README.md`, `README.ko.md`, and `README.ja.md`:
+   - Before a new desktop release is published, `README.md`, `README.ko.md`, and `README.ja.md` link to the current live official versioned Universal DMG (currently `desktop-v0.2.1/Alibai_0.2.1_universal.dmg`).
+   - After a new desktop release (`desktop-v0.2.2`, and each future `desktop-vX.Y.Z`) publishes and its versioned DMG passes HTTP 200 plus Developer ID signing and Apple notarization verification, update the download links in `README.md`, `README.ko.md`, and `README.ja.md` to `https://github.com/kut7728/alibi-for-ai/releases/download/desktop-vX.Y.Z/Alibai_X.Y.Z_universal.dmg`.

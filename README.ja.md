@@ -59,7 +59,7 @@
 1. **macOS インストーラーをダウンロードします。** **[macOS 版 Alibai をダウンロード（Universal DMG）](https://github.com/kut7728/alibi-for-ai/releases/download/desktop-v0.2.1/Alibai_0.2.1_universal.dmg)** から取得するか、[GitHub Releases](https://github.com/kut7728/alibi-for-ai/releases) からリリースを選択してください。**macOS 12.0 以降**に対応し、Apple Silicon と Intel の両方で動作する Universal バイナリ（Developer ID 署名・Apple 公証済み）です。
 2. **Applications へドラッグして起動します。** ダウンロードした `.dmg` を開き、**Alibai.app** を **Applications** にドラッグして起動します。
 3. **アプリ内で CLI と AI エージェントスキルを設定します。** 初回オンボーディング（またはいつでも `⌘,` / メニューバートレイの **設定**）から順にセットアップできます。
-   - **`alibai` CLI のインストール**（**設定 → CLI**）：ターミナルや AI コーディングエージェントから使う `alibai` コマンドをアプリから直接リンクします。署名済みの CLI アップデートもアプリ内で確認・適用できます。
+   - **`alibai` CLI のインストール**（**設定 → CLI**）：ターミナルや AI コーディングエージェントから使う同梱の `alibai` コマンドをアプリから直接リンクします。
    - **AI エージェントスキルのインストール**（**設定 → エージェント**）：共通パス（`~/.agents/skills`）または各エージェント専用パスに Alibai スキルを導入します（Claude Code、Codex、Cursor、Antigravity、Gemini CLI、GitHub Copilot CLI、OpenCode、Cline、Kiro などに対応）。
    - **共通テスト機器プリセットの保存**（**設定 → テスト機器**）：この Mac の iOS シミュレーター、Android エミュレーター、Web 表示幅を `~/.config/alibai/config.json` に保存し、すべてのリポジトリと Git ワークツリーで共有できます。
    - **初回レビューの実行**：用意された例文をエージェントに渡すと、記録された結果がデスクトップアプリにリアルタイムで届きます。

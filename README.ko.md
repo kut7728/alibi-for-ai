@@ -59,7 +59,7 @@
 1. **macOS 설치 파일을 내려받습니다.** **[macOS용 Alibai 다운로드 (Universal DMG)](https://github.com/kut7728/alibi-for-ai/releases/download/desktop-v0.2.1/Alibai_0.2.1_universal.dmg)**를 받거나 [GitHub Releases](https://github.com/kut7728/alibi-for-ai/releases)에서 버전을 선택하세요. **macOS 12.0 이상**이 필요하며 Apple Silicon과 Intel을 모두 지원하는 Universal 앱(Developer ID 서명·Apple 공증 완료)입니다.
 2. **응용 프로그램 폴더로 옮겨 실행합니다.** 내려받은 `.dmg`를 열고 **Alibai.app**을 **Applications** 폴더로 드래그한 뒤 실행하세요.
 3. **앱 안에서 CLI와 AI 에이전트 스킬을 설정합니다.** 첫 실행 온보딩(또는 언제든 `⌘,` / 메뉴바 트레이의 **설정**)이 다음 단계를 안내합니다.
-   - **`alibai` CLI 설치** (**설정 → CLI**): 터미널과 AI 코딩 에이전트가 사용할 `alibai` 명령을 앱에서 바로 연결하며, 이후 서명된 CLI 업데이트도 앱 안에서 확인·설치할 수 있습니다.
+   - **`alibai` CLI 설치** (**설정 → CLI**): 터미널과 AI 코딩 에이전트가 사용할 번들 `alibai` 명령을 앱에서 바로 연결합니다.
    - **AI 에이전트 스킬 설치** (**설정 → 에이전트**): 공통 경로(`~/.agents/skills`) 또는 에이전트별 경로에 Alibai 스킬을 설치합니다(Claude Code, Codex, Cursor, Antigravity, Gemini CLI, GitHub Copilot CLI, OpenCode, Cline, Kiro 등 지원).
    - **공통 테스트 기기 프리셋 저장** (**설정 → 테스트 기기**): 이 Mac의 iOS 시뮬레이터, Android 에뮬레이터, 웹 표시 폭을 `~/.config/alibai/config.json`에 한 번 저장해 모든 저장소와 Git 워크트리에서 공유합니다.
    - **첫 검수 시작**: 제공되는 예문을 AI 코딩 에이전트에 붙여 넣고, 새 테스트 기록이 데스크톱 앱에 실시간으로 도착하는 것을 확인하세요.

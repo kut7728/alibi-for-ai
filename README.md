@@ -59,7 +59,7 @@
 1. **Download the macOS installer.** Download **[Alibai for macOS (Universal DMG)](https://github.com/kut7728/alibi-for-ai/releases/download/desktop-v0.2.1/Alibai_0.2.1_universal.dmg)** (or choose a release from [GitHub Releases](https://github.com/kut7728/alibi-for-ai/releases)). Requires **macOS 12.0 or later** (Universal binary for Apple Silicon and Intel, Developer ID signed and Apple notarized).
 2. **Drag to Applications and launch.** Open the `.dmg`, drag **Alibai.app** into **Applications**, and open **Alibai**.
 3. **Install the CLI and agent skills from inside the app.** First-run onboarding (and **Settings** anytime via `⌘,` or the menubar tray) sets everything up in one flow:
-   - **Install the `alibai` CLI** (`Settings → CLI`): links the bundled `alibai` command for your terminals and AI coding agents, and lets you check for and install signed CLI updates directly inside the app.
+   - **Install the `alibai` CLI** (`Settings → CLI`): links the bundled `alibai` command for your terminals and AI coding agents.
    - **Install AI agent skills** (`Settings → Agents`): installs the Alibai skill to the shared `~/.agents/skills` path or dedicated paths across supported agents (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, GitHub Copilot CLI, OpenCode, Cline, Kiro, and more).
    - **Save shared test device presets** (`Settings → Test Devices`): pick iOS simulators, Android emulators, and web viewport widths once on this Mac (`~/.config/alibai/config.json`) so every repository and Git worktree reuses them.
    - **Run your first review**: copy the starter prompt to your AI coding agent and watch new cases appear live in the desktop app.
