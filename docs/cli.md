@@ -1,10 +1,12 @@
 # CLI reference
 
-[Quick start](../README.md#quick-start) covers installation and recording your first case. Run recording commands (`run start`, `step`, `capture`, `design`, `reference`, `check`, `run end`) in the Git working tree you want to test; `alibai open`, `alibai list`, `alibai prune`, `alibai devices`, and `alibai runs import --from <dir>` also work outside a Git repository.
+[Quick start](../README.md#quick-start) covers downloading the Alibai macOS Desktop App and installing the `alibai` CLI and agent skills from inside the app (**Settings → CLI** and **Settings → Agents**). Run recording commands (`run start`, `step`, `capture`, `design`, `reference`, `check`, `run end`) in the Git working tree you want to test; `alibai open`, `alibai list`, `alibai prune`, `alibai devices`, and `alibai runs import --from <dir>` also work outside a Git repository.
 
 ## Install the agent skill
 
-`alibai skill install` copies the bundled skill for every agent detected in your home directory. Repeat `--agent` or pass a comma-separated list such as `--agent claude,codex` to choose agents explicitly.
+In the Alibai desktop app, open **Settings → Agents** (or first-run onboarding) to install and update the bundled Alibai skill via the shared `~/.agents/skills` path or agent-specific paths across supported AI coding agents.
+
+From the terminal, `alibai skill install` copies the bundled skill for every agent detected in your home directory. Repeat `--agent` or pass a comma-separated list such as `--agent claude,codex` to choose agents explicitly.
 
 | Agent | Detected by | User install path | `--project` path |
 | --- | --- | --- | --- |
@@ -311,13 +313,13 @@ A command-level error exits with code 1 and writes `{"error":"…"}` to stderr i
 
 ## Try the cart example
 
-From a clone of this repository, copy the [sample case](https://github.com/kut7728/alibi-for-ai/blob/main/examples/cart-rounding/run.json) and its screenshots into a temporary `ALIBAI_DATA_DIR` and open the viewer.
+After installing the `alibai` CLI from the Alibai desktop app, clone this repository, copy the [sample case](https://github.com/kut7728/alibi-for-ai/blob/main/examples/cart-rounding/run.json) and its screenshots into a temporary `ALIBAI_DATA_DIR`, and open it in the browser viewer.
 
 ```sh
 example_data="$(mktemp -d)"
 mkdir -p "$example_data/runs"
 cp -R examples/cart-rounding "$example_data/runs/8b37f2ac-7506-4585-9d86-4a0e21c44c12"
-ALIBAI_DATA_DIR="$example_data" npx alibai open
+ALIBAI_DATA_DIR="$example_data" alibai open --browser
 ```
 
 ## Agent skill fallbacks
@@ -328,22 +330,22 @@ To install manually, run `alibai skill path` and copy the enclosing `alibai` dir
 - **Cursor.** Create an **Apply Intelligently** rule in `.cursor/rules/alibai.mdc`. State in the description that it applies to Alibai test requests and put the instruction in the rule body. [Cursor rules documentation](https://cursor.com/docs/rules)
 - **Antigravity.** Add the instruction to the project’s `GEMINI.md` or `AGENTS.md`.
 
-## Install from source
+## Development and testing
+
+For contributors working from a clone of this repository (requires Node.js 22 or later and Git):
 
 ```sh
 git clone https://github.com/kut7728/alibi-for-ai.git
 cd alibi-for-ai
 npm ci
-pack_dir="$(mktemp -d)"
-npm pack --pack-destination "$pack_dir"
-npm install --global "$pack_dir"/alibai-*.tgz
-alibai skill install
+npm run build
+npm test
 ```
 
-## Development and testing
-
-Run `npm test` from the repository root. To include the browser rendering tests, set `ALIBAI_TEST_CHROMIUM` to a Chromium-based browser executable. For Chrome on macOS, run the following command.
+To include the browser rendering tests, set `ALIBAI_TEST_CHROMIUM` to a Chromium-based browser executable. For Chrome on macOS, run the following command.
 
 ```sh
 ALIBAI_TEST_CHROMIUM='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' npm test
 ```
+
+To build and test the macOS desktop app and bundled sidecar from source, see [desktop/README.md](../desktop/README.md) and [CONTRIBUTING.md](../CONTRIBUTING.md).
