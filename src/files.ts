@@ -30,12 +30,30 @@ export async function readOptionalJson(path: string): Promise<unknown> {
   return contents === undefined ? undefined : parseJson(contents.toString("utf8"), path);
 }
 
+async function renameWithWindowsRetry(source: string, destination: string): Promise<void> {
+  if (process.platform !== "win32") {
+    await rename(source, destination);
+    return;
+  }
+  const maxAttempts = 5;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await rename(source, destination);
+      return;
+    } catch (error) {
+      const retryable = hasCode(error, "EPERM") || hasCode(error, "EBUSY") || hasCode(error, "EACCES");
+      if (!retryable || attempt === maxAttempts) throw error;
+      await delay(20 * attempt);
+    }
+  }
+}
+
 export async function saveJson(directory: string, name: string, value: unknown): Promise<string> {
   const temporary = join(directory, `.${name}-${randomUUID()}.tmp`);
   const contents = JSON.stringify(value, null, 2) + "\n";
   try {
     await writeFile(temporary, contents, { flag: "wx", mode: 0o600 });
-    await rename(temporary, join(directory, name));
+    await renameWithWindowsRetry(temporary, join(directory, name));
     return contents;
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});
@@ -56,10 +74,12 @@ export async function withDirectoryLock<T>(
     } catch (error) {
       if (!hasCode(error, "EEXIST")) throw error;
       if (!wait || Date.now() >= deadline) {
-        const quotedLock = "'" + lock.replaceAll("'", "'\\''") + "'";
+        const removeHint = process.platform === "win32"
+          ? `rmdir "${lock.replaceAll('"', '""')}"`
+          : `rmdir -- '${lock.replaceAll("'", "'\\''")}'`;
         throw new Error(
           `${label} is locked. Wait for active or pending writers to finish. ` +
-          `If all writers for ${owner} have exited, remove the empty lock with rmdir -- ${quotedLock} and retry.`,
+          `If all writers for ${owner} have exited, remove the empty lock with ${removeHint} and retry.`,
         );
       }
       const jitterMs = Math.floor(Math.random() * 10);

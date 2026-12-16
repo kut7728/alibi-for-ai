@@ -8,6 +8,9 @@ function execBundleDirs(): string[] {
       resolve(exeDir, "..", "Resources"),
       resolve(exeDir, "..", "resources"),
       resolve(exeDir, "resources"),
+      resolve(exeDir, "..", "lib", "Alibai"),
+      resolve(exeDir, "..", "lib", "alibai-desktop"),
+      exeDir,
     ];
   } catch {
     return [];
