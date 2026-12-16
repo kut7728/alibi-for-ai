@@ -147,7 +147,7 @@ export type PendingCleanupLeftover = {
   id: string;
   title: string;
   path: string;
-  kind?: "run" | "screenshot" | "displaced_recovery";
+  kind?: "run" | "screenshot" | "displaced_recovery" | "comments_recovery";
   runId?: string;
   relPath?: string;
   stagedPath?: string;
@@ -167,6 +167,7 @@ const PENDING_MANIFEST_FILE = "manifest.json";
 const PENDING_MANIFEST_LOCK = ".manifest.lock";
 const PENDING_MANIFEST_TMP_PATTERN = /^\.manifest\.json-[0-9a-f-]+\.tmp$/;
 const DELETE_CHECK_DIR_PATTERN = /^\.delete-check-[A-Za-z0-9._-]+$/;
+const COMMENTS_RECOVERY_FILE_PATTERN = /^\.comments-recovery-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const UINT_STRING_PATTERN = /^\d+$/;
 
@@ -214,11 +215,25 @@ type PendingDisplacedRecoveryEntry = {
   files: PendingDisplacedFileEntry[];
 };
 
+type PendingCommentsRecoveryEntry = {
+  id: string;
+  runId: string;
+  title: string;
+  backupFile: string;
+  deletedIds: string[];
+  sha256: string;
+  size: number;
+  recordedAt: string;
+  triggerError: string;
+  restoreError: string;
+};
+
 type PendingCleanupManifest = {
   version: 2;
   entries: Record<string, PendingCleanupManifestEntry>;
   screenshots?: Record<string, PendingScreenshotManifestEntry>;
   displaced?: Record<string, PendingDisplacedRecoveryEntry>;
+  commentRecoveries?: Record<string, PendingCommentsRecoveryEntry>;
 };
 
 function isSafeRelativeInventoryPath(rel: string): boolean {
@@ -334,6 +349,30 @@ function isPendingDisplacedRecoveryEntry(id: string, value: unknown): value is P
   return entry.files.every((file) => isPendingDisplacedFileEntry(entry.stageDirRel!, entry.runId!, file));
 }
 
+function isPendingCommentsRecoveryEntry(id: string, value: unknown): value is PendingCommentsRecoveryEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entry = value as Partial<PendingCommentsRecoveryEntry>;
+  return (
+    entry.id === id &&
+    typeof entry.runId === "string" &&
+    entry.runId.length === 36 &&
+    runId.test(entry.runId) &&
+    typeof entry.title === "string" &&
+    entry.backupFile === `.comments-recovery-${id}.json` &&
+    Array.isArray(entry.deletedIds) &&
+    entry.deletedIds.length > 0 &&
+    entry.deletedIds.every((itemId) => typeof itemId === "string" && itemId.length === 36 && runId.test(itemId)) &&
+    typeof entry.sha256 === "string" &&
+    SHA256_HEX_PATTERN.test(entry.sha256) &&
+    typeof entry.size === "number" &&
+    Number.isInteger(entry.size) &&
+    entry.size >= 0 &&
+    typeof entry.recordedAt === "string" &&
+    typeof entry.triggerError === "string" &&
+    typeof entry.restoreError === "string"
+  );
+}
+
 async function readPendingManifest(
   pendingRoot: string,
 ): Promise<
@@ -404,6 +443,19 @@ async function readPendingManifest(
       displaced[id] = entry;
     }
   }
+  let commentRecoveries: Record<string, PendingCommentsRecoveryEntry> | undefined;
+  if (record.commentRecoveries !== undefined) {
+    if (!record.commentRecoveries || typeof record.commentRecoveries !== "object" || Array.isArray(record.commentRecoveries)) {
+      return { status: "invalid", path: manifestPath };
+    }
+    commentRecoveries = {};
+    for (const [id, entry] of Object.entries(record.commentRecoveries as Record<string, unknown>)) {
+      if (id.length !== 36 || !runId.test(id) || !isPendingCommentsRecoveryEntry(id, entry)) {
+        return { status: "invalid", path: manifestPath };
+      }
+      commentRecoveries[id] = entry;
+    }
+  }
   return {
     status: "ok",
     manifest: {
@@ -411,6 +463,7 @@ async function readPendingManifest(
       entries,
       ...(screenshots && Object.keys(screenshots).length > 0 ? { screenshots } : {}),
       ...(displaced && Object.keys(displaced).length > 0 ? { displaced } : {}),
+      ...(commentRecoveries && Object.keys(commentRecoveries).length > 0 ? { commentRecoveries } : {}),
     },
     exists: true,
   };
@@ -473,10 +526,16 @@ async function updatePendingManifest(
             if (current.manifest.displaced && Object.keys(current.manifest.displaced).length === 0) {
               delete current.manifest.displaced;
             }
+            if (current.manifest.commentRecoveries && Object.keys(current.manifest.commentRecoveries).length === 0) {
+              delete current.manifest.commentRecoveries;
+            }
             const hasEntries = Object.keys(current.manifest.entries).length > 0;
             const hasScreenshots = Boolean(current.manifest.screenshots && Object.keys(current.manifest.screenshots).length > 0);
             const hasDisplaced = Boolean(current.manifest.displaced && Object.keys(current.manifest.displaced).length > 0);
-            if (!hasEntries && !hasScreenshots && !hasDisplaced) {
+            const hasCommentRecoveries = Boolean(
+              current.manifest.commentRecoveries && Object.keys(current.manifest.commentRecoveries).length > 0,
+            );
+            if (!hasEntries && !hasScreenshots && !hasDisplaced && !hasCommentRecoveries) {
               await rm(join(pendingRoot, PENDING_MANIFEST_FILE), { force: true });
             } else {
               await saveJson(pendingRoot, PENDING_MANIFEST_FILE, current.manifest);
@@ -869,6 +928,27 @@ export class RunStore {
           });
         }
       }
+      for (const [id, entry] of Object.entries(manifestRead.manifest.commentRecoveries ?? {})) {
+        const backupPath = join(pendingRoot, entry.backupFile);
+        const originalPath = join(this.runs, entry.runId, "comments.json");
+        try {
+          const st = await lstat(backupPath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            leftovers.push({
+              id,
+              title: entry.title,
+              path: backupPath,
+              kind: "comments_recovery",
+              runId: entry.runId,
+              relPath: "comments.json",
+              stagedPath: backupPath,
+              originalPath,
+            });
+          }
+        } catch {
+          // Already restored or cleaned up on disk.
+        }
+      }
       leftovers.sort((a, b) => a.id.localeCompare(b.id));
       return leftovers;
     } catch {
@@ -1086,27 +1166,98 @@ export class RunStore {
       }
 
       const pendingRoot = join(this.runs, ".cleanup-pending");
+      const existingLeftovers = await this.listPendingLeftovers();
+      const existingRecovery = existingLeftovers.find(
+        (item) => (item.kind === "displaced_recovery" || item.kind === "comments_recovery") && item.runId === id,
+      );
+      if (existingRecovery) {
+        throw new RunMutationError(
+          "pending_leftover",
+          500,
+          `Run ${id} has pending recovery files at ${existingRecovery.path}. Retry pending cleanup to restore them before deleting timeline items.`,
+          existingRecovery,
+        );
+      }
+
       const addedManifestKeys = new Set<string>();
-      if (candidateExclusivePaths.length > 0) {
+      const hadCommentsFile = plan.commentsChanged
+        ? await lstat(join(verifiedDir, "comments.json")).then(() => true, () => false)
+        : false;
+      const originalCommentsBytes = plan.commentsChanged && hadCommentsFile
+        ? await readOptionalFile(join(verifiedDir, "comments.json"))
+        : undefined;
+
+      let commentsRecoveryId: string | null = null;
+      let commentsBackupFile: string | null = null;
+      let commentsBackupPath: string | null = null;
+      let commentsBackupEntry: PendingCommentsRecoveryEntry | null = null;
+
+      if (originalCommentsBytes !== undefined) {
+        commentsRecoveryId = randomUUID();
+        commentsBackupFile = `.comments-recovery-${commentsRecoveryId}.json`;
+        commentsBackupPath = join(pendingRoot, commentsBackupFile);
+        const recordedAt = new Date().toISOString();
+        commentsBackupEntry = {
+          id: commentsRecoveryId,
+          runId: id,
+          title: run.title,
+          backupFile: commentsBackupFile,
+          deletedIds: [...itemIds],
+          sha256: createHash("sha256").update(originalCommentsBytes).digest("hex"),
+          size: originalCommentsBytes.length,
+          recordedAt,
+          triggerError: "",
+          restoreError: "",
+        };
+        try {
+          await ensureDirectory(pendingRoot);
+          const backupHandle = await open(commentsBackupPath, "wx", 0o600);
+          try {
+            await backupHandle.writeFile(originalCommentsBytes);
+          } finally {
+            await backupHandle.close();
+          }
+        } catch (error) {
+          await rm(commentsBackupPath, { force: true }).catch(() => {});
+          await pruneEmptyPendingRoot(pendingRoot);
+          throw new RunMutationError(
+            "failed",
+            500,
+            `Could not stage comments backup for run ${id}; no timeline items were deleted: ${(error as Error).message}`,
+          );
+        }
+      }
+
+      if (candidateExclusivePaths.length > 0 || commentsBackupEntry !== null) {
         const recordedAt = new Date().toISOString();
         try {
           await this.updatePendingCleanupManifest(pendingRoot, (current) => {
-            if (!current.screenshots) current.screenshots = {};
-            for (const { rel } of candidateExclusivePaths) {
-              const key = `${id}/${rel}`;
-              if (!Object.hasOwn(current.screenshots, key)) {
-                addedManifestKeys.add(key);
+            if (candidateExclusivePaths.length > 0) {
+              if (!current.screenshots) current.screenshots = {};
+              for (const { rel } of candidateExclusivePaths) {
+                const key = `${id}/${rel}`;
+                if (!Object.hasOwn(current.screenshots, key)) {
+                  addedManifestKeys.add(key);
+                }
+                current.screenshots[key] = {
+                  runId: id,
+                  title: run.title,
+                  relPath: rel,
+                  recordedAt,
+                };
               }
-              current.screenshots[key] = {
-                runId: id,
-                title: run.title,
-                relPath: rel,
-                recordedAt,
-              };
+            }
+            if (commentsBackupEntry && commentsRecoveryId) {
+              if (!current.commentRecoveries) current.commentRecoveries = {};
+              current.commentRecoveries[commentsRecoveryId] = commentsBackupEntry;
             }
             return true;
           }, true);
         } catch (error) {
+          if (commentsBackupPath) {
+            await rm(commentsBackupPath, { force: true }).catch(() => {});
+            await pruneEmptyPendingRoot(pendingRoot);
+          }
           throw new RunMutationError(
             "failed",
             500,
@@ -1115,32 +1266,64 @@ export class RunStore {
         }
       }
 
-      const rollbackPreRegisteredManifest = async (): Promise<void> => {
-        if (addedManifestKeys.size === 0) return;
+      const clearCommentsRecoveryBackup = async (): Promise<void> => {
+        if (!commentsRecoveryId || !commentsBackupPath) return;
+        const recoveryId = commentsRecoveryId;
+        const backupPath = commentsBackupPath;
+        await rm(backupPath, { force: true }).catch(() => {});
         await this.updatePendingCleanupManifest(
           pendingRoot,
           (current) => {
-            if (!current.screenshots) return false;
-            let changed = false;
-            for (const key of addedManifestKeys) {
-              if (Object.hasOwn(current.screenshots, key)) {
-                delete current.screenshots[key];
-                changed = true;
-              }
+            if (!current.commentRecoveries || !Object.hasOwn(current.commentRecoveries, recoveryId)) {
+              return false;
             }
-            return changed;
+            delete current.commentRecoveries[recoveryId];
+            return true;
           },
           false,
         ).catch(() => {});
-        await pruneEmptyPendingRoot(pendingRoot);
       };
 
-      // Persist comments.json FIRST so a comment save failure never mutates run.json or deletes screenshots.
-      // If saving run.json subsequently fails, roll comments.json and pre-registered manifest keys back.
+      const rollbackPreRegisteredManifest = async (keepCommentsRecovery: boolean): Promise<void> => {
+        const shouldRemoveScreenshots = addedManifestKeys.size > 0;
+        const shouldRemoveComments = !keepCommentsRecovery && commentsRecoveryId !== null;
+        if (shouldRemoveComments && commentsBackupPath) {
+          await rm(commentsBackupPath, { force: true }).catch(() => {});
+        }
+        if (shouldRemoveScreenshots || shouldRemoveComments) {
+          await this.updatePendingCleanupManifest(
+            pendingRoot,
+            (current) => {
+              let changed = false;
+              if (shouldRemoveScreenshots && current.screenshots) {
+                for (const key of addedManifestKeys) {
+                  if (Object.hasOwn(current.screenshots, key)) {
+                    delete current.screenshots[key];
+                    changed = true;
+                  }
+                }
+              }
+              if (shouldRemoveComments && commentsRecoveryId && current.commentRecoveries) {
+                if (Object.hasOwn(current.commentRecoveries, commentsRecoveryId)) {
+                  delete current.commentRecoveries[commentsRecoveryId];
+                  changed = true;
+                }
+              }
+              return changed;
+            },
+            false,
+          ).catch(() => {});
+        }
+        if (!keepCommentsRecovery) {
+          await pruneEmptyPendingRoot(pendingRoot);
+        }
+      };
+
+      // Persist comments.json FIRST after staging a durable backup in `.cleanup-pending/`.
+      // If saving run.json fails, roll back comments.json immediately. If immediate rollback
+      // ALSO fails (e.g. persistent Windows file lock), preserve the durable backup and manifest
+      // entry so recovery restores the exact original comments even after a RunStore/process restart.
       let commentsWritten = false;
-      const hadCommentsFile = plan.commentsChanged
-        ? await lstat(join(verifiedDir, "comments.json")).then(() => true, () => false)
-        : false;
       try {
         if (plan.commentsChanged) {
           await this.saveCommentsFile(verifiedDir, plan.nextComments);
@@ -1148,19 +1331,67 @@ export class RunStore {
         }
         await this.saveRunFile(verifiedDir, nextRun);
       } catch (error) {
+        let rollbackFailure: unknown = null;
         if (commentsWritten) {
           try {
             if (hadCommentsFile) await this.saveCommentsFile(verifiedDir, comments);
             else await rm(join(verifiedDir, "comments.json"), { force: true });
-          } catch {
-            // Preserve the original run.json write error after best-effort rollback.
+          } catch (rollbackError) {
+            rollbackFailure = rollbackError;
           }
         }
-        await rollbackPreRegisteredManifest();
+        if (rollbackFailure && commentsRecoveryId && commentsBackupPath && commentsBackupEntry) {
+          const triggerMsg = (error as Error).message;
+          const restoreMsg = (rollbackFailure as Error).message;
+          const recoveryId = commentsRecoveryId;
+          const updatedEntry: PendingCommentsRecoveryEntry = {
+            ...commentsBackupEntry,
+            triggerError: triggerMsg,
+            restoreError: restoreMsg,
+          };
+          await this.updatePendingCleanupManifest(
+            pendingRoot,
+            (current) => {
+              if (!current.commentRecoveries) current.commentRecoveries = {};
+              current.commentRecoveries[recoveryId] = updatedEntry;
+              return true;
+            },
+            true,
+          ).catch(() => {});
+          await rollbackPreRegisteredManifest(true);
+          this.runCache.delete(id);
+          this.commentCache.delete(id);
+          this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
+          const originalCommentsPath = join(verifiedDir, "comments.json");
+          const pendingLeftover: PendingCleanupLeftover = {
+            id: recoveryId,
+            title: run.title,
+            path: commentsBackupPath,
+            kind: "comments_recovery",
+            runId: id,
+            relPath: "comments.json",
+            stagedPath: commentsBackupPath,
+            originalPath: originalCommentsPath,
+          };
+          throw new RunMutationError(
+            "pending_leftover",
+            500,
+            `Failed to update run ${id} (${triggerMsg}) and immediate comments.json rollback also failed (${restoreMsg}). Original comments were durably preserved at ${commentsBackupPath}; run pending cleanup recovery after the file lock clears to restore comments.json.`,
+            pendingLeftover,
+          );
+        }
+        await rollbackPreRegisteredManifest(false);
         this.runCache.delete(id);
         this.commentCache.delete(id);
         this.listed = { runs: [], invalidRuns: [], pendingLeftovers: [] };
         throw error;
+      }
+      // Both comments.json and run.json committed cleanly; drop the staged rollback backup.
+      if (commentsRecoveryId) {
+        await clearCommentsRecoveryBackup();
+        if (candidateExclusivePaths.length === 0) {
+          await pruneEmptyPendingRoot(pendingRoot);
+        }
       }
       this.runCache.delete(id);
       this.commentCache.delete(id);
@@ -1696,12 +1927,14 @@ export class RunStore {
         );
       }
       const existingLeftovers = await this.listPendingLeftovers();
-      const existingDisplaced = existingLeftovers.find((item) => item.kind === "displaced_recovery" && item.runId === id);
+      const existingDisplaced = existingLeftovers.find(
+        (item) => (item.kind === "displaced_recovery" || item.kind === "comments_recovery") && item.runId === id,
+      );
       if (existingDisplaced) {
         throw new RunMutationError(
           "pending_leftover",
           500,
-          `Run ${id} has displaced files tracked for recovery at ${existingDisplaced.path}. Retry pending cleanup to restore them before deleting again.`,
+          `Run ${id} has pending recovery files tracked at ${existingDisplaced.path}. Retry pending cleanup to restore them before deleting again.`,
           existingDisplaced,
         );
       }
@@ -1945,11 +2178,15 @@ export class RunStore {
       }
 
       const manifest = manifestRead.manifest;
+      const trackedCommentsBackupFiles = new Set(
+        Object.values(manifest.commentRecoveries ?? {}).map((entry) => entry.backupFile),
+      );
       const pendingEntries = (await readdir(pendingRoot, { withFileTypes: true }))
         .filter((item) =>
           item.name !== PENDING_MANIFEST_FILE &&
           item.name !== PENDING_MANIFEST_LOCK &&
-          !PENDING_MANIFEST_TMP_PATTERN.test(item.name),
+          !PENDING_MANIFEST_TMP_PATTERN.test(item.name) &&
+          !(COMMENTS_RECOVERY_FILE_PATTERN.test(item.name) && trackedCommentsBackupFiles.has(item.name)),
         )
         .sort((a, b) => a.name.localeCompare(b.name));
 
@@ -2388,6 +2625,194 @@ export class RunStore {
             files: displacedInfos,
           });
           blockedPendingIds.add(entry.runId);
+        }
+      }
+
+      // Sweep durable comments.json backups staged during timeline partial deletion when
+      // run.json replacement and immediate comments.json rollback both failed (or crashed).
+      // Restores original comments.json when run.json still retains the deleted item(s),
+      // or cleans up the obsolete backup when run.json already committed or was removed.
+      const pendingCommentRecoveries = Object.entries(manifest.commentRecoveries ?? {}).sort(([a], [b]) =>
+        a.localeCompare(b),
+      );
+      for (const [recoveryId, entry] of pendingCommentRecoveries) {
+        const backupPath = join(pendingRoot, entry.backupFile);
+        const originalPath = join(this.runs, entry.runId, "comments.json");
+        const runDir = await this.existingDirectory(entry.runId).catch(() => undefined);
+
+        const pushCommentsLeftover = (code: RunCleanupFailed["code"], message: string): void => {
+          failed.push({
+            id: recoveryId,
+            title: entry.title,
+            path: originalPath,
+            code,
+            error: message,
+          });
+          pendingLeftovers.push({
+            id: recoveryId,
+            title: entry.title,
+            path: backupPath,
+            kind: "comments_recovery",
+            runId: entry.runId,
+            relPath: "comments.json",
+            stagedPath: backupPath,
+            originalPath,
+          });
+          blockedPendingIds.add(entry.runId);
+        };
+
+        const processCommentsRecovery = async (): Promise<void> => {
+          let backupStat: BigIntStats;
+          try {
+            backupStat = await lstat(backupPath, { bigint: true });
+          } catch (error) {
+            if (hasCode(error, "ENOENT")) {
+              await this.updatePendingCleanupManifest(pendingRoot, (current) => {
+                if (!current.commentRecoveries || !Object.hasOwn(current.commentRecoveries, recoveryId)) {
+                  return false;
+                }
+                delete current.commentRecoveries[recoveryId];
+                return true;
+              }, false).catch(() => {});
+              return;
+            }
+            const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+            const isLocked = hasCode(error, "EBUSY");
+            pushCommentsLeftover(isPerm ? "permission_denied" : isLocked ? "locked" : "failed", (error as Error).message);
+            return;
+          }
+
+          if (backupStat.isSymbolicLink()) {
+            skipped.push({ id: recoveryId, title: entry.title, path: backupPath, reason: "symlink_boundary" });
+            blockedPendingIds.add(entry.runId);
+            return;
+          }
+          if (!backupStat.isFile()) {
+            skipped.push({ id: recoveryId, title: entry.title, path: backupPath, reason: "modified_pending_artifact" });
+            blockedPendingIds.add(entry.runId);
+            return;
+          }
+
+          const backupBytes = await readOptionalFile(backupPath).catch(() => undefined);
+          if (
+            backupBytes === undefined ||
+            backupBytes.length !== entry.size ||
+            createHash("sha256").update(backupBytes).digest("hex") !== entry.sha256
+          ) {
+            skipped.push({ id: recoveryId, title: entry.title, path: backupPath, reason: "modified_pending_artifact" });
+            blockedPendingIds.add(entry.runId);
+            return;
+          }
+
+          let parsedComments: Comments;
+          try {
+            parsedComments = validateComments(parseJson(backupBytes.toString("utf8"), backupPath), backupPath);
+          } catch {
+            skipped.push({ id: recoveryId, title: entry.title, path: backupPath, reason: "modified_pending_artifact" });
+            blockedPendingIds.add(entry.runId);
+            return;
+          }
+
+          let needsRestore = false;
+          if (runDir) {
+            try {
+              const { run: liveRun } = await this.read(runDir, entry.runId);
+              const liveIds = new Set([
+                ...liveRun.steps.map((step) => step.id),
+                ...liveRun.checks.map((check) => check.id),
+              ]);
+              needsRestore = entry.deletedIds.some((itemId) => liveIds.has(itemId));
+            } catch (error) {
+              if (!hasCode(error, "ENOENT")) {
+                const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+                const isLocked = hasCode(error, "EBUSY");
+                pushCommentsLeftover(
+                  isPerm ? "permission_denied" : isLocked ? "locked" : "failed",
+                  (error as Error).message,
+                );
+                return;
+              }
+            }
+          }
+
+          if (needsRestore && runDir) {
+            try {
+              await this.saveCommentsFile(runDir, parsedComments);
+            } catch (error) {
+              const message = (error as Error).message;
+              const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+              const isLocked = hasCode(error, "EBUSY") || /locked|another process|busy/i.test(message);
+              pushCommentsLeftover(isPerm ? "permission_denied" : isLocked ? "locked" : "failed", message);
+              return;
+            }
+            try {
+              await this.unlinkFile(backupPath);
+            } catch (error) {
+              if (!hasCode(error, "ENOENT")) {
+                const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+                const isLocked = hasCode(error, "EBUSY");
+                pushCommentsLeftover(isPerm ? "permission_denied" : isLocked ? "locked" : "failed", (error as Error).message);
+                return;
+              }
+            }
+            await this.updatePendingCleanupManifest(pendingRoot, (current) => {
+              if (!current.commentRecoveries || !Object.hasOwn(current.commentRecoveries, recoveryId)) {
+                return false;
+              }
+              delete current.commentRecoveries[recoveryId];
+              return true;
+            }, false);
+            this.runCache.delete(entry.runId);
+            this.commentCache.delete(entry.runId);
+            restored.push({
+              id: recoveryId,
+              runId: entry.runId,
+              title: entry.title,
+              stagedPath: backupPath,
+              originalPath,
+              relPath: "comments.json",
+            });
+          } else {
+            // The run already committed the deletion or was deleted; remove the obsolete verified backup.
+            try {
+              await this.unlinkFile(backupPath);
+            } catch (error) {
+              if (!hasCode(error, "ENOENT")) {
+                const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+                const isLocked = hasCode(error, "EBUSY");
+                pushCommentsLeftover(isPerm ? "permission_denied" : isLocked ? "locked" : "failed", (error as Error).message);
+                return;
+              }
+            }
+            await this.updatePendingCleanupManifest(pendingRoot, (current) => {
+              if (!current.commentRecoveries || !Object.hasOwn(current.commentRecoveries, recoveryId)) {
+                return false;
+              }
+              delete current.commentRecoveries[recoveryId];
+              return true;
+            }, false);
+            removed.push({
+              id: recoveryId,
+              title: entry.title,
+              path: backupPath,
+              bytes: Number(backupStat.size),
+            });
+          }
+        };
+
+        try {
+          if (runDir) {
+            await this.withRunLock(runDir, entry.runId, async () => {
+              await processCommentsRecovery();
+            }, false);
+          } else {
+            await processCommentsRecovery();
+          }
+        } catch (error) {
+          const message = (error as Error).message;
+          const isPerm = hasCode(error, "EACCES") || hasCode(error, "EPERM");
+          const isLocked = hasCode(error, "EBUSY") || /locked|another process|busy/i.test(message);
+          pushCommentsLeftover(isPerm ? "permission_denied" : isLocked ? "locked" : "failed", message);
         }
       }
     } catch (error) {
