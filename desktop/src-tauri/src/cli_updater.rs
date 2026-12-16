@@ -7256,6 +7256,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn fail_closed_min_macos_version_rejects_unknown_unparseable_and_below_minimum_os() {
         let kp = TestMinisignKeypair::generate();

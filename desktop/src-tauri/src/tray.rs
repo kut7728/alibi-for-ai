@@ -507,48 +507,64 @@ mod tests {
 
     #[test]
     fn resolves_central_runs_dir_precedence() {
-        let home = Path::new("/Users/tester");
+        let (home_str, custom_data, xdg_dir, local_app_data) = if cfg!(windows) {
+            (
+                r"C:\Users\tester",
+                r"C:\tmp\custom-data",
+                r"C:\tmp\xdg",
+                r"C:\Users\tester\AppData\Local",
+            )
+        } else {
+            (
+                "/Users/tester",
+                "/tmp/custom-data",
+                "/tmp/xdg",
+                "/Users/tester/AppData/Local",
+            )
+        };
+        let home = Path::new(home_str);
+        let padded_custom = format!("  {custom_data}  ");
 
         assert_eq!(
             resolve_runs_dir_from(
-                Some("  /tmp/custom-data  "),
-                Some("/tmp/xdg"),
+                Some(&padded_custom),
+                Some(xdg_dir),
                 None,
                 Some(home),
                 false,
             ),
-            Some(PathBuf::from("/tmp/custom-data/runs"))
+            Some(PathBuf::from(custom_data).join("runs"))
         );
 
         assert_eq!(
-            resolve_runs_dir_from(Some("relative/path"), Some("/tmp/xdg"), None, Some(home), false),
+            resolve_runs_dir_from(Some("relative/path"), Some(xdg_dir), None, Some(home), false),
             None
         );
 
         assert_eq!(
-            resolve_runs_dir_from(None, Some("/tmp/xdg"), None, Some(home), false),
-            Some(PathBuf::from("/tmp/xdg/alibai/runs"))
+            resolve_runs_dir_from(None, Some(xdg_dir), None, Some(home), false),
+            Some(PathBuf::from(xdg_dir).join("alibai").join("runs"))
         );
 
         assert_eq!(
             resolve_runs_dir_from(None, Some("relative-xdg"), None, Some(home), false),
-            Some(PathBuf::from("/Users/tester/.local/share/alibai/runs"))
+            Some(home.join(".local").join("share").join("alibai").join("runs"))
         );
 
         assert_eq!(
             resolve_runs_dir_from(None, None, None, Some(home), false),
-            Some(PathBuf::from("/Users/tester/.local/share/alibai/runs"))
+            Some(home.join(".local").join("share").join("alibai").join("runs"))
         );
 
         assert_eq!(
             resolve_runs_dir_from(
                 None,
                 None,
-                Some("/Users/tester/AppData/Local"),
+                Some(local_app_data),
                 Some(home),
                 true,
             ),
-            Some(PathBuf::from("/Users/tester/AppData/Local/alibai/runs"))
+            Some(PathBuf::from(local_app_data).join("alibai").join("runs"))
         );
     }
 
