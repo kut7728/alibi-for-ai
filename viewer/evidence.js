@@ -963,14 +963,20 @@ async function buildReport(run, exhibits, selected, groupBy) {
     if (thread?.length) card.append(renderReportComments(thread));
     return card;
   });
-  const evidence = el("section", "report-evidence", el("h2", "", t("selectedEvidence")));
-  if (comments === null) evidence.append(el("p", "warning", t("reportCommentsUnavailable")));
-  if (grouped) {
-    const groupLabel = exhibitGroups[run.platform === "web" ? "width" : groupBy];
-    evidence.append(el("p", "grouped-report-meta", t("reportGrouping", { group: t(groupLabel) }), " · ",
-      t("selectedCount", { count: formats.count.format(included.length) })), ...renderGroupedReport(run, grouped, images, comments));
+  let evidence;
+  if (exhibits.length === 0) {
+    evidence = el("section", "report-evidence is-empty-evidence",
+      renderCaseEmptyState(run, { isStatic: true }));
+  } else {
+    evidence = el("section", "report-evidence", el("h2", "", t("selectedEvidence")));
+    if (comments === null) evidence.append(el("p", "warning", t("reportCommentsUnavailable")));
+    if (grouped) {
+      const groupLabel = exhibitGroups[run.platform === "web" ? "width" : groupBy];
+      evidence.append(el("p", "grouped-report-meta", t("reportGrouping", { group: t(groupLabel) }), " · ",
+        t("selectedCount", { count: formats.count.format(included.length) })), ...renderGroupedReport(run, grouped, images, comments));
+    }
+    if (cards.length) evidence.append(el("ol", "timeline", ...cards));
   }
-  if (cards.length) evidence.append(el("ol", "timeline", ...cards));
   report.body.append(el("main", "case-report", brand, summary, evidence));
   for (const details of report.querySelectorAll("details")) details.open = false;
   return "<!doctype html>\n" + report.documentElement.outerHTML;
