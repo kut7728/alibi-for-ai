@@ -754,6 +754,14 @@ export function validateComments(comments: unknown, path: string): Comments {
   return comments as Comments;
 }
 
+function stripEmptyCommentThreads(comments: Comments): Comments {
+  const result: Comments = {};
+  for (const [id, thread] of Object.entries(comments)) {
+    if (thread.length > 0) result[id] = thread;
+  }
+  return result;
+}
+
 async function readComments(directory: string): Promise<Comments> {
   const path = join(directory, "comments.json");
   const comments = await readOptionalJson(path);
@@ -2888,15 +2896,21 @@ export class RunStore {
 
             // Merge only missing/pruned target deletedIds from the backup, leaving all current
             // comments on surviving items (and any already-present/modified target items) intact.
+            // An explicit empty array (`[]`) on a target exhibitId is a user-deletion tombstone
+            // written by `changeComment` while recovery was pending, so `Object.hasOwn` unambiguously
+            // distinguishes "pruned by failed deleteItems (key absent)" from "restored then emptied
+            // by user (`[]`)" even if persisting `restored: true` into manifest.json failed.
             const mergedComments: Comments = { ...currentComments };
             let didChangeComments = false;
+            const tombstoneIds: string[] = [];
             for (const itemId of targetRestoreIds) {
               const backupThread = parsedComments[itemId];
               if (!backupThread || backupThread.length === 0) continue;
-              const currentThread = mergedComments[itemId];
-              if (!currentThread || currentThread.length === 0) {
+              if (!Object.hasOwn(mergedComments, itemId)) {
                 mergedComments[itemId] = structuredClone(backupThread);
                 didChangeComments = true;
+              } else if (mergedComments[itemId].length === 0) {
+                tombstoneIds.push(itemId);
               }
             }
 
@@ -2949,6 +2963,32 @@ export class RunStore {
               });
             }
             await cleanupVerifiedBackup(Number(backupStat.size), !didChangeComments);
+
+            // Now that restored=true (or removal) is durably persisted in manifest.json,
+            // prune any obsolete empty-thread tombstones from comments.json.
+            if (tombstoneIds.length > 0) {
+              try {
+                const latestComments = await readComments(runDir);
+                let prunedTombstone = false;
+                for (const itemId of tombstoneIds) {
+                  if (
+                    Object.hasOwn(latestComments, itemId) &&
+                    latestComments[itemId].length === 0 &&
+                    !(await this.shouldPreserveEmptyCommentTombstone(entry.runId, itemId))
+                  ) {
+                    delete latestComments[itemId];
+                    prunedTombstone = true;
+                  }
+                }
+                if (prunedTombstone) {
+                  await this.saveCommentsFile(runDir, latestComments);
+                  this.runCache.delete(entry.runId);
+                  this.commentCache.delete(entry.runId);
+                }
+              } catch {
+                // Best-effort cleanup: `comments()` omits empty arrays and the next comment mutation prunes them.
+              }
+            }
           } else {
             // The run already committed the deletion or was confirmed absent (ENOENT/ENOTDIR);
             // remove the obsolete verified backup.
@@ -3284,6 +3324,34 @@ export class RunStore {
     };
   }
 
+  private async shouldPreserveEmptyCommentTombstone(targetRunId: string, exhibitId: string): Promise<boolean> {
+    const pendingRoot = join(this.runs, ".cleanup-pending");
+    let manifestRead: Awaited<ReturnType<typeof readPendingManifest>>;
+    try {
+      manifestRead = await readPendingManifest(pendingRoot);
+    } catch {
+      // Pending manifest could not be read (e.g., locked/inaccessible): fail safe by keeping
+      // an explicit empty-thread tombstone so recovery retry never resurrects a deleted comment.
+      return true;
+    }
+    if (manifestRead.status !== "ok") {
+      return true;
+    }
+    if (!manifestRead.exists) {
+      return false;
+    }
+    const recoveries = manifestRead.manifest.commentRecoveries;
+    if (!recoveries) {
+      return false;
+    }
+    return Object.values(recoveries).some(
+      (entry) =>
+        entry.runId === targetRunId &&
+        entry.restored !== true &&
+        entry.deletedIds.includes(exhibitId),
+    );
+  }
+
   async comments(id: string): Promise<Comments | undefined> {
     const directory = await this.existingDirectory(id);
     if (!directory) return;
@@ -3295,7 +3363,7 @@ export class RunStore {
     const stamp = file ? fileStamp(file) : "";
     const cached = this.commentCache.get(id);
     if (cached?.stamp === stamp) return cached.value;
-    const value = file ? await readComments(directory) : {};
+    const value = file ? stripEmptyCommentThreads(await readComments(directory)) : {};
     this.commentCache.set(id, { stamp, value });
     return value;
   }
@@ -3321,8 +3389,18 @@ export class RunStore {
         if (thread[index].text === change.text) return thread;
         thread[index] = { ...thread[index], text: change.text, updatedAt: new Date().toISOString() };
       }
-      if (thread.length) comments[exhibitId] = thread;
-      else delete comments[exhibitId];
+      if (thread.length) {
+        comments[exhibitId] = thread;
+      } else if (await this.shouldPreserveEmptyCommentTombstone(id, exhibitId)) {
+        comments[exhibitId] = [];
+      } else {
+        delete comments[exhibitId];
+      }
+      for (const [key, value] of Object.entries(comments)) {
+        if (key !== exhibitId && value.length === 0 && !(await this.shouldPreserveEmptyCommentTombstone(id, key))) {
+          delete comments[key];
+        }
+      }
       await saveJson(directory, "comments.json", comments);
       return thread;
     });

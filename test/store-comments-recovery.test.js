@@ -451,6 +451,122 @@ test("comments recovery preserves edits on restored item even if persisting rest
   assert.deepEqual(await retryStore.listPendingLeftovers(), []);
 });
 
+test("comments recovery does not resurrect user-deleted last comment after manifest restored=true write fails with persistent EBUSY across restarts", async (t) => {
+  const { execFile } = require("node:child_process");
+  const { promisify } = require("node:util");
+  const execFileAsync = promisify(execFile);
+
+  const { dataDir, initialComments } = await seedStore(t);
+  const runDir = join(dataDir, "runs", RUN_ID);
+  const pendingRoot = join(dataDir, "runs", ".cleanup-pending");
+  const recoveryId = await triggerPendingCommentsRecovery(dataDir, "EBUSY");
+
+  const manifestBefore = JSON.parse(await readFile(join(pendingRoot, "manifest.json"), "utf8"));
+  const backupFile = manifestBefore.commentRecoveries[recoveryId].backupFile;
+
+  // 1st recovery restores comments.json cleanly, then fails with persistent EBUSY writing restored=true to manifest.json.
+  class ManifestEbusyStore extends RunStore {
+    async updatePendingCleanupManifest() {
+      throw makeLockError("EBUSY", "Simulated persistent EBUSY lock updating manifest.json");
+    }
+  }
+
+  const firstRecoveryStore = new ManifestEbusyStore(dataDir);
+  const firstAttempt = await firstRecoveryStore.cleanupPendingRuns();
+  assert.equal(firstAttempt.restored.length, 0);
+  assert.equal(firstAttempt.removed.length, 0);
+  assert.equal(firstAttempt.failed.length, 1);
+  assert.equal(firstAttempt.failed[0].code, "locked");
+  assert.equal(firstAttempt.pendingLeftovers.length, 1);
+  assert.deepEqual(await firstRecoveryStore.comments(RUN_ID), initialComments);
+
+  // Manifest still does not record restored=true because the write failed.
+  const manifestAfterFirst = JSON.parse(await readFile(join(pendingRoot, "manifest.json"), "utf8"));
+  assert.notEqual(manifestAfterFirst.commentRecoveries?.[recoveryId]?.restored, true);
+
+  // Separate Node process deletes the LAST comment on restored STEP_1 and edits surviving STEP_2.
+  const storeModulePath = join(__dirname, "..", "dist", "store.js");
+  await execFileAsync(
+    process.execPath,
+    [
+      "-e",
+      `
+        const { RunStore } = require(${JSON.stringify(storeModulePath)});
+        (async () => {
+          const store = new RunStore(${JSON.stringify(dataDir)});
+          const deleted = await store.changeComment(${JSON.stringify(RUN_ID)}, ${JSON.stringify(STEP_1)}, {
+            id: ${JSON.stringify(COMMENT_1)},
+            action: "delete",
+          });
+          if (!Array.isArray(deleted) || deleted.length !== 0) {
+            throw new Error("Expected empty thread after deleting last comment");
+          }
+          const edited = await store.changeComment(${JSON.stringify(RUN_ID)}, ${JSON.stringify(STEP_2)}, {
+            id: ${JSON.stringify(COMMENT_2)},
+            action: "edit",
+            text: "Edited surviving step 2 note after deleting restored step 1 comment",
+          });
+          if (!Array.isArray(edited) || edited.length !== 1) {
+            throw new Error("Expected edited thread on step 2");
+          }
+        })().catch((err) => { console.error(err); process.exit(1); });
+      `,
+    ],
+    { cwd: join(__dirname, "..") },
+  );
+
+  // Public comments() view already reflects STEP_1 as empty (absent) and STEP_2 as edited.
+  const readerStore = new RunStore(dataDir);
+  const visibleBeforeRetry = await readerStore.comments(RUN_ID);
+  assert.equal(visibleBeforeRetry[STEP_1], undefined, "User-deleted STEP_1 thread must appear empty");
+  assert.equal(visibleBeforeRetry[STEP_2].length, 1);
+  assert.equal(
+    visibleBeforeRetry[STEP_2][0].text,
+    "Edited surviving step 2 note after deleting restored step 1 comment",
+  );
+
+  // Even if another retry hits persistent EBUSY on manifest.json again, STEP_1 must remain deleted.
+  const blockedRetryStore = new ManifestEbusyStore(dataDir);
+  const blockedRetry = await blockedRetryStore.cleanupPendingRuns();
+  assert.equal(blockedRetry.restored.length, 0);
+  assert.equal(blockedRetry.failed.length, 1);
+  assert.equal((await blockedRetryStore.comments(RUN_ID))[STEP_1], undefined);
+
+  // Release EBUSY and run recovery in a brand-new Node process -> must NOT resurrect COMMENT_1,
+  // must preserve STEP_2 edit, and must clean up stale backup, manifest, and empty tombstone.
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [
+      "-e",
+      `
+        const { RunStore } = require(${JSON.stringify(storeModulePath)});
+        (async () => {
+          const store = new RunStore(${JSON.stringify(dataDir)});
+          const result = await store.cleanupPendingRuns();
+          process.stdout.write(JSON.stringify(result));
+        })().catch((err) => { console.error(err); process.exit(1); });
+      `,
+    ],
+    { cwd: join(__dirname, "..") },
+  );
+  const finalResult = JSON.parse(stdout);
+  assert.equal(finalResult.restored.length, 0, "Deleted comment must never be resurrected");
+  assert.equal(finalResult.removed.length, 1);
+  assert.equal(finalResult.removed[0].id, recoveryId);
+  assert.equal(finalResult.failed.length, 0);
+  assert.equal(finalResult.skipped.length, 0);
+  assert.equal(finalResult.pendingLeftovers.length, 0);
+
+  const finalOnDisk = JSON.parse(await readFile(join(runDir, "comments.json"), "utf8"));
+  assert.deepEqual(finalOnDisk, visibleBeforeRetry, "Disk comments.json must have no resurrected thread and no leftover empty array");
+  assert.equal(Object.hasOwn(finalOnDisk, STEP_1), false);
+  const freshCheckStore = new RunStore(dataDir);
+  assert.deepEqual(await freshCheckStore.comments(RUN_ID), visibleBeforeRetry);
+  assert.deepEqual(await freshCheckStore.listPendingLeftovers(), []);
+  assert.equal(await stat(join(pendingRoot, backupFile)).then(() => true, () => false), false);
+  assert.equal(await stat(join(pendingRoot, "manifest.json")).then(() => true, () => false), false);
+});
+
 test("comments recovery preserves backup and manifest when run directory lstat returns EACCES/EPERM/EBUSY", async (t) => {
   for (const errCode of ["EACCES", "EPERM", "EBUSY"]) {
     await t.test(`run directory lstat fails with ${errCode}`, async (st) => {
