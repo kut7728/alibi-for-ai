@@ -2649,11 +2649,18 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     const minH = 52;
     const scrollTop = window.scrollY || document.documentElement.scrollTop || 0;
     const vw = document.documentElement.clientWidth || window.innerWidth || 960;
+    const vh = document.documentElement.clientHeight || window.innerHeight || 0;
+    const maxScroll = Math.max(0, document.documentElement.scrollHeight - vh);
     const spacerRect = headerSpacer.getBoundingClientRect();
     const top0 = Math.max(12, Math.round(spacerRect.top + scrollTop));
     const range = Math.max(72, top0 + measuredFullH - minH);
-    let p = Math.max(0, Math.min(1, scrollTop / range));
-    if (reducedMotionQuery.matches) p = scrollTop >= range ? 1 : 0;
+    const shortScroll = maxScroll > 0 && maxScroll < range;
+    const effectiveRange = shortScroll ? Math.max(48, maxScroll - 1) : range;
+    let p = Math.max(0, Math.min(1, scrollTop / effectiveRange));
+    if (reducedMotionQuery.matches) {
+      const reducedThreshold = shortScroll ? Math.min(range, top0 + 1) : range;
+      p = scrollTop >= reducedThreshold ? 1 : 0;
+    }
 
     const colLeft = Math.max(12, spacerRect.left);
     const colW = spacerRect.width > 0 ? spacerRect.width : Math.min(vw - 32, 920);
@@ -2661,15 +2668,20 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
     const x = lerp(colLeft, 0, p);
-    const y = lerp(top0, 0, p);
+    const y = reducedMotionQuery.matches
+      ? (p >= 1 ? 0 : Math.max(0, spacerRect.top))
+      : lerp(top0, 0, p);
     const w = lerp(colW, vw, p);
     const h = lerp(measuredFullH, minH, p);
     const r = lerp(16, 0, p);
     const rowTop = lerp(16, 12, p);
     const padX = lerp(20, 16, p);
+    const bodyShift = p * Math.max(0, measuredFullH - minH);
     const bodyOp = 1 - clamp01((p - 0.08) / 0.37);
     const titleOp = clamp01((p - 0.25) / 0.35);
     const miniOp = vw >= 720 ? 1 : 1 - clamp01((p - 0.15) / 0.3);
+    const bodyHidden = p >= 0.45 || bodyOp <= 0.01;
+    const statusDocked = p >= 1 || bodyHidden || bodyShift > 2 || bodyOp < 1;
 
     summary.style.setProperty("--hdr-x", `${x.toFixed(2)}px`);
     summary.style.setProperty("--hdr-y", `${y.toFixed(2)}px`);
@@ -2678,18 +2690,19 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     summary.style.setProperty("--hdr-r", `${r.toFixed(2)}px`);
     summary.style.setProperty("--hdr-row-top", `${rowTop.toFixed(2)}px`);
     summary.style.setProperty("--hdr-pad-x", `${padX.toFixed(2)}px`);
-    summary.style.setProperty("--hdr-body-y", `${(-p * Math.max(0, measuredFullH - minH)).toFixed(2)}px`);
+    summary.style.setProperty("--hdr-body-y", `${(-bodyShift).toFixed(2)}px`);
     summary.style.setProperty("--hdr-body-op", `${bodyOp.toFixed(3)}`);
     summary.style.setProperty("--hdr-title-op", `${titleOp.toFixed(3)}`);
+    summary.style.setProperty("--hdr-status-op", statusDocked ? "1" : "0");
     summary.style.setProperty("--hdr-mini-op", `${miniOp.toFixed(3)}`);
     summary.style.setProperty("--hdr-bg-pct", `${(100 - 14 * p).toFixed(1)}%`);
     summary.dataset.collapseProgress = p.toFixed(3);
     summary.classList.toggle("is-collapsing", p > 0);
     summary.classList.toggle("is-collapsed", p >= 1);
+    summary.classList.toggle("is-status-docked", statusDocked);
     summary.classList.toggle("is-narrow-hdr", vw < 720);
     summary.classList.toggle("is-narrow-collapsed", vw < 720 && p >= 0.35);
 
-    const bodyHidden = p >= 0.45 || bodyOp <= 0.01;
     if (bodyHidden && headerClip.contains(document.activeElement)) {
       const fallbackControl = editMode
         ? (editCancelBtn.isConnected ? editCancelBtn : editDoneBtn)
@@ -2698,12 +2711,18 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     }
     headerClip.classList.toggle("is-body-hidden", bodyHidden);
     if ("inert" in headerClip) headerClip.inert = bodyHidden;
+    const expandedStatus = identityRow.querySelector(":scope > .status-chip, :scope > .badge");
     if (bodyHidden) {
       headerClip.setAttribute("aria-hidden", "true");
-      collapsedStatus.removeAttribute("aria-hidden");
     } else {
       headerClip.removeAttribute("aria-hidden");
+    }
+    if (statusDocked) {
+      collapsedStatus.removeAttribute("aria-hidden");
+      expandedStatus?.setAttribute("aria-hidden", "true");
+    } else {
       collapsedStatus.setAttribute("aria-hidden", "true");
+      expandedStatus?.removeAttribute("aria-hidden");
     }
 
     if (menuOpen) positionMenu();
@@ -2867,7 +2886,6 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
       updateEditPending();
     }
     syncSummaryContent();
-    scheduleHeaderLayout(true);
     document.title = `${run.title} · alibai`;
     if (prevVerdict !== run.verdict) {
       announcement.textContent = t(verdicts[run.verdict] ?? "testingChip");
@@ -2895,6 +2913,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
       activeComments = undefined;
       mountEvidence({ animate: !hadExhibits });
     }
+    scheduleHeaderLayout(true);
   };
   return title;
 }

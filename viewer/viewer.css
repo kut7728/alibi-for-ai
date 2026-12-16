@@ -1111,7 +1111,7 @@ table.runs-table { font-variant-numeric: tabular-nums; }
   display: inline-flex;
   align-items: center;
   flex: none;
-  opacity: var(--hdr-title-op, 0);
+  opacity: var(--hdr-status-op, 0);
   pointer-events: none;
 }
 .case-header-right {
@@ -1237,6 +1237,10 @@ table.runs-table { font-variant-numeric: tabular-nums; }
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
+}
+.case-sticky-header.is-status-docked .case-header-meta-top > :is(.status-chip, .badge) {
+  visibility: hidden;
+  pointer-events: none;
 }
 .case-sticky-header .case-title-heading {
   font: 700 clamp(1.25rem, 2.4vw, 1.5rem)/1.25 var(--al-font-display);
