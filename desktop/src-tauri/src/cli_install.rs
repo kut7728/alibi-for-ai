@@ -522,6 +522,7 @@ pub struct CliStatus {
     pub is_admin_user: bool,
     pub user_scope_available: bool,
     pub user_scope_link_path: Option<String>,
+    pub in_path: bool,
     pub manual_install_command: String,
     pub npm_uninstall_command: String,
     pub error: Option<String>,
@@ -2877,7 +2878,14 @@ pub fn configured_target_link_path() -> PathBuf {
             return candidate.to_path_buf();
         }
     }
-    PathBuf::from(DEFAULT_CLI_LINK_PATH)
+    #[cfg(windows)]
+    {
+        windows_cli::default_windows_cli_shim_path()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(DEFAULT_CLI_LINK_PATH)
+    }
 }
 
 fn collect_search_dirs_with_extra(
@@ -3181,13 +3189,18 @@ pub(crate) fn probe_cli_version(binary: &Path) -> Option<String> {
     if !is_executable_file(binary) {
         return None;
     }
-    let mut child = Command::new(binary)
-        .arg("--version")
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
 
     let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
     loop {
@@ -3225,6 +3238,22 @@ pub(crate) fn paths_refer_to_same_slot(a: &Path, b: &Path) -> bool {
         (Some(pa), Some(pb)) => pa == pb && a.file_name() == b.file_name(),
         _ => false,
     }
+}
+
+fn link_parent_in_path_dirs(link: &Path, path_dirs: &[PathBuf]) -> bool {
+    let Some(parent) = link.parent() else {
+        return false;
+    };
+    let parent_canon = fs::canonicalize(parent).ok();
+    path_dirs.iter().any(|dir| {
+        if dir == parent {
+            return true;
+        }
+        match (&parent_canon, fs::canonicalize(dir).ok()) {
+            (Some(pc), Some(dc)) => pc == &dc,
+            _ => false,
+        }
+    })
 }
 
 pub fn inspect_cli_status(
@@ -3455,6 +3484,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
                     is_admin_user,
                     user_scope_available: user_scope_link.is_some(),
                     user_scope_link_path: user_scope_link.map(|p| p.display().to_string()),
+                    in_path: link_parent_in_path_dirs(target_link, path_dirs),
                     manual_install_command: format_manual_install_command(
                         target_link,
                         Path::new("/Applications/Alibai.app/Contents/MacOS/alibai-sidecar"),
@@ -3568,6 +3598,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
             is_admin_user,
             user_scope_available: false,
             user_scope_link_path: None,
+            in_path: link_parent_in_path_dirs(&candidate, path_dirs),
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -3655,6 +3686,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
             is_admin_user,
             user_scope_available: false,
             user_scope_link_path: None,
+            in_path: link_parent_in_path_dirs(&existing_ours, path_dirs),
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -3716,6 +3748,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
                 is_admin_user,
                 user_scope_available: false,
                 user_scope_link_path: None,
+                in_path: link_parent_in_path_dirs(target_link, path_dirs),
                 manual_install_command: format_manual_install_command_with_force(
                     target_link,
                     &sidecar_canonical,
@@ -3749,6 +3782,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
                 is_admin_user,
                 user_scope_available: false,
                 user_scope_link_path: None,
+                in_path: link_parent_in_path_dirs(target_link, path_dirs),
                 manual_install_command: format_manual_install_command_with_force(
                     target_link,
                     &sidecar_canonical,
@@ -3803,6 +3837,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
             is_admin_user,
             user_scope_available: false,
             user_scope_link_path: None,
+            in_path: link_parent_in_path_dirs(target_link, path_dirs),
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -3836,6 +3871,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
         is_admin_user,
         user_scope_available,
         user_scope_link_path,
+        in_path: link_parent_in_path_dirs(target_link, path_dirs),
         manual_install_command: format_manual_install_command(target_link, &sidecar_canonical),
         npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
         error: None,
@@ -5261,54 +5297,68 @@ pub fn current_path_dirs() -> Vec<PathBuf> {
 }
 
 pub fn inspect_current_cli_status(probe_versions: bool) -> CliStatus {
-    let target_link = configured_target_link_path();
-    let path_dirs = current_path_dirs();
-    let extra_dirs = configured_extra_search_dirs();
-    let sidecar = resolve_sidecar_path().ok();
-    inspect_cli_status(
-        &target_link,
-        sidecar.as_deref(),
-        &path_dirs,
-        &extra_dirs,
-        probe_versions,
-    )
+    #[cfg(windows)]
+    {
+        return windows_cli::inspect_current_windows_cli_status(probe_versions);
+    }
+    #[cfg(not(windows))]
+    {
+        let target_link = configured_target_link_path();
+        let path_dirs = current_path_dirs();
+        let extra_dirs = configured_extra_search_dirs();
+        let sidecar = resolve_sidecar_path().ok();
+        inspect_cli_status(
+            &target_link,
+            sidecar.as_deref(),
+            &path_dirs,
+            &extra_dirs,
+            probe_versions,
+        )
+    }
 }
 
 pub fn install_current_cli_with_options(options: CliInstallOptions) -> CliActionResult {
-    let target_link = configured_target_link_path();
-    let path_dirs = current_path_dirs();
-    let extra_dirs = configured_extra_search_dirs();
-    let sidecar = resolve_sidecar_path().ok();
-    let home = current_home_dir();
-    let user_managed_root = managed_cli_root_dir_for_home(home.as_deref());
-    let global_managed_root = global_managed_cli_root_dir();
-    let global_policy = GlobalRootOwnershipPolicy::strict_root();
-    let receipt_path = cli_install_receipt_path();
-    let receipt = receipt_path
-        .as_deref()
-        .and_then(load_cli_install_receipt_from_path);
-    let global_receipt =
-        load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
-            .ok()
-            .flatten();
-    let is_admin_user = current_user_is_admin();
-    install_cli_with_roots_receipt_path_and_runner(
-        &target_link,
-        sidecar.as_deref(),
-        &path_dirs,
-        &extra_dirs,
-        home.as_deref(),
-        user_managed_root.as_deref(),
-        Some(global_managed_root.as_path()),
-        &global_policy,
-        receipt.as_ref(),
-        global_receipt.as_ref(),
-        receipt_path.as_deref(),
-        is_admin_user,
-        options,
-        allow_elevated_override_path(),
-        run_elevated_macos_install,
-    )
+    #[cfg(windows)]
+    {
+        return windows_cli::install_current_windows_cli(options);
+    }
+    #[cfg(not(windows))]
+    {
+        let target_link = configured_target_link_path();
+        let path_dirs = current_path_dirs();
+        let extra_dirs = configured_extra_search_dirs();
+        let sidecar = resolve_sidecar_path().ok();
+        let home = current_home_dir();
+        let user_managed_root = managed_cli_root_dir_for_home(home.as_deref());
+        let global_managed_root = global_managed_cli_root_dir();
+        let global_policy = GlobalRootOwnershipPolicy::strict_root();
+        let receipt_path = cli_install_receipt_path();
+        let receipt = receipt_path
+            .as_deref()
+            .and_then(load_cli_install_receipt_from_path);
+        let global_receipt =
+            load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
+                .ok()
+                .flatten();
+        let is_admin_user = current_user_is_admin();
+        install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            sidecar.as_deref(),
+            &path_dirs,
+            &extra_dirs,
+            home.as_deref(),
+            user_managed_root.as_deref(),
+            Some(global_managed_root.as_path()),
+            &global_policy,
+            receipt.as_ref(),
+            global_receipt.as_ref(),
+            receipt_path.as_deref(),
+            is_admin_user,
+            options,
+            allow_elevated_override_path(),
+            run_elevated_macos_install,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -8983,42 +9033,50 @@ where
 }
 
 pub fn uninstall_current_cli_with_elevation(elevate: bool) -> CliUninstallResult {
-    let target_link = configured_target_link_path();
-    let path_dirs = current_path_dirs();
-    let extra_dirs = configured_extra_search_dirs();
-    let sidecar = resolve_sidecar_path().ok();
-    let home = current_home_dir();
-    let user_managed_root = managed_cli_root_dir();
-    let global_managed_root = global_managed_cli_root_dir();
-    let global_policy = GlobalRootOwnershipPolicy::strict_root();
-    let receipt_path = cli_install_receipt_path();
-    let receipt = receipt_path
-        .as_deref()
-        .and_then(load_cli_install_receipt_from_path);
-    let global_receipt =
-        load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
-            .ok()
-            .flatten();
-    let is_admin_user = current_user_is_admin();
+    #[cfg(windows)]
+    {
+        let _ = elevate;
+        return windows_cli::uninstall_current_windows_cli();
+    }
+    #[cfg(not(windows))]
+    {
+        let target_link = configured_target_link_path();
+        let path_dirs = current_path_dirs();
+        let extra_dirs = configured_extra_search_dirs();
+        let sidecar = resolve_sidecar_path().ok();
+        let home = current_home_dir();
+        let user_managed_root = managed_cli_root_dir();
+        let global_managed_root = global_managed_cli_root_dir();
+        let global_policy = GlobalRootOwnershipPolicy::strict_root();
+        let receipt_path = cli_install_receipt_path();
+        let receipt = receipt_path
+            .as_deref()
+            .and_then(load_cli_install_receipt_from_path);
+        let global_receipt =
+            load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
+                .ok()
+                .flatten();
+        let is_admin_user = current_user_is_admin();
 
-    uninstall_cli_with_roots_receipt_path_and_runner(
-        &target_link,
-        sidecar.as_deref(),
-        &path_dirs,
-        &extra_dirs,
-        home.as_deref(),
-        user_managed_root.as_deref(),
-        Some(global_managed_root.as_path()),
-        &global_policy,
-        receipt.as_ref(),
-        global_receipt.as_ref(),
-        receipt_path.as_deref(),
-        is_admin_user,
-        elevate,
-        allow_elevated_override_path(),
-        true,
-        run_elevated_macos_cli_uninstall,
-    )
+        uninstall_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            sidecar.as_deref(),
+            &path_dirs,
+            &extra_dirs,
+            home.as_deref(),
+            user_managed_root.as_deref(),
+            Some(global_managed_root.as_path()),
+            &global_policy,
+            receipt.as_ref(),
+            global_receipt.as_ref(),
+            receipt_path.as_deref(),
+            is_admin_user,
+            elevate,
+            allow_elevated_override_path(),
+            true,
+            run_elevated_macos_cli_uninstall,
+        )
+    }
 }
 
 #[allow(dead_code)]
@@ -9146,6 +9204,1776 @@ pub fn install_cli_command_with_dialog<R: Runtime>(app: &AppHandle<R>) {
         .title(title)
         .kind(kind)
         .show(|_| {});
+}
+
+#[cfg(any(windows, test))]
+pub(crate) mod windows_cli {
+    use super::*;
+
+    pub const WINDOWS_SHIM_MARKER: &str = "rem ALIBAI-MANAGED-CLI-SHIM v1";
+    const WINDOWS_SHIM_TARGET_PREFIX: &str = "rem TARGET: ";
+    const WINDOWS_CLI_CANDIDATE_NAMES: &[&str] = &[
+        "alibai.exe",
+        "alibai.cmd",
+        "alibai.bat",
+        "alibai.com",
+    ];
+    const MAX_SHIM_BYTES: u64 = 64 * 1024;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WindowsRegistryPathValue {
+        pub raw: String,
+        pub is_expand_sz: bool,
+    }
+
+    pub trait WindowsUserPathStore {
+        fn read_user_path(&self) -> Result<Option<WindowsRegistryPathValue>, String>;
+        fn write_user_path(&self, value: &WindowsRegistryPathValue) -> Result<(), String>;
+        fn broadcast_change(&self);
+        fn read_machine_path(&self) -> Option<String>;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum WindowsShimContent {
+        ManagedValid { target: String },
+        ManagedCorrupted { reason: String },
+        Foreign,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum WindowsShimOnDisk {
+        Absent,
+        ManagedValid { target: String },
+        ManagedCorrupted { reason: String },
+        Foreign,
+        NonRegular,
+        Unreadable(String),
+    }
+
+    pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return rest.to_owned();
+            }
+        }
+        raw.to_owned()
+    }
+
+    pub fn clean_windows_path_display(path: &Path) -> String {
+        strip_windows_verbatim_prefix(&path.to_string_lossy())
+    }
+
+    fn is_windows_absolute_str(raw: &str) -> bool {
+        let bytes = raw.as_bytes();
+        (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+            || raw.starts_with(r"\\")
+    }
+
+    pub fn default_windows_cli_shim_path_from(
+        local_app_data: Option<&str>,
+        user_profile: Option<&str>,
+    ) -> PathBuf {
+        let base = local_app_data
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && (Path::new(v).is_absolute() || is_windows_absolute_str(v)))
+            .map(PathBuf::from)
+            .or_else(|| {
+                user_profile
+                    .map(str::trim)
+                    .filter(|v| {
+                        !v.is_empty() && (Path::new(v).is_absolute() || is_windows_absolute_str(v))
+                    })
+                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+            })
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\AppData\Local"));
+        base.join("Alibai").join("bin").join("alibai.cmd")
+    }
+
+    #[cfg(windows)]
+    pub fn default_windows_cli_shim_path() -> PathBuf {
+        let local_app_data = std::env::var("LOCALAPPDATA").ok();
+        let user_profile = std::env::var("USERPROFILE").ok();
+        default_windows_cli_shim_path_from(local_app_data.as_deref(), user_profile.as_deref())
+    }
+
+    fn escape_batch_percent(raw: &str) -> String {
+        raw.replace('%', "%%")
+    }
+
+    pub fn format_windows_shim_content(sidecar_path: &Path) -> Result<String, String> {
+        let clean = clean_windows_path_display(sidecar_path);
+        if clean.is_empty() {
+            return Err("Bundled sidecar path is empty.".to_owned());
+        }
+        if clean.contains('\r') || clean.contains('\n') || clean.contains('\0') || clean.contains('"')
+        {
+            return Err(format!(
+                "Bundled sidecar path contains unsupported characters for cmd launcher: {clean}"
+            ));
+        }
+        let escaped = escape_batch_percent(&clean);
+        Ok(format!(
+            "@echo off\r\n{WINDOWS_SHIM_MARKER}\r\nrem DO NOT EDIT - Managed by Alibai Desktop\r\n{WINDOWS_SHIM_TARGET_PREFIX}{clean}\r\n\"{escaped}\" %*\r\nexit /b %ERRORLEVEL%\r\n"
+        ))
+    }
+
+    pub fn parse_windows_shim_content(raw: &str) -> WindowsShimContent {
+        let lines: Vec<&str> = raw.lines().map(|l| l.trim_end_matches('\r').trim()).collect();
+        let has_marker = lines.iter().any(|line| *line == WINDOWS_SHIM_MARKER);
+        if !has_marker {
+            return WindowsShimContent::Foreign;
+        }
+
+        let target = lines
+            .iter()
+            .find_map(|line| line.strip_prefix(WINDOWS_SHIM_TARGET_PREFIX))
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+
+        let Some(target_str) = target else {
+            return WindowsShimContent::ManagedCorrupted {
+                reason: "missing TARGET metadata line".to_owned(),
+            };
+        };
+
+        if !(Path::new(target_str).is_absolute() || is_windows_absolute_str(target_str)) {
+            return WindowsShimContent::ManagedCorrupted {
+                reason: "TARGET path is not absolute".to_owned(),
+            };
+        }
+
+        let expected_exec = format!("\"{}\" %*", escape_batch_percent(target_str));
+        let has_exec = lines.iter().any(|line| *line == expected_exec);
+        let has_exit = lines
+            .iter()
+            .any(|line| line.eq_ignore_ascii_case("exit /b %ERRORLEVEL%"));
+
+        if !has_exec || !has_exit {
+            return WindowsShimContent::ManagedCorrupted {
+                reason: "missing launcher execution or exit code line".to_owned(),
+            };
+        }
+
+        WindowsShimContent::ManagedValid {
+            target: target_str.to_owned(),
+        }
+    }
+
+    pub fn inspect_windows_shim(path: &Path) -> WindowsShimOnDisk {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => return WindowsShimOnDisk::Absent,
+            Err(err) => return WindowsShimOnDisk::Unreadable(err.to_string()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return WindowsShimOnDisk::NonRegular;
+        }
+        if meta.len() > MAX_SHIM_BYTES {
+            return WindowsShimOnDisk::Foreign;
+        }
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(err) => return WindowsShimOnDisk::Unreadable(err.to_string()),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        match parse_windows_shim_content(&text) {
+            WindowsShimContent::ManagedValid { target } => {
+                WindowsShimOnDisk::ManagedValid { target }
+            }
+            WindowsShimContent::ManagedCorrupted { reason } => {
+                WindowsShimOnDisk::ManagedCorrupted { reason }
+            }
+            WindowsShimContent::Foreign => WindowsShimOnDisk::Foreign,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn default_env_lookup(name: &str) -> Option<String> {
+        if let Ok(val) = std::env::var(name) {
+            return Some(val);
+        }
+        std::env::vars()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    }
+
+    pub fn expand_windows_env_vars<F>(raw: &str, lookup: &F) -> String
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(start) = rest.find('%') {
+            out.push_str(&rest[..start]);
+            let after_start = &rest[start + 1..];
+            if let Some(end) = after_start.find('%') {
+                let var_name = &after_start[..end];
+                if !var_name.is_empty() {
+                    if let Some(val) = lookup(var_name) {
+                        out.push_str(&val);
+                    } else {
+                        out.push('%');
+                        out.push_str(var_name);
+                        out.push('%');
+                    }
+                } else {
+                    out.push_str("%%");
+                }
+                rest = &after_start[end + 1..];
+            } else {
+                out.push_str(&rest[start..]);
+                return out;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    pub fn normalize_windows_path_for_compare<F>(raw: &str, lookup: &F) -> String
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let trimmed = raw.trim();
+        let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            trimmed
+        };
+        let expanded = expand_windows_env_vars(unquoted.trim(), lookup);
+        let stripped = strip_windows_verbatim_prefix(&expanded);
+        let replaced = stripped.replace('/', "\\");
+        let is_unc = replaced.starts_with(r"\\");
+        let mut collapsed = String::with_capacity(replaced.len());
+        let mut prev_slash = false;
+        for (idx, ch) in replaced.chars().enumerate() {
+            if ch == '\\' {
+                if is_unc && idx < 2 {
+                    collapsed.push('\\');
+                } else if !prev_slash {
+                    collapsed.push('\\');
+                }
+                prev_slash = true;
+            } else {
+                collapsed.push(ch);
+                prev_slash = false;
+            }
+        }
+        let mut normalized = collapsed;
+        while normalized.ends_with('\\') {
+            let bytes = normalized.as_bytes();
+            // Keep drive root `C:\` and UNC prefix `\\`
+            if (bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+                || normalized == r"\\"
+                || normalized == r"\"
+            {
+                break;
+            }
+            normalized.pop();
+        }
+        normalized.to_ascii_lowercase()
+    }
+
+    pub fn windows_path_contains_dir<F>(raw_path: &str, bin_dir: &Path, lookup: &F) -> bool
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let target_norm = normalize_windows_path_for_compare(&clean_windows_path_display(bin_dir), lookup);
+        if target_norm.is_empty() {
+            return false;
+        }
+        raw_path
+            .split(';')
+            .filter(|seg| !seg.trim().is_empty())
+            .any(|seg| normalize_windows_path_for_compare(seg, lookup) == target_norm)
+    }
+
+    pub fn windows_path_add_dir<F>(
+        raw_path: Option<&str>,
+        bin_dir: &Path,
+        lookup: &F,
+    ) -> (String, bool)
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let existing = raw_path.unwrap_or("");
+        if windows_path_contains_dir(existing, bin_dir, lookup) {
+            return (existing.to_owned(), false);
+        }
+        let entry = clean_windows_path_display(bin_dir);
+        if existing.trim().is_empty() {
+            return (entry, true);
+        }
+        if existing.ends_with(';') {
+            (format!("{existing}{entry}"), true)
+        } else {
+            (format!("{existing};{entry}"), true)
+        }
+    }
+
+    pub fn windows_path_remove_dir<F>(
+        raw_path: &str,
+        bin_dir: &Path,
+        lookup: &F,
+    ) -> (String, bool)
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let target_norm = normalize_windows_path_for_compare(&clean_windows_path_display(bin_dir), lookup);
+        if target_norm.is_empty() {
+            return (raw_path.to_owned(), false);
+        }
+        let mut kept: Vec<&str> = Vec::new();
+        let mut removed_any = false;
+        for seg in raw_path.split(';') {
+            if !seg.trim().is_empty() && normalize_windows_path_for_compare(seg, lookup) == target_norm {
+                removed_any = true;
+            } else {
+                kept.push(seg);
+            }
+        }
+        if !removed_any {
+            return (raw_path.to_owned(), false);
+        }
+        (kept.join(";"), true)
+    }
+
+    pub fn format_windows_manual_install_command(shim_path: &Path, sidecar_path: &Path) -> String {
+        let bin_dir = shim_path
+            .parent()
+            .map(clean_windows_path_display)
+            .unwrap_or_else(|| r"%LOCALAPPDATA%\Alibai\bin".to_owned());
+        let sidecar_clean = clean_windows_path_display(sidecar_path);
+        format!(
+            "New-Item -ItemType Directory -Force '{bin_dir}' | Out-Null; Set-Content -Path '{}' -Value \"@echo off`r`n{WINDOWS_SHIM_MARKER}`r`nrem TARGET: {sidecar_clean}`r`n`\"{sidecar_clean}`\" %*`r`nexit /b %ERRORLEVEL%\"",
+            clean_windows_path_display(shim_path)
+        )
+    }
+
+    fn classify_windows_external_cli(candidate: &Path) -> ExistingCliKind {
+        let lower = candidate.to_string_lossy().to_ascii_lowercase();
+        if lower.contains("\\npm\\")
+            || lower.contains("/npm/")
+            || lower.contains("node_modules\\alibai")
+            || lower.contains("node_modules/alibai")
+            || lower.contains("\\pnpm\\")
+            || lower.contains("\\yarn\\")
+            || lower.contains("\\volta\\")
+            || lower.contains("\\fnm\\")
+            || lower.contains("\\nvm\\")
+        {
+            return ExistingCliKind::Npm;
+        }
+        if let Ok(bytes) = fs::read(candidate) {
+            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+            if head.contains("node_modules\\alibai")
+                || head.contains("node_modules/alibai")
+                || (head.contains("node") && head.contains("cli.js"))
+            {
+                return ExistingCliKind::Npm;
+            }
+        }
+        ExistingCliKind::Other
+    }
+
+    fn detect_foreign_sibling_in_bin_dir(bin_dir: &Path, target_shim: &Path) -> Option<PathBuf> {
+        let target_name = target_shim
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "alibai.cmd".to_owned());
+        for candidate_name in WINDOWS_CLI_CANDIDATE_NAMES {
+            if candidate_name.eq_ignore_ascii_case(&target_name) {
+                continue;
+            }
+            let candidate = bin_dir.join(candidate_name);
+            if fs::symlink_metadata(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn scan_effective_path_for_external<F>(
+        machine_path: Option<&str>,
+        user_path: Option<&str>,
+        bin_dir: &Path,
+        lookup: &F,
+    ) -> (Option<PathBuf>, Option<PathBuf>)
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let bin_norm = normalize_windows_path_for_compare(&clean_windows_path_display(bin_dir), lookup);
+        let mut seen_dirs = HashSet::new();
+        let mut seen_our_bin = false;
+        let mut earlier_external: Option<PathBuf> = None;
+        let mut later_external: Option<PathBuf> = None;
+
+        for raw_segment in machine_path
+            .into_iter()
+            .flat_map(|p| p.split(';'))
+            .chain(user_path.into_iter().flat_map(|p| p.split(';')))
+        {
+            let trimmed = raw_segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_windows_path_for_compare(trimmed, lookup);
+            if norm.is_empty() || !seen_dirs.insert(norm.clone()) {
+                continue;
+            }
+            if norm == bin_norm {
+                seen_our_bin = true;
+                continue;
+            }
+            let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+                &trimmed[1..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
+            let expanded = expand_windows_env_vars(unquoted.trim(), lookup);
+            let dir_path = PathBuf::from(expanded);
+            for candidate_name in WINDOWS_CLI_CANDIDATE_NAMES {
+                let candidate = dir_path.join(candidate_name);
+                if fs::symlink_metadata(&candidate).is_ok() {
+                    if !seen_our_bin {
+                        if earlier_external.is_none() {
+                            earlier_external = Some(candidate);
+                        }
+                    } else if later_external.is_none() {
+                        later_external = Some(candidate);
+                    }
+                    break;
+                }
+            }
+        }
+
+        (earlier_external, later_external)
+    }
+
+    fn write_windows_shim_atomic(target_shim: &Path, sidecar_clean: &Path) -> Result<(), String> {
+        let bin_dir = target_shim.parent().ok_or_else(|| {
+            format!(
+                "CLI launcher path has no parent directory: {}",
+                clean_windows_path_display(target_shim)
+            )
+        })?;
+        if let Some(sibling) = detect_foreign_sibling_in_bin_dir(bin_dir, target_shim) {
+            return Err(format!(
+                "Refusing to install over conflicting command at {}",
+                clean_windows_path_display(&sibling)
+            ));
+        }
+        match inspect_windows_shim(target_shim) {
+            WindowsShimOnDisk::Foreign | WindowsShimOnDisk::NonRegular => {
+                return Err(format!(
+                    "Refusing to overwrite existing non-Alibai file at {}",
+                    clean_windows_path_display(target_shim)
+                ));
+            }
+            WindowsShimOnDisk::Unreadable(err) => {
+                return Err(format!(
+                    "Cannot inspect existing launcher at {}: {err}",
+                    clean_windows_path_display(target_shim)
+                ));
+            }
+            WindowsShimOnDisk::Absent
+            | WindowsShimOnDisk::ManagedValid { .. }
+            | WindowsShimOnDisk::ManagedCorrupted { .. } => {}
+        }
+
+        fs::create_dir_all(bin_dir).map_err(|err| {
+            format!(
+                "Failed to create CLI bin directory {}: {err}",
+                clean_windows_path_display(bin_dir)
+            )
+        })?;
+
+        let content = format_windows_shim_content(sidecar_clean)?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = bin_dir.join(format!(
+            ".alibai.cmd.tmp.{}.{nanos}",
+            std::process::id()
+        ));
+        fs::write(&tmp_path, content.as_bytes()).map_err(|err| {
+            format!(
+                "Failed to write temporary CLI launcher {}: {err}",
+                clean_windows_path_display(&tmp_path)
+            )
+        })?;
+
+        if let Err(err) = fs::rename(&tmp_path, target_shim) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to install CLI launcher at {}: {err}",
+                clean_windows_path_display(target_shim)
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn inspect_windows_cli_status_with_store<F>(
+        target_shim: &Path,
+        sidecar_bin: Option<&Path>,
+        store: &dyn WindowsUserPathStore,
+        receipt: Option<&CliInstallReceipt>,
+        probe_versions: bool,
+        lookup: &F,
+    ) -> CliStatus
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let link_display = clean_windows_path_display(target_shim);
+        let bin_dir = target_shim.parent().unwrap_or_else(|| Path::new(""));
+        let user_path_result = store.read_user_path();
+        let (user_path_raw, path_read_error) = match &user_path_result {
+            Ok(Some(v)) => (Some(v.raw.as_str()), None),
+            Ok(None) => (None, None),
+            Err(err) => (None, Some(err.clone())),
+        };
+        let in_path = user_path_raw
+            .is_some_and(|raw| windows_path_contains_dir(raw, bin_dir, lookup));
+        let machine_path = store.read_machine_path();
+
+        let (sidecar_canonical, bundled_version) =
+            match validate_bundled_sidecar(sidecar_bin, probe_versions) {
+                Ok(validated) => validated,
+                Err(reason) => {
+                    return CliStatus {
+                        status: CliStatusKind::SidecarMissing,
+                        link_path: link_display,
+                        target_path: None,
+                        bundled_path: None,
+                        bundled_version: None,
+                        active_version: None,
+                        cli_source: None,
+                        cli_scope: Some(CliInstallScope::User),
+                        managed_cli_path: None,
+                        managed_cli_version: None,
+                        metadata_needs_recovery: false,
+                        existing_path: None,
+                        existing_version: None,
+                        existing_kind: None,
+                        shadowed_path: None,
+                        path_conflict: false,
+                        can_replace_directly: false,
+                        is_legacy_outdated: false,
+                        requires_admin: false,
+                        is_admin_user: true,
+                        user_scope_available: false,
+                        user_scope_link_path: None,
+                        in_path,
+                        manual_install_command: format_windows_manual_install_command(
+                            target_shim,
+                            Path::new(r"alibai-sidecar.exe"),
+                        ),
+                        npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                        error: Some(reason),
+                    };
+                }
+            };
+
+        let sidecar_clean_str = clean_windows_path_display(&sidecar_canonical);
+        let sidecar_clean_path = PathBuf::from(&sidecar_clean_str);
+        let manual_cmd = format_windows_manual_install_command(target_shim, &sidecar_clean_path);
+
+        // 1. Check for foreign colliding binaries in the target bin directory (`alibai.exe`, `.bat`, `.com`).
+        if let Some(sibling) = detect_foreign_sibling_in_bin_dir(bin_dir, target_shim) {
+            let kind = classify_windows_external_cli(&sibling);
+            let existing_version = if probe_versions && kind == ExistingCliKind::Npm {
+                probe_cli_version(&sibling)
+            } else {
+                None
+            };
+            let status = match kind {
+                ExistingCliKind::Npm => CliStatusKind::ExistingNpm,
+                ExistingCliKind::Other | ExistingCliKind::BrokenAppSymlink => {
+                    CliStatusKind::ExistingOther
+                }
+            };
+            let sibling_display = clean_windows_path_display(&sibling);
+            return CliStatus {
+                status,
+                link_path: link_display,
+                target_path: None,
+                bundled_path: Some(sidecar_clean_str),
+                bundled_version,
+                active_version: existing_version.clone(),
+                cli_source: None,
+                cli_scope: Some(CliInstallScope::User),
+                managed_cli_path: None,
+                managed_cli_version: None,
+                metadata_needs_recovery: false,
+                existing_path: Some(sibling_display.clone()),
+                existing_version: existing_version.clone(),
+                existing_kind: Some(kind),
+                shadowed_path: None,
+                path_conflict: true,
+                can_replace_directly: false,
+                is_legacy_outdated: is_legacy_outdated_version(existing_version.as_deref()),
+                requires_admin: false,
+                is_admin_user: true,
+                user_scope_available: false,
+                user_scope_link_path: None,
+                in_path,
+                manual_install_command: manual_cmd,
+                npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                error: Some(format!(
+                    "Conflicting non-Alibai command found at {sibling_display}."
+                )),
+            };
+        }
+
+        // 2. Inspect target `alibai.cmd` slot non-destructively.
+        let shim_state = inspect_windows_shim(target_shim);
+        match &shim_state {
+            WindowsShimOnDisk::Foreign | WindowsShimOnDisk::NonRegular => {
+                let kind = if matches!(shim_state, WindowsShimOnDisk::Foreign) {
+                    classify_windows_external_cli(target_shim)
+                } else {
+                    ExistingCliKind::Other
+                };
+                let existing_version = if probe_versions && kind == ExistingCliKind::Npm {
+                    probe_cli_version(target_shim)
+                } else {
+                    None
+                };
+                let status = match kind {
+                    ExistingCliKind::Npm => CliStatusKind::ExistingNpm,
+                    ExistingCliKind::Other | ExistingCliKind::BrokenAppSymlink => {
+                        CliStatusKind::ExistingOther
+                    }
+                };
+                return CliStatus {
+                    status,
+                    link_path: link_display.clone(),
+                    target_path: None,
+                    bundled_path: Some(sidecar_clean_str),
+                    bundled_version,
+                    active_version: existing_version.clone(),
+                    cli_source: None,
+                    cli_scope: Some(CliInstallScope::User),
+                    managed_cli_path: None,
+                    managed_cli_version: None,
+                    metadata_needs_recovery: false,
+                    existing_path: Some(link_display.clone()),
+                    existing_version: existing_version.clone(),
+                    existing_kind: Some(kind),
+                    shadowed_path: None,
+                    path_conflict: true,
+                    can_replace_directly: false,
+                    is_legacy_outdated: is_legacy_outdated_version(existing_version.as_deref()),
+                    requires_admin: false,
+                    is_admin_user: true,
+                    user_scope_available: false,
+                    user_scope_link_path: None,
+                    in_path,
+                    manual_install_command: manual_cmd,
+                    npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                    error: Some(format!(
+                        "Existing non-Alibai entry found at {link_display}. Alibai will not overwrite it."
+                    )),
+                };
+            }
+            WindowsShimOnDisk::Unreadable(reason) => {
+                return CliStatus {
+                    status: CliStatusKind::BrokenSymlink,
+                    link_path: link_display,
+                    target_path: None,
+                    bundled_path: Some(sidecar_clean_str),
+                    bundled_version,
+                    active_version: None,
+                    cli_source: None,
+                    cli_scope: Some(CliInstallScope::User),
+                    managed_cli_path: None,
+                    managed_cli_version: None,
+                    metadata_needs_recovery: false,
+                    existing_path: None,
+                    existing_version: None,
+                    existing_kind: Some(ExistingCliKind::BrokenAppSymlink),
+                    shadowed_path: None,
+                    path_conflict: false,
+                    can_replace_directly: true,
+                    is_legacy_outdated: false,
+                    requires_admin: false,
+                    is_admin_user: true,
+                    user_scope_available: false,
+                    user_scope_link_path: None,
+                    in_path,
+                    manual_install_command: manual_cmd,
+                    npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                    error: Some(format!("Unable to read CLI launcher: {reason}")),
+                };
+            }
+            WindowsShimOnDisk::Absent
+            | WindowsShimOnDisk::ManagedValid { .. }
+            | WindowsShimOnDisk::ManagedCorrupted { .. } => {}
+        }
+
+        // 3. Scan effective Machine + User PATH for any external `alibai` command.
+        let (earlier_external, later_external) = scan_effective_path_for_external(
+            machine_path.as_deref(),
+            user_path_raw,
+            bin_dir,
+            lookup,
+        );
+
+        if let Some(ext) = earlier_external {
+            let kind = classify_windows_external_cli(&ext);
+            let existing_version = if probe_versions && kind == ExistingCliKind::Npm {
+                probe_cli_version(&ext)
+            } else {
+                None
+            };
+            let status = match kind {
+                ExistingCliKind::Npm => CliStatusKind::ExistingNpm,
+                ExistingCliKind::Other | ExistingCliKind::BrokenAppSymlink => {
+                    CliStatusKind::ExistingOther
+                }
+            };
+            let ext_display = clean_windows_path_display(&ext);
+            return CliStatus {
+                status,
+                link_path: link_display,
+                target_path: None,
+                bundled_path: Some(sidecar_clean_str),
+                bundled_version,
+                active_version: existing_version.clone(),
+                cli_source: None,
+                cli_scope: Some(CliInstallScope::User),
+                managed_cli_path: None,
+                managed_cli_version: None,
+                metadata_needs_recovery: false,
+                existing_path: Some(ext_display.clone()),
+                existing_version: existing_version.clone(),
+                existing_kind: Some(kind),
+                shadowed_path: None,
+                path_conflict: true,
+                can_replace_directly: false,
+                is_legacy_outdated: is_legacy_outdated_version(existing_version.as_deref()),
+                requires_admin: false,
+                is_admin_user: true,
+                user_scope_available: false,
+                user_scope_link_path: None,
+                in_path,
+                manual_install_command: manual_cmd,
+                npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                error: Some(format!(
+                    "Another 'alibai' command at {ext_display} takes precedence on PATH."
+                )),
+            };
+        }
+
+        let sidecar_norm = normalize_windows_path_for_compare(&sidecar_clean_str, lookup);
+        let receipt_matches_slot = receipt.is_some_and(|r| {
+            normalize_windows_path_for_compare(&r.link_path, lookup)
+                == normalize_windows_path_for_compare(&link_display, lookup)
+        });
+
+        match shim_state {
+            WindowsShimOnDisk::ManagedValid { target } => {
+                let target_norm = normalize_windows_path_for_compare(&target, lookup);
+                let target_exists = Path::new(&target).is_file();
+                let target_matches_sidecar = target_norm == sidecar_norm && target_exists;
+
+                if target_matches_sidecar && in_path {
+                    return CliStatus {
+                        status: CliStatusKind::InstalledBundled,
+                        link_path: link_display,
+                        target_path: Some(sidecar_clean_str.clone()),
+                        bundled_path: Some(sidecar_clean_str),
+                        bundled_version: bundled_version.clone(),
+                        active_version: bundled_version,
+                        cli_source: Some(CliSourceKind::Bundled),
+                        cli_scope: Some(CliInstallScope::User),
+                        managed_cli_path: None,
+                        managed_cli_version: None,
+                        metadata_needs_recovery: false,
+                        existing_path: None,
+                        existing_version: None,
+                        existing_kind: None,
+                        shadowed_path: later_external.map(|p| clean_windows_path_display(&p)),
+                        path_conflict: false,
+                        can_replace_directly: true,
+                        is_legacy_outdated: false,
+                        requires_admin: false,
+                        is_admin_user: true,
+                        user_scope_available: false,
+                        user_scope_link_path: None,
+                        in_path: true,
+                        manual_install_command: manual_cmd,
+                        npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                        error: None,
+                    };
+                }
+
+                let reason = if !target_matches_sidecar {
+                    format!(
+                        "Alibai CLI launcher points to a moved or outdated sidecar ({target}). Repair or reinstall to update it."
+                    )
+                } else if let Some(read_err) = path_read_error {
+                    format!("Failed to read user PATH from registry: {read_err}")
+                } else {
+                    "Alibai CLI launcher is present, but its bin directory is missing from your user PATH. Repair or reinstall to restore PATH.".to_owned()
+                };
+
+                CliStatus {
+                    status: CliStatusKind::BrokenSymlink,
+                    link_path: link_display,
+                    target_path: Some(target),
+                    bundled_path: Some(sidecar_clean_str),
+                    bundled_version,
+                    active_version: None,
+                    cli_source: None,
+                    cli_scope: Some(CliInstallScope::User),
+                    managed_cli_path: None,
+                    managed_cli_version: None,
+                    metadata_needs_recovery: false,
+                    existing_path: None,
+                    existing_version: None,
+                    existing_kind: Some(ExistingCliKind::BrokenAppSymlink),
+                    shadowed_path: None,
+                    path_conflict: false,
+                    can_replace_directly: true,
+                    is_legacy_outdated: false,
+                    requires_admin: false,
+                    is_admin_user: true,
+                    user_scope_available: false,
+                    user_scope_link_path: None,
+                    in_path,
+                    manual_install_command: manual_cmd,
+                    npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                    error: Some(reason),
+                }
+            }
+            WindowsShimOnDisk::ManagedCorrupted { reason } => CliStatus {
+                status: CliStatusKind::BrokenSymlink,
+                link_path: link_display,
+                target_path: None,
+                bundled_path: Some(sidecar_clean_str),
+                bundled_version,
+                active_version: None,
+                cli_source: None,
+                cli_scope: Some(CliInstallScope::User),
+                managed_cli_path: None,
+                managed_cli_version: None,
+                metadata_needs_recovery: false,
+                existing_path: None,
+                existing_version: None,
+                existing_kind: Some(ExistingCliKind::BrokenAppSymlink),
+                shadowed_path: None,
+                path_conflict: false,
+                can_replace_directly: true,
+                is_legacy_outdated: false,
+                requires_admin: false,
+                is_admin_user: true,
+                user_scope_available: false,
+                user_scope_link_path: None,
+                in_path,
+                manual_install_command: manual_cmd,
+                npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                error: Some(format!(
+                    "Alibai CLI launcher is corrupted ({reason}). Repair or reinstall to restore it."
+                )),
+            },
+            WindowsShimOnDisk::Absent => {
+                if in_path || receipt_matches_slot {
+                    return CliStatus {
+                        status: CliStatusKind::BrokenSymlink,
+                        link_path: link_display,
+                        target_path: None,
+                        bundled_path: Some(sidecar_clean_str),
+                        bundled_version,
+                        active_version: None,
+                        cli_source: None,
+                        cli_scope: Some(CliInstallScope::User),
+                        managed_cli_path: None,
+                        managed_cli_version: None,
+                        metadata_needs_recovery: false,
+                        existing_path: None,
+                        existing_version: None,
+                        existing_kind: Some(ExistingCliKind::BrokenAppSymlink),
+                        shadowed_path: None,
+                        path_conflict: false,
+                        can_replace_directly: true,
+                        is_legacy_outdated: false,
+                        requires_admin: false,
+                        is_admin_user: true,
+                        user_scope_available: false,
+                        user_scope_link_path: None,
+                        in_path,
+                        manual_install_command: manual_cmd,
+                        npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                        error: Some(
+                            "Alibai CLI PATH entry or receipt exists, but alibai.cmd is missing. Repair, reinstall, or uninstall to recover."
+                                .to_owned(),
+                        ),
+                    };
+                }
+                CliStatus {
+                    status: CliStatusKind::NotInstalled,
+                    link_path: link_display,
+                    target_path: None,
+                    bundled_path: Some(sidecar_clean_str),
+                    bundled_version,
+                    active_version: None,
+                    cli_source: None,
+                    cli_scope: Some(CliInstallScope::User),
+                    managed_cli_path: None,
+                    managed_cli_version: None,
+                    metadata_needs_recovery: false,
+                    existing_path: None,
+                    existing_version: None,
+                    existing_kind: None,
+                    shadowed_path: None,
+                    path_conflict: false,
+                    can_replace_directly: true,
+                    is_legacy_outdated: false,
+                    requires_admin: false,
+                    is_admin_user: true,
+                    user_scope_available: false,
+                    user_scope_link_path: None,
+                    in_path: false,
+                    manual_install_command: manual_cmd,
+                    npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
+                    error: path_read_error,
+                }
+            }
+            WindowsShimOnDisk::Foreign
+            | WindowsShimOnDisk::NonRegular
+            | WindowsShimOnDisk::Unreadable(_) => unreachable!(),
+        }
+    }
+
+    pub fn install_windows_cli_with_store<F>(
+        target_shim: &Path,
+        sidecar_bin: Option<&Path>,
+        store: &dyn WindowsUserPathStore,
+        receipt_path: Option<&Path>,
+        options: CliInstallOptions,
+        probe_versions: bool,
+        lookup: &F,
+    ) -> CliActionResult
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
+        let initial = inspect_windows_cli_status_with_store(
+            target_shim,
+            sidecar_bin,
+            store,
+            receipt.as_ref(),
+            probe_versions,
+            lookup,
+        );
+
+        match initial.status {
+            CliStatusKind::SidecarMissing => {
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::SidecarMissing,
+                    message: initial.error.clone(),
+                    status: initial,
+                    manual_command: None,
+                };
+            }
+            CliStatusKind::ExistingNpm | CliStatusKind::ExistingOther => {
+                let outcome = if initial.path_conflict {
+                    CliActionOutcomeKind::PathConflict
+                } else {
+                    CliActionOutcomeKind::ExistingCommandFound
+                };
+                return CliActionResult {
+                    outcome,
+                    message: initial.error.clone().or_else(|| {
+                        Some(
+                            "Existing non-Alibai 'alibai' command found; Alibai did not overwrite it."
+                                .to_owned(),
+                        )
+                    }),
+                    status: initial,
+                    manual_command: None,
+                };
+            }
+            CliStatusKind::InstalledBundled | CliStatusKind::InstalledStandalone => {
+                if let (Some(rpath), Some(bundled)) = (receipt_path, initial.bundled_path.as_deref())
+                {
+                    let _ = save_cli_install_receipt_to_path(rpath, target_shim, Path::new(bundled));
+                }
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::AlreadyInstalled,
+                    status: initial,
+                    manual_command: None,
+                    message: None,
+                };
+            }
+            CliStatusKind::NotInstalled | CliStatusKind::BrokenSymlink => {}
+        }
+
+        let was_repair = initial.status == CliStatusKind::BrokenSymlink || options.repair_only;
+        let Some(bundled_path_str) = initial.bundled_path.as_deref() else {
+            return CliActionResult {
+                outcome: CliActionOutcomeKind::SidecarMissing,
+                message: Some("Bundled sidecar path could not be resolved.".to_owned()),
+                status: initial,
+                manual_command: None,
+            };
+        };
+        let sidecar_clean = PathBuf::from(bundled_path_str);
+
+        if let Err(err) = write_windows_shim_atomic(target_shim, &sidecar_clean) {
+            let refreshed = inspect_windows_cli_status_with_store(
+                target_shim,
+                sidecar_bin,
+                store,
+                receipt.as_ref(),
+                probe_versions,
+                lookup,
+            );
+            let outcome = if matches!(
+                refreshed.status,
+                CliStatusKind::ExistingNpm | CliStatusKind::ExistingOther
+            ) {
+                CliActionOutcomeKind::PathConflict
+            } else {
+                CliActionOutcomeKind::Failed
+            };
+            return CliActionResult {
+                outcome,
+                status: refreshed,
+                manual_command: None,
+                message: Some(err),
+            };
+        }
+
+        if let Some(rpath) = receipt_path {
+            let _ = save_cli_install_receipt_to_path(rpath, target_shim, &sidecar_clean);
+        }
+
+        let bin_dir = target_shim.parent().unwrap_or_else(|| Path::new(""));
+        let current_path = match store.read_user_path() {
+            Ok(v) => v,
+            Err(err) => {
+                let updated_receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
+                let refreshed = inspect_windows_cli_status_with_store(
+                    target_shim,
+                    sidecar_bin,
+                    store,
+                    updated_receipt.as_ref(),
+                    probe_versions,
+                    lookup,
+                );
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::Failed,
+                    status: refreshed,
+                    manual_command: Some(initial.manual_install_command),
+                    message: Some(format!(
+                        "Wrote CLI launcher, but failed to read user PATH: {err}"
+                    )),
+                };
+            }
+        };
+
+        let (next_raw, changed) = windows_path_add_dir(
+            current_path.as_ref().map(|v| v.raw.as_str()),
+            bin_dir,
+            lookup,
+        );
+        if changed {
+            let is_expand_sz = current_path.as_ref().map(|v| v.is_expand_sz).unwrap_or(true);
+            if let Err(err) = store.write_user_path(&WindowsRegistryPathValue {
+                raw: next_raw,
+                is_expand_sz,
+            }) {
+                let updated_receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
+                let refreshed = inspect_windows_cli_status_with_store(
+                    target_shim,
+                    sidecar_bin,
+                    store,
+                    updated_receipt.as_ref(),
+                    probe_versions,
+                    lookup,
+                );
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::Failed,
+                    status: refreshed,
+                    manual_command: Some(initial.manual_install_command),
+                    message: Some(format!(
+                        "Wrote CLI launcher, but failed to update user PATH: {err}"
+                    )),
+                };
+            }
+            store.broadcast_change();
+        }
+
+        let updated_receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
+        let updated = inspect_windows_cli_status_with_store(
+            target_shim,
+            sidecar_bin,
+            store,
+            updated_receipt.as_ref(),
+            probe_versions,
+            lookup,
+        );
+        if updated.status == CliStatusKind::InstalledBundled && updated.in_path {
+            CliActionResult {
+                outcome: if was_repair {
+                    CliActionOutcomeKind::Repaired
+                } else {
+                    CliActionOutcomeKind::Installed
+                },
+                status: updated,
+                manual_command: None,
+                message: None,
+            }
+        } else {
+            CliActionResult {
+                outcome: CliActionOutcomeKind::Failed,
+                message: updated
+                    .error
+                    .clone()
+                    .or_else(|| Some("CLI installation could not be verified.".to_owned())),
+                status: updated,
+                manual_command: Some(initial.manual_install_command),
+            }
+        }
+    }
+
+    pub fn uninstall_windows_cli_with_store<F>(
+        target_shim: &Path,
+        sidecar_bin: Option<&Path>,
+        store: &dyn WindowsUserPathStore,
+        receipt_path: Option<&Path>,
+        probe_versions: bool,
+        lookup: &F,
+    ) -> CliUninstallResult
+    where
+        F: Fn(&str) -> Option<String> + ?Sized,
+    {
+        let mut removed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut failed = Vec::new();
+        let link_display = clean_windows_path_display(target_shim);
+        let bin_dir = target_shim.parent().unwrap_or_else(|| Path::new(""));
+
+        let mut foreign_owns_bin_dir = false;
+        let mut shim_removed_or_absent = false;
+
+        match inspect_windows_shim(target_shim) {
+            WindowsShimOnDisk::ManagedValid { target } => match fs::remove_file(target_shim) {
+                Ok(()) => {
+                    shim_removed_or_absent = true;
+                    removed.push(CliCleanupRemovedItem {
+                        path: link_display.clone(),
+                        target: Some(target),
+                    });
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    shim_removed_or_absent = true;
+                }
+                Err(err) => {
+                    failed.push(CliCleanupFailedItem {
+                        path: link_display.clone(),
+                        code: if err.kind() == ErrorKind::PermissionDenied {
+                            "permission_denied".to_owned()
+                        } else {
+                            "failed".to_owned()
+                        },
+                        error: err.to_string(),
+                        manual_command: Some(format!("del /f \"{link_display}\"")),
+                    });
+                }
+            },
+            WindowsShimOnDisk::ManagedCorrupted { .. } => match fs::remove_file(target_shim) {
+                Ok(()) => {
+                    shim_removed_or_absent = true;
+                    removed.push(CliCleanupRemovedItem {
+                        path: link_display.clone(),
+                        target: None,
+                    });
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    shim_removed_or_absent = true;
+                }
+                Err(err) => {
+                    failed.push(CliCleanupFailedItem {
+                        path: link_display.clone(),
+                        code: if err.kind() == ErrorKind::PermissionDenied {
+                            "permission_denied".to_owned()
+                        } else {
+                            "failed".to_owned()
+                        },
+                        error: err.to_string(),
+                        manual_command: Some(format!("del /f \"{link_display}\"")),
+                    });
+                }
+            },
+            WindowsShimOnDisk::Foreign => {
+                foreign_owns_bin_dir = true;
+                let reason = match classify_windows_external_cli(target_shim) {
+                    ExistingCliKind::Npm => CliCleanupItemReason::SeparateNpmCli,
+                    ExistingCliKind::Other | ExistingCliKind::BrokenAppSymlink => {
+                        CliCleanupItemReason::SeparateOtherCli
+                    }
+                };
+                skipped.push(CliCleanupSkippedItem {
+                    path: link_display.clone(),
+                    target: None,
+                    reason,
+                });
+            }
+            WindowsShimOnDisk::NonRegular => {
+                foreign_owns_bin_dir = true;
+                skipped.push(CliCleanupSkippedItem {
+                    path: link_display.clone(),
+                    target: None,
+                    reason: CliCleanupItemReason::OwnershipUncertain,
+                });
+            }
+            WindowsShimOnDisk::Unreadable(err) => {
+                failed.push(CliCleanupFailedItem {
+                    path: link_display.clone(),
+                    code: "failed".to_owned(),
+                    error: err,
+                    manual_command: None,
+                });
+            }
+            WindowsShimOnDisk::Absent => {
+                shim_removed_or_absent = true;
+            }
+        }
+
+        if let Some(sibling) = detect_foreign_sibling_in_bin_dir(bin_dir, target_shim) {
+            foreign_owns_bin_dir = true;
+            let reason = match classify_windows_external_cli(&sibling) {
+                ExistingCliKind::Npm => CliCleanupItemReason::SeparateNpmCli,
+                ExistingCliKind::Other | ExistingCliKind::BrokenAppSymlink => {
+                    CliCleanupItemReason::SeparateOtherCli
+                }
+            };
+            skipped.push(CliCleanupSkippedItem {
+                path: clean_windows_path_display(&sibling),
+                target: None,
+                reason,
+            });
+        }
+
+        if !foreign_owns_bin_dir && failed.is_empty() {
+            match store.read_user_path() {
+                Ok(Some(val)) => {
+                    let (next_raw, changed) = windows_path_remove_dir(&val.raw, bin_dir, lookup);
+                    if changed {
+                        match store.write_user_path(&WindowsRegistryPathValue {
+                            raw: next_raw,
+                            is_expand_sz: val.is_expand_sz,
+                        }) {
+                            Ok(()) => {
+                                store.broadcast_change();
+                                if removed.is_empty() {
+                                    removed.push(CliCleanupRemovedItem {
+                                        path: format!(
+                                            "HKCU\\Environment\\Path ({})",
+                                            clean_windows_path_display(bin_dir)
+                                        ),
+                                        target: None,
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                failed.push(CliCleanupFailedItem {
+                                    path: "HKCU\\Environment\\Path".to_owned(),
+                                    code: "failed".to_owned(),
+                                    error: err,
+                                    manual_command: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    failed.push(CliCleanupFailedItem {
+                        path: "HKCU\\Environment\\Path".to_owned(),
+                        code: "failed".to_owned(),
+                        error: err,
+                        manual_command: None,
+                    });
+                }
+            }
+        }
+
+        if shim_removed_or_absent && !foreign_owns_bin_dir && failed.is_empty() {
+            if let Some(rpath) = receipt_path {
+                if fs::symlink_metadata(rpath).is_ok() {
+                    let _ = fs::remove_file(rpath);
+                }
+            }
+            // Remove empty bin directory only (never remove_dir_all).
+            let _ = fs::remove_dir(bin_dir);
+        }
+
+        let updated_receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
+        let status = inspect_windows_cli_status_with_store(
+            target_shim,
+            sidecar_bin,
+            store,
+            updated_receipt.as_ref(),
+            probe_versions,
+            lookup,
+        );
+        let already_absent = removed.is_empty() && skipped.is_empty() && failed.is_empty();
+
+        CliUninstallResult {
+            removed,
+            skipped,
+            failed,
+            already_absent,
+            status,
+        }
+    }
+
+    #[cfg(windows)]
+    mod win32_registry {
+        use super::{WindowsRegistryPathValue, WindowsUserPathStore};
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+
+        type HKEY = *mut c_void;
+
+        const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
+        const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
+        const KEY_QUERY_VALUE: u32 = 0x0001;
+        const KEY_SET_VALUE: u32 = 0x0002;
+        const REG_SZ: u32 = 1;
+        const REG_EXPAND_SZ: u32 = 2;
+        const ERROR_SUCCESS: i32 = 0;
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        const ERROR_MORE_DATA: i32 = 234;
+        const HWND_BROADCAST: *mut c_void = 0xffffusize as *mut c_void;
+        const WM_SETTINGCHANGE: u32 = 0x001A;
+        const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                hkey: HKEY,
+                lp_sub_key: *const u16,
+                ul_options: u32,
+                sam_desired: u32,
+                phk_result: *mut HKEY,
+            ) -> i32;
+
+            fn RegCreateKeyExW(
+                hkey: HKEY,
+                lp_sub_key: *const u16,
+                reserved: u32,
+                lp_class: *const u16,
+                dw_options: u32,
+                sam_desired: u32,
+                lp_security_attributes: *const c_void,
+                phk_result: *mut HKEY,
+                lpdw_disposition: *mut u32,
+            ) -> i32;
+
+            fn RegQueryValueExW(
+                hkey: HKEY,
+                lp_value_name: *const u16,
+                lp_reserved: *const u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+
+            fn RegSetValueExW(
+                hkey: HKEY,
+                lp_value_name: *const u16,
+                reserved: u32,
+                dw_type: u32,
+                lp_data: *const u8,
+                cb_data: u32,
+            ) -> i32;
+
+            fn RegCloseKey(hkey: HKEY) -> i32;
+
+            #[cfg(test)]
+            fn RegDeleteValueW(hkey: HKEY, lp_value_name: *const u16) -> i32;
+
+            #[cfg(test)]
+            fn RegDeleteTreeW(hkey: HKEY, lp_sub_key: *const u16) -> i32;
+        }
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn SendMessageTimeoutW(
+                hwnd: *mut c_void,
+                msg: u32,
+                wparam: usize,
+                lparam: isize,
+                fu_flags: u32,
+                u_timeout: u32,
+                lpdw_result: *mut usize,
+            ) -> isize;
+        }
+
+        #[cfg(test)]
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ExpandEnvironmentStringsW(
+                lp_src: *const u16,
+                lp_dst: *mut u16,
+                n_size: u32,
+            ) -> u32;
+        }
+
+        struct RegKeyGuard(HKEY);
+
+        impl Drop for RegKeyGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` is an open registry key handle owned by this guard.
+                    unsafe {
+                        RegCloseKey(self.0);
+                    }
+                }
+            }
+        }
+
+        fn to_wide_nul(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        fn read_reg_path_value(
+            root: HKEY,
+            subkey: &str,
+            value_name: &str,
+        ) -> Result<Option<WindowsRegistryPathValue>, String> {
+            let subkey_w = to_wide_nul(subkey);
+            let mut hkey: HKEY = null_mut();
+            // SAFETY: `subkey_w` is NUL-terminated UTF-16; `hkey` is a valid out-pointer.
+            let open_rc = unsafe {
+                RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey)
+            };
+            if open_rc == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if open_rc != ERROR_SUCCESS {
+                return Err(format!("RegOpenKeyExW({subkey}) failed with code {open_rc}"));
+            }
+            let _guard = RegKeyGuard(hkey);
+
+            let val_w = to_wide_nul(value_name);
+            let mut reg_type: u32 = 0;
+            let mut byte_len: u32 = 0;
+            // SAFETY: Querying required buffer size with null data pointer.
+            let size_rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    null(),
+                    &mut reg_type,
+                    null_mut(),
+                    &mut byte_len,
+                )
+            };
+            if size_rc == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if size_rc != ERROR_SUCCESS {
+                return Err(format!(
+                    "RegQueryValueExW({subkey}\\{value_name}) size query failed with code {size_rc}"
+                ));
+            }
+            if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
+                return Err(format!(
+                    "Unexpected registry value type {reg_type} for {subkey}\\{value_name}"
+                ));
+            }
+
+            let mut buf = vec![0u8; byte_len as usize];
+            loop {
+                let mut out_len = buf.len() as u32;
+                // SAFETY: `buf` has capacity `out_len` bytes.
+                let rc = unsafe {
+                    RegQueryValueExW(
+                        hkey,
+                        val_w.as_ptr(),
+                        null(),
+                        &mut reg_type,
+                        buf.as_mut_ptr(),
+                        &mut out_len,
+                    )
+                };
+                if rc == ERROR_MORE_DATA {
+                    buf.resize(out_len as usize, 0);
+                    continue;
+                }
+                if rc != ERROR_SUCCESS {
+                    return Err(format!(
+                        "RegQueryValueExW({subkey}\\{value_name}) failed with code {rc}"
+                    ));
+                }
+                buf.truncate(out_len as usize);
+                break;
+            }
+
+            let mut wide: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            while wide.last() == Some(&0) {
+                wide.pop();
+            }
+            let raw = String::from_utf16_lossy(&wide);
+            Ok(Some(WindowsRegistryPathValue {
+                raw,
+                is_expand_sz: reg_type == REG_EXPAND_SZ,
+            }))
+        }
+
+        fn write_reg_path_value(
+            root: HKEY,
+            subkey: &str,
+            value_name: &str,
+            value: &WindowsRegistryPathValue,
+        ) -> Result<(), String> {
+            let subkey_w = to_wide_nul(subkey);
+            let mut hkey: HKEY = null_mut();
+            let mut disposition: u32 = 0;
+            // SAFETY: `subkey_w` is NUL-terminated UTF-16; out pointers are valid.
+            let create_rc = unsafe {
+                RegCreateKeyExW(
+                    root,
+                    subkey_w.as_ptr(),
+                    0,
+                    null(),
+                    0,
+                    KEY_SET_VALUE,
+                    null(),
+                    &mut hkey,
+                    &mut disposition,
+                )
+            };
+            if create_rc != ERROR_SUCCESS {
+                return Err(format!(
+                    "RegCreateKeyExW({subkey}) failed with code {create_rc}"
+                ));
+            }
+            let _guard = RegKeyGuard(hkey);
+
+            let val_w = to_wide_nul(value_name);
+            let data_wide = to_wide_nul(&value.raw);
+            let mut data_bytes = Vec::with_capacity(data_wide.len() * 2);
+            for unit in data_wide {
+                data_bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            let reg_type = if value.is_expand_sz {
+                REG_EXPAND_SZ
+            } else {
+                REG_SZ
+            };
+            // SAFETY: `data_bytes` contains a valid NUL-terminated UTF-16 string of length `data_bytes.len()`.
+            let set_rc = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    0,
+                    reg_type,
+                    data_bytes.as_ptr(),
+                    data_bytes.len() as u32,
+                )
+            };
+            if set_rc != ERROR_SUCCESS {
+                return Err(format!(
+                    "RegSetValueExW({subkey}\\{value_name}) failed with code {set_rc}"
+                ));
+            }
+            Ok(())
+        }
+
+        pub struct HkcuPathStore {
+            subkey: String,
+            broadcast: bool,
+        }
+
+        impl HkcuPathStore {
+            pub fn live() -> Self {
+                Self {
+                    subkey: "Environment".to_owned(),
+                    broadcast: true,
+                }
+            }
+
+            #[cfg(test)]
+            pub fn isolated(subkey: impl Into<String>) -> Self {
+                Self {
+                    subkey: subkey.into(),
+                    broadcast: false,
+                }
+            }
+
+            #[cfg(test)]
+            pub fn delete_value_for_test(&self) {
+                let subkey_w = to_wide_nul(&self.subkey);
+                let mut hkey: HKEY = null_mut();
+                // SAFETY: Valid NUL-terminated UTF-16 subkey.
+                let rc = unsafe {
+                    RegOpenKeyExW(
+                        HKEY_CURRENT_USER,
+                        subkey_w.as_ptr(),
+                        0,
+                        KEY_SET_VALUE,
+                        &mut hkey,
+                    )
+                };
+                if rc == ERROR_SUCCESS {
+                    let _guard = RegKeyGuard(hkey);
+                    let val_w = to_wide_nul("Path");
+                    // SAFETY: Valid open key handle and NUL-terminated value name.
+                    unsafe {
+                        RegDeleteValueW(hkey, val_w.as_ptr());
+                    }
+                }
+            }
+
+            #[cfg(test)]
+            pub fn delete_isolated_subkey(&self) {
+                if self.subkey.eq_ignore_ascii_case("Environment") {
+                    return;
+                }
+                let subkey_w = to_wide_nul(&self.subkey);
+                // SAFETY: Valid NUL-terminated UTF-16 test subkey under HKCU.
+                unsafe {
+                    RegDeleteTreeW(HKEY_CURRENT_USER, subkey_w.as_ptr());
+                }
+            }
+        }
+
+        impl WindowsUserPathStore for HkcuPathStore {
+            fn read_user_path(&self) -> Result<Option<WindowsRegistryPathValue>, String> {
+                read_reg_path_value(HKEY_CURRENT_USER, &self.subkey, "Path")
+            }
+
+            fn write_user_path(&self, value: &WindowsRegistryPathValue) -> Result<(), String> {
+                write_reg_path_value(HKEY_CURRENT_USER, &self.subkey, "Path", value)
+            }
+
+            fn broadcast_change(&self) {
+                if !self.broadcast {
+                    return;
+                }
+                let env_w = to_wide_nul("Environment");
+                let mut result: usize = 0;
+                // SAFETY: `env_w` is a valid NUL-terminated UTF-16 string for the duration of the broadcast.
+                unsafe {
+                    SendMessageTimeoutW(
+                        HWND_BROADCAST,
+                        WM_SETTINGCHANGE,
+                        0,
+                        env_w.as_ptr() as isize,
+                        SMTO_ABORTIFHUNG,
+                        5000,
+                        &mut result,
+                    );
+                }
+            }
+
+            fn read_machine_path(&self) -> Option<String> {
+                read_reg_path_value(
+                    HKEY_LOCAL_MACHINE,
+                    r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                    "Path",
+                )
+                .ok()
+                .flatten()
+                .map(|v| v.raw)
+            }
+        }
+
+        #[cfg(test)]
+        pub fn expand_windows_env_win32(raw: &str) -> String {
+            let src_w = to_wide_nul(raw);
+            // SAFETY: Query required output length in UTF-16 code units.
+            let needed = unsafe { ExpandEnvironmentStringsW(src_w.as_ptr(), null_mut(), 0) };
+            if needed == 0 {
+                return raw.to_owned();
+            }
+            let mut dst = vec![0u16; needed as usize];
+            // SAFETY: `dst` has length `needed`.
+            let written = unsafe {
+                ExpandEnvironmentStringsW(src_w.as_ptr(), dst.as_mut_ptr(), needed)
+            };
+            if written == 0 {
+                return raw.to_owned();
+            }
+            while dst.last() == Some(&0) {
+                dst.pop();
+            }
+            String::from_utf16_lossy(&dst)
+        }
+    }
+
+    #[cfg(windows)]
+    pub use win32_registry::HkcuPathStore;
+    #[cfg(all(windows, test))]
+    pub use win32_registry::expand_windows_env_win32;
+
+    #[cfg(windows)]
+    pub fn inspect_current_windows_cli_status(probe_versions: bool) -> CliStatus {
+        let target_shim = configured_target_link_path();
+        let sidecar = resolve_sidecar_path().ok();
+        let receipt = cli_install_receipt_path()
+            .as_deref()
+            .and_then(load_cli_install_receipt_from_path);
+        let store = HkcuPathStore::live();
+        inspect_windows_cli_status_with_store(
+            &target_shim,
+            sidecar.as_deref(),
+            &store,
+            receipt.as_ref(),
+            probe_versions,
+            &default_env_lookup,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn install_current_windows_cli(options: CliInstallOptions) -> CliActionResult {
+        let target_shim = configured_target_link_path();
+        let sidecar = resolve_sidecar_path().ok();
+        let receipt_path = cli_install_receipt_path();
+        let store = HkcuPathStore::live();
+        install_windows_cli_with_store(
+            &target_shim,
+            sidecar.as_deref(),
+            &store,
+            receipt_path.as_deref(),
+            options,
+            true,
+            &default_env_lookup,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn uninstall_current_windows_cli() -> CliUninstallResult {
+        let target_shim = configured_target_link_path();
+        let sidecar = resolve_sidecar_path().ok();
+        let receipt_path = cli_install_receipt_path();
+        let store = HkcuPathStore::live();
+        uninstall_windows_cli_with_store(
+            &target_shim,
+            sidecar.as_deref(),
+            &store,
+            receipt_path.as_deref(),
+            true,
+            &default_env_lookup,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -10792,5 +12620,819 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    mod windows_cli_tests {
+        use super::windows_cli::*;
+        use super::*;
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+
+        fn make_win_test_dir(prefix: &str) -> PathBuf {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "alibai-win-cli-test-{prefix}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn create_mock_sidecar(path: &Path) {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, b"mock-sidecar-binary").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        struct MockWindowsPathStore {
+            user_path: RefCell<Option<WindowsRegistryPathValue>>,
+            machine_path: RefCell<Option<String>>,
+            fail_next_write: Cell<bool>,
+            fail_reads: Cell<bool>,
+            write_count: Cell<usize>,
+            broadcast_count: Cell<usize>,
+        }
+
+        impl MockWindowsPathStore {
+            fn new(user_path: Option<WindowsRegistryPathValue>, machine_path: Option<&str>) -> Self {
+                Self {
+                    user_path: RefCell::new(user_path),
+                    machine_path: RefCell::new(machine_path.map(str::to_owned)),
+                    fail_next_write: Cell::new(false),
+                    fail_reads: Cell::new(false),
+                    write_count: Cell::new(0),
+                    broadcast_count: Cell::new(0),
+                }
+            }
+
+            fn current_user_path(&self) -> Option<WindowsRegistryPathValue> {
+                self.user_path.borrow().clone()
+            }
+        }
+
+        impl WindowsUserPathStore for MockWindowsPathStore {
+            fn read_user_path(&self) -> Result<Option<WindowsRegistryPathValue>, String> {
+                if self.fail_reads.get() {
+                    return Err("Simulated registry read failure".to_owned());
+                }
+                Ok(self.user_path.borrow().clone())
+            }
+
+            fn write_user_path(&self, value: &WindowsRegistryPathValue) -> Result<(), String> {
+                if self.fail_next_write.replace(false) {
+                    return Err("Simulated HKCU\\Environment\\Path write failure".to_owned());
+                }
+                *self.user_path.borrow_mut() = Some(value.clone());
+                self.write_count.set(self.write_count.get() + 1);
+                Ok(())
+            }
+
+            fn broadcast_change(&self) {
+                self.broadcast_count.set(self.broadcast_count.get() + 1);
+            }
+
+            fn read_machine_path(&self) -> Option<String> {
+                self.machine_path.borrow().clone()
+            }
+        }
+
+        #[test]
+        fn windows_default_path_and_shim_formatting_roundtrip() {
+            let p1 = default_windows_cli_shim_path_from(
+                Some(r"C:\Users\Alice\AppData\Local"),
+                Some(r"C:\Users\Alice"),
+            );
+            assert_eq!(
+                p1.to_string_lossy().replace('/', "\\"),
+                r"C:\Users\Alice\AppData\Local\Alibai\bin\alibai.cmd"
+            );
+
+            let p2 = default_windows_cli_shim_path_from(None, Some(r"C:\Users\Bob"));
+            assert_eq!(
+                p2.to_string_lossy().replace('/', "\\"),
+                r"C:\Users\Bob\AppData\Local\Alibai\bin\alibai.cmd"
+            );
+
+            assert_eq!(
+                strip_windows_verbatim_prefix(r"\\?\C:\Program Files\Alibai\alibai-sidecar.exe"),
+                r"C:\Program Files\Alibai\alibai-sidecar.exe"
+            );
+            assert_eq!(
+                strip_windows_verbatim_prefix(r"\\?\UNC\server\share\alibai-sidecar.exe"),
+                r"\\server\share\alibai-sidecar.exe"
+            );
+
+            let sidecar = Path::new(r"\\?\C:\Users\A & B (100%)\AppData\Local\Programs\Alibai\alibai-sidecar.exe");
+            let content = format_windows_shim_content(sidecar).unwrap();
+            assert!(content.contains(WINDOWS_SHIM_MARKER));
+            assert!(content.contains("\r\n"));
+            assert!(!content.contains(r"\\?\"));
+            assert!(content.contains(
+                "\"C:\\Users\\A & B (100%%)\\AppData\\Local\\Programs\\Alibai\\alibai-sidecar.exe\" %*"
+            ));
+            assert_eq!(
+                parse_windows_shim_content(&content),
+                WindowsShimContent::ManagedValid {
+                    target: r"C:\Users\A & B (100%)\AppData\Local\Programs\Alibai\alibai-sidecar.exe"
+                        .to_owned(),
+                }
+            );
+
+            assert_eq!(
+                parse_windows_shim_content("@echo off\r\necho third-party tool\r\n"),
+                WindowsShimContent::Foreign
+            );
+            assert!(matches!(
+                parse_windows_shim_content("@echo off\r\nrem ALIBAI-MANAGED-CLI-SHIM v1\r\n"),
+                WindowsShimContent::ManagedCorrupted { .. }
+            ));
+        }
+
+        #[test]
+        fn windows_path_add_remove_preserves_existing_entries_and_normalizes_case_and_env() {
+            let mut env = HashMap::new();
+            env.insert("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local");
+            env.insert("USERPROFILE", r"C:\Users\Alice");
+            let lookup = |k: &str| {
+                env.iter()
+                    .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                    .map(|(_, v)| (*v).to_owned())
+            };
+
+            let bin_dir = Path::new(r"C:\Users\Alice\AppData\Local\Alibai\bin");
+            let initial = r"%USERPROFILE%\.cargo\bin;C:\Tools\My Dir\;D:\SDK\bin";
+
+            let (added, changed) = windows_path_add_dir(Some(initial), bin_dir, &lookup);
+            assert!(changed);
+            assert_eq!(
+                added,
+                r"%USERPROFILE%\.cargo\bin;C:\Tools\My Dir\;D:\SDK\bin;C:\Users\Alice\AppData\Local\Alibai\bin"
+            );
+
+            // Re-adding with different case, trailing slash, or %LOCALAPPDATA% is strictly idempotent.
+            let (readded, changed2) = windows_path_add_dir(Some(&added), bin_dir, &lookup);
+            assert!(!changed2);
+            assert_eq!(readded, added);
+
+            let with_env_entry = r"%USERPROFILE%\.cargo\bin;%LOCALAPPDATA%\Alibai\bin\;C:\Tools";
+            assert!(windows_path_contains_dir(with_env_entry, bin_dir, &lookup));
+            let (env_readded, changed3) =
+                windows_path_add_dir(Some(with_env_entry), bin_dir, &lookup);
+            assert!(!changed3);
+            assert_eq!(env_readded, with_env_entry);
+
+            // Removing removes ONLY our segment while preserving every other entry verbatim.
+            let (removed, did_remove) = windows_path_remove_dir(&added, bin_dir, &lookup);
+            assert!(did_remove);
+            assert_eq!(removed, initial);
+
+            let (removed_env, did_remove_env) =
+                windows_path_remove_dir(with_env_entry, bin_dir, &lookup);
+            assert!(did_remove_env);
+            assert_eq!(removed_env, r"%USERPROFILE%\.cargo\bin;C:\Tools");
+        }
+
+        #[test]
+        fn windows_install_reinstall_uninstall_and_partial_failure_recovery() {
+            let root = make_win_test_dir("lifecycle");
+            let sidecar_v1 = root.join("app-v1").join("alibai-sidecar.exe");
+            let sidecar_v2 = root.join("app-v2").join("alibai-sidecar.exe");
+            create_mock_sidecar(&sidecar_v1);
+            create_mock_sidecar(&sidecar_v2);
+
+            let bin_dir = root.join("LocalAppData").join("Alibai").join("bin");
+            let target_shim = bin_dir.join("alibai.cmd");
+            let receipt_path = root.join("config").join("cli-install-receipt.json");
+            let pre_existing_path = r"%USERPROFILE%\.cargo\bin;C:\Custom Tools\bin";
+            let store = MockWindowsPathStore::new(
+                Some(WindowsRegistryPathValue {
+                    raw: pre_existing_path.to_owned(),
+                    is_expand_sz: true,
+                }),
+                None,
+            );
+            let no_env = |_: &str| None;
+
+            // 1. Initial status is NotInstalled, in_path = false, requires_admin = false.
+            let st0 = inspect_windows_cli_status_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                None,
+                false,
+                &no_env,
+            );
+            assert_eq!(st0.status, CliStatusKind::NotInstalled);
+            assert!(!st0.in_path);
+            assert!(!st0.requires_admin);
+            assert_eq!(st0.link_path, clean_windows_path_display(&target_shim));
+
+            // 2. Partial failure #1: shim written, PATH registry update fails.
+            store.fail_next_write.set(true);
+            let partial1 = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions::default(),
+                false,
+                &no_env,
+            );
+            assert_eq!(partial1.outcome, CliActionOutcomeKind::Failed);
+            assert_eq!(partial1.status.status, CliStatusKind::BrokenSymlink);
+            assert!(!partial1.status.in_path);
+            assert!(target_shim.is_file(), "shim was written before PATH failed");
+            assert_eq!(store.broadcast_count.get(), 0);
+
+            // Re-running install recovers cleanly and preserves REG_EXPAND_SZ + pre-existing entries!
+            let recovered1 = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions::default(),
+                false,
+                &no_env,
+            );
+            assert_eq!(recovered1.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(recovered1.status.status, CliStatusKind::InstalledBundled);
+            assert!(recovered1.status.in_path);
+            assert_eq!(recovered1.status.cli_scope, Some(CliInstallScope::User));
+            assert_eq!(store.write_count.get(), 1);
+            assert_eq!(store.broadcast_count.get(), 1);
+            let reg_after_install = store.current_user_path().unwrap();
+            assert!(reg_after_install.is_expand_sz, "REG_EXPAND_SZ must be preserved");
+            assert!(reg_after_install.raw.starts_with(pre_existing_path));
+
+            // 3. Same-user reinstall is 100% idempotent (zero duplicate PATH entry, zero registry rewrite).
+            let reinstall = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions::default(),
+                false,
+                &no_env,
+            );
+            assert_eq!(reinstall.outcome, CliActionOutcomeKind::AlreadyInstalled);
+            assert_eq!(reinstall.status.status, CliStatusKind::InstalledBundled);
+            assert!(reinstall.status.in_path);
+            assert_eq!(store.write_count.get(), 1, "reinstall must not rewrite PATH");
+            assert_eq!(store.current_user_path().unwrap(), reg_after_install);
+
+            // 4. Partial failure #2: PATH entry remains while shim is deleted -> BrokenSymlink -> repair recovers.
+            fs::remove_file(&target_shim).unwrap();
+            let missing_shim_st = inspect_windows_cli_status_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                load_cli_install_receipt_from_path(&receipt_path).as_ref(),
+                false,
+                &no_env,
+            );
+            assert_eq!(missing_shim_st.status, CliStatusKind::BrokenSymlink);
+            assert!(missing_shim_st.in_path);
+
+            let repaired_missing = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v1),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions {
+                    repair_only: true,
+                    ..CliInstallOptions::default()
+                },
+                false,
+                &no_env,
+            );
+            assert_eq!(repaired_missing.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(repaired_missing.status.status, CliStatusKind::InstalledBundled);
+            assert_eq!(store.write_count.get(), 1, "PATH already contained bin_dir; must not duplicate");
+
+            // 5. Partial failure #3: sidecar moved (v1 -> v2) -> BrokenSymlink -> reinstall updates shim.
+            let stale_st = inspect_windows_cli_status_with_store(
+                &target_shim,
+                Some(&sidecar_v2),
+                &store,
+                load_cli_install_receipt_from_path(&receipt_path).as_ref(),
+                false,
+                &no_env,
+            );
+            assert_eq!(stale_st.status, CliStatusKind::BrokenSymlink);
+            let upgraded = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v2),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions::default(),
+                false,
+                &no_env,
+            );
+            assert_eq!(upgraded.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(upgraded.status.status, CliStatusKind::InstalledBundled);
+            assert_eq!(
+                upgraded.status.target_path.as_deref(),
+                Some(clean_windows_path_display(&fs::canonicalize(&sidecar_v2).unwrap()).as_str())
+            );
+
+            // 6. Partial failure #4: corrupted managed shim -> BrokenSymlink -> uninstall cleans both shim & PATH.
+            fs::write(&target_shim, "@echo off\r\nrem ALIBAI-MANAGED-CLI-SHIM v1\r\n").unwrap();
+            let corrupt_st = inspect_windows_cli_status_with_store(
+                &target_shim,
+                Some(&sidecar_v2),
+                &store,
+                load_cli_install_receipt_from_path(&receipt_path).as_ref(),
+                false,
+                &no_env,
+            );
+            assert_eq!(corrupt_st.status, CliStatusKind::BrokenSymlink);
+
+            // 7. Product uninstall removes managed shim & ONLY our PATH entry, restoring pre-existing PATH byte-for-byte!
+            let uninst = uninstall_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v2),
+                &store,
+                Some(&receipt_path),
+                false,
+                &no_env,
+            );
+            assert!(!uninst.already_absent);
+            assert_eq!(uninst.removed.len(), 1);
+            assert!(uninst.skipped.is_empty());
+            assert!(uninst.failed.is_empty());
+            assert_eq!(uninst.status.status, CliStatusKind::NotInstalled);
+            assert!(!uninst.status.in_path);
+            assert!(!target_shim.exists());
+            assert_eq!(
+                store.current_user_path().unwrap(),
+                WindowsRegistryPathValue {
+                    raw: pre_existing_path.to_owned(),
+                    is_expand_sz: true,
+                }
+            );
+            assert_eq!(store.broadcast_count.get(), 2);
+
+            // Repeat uninstall is idempotent.
+            let uninst2 = uninstall_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar_v2),
+                &store,
+                Some(&receipt_path),
+                false,
+                &no_env,
+            );
+            assert!(uninst2.already_absent);
+            assert_eq!(store.write_count.get(), 2);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn windows_non_destructive_guard_preserves_third_party_files_and_path() {
+            let root = make_win_test_dir("third-party-guard");
+            let sidecar = root.join("app").join("alibai-sidecar.exe");
+            create_mock_sidecar(&sidecar);
+
+            let bin_dir = root.join("LocalAppData").join("Alibai").join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let target_shim = bin_dir.join("alibai.cmd");
+            let foreign_bytes = b"@echo off\r\necho THIRD-PARTY-DO-NOT-TOUCH\r\n";
+            fs::write(&target_shim, foreign_bytes).unwrap();
+
+            let pre_existing_path = r"C:\Tools\bin;D:\Other\bin";
+            let store = MockWindowsPathStore::new(
+                Some(WindowsRegistryPathValue {
+                    raw: pre_existing_path.to_owned(),
+                    is_expand_sz: false,
+                }),
+                None,
+            );
+            let no_env = |_: &str| None;
+
+            // Inspect surfaces conflict honestly.
+            let st = inspect_windows_cli_status_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &store,
+                None,
+                false,
+                &no_env,
+            );
+            assert_eq!(st.status, CliStatusKind::ExistingOther);
+            assert!(st.path_conflict);
+            assert!(!st.can_replace_directly);
+
+            // Install refuses to overwrite even with replace_existing: true.
+            let res = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &store,
+                None,
+                CliInstallOptions {
+                    replace_existing: true,
+                    ..CliInstallOptions::default()
+                },
+                false,
+                &no_env,
+            );
+            assert_eq!(res.outcome, CliActionOutcomeKind::PathConflict);
+            assert_eq!(fs::read(&target_shim).unwrap(), foreign_bytes);
+            assert_eq!(store.write_count.get(), 0);
+            assert_eq!(store.current_user_path().unwrap().raw, pre_existing_path);
+
+            // Uninstall refuses to delete third-party file and preserves PATH.
+            let uninst = uninstall_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &store,
+                None,
+                false,
+                &no_env,
+            );
+            assert!(uninst.removed.is_empty());
+            assert_eq!(uninst.skipped.len(), 1);
+            assert_eq!(uninst.skipped[0].reason, CliCleanupItemReason::SeparateOtherCli);
+            assert_eq!(fs::read(&target_shim).unwrap(), foreign_bytes);
+            assert_eq!(store.write_count.get(), 0);
+
+            // Also test sibling third-party `alibai.exe` in bin_dir.
+            fs::remove_file(&target_shim).unwrap();
+            let foreign_exe = bin_dir.join("alibai.exe");
+            fs::write(&foreign_exe, b"MZ-THIRD-PARTY-EXE").unwrap();
+            let res_exe = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &store,
+                None,
+                CliInstallOptions::default(),
+                false,
+                &no_env,
+            );
+            assert_eq!(res_exe.outcome, CliActionOutcomeKind::PathConflict);
+            assert_eq!(res_exe.status.status, CliStatusKind::ExistingOther);
+            assert!(!target_shim.exists());
+            assert_eq!(fs::read(&foreign_exe).unwrap(), b"MZ-THIRD-PARTY-EXE");
+
+            // Also test earlier third-party `alibai.cmd` in another PATH directory.
+            fs::remove_file(&foreign_exe).unwrap();
+            let ext_dir = root.join("npm");
+            fs::create_dir_all(&ext_dir).unwrap();
+            let ext_cmd = ext_dir.join("alibai.cmd");
+            fs::write(&ext_cmd, b"@echo off\r\nnode node_modules\\alibai\\dist\\cli.js %*\r\n").unwrap();
+            let ext_store = MockWindowsPathStore::new(
+                Some(WindowsRegistryPathValue {
+                    raw: format!("{};{}", clean_windows_path_display(&ext_dir), pre_existing_path),
+                    is_expand_sz: true,
+                }),
+                None,
+            );
+            let ext_res = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &ext_store,
+                None,
+                CliInstallOptions::default(),
+                false,
+                &no_env,
+            );
+            assert_eq!(ext_res.outcome, CliActionOutcomeKind::PathConflict);
+            assert_eq!(ext_res.status.status, CliStatusKind::ExistingNpm);
+            assert!(!target_shim.exists());
+            assert_eq!(ext_store.write_count.get(), 0);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_win32_registry_isolated_subkey_preserves_type_and_entries() {
+            let root = make_win_test_dir("win32-reg");
+            let sidecar = root.join("app").join("alibai-sidecar.exe");
+            create_mock_sidecar(&sidecar);
+            let target_shim = root.join("Alibai").join("bin").join("alibai.cmd");
+            let receipt_path = root.join("config").join("cli-install-receipt.json");
+
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let subkey = format!(
+                "Software\\AlibaiTest\\cli-install-{}-{nanos}",
+                std::process::id()
+            );
+            let store = HkcuPathStore::isolated(subkey);
+            struct CleanupSubkey<'a>(&'a HkcuPathStore);
+            impl Drop for CleanupSubkey<'_> {
+                fn drop(&mut self) {
+                    self.0.delete_isolated_subkey();
+                }
+            }
+            let _cleanup = CleanupSubkey(&store);
+
+            // Test both REG_EXPAND_SZ and REG_SZ preservation through real Win32 Registry APIs!
+            for is_expand_sz in [true, false] {
+                let pre_existing = r"%USERPROFILE%\.cargo\bin;C:\Existing\Tool Path";
+                store
+                    .write_user_path(&WindowsRegistryPathValue {
+                        raw: pre_existing.to_owned(),
+                        is_expand_sz,
+                    })
+                    .unwrap();
+
+                let inst = install_windows_cli_with_store(
+                    &target_shim,
+                    Some(&sidecar),
+                    &store,
+                    Some(&receipt_path),
+                    CliInstallOptions::default(),
+                    false,
+                    &default_env_lookup,
+                );
+                assert_eq!(inst.outcome, CliActionOutcomeKind::Installed);
+                assert_eq!(inst.status.status, CliStatusKind::InstalledBundled);
+                assert!(inst.status.in_path);
+
+                let after_inst = store.read_user_path().unwrap().unwrap();
+                assert_eq!(after_inst.is_expand_sz, is_expand_sz);
+                assert!(after_inst.raw.starts_with(pre_existing));
+
+                let uninst = uninstall_windows_cli_with_store(
+                    &target_shim,
+                    Some(&sidecar),
+                    &store,
+                    Some(&receipt_path),
+                    false,
+                    &default_env_lookup,
+                );
+                assert_eq!(uninst.status.status, CliStatusKind::NotInstalled);
+                assert!(!uninst.status.in_path);
+
+                let after_uninst = store.read_user_path().unwrap().unwrap();
+                assert_eq!(after_uninst.is_expand_sz, is_expand_sz);
+                assert_eq!(after_uninst.raw, pre_existing);
+            }
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// Real product-path isolated E2E test for `windows-latest` CI:
+        /// Exercises the actual product `inspect_current_cli_status`,
+        /// `install_current_cli_with_options`, and `uninstall_current_cli_with_elevation`
+        /// against real `HKCU\Environment\Path`, real built `alibai-sidecar.exe`,
+        /// and fresh `cmd.exe` + PowerShell terminals reading updated user PATH.
+        #[cfg(windows)]
+        #[test]
+        #[ignore]
+        fn windows_e2e_product_cli_install_fresh_shell_and_uninstall() {
+            let live_store = HkcuPathStore::live();
+            let original_user_path = live_store.read_user_path().unwrap();
+
+            struct RestoreHkcuPath {
+                original: Option<WindowsRegistryPathValue>,
+                prev_link: Option<std::ffi::OsString>,
+                prev_config: Option<std::ffi::OsString>,
+            }
+            impl Drop for RestoreHkcuPath {
+                fn drop(&mut self) {
+                    let store = HkcuPathStore::live();
+                    match &self.original {
+                        Some(val) => {
+                            let _ = store.write_user_path(val);
+                        }
+                        None => {
+                            store.delete_value_for_test();
+                        }
+                    }
+                    store.broadcast_change();
+                    match &self.prev_link {
+                        Some(v) => std::env::set_var(CLI_LINK_PATH_ENV, v),
+                        None => std::env::remove_var(CLI_LINK_PATH_ENV),
+                    }
+                    match &self.prev_config {
+                        Some(v) => std::env::set_var("ALIBAI_CONFIG_DIR", v),
+                        None => std::env::remove_var("ALIBAI_CONFIG_DIR"),
+                    }
+                }
+            }
+
+            let _guard = RestoreHkcuPath {
+                original: original_user_path.clone(),
+                prev_link: std::env::var_os(CLI_LINK_PATH_ENV),
+                prev_config: std::env::var_os("ALIBAI_CONFIG_DIR"),
+            };
+
+            // Verify default Windows target path points to %LOCALAPPDATA%\Alibai\bin\alibai.cmd (never /usr/local/bin/alibai).
+            std::env::remove_var(CLI_LINK_PATH_ENV);
+            let default_path = configured_target_link_path();
+            let default_path_str = clean_windows_path_display(&default_path);
+            assert!(
+                default_path_str
+                    .to_ascii_lowercase()
+                    .ends_with(r"\alibai\bin\alibai.cmd"),
+                "Unexpected default Windows CLI path: {default_path_str}"
+            );
+
+            // Seed a synthetic pre-existing user PATH entry to prove zero clobbering.
+            let root = make_win_test_dir("e2e-product");
+            let sentinel_dir = root.join("PreExistingUserTool").join("bin");
+            fs::create_dir_all(&sentinel_dir).unwrap();
+            let sentinel_entry = clean_windows_path_display(&sentinel_dir);
+            let baseline_value = match &original_user_path {
+                Some(v) if !v.raw.trim().is_empty() => WindowsRegistryPathValue {
+                    raw: if v.raw.ends_with(';') {
+                        format!("{}{sentinel_entry}", v.raw)
+                    } else {
+                        format!("{};{sentinel_entry}", v.raw)
+                    },
+                    is_expand_sz: v.is_expand_sz,
+                },
+                _ => WindowsRegistryPathValue {
+                    raw: sentinel_entry.clone(),
+                    is_expand_sz: true,
+                },
+            };
+            live_store.write_user_path(&baseline_value).unwrap();
+
+            let isolated_shim = root.join("Alibai").join("bin").join("alibai.cmd");
+            let isolated_config = root.join("config");
+            fs::create_dir_all(&isolated_config).unwrap();
+            std::env::set_var(CLI_LINK_PATH_ENV, &isolated_shim);
+            std::env::set_var("ALIBAI_CONFIG_DIR", &isolated_config);
+
+            let sidecar_path = resolve_sidecar_path()
+                .expect("ALIBAI_SIDECAR_BIN or bundled sidecar must exist for E2E test");
+            let expected_version =
+                probe_cli_version(&sidecar_path).expect("built alibai-sidecar.exe must print semver");
+
+            let build_fresh_registry_path = || -> String {
+                let machine = live_store.read_machine_path().unwrap_or_default();
+                let user = live_store
+                    .read_user_path()
+                    .unwrap()
+                    .map(|v| v.raw)
+                    .unwrap_or_default();
+                let combined = match (machine.trim().is_empty(), user.trim().is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => machine,
+                    (true, false) => user,
+                    (false, false) => format!("{machine};{user}"),
+                };
+                expand_windows_env_win32(&combined)
+            };
+
+            // 1. Initial inspect -> NotInstalled, in_path = false
+            let st0 = inspect_current_cli_status(true);
+            assert_eq!(st0.status, CliStatusKind::NotInstalled);
+            assert!(!st0.in_path);
+            assert!(!st0.requires_admin);
+
+            // 2. Product install -> InstalledBundled, in_path = true
+            let inst = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(inst.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(inst.status.status, CliStatusKind::InstalledBundled);
+            assert!(inst.status.in_path);
+            assert_eq!(inst.status.cli_scope, Some(CliInstallScope::User));
+            assert_eq!(
+                inst.status.active_version.as_deref(),
+                Some(expected_version.as_str())
+            );
+
+            // 3. Fresh cmd.exe terminal reading updated registry PATH runs `alibai --version`!
+            let fresh_path = build_fresh_registry_path();
+            let cmd_out = Command::new("cmd.exe")
+                .args(["/d", "/c", "where alibai && alibai --version"])
+                .env("PATH", &fresh_path)
+                .output()
+                .expect("spawn fresh cmd.exe");
+            assert!(
+                cmd_out.status.success(),
+                "fresh cmd.exe failed: stdout={}, stderr={}",
+                String::from_utf8_lossy(&cmd_out.stdout),
+                String::from_utf8_lossy(&cmd_out.stderr)
+            );
+            let cmd_stdout = String::from_utf8_lossy(&cmd_out.stdout);
+            assert!(
+                cmd_stdout
+                    .to_ascii_lowercase()
+                    .contains(&clean_windows_path_display(&isolated_shim).to_ascii_lowercase()),
+                "where alibai must resolve to managed shim, got: {cmd_stdout}"
+            );
+            assert!(
+                cmd_stdout.contains(&expected_version),
+                "fresh cmd.exe alibai --version must print {expected_version}, got: {cmd_stdout}"
+            );
+
+            // 4. Fresh PowerShell terminal reading Machine + User PATH from Registry runs `alibai --version`!
+            let ps_exe = if Command::new("pwsh")
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                "pwsh"
+            } else {
+                "powershell.exe"
+            };
+            let ps_out = Command::new(ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User'); alibai --version; exit $LASTEXITCODE",
+                ])
+                .output()
+                .expect("spawn fresh PowerShell");
+            assert!(
+                ps_out.status.success(),
+                "fresh PowerShell failed: stdout={}, stderr={}",
+                String::from_utf8_lossy(&ps_out.stdout),
+                String::from_utf8_lossy(&ps_out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&ps_out.stdout).contains(&expected_version),
+                "fresh PowerShell alibai --version must print {expected_version}"
+            );
+
+            // 5. Same-user reinstall -> idempotent, zero duplicate PATH entries, fresh shell still works!
+            let path_before_reinstall = live_store.read_user_path().unwrap().unwrap();
+            let reinstall = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(reinstall.outcome, CliActionOutcomeKind::AlreadyInstalled);
+            assert_eq!(reinstall.status.status, CliStatusKind::InstalledBundled);
+            let path_after_reinstall = live_store.read_user_path().unwrap().unwrap();
+            assert_eq!(
+                path_after_reinstall, path_before_reinstall,
+                "reinstall must not duplicate or alter HKCU\\Environment\\Path"
+            );
+
+            // 6. Intermediate failure recovery:
+            //    (a) Shim deleted while PATH entry remains -> BrokenSymlink -> install recovers cleanly
+            fs::remove_file(&isolated_shim).unwrap();
+            assert_eq!(
+                inspect_current_cli_status(true).status,
+                CliStatusKind::BrokenSymlink
+            );
+            let rec_shim = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(rec_shim.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(rec_shim.status.status, CliStatusKind::InstalledBundled);
+            assert_eq!(
+                live_store.read_user_path().unwrap().unwrap(),
+                path_before_reinstall
+            );
+
+            //    (b) PATH entry removed while shim remains -> BrokenSymlink (in_path=false) -> install recovers cleanly
+            live_store.write_user_path(&baseline_value).unwrap();
+            let st_no_path = inspect_current_cli_status(true);
+            assert_eq!(st_no_path.status, CliStatusKind::BrokenSymlink);
+            assert!(!st_no_path.in_path);
+            let rec_path = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(rec_path.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(rec_path.status.status, CliStatusKind::InstalledBundled);
+            assert!(rec_path.status.in_path);
+
+            // 7. Product uninstall -> removes shim & ONLY our PATH entry, preserving baseline byte-for-byte!
+            let uninst = uninstall_current_cli_with_elevation(false);
+            assert!(!uninst.already_absent);
+            assert_eq!(uninst.removed.len(), 1);
+            assert!(uninst.skipped.is_empty());
+            assert!(uninst.failed.is_empty());
+            assert_eq!(uninst.status.status, CliStatusKind::NotInstalled);
+            assert!(!uninst.status.in_path);
+            assert!(!isolated_shim.exists());
+            assert_eq!(
+                live_store.read_user_path().unwrap().unwrap(),
+                baseline_value,
+                "uninstall must preserve all pre-existing user PATH entries and registry value type"
+            );
+
+            // 8. Third-party file conflict -> non-Alibai file & unrelated PATH entries NOT overwritten or deleted!
+            fs::create_dir_all(isolated_shim.parent().unwrap()).unwrap();
+            let third_party_bytes = b"@echo off\r\necho THIRD-PARTY-CLI\r\n";
+            fs::write(&isolated_shim, third_party_bytes).unwrap();
+            let conflict_inst = install_current_cli_with_options(CliInstallOptions {
+                replace_existing: true,
+                ..CliInstallOptions::default()
+            });
+            assert_eq!(conflict_inst.outcome, CliActionOutcomeKind::PathConflict);
+            assert_eq!(conflict_inst.status.status, CliStatusKind::ExistingOther);
+            assert_eq!(fs::read(&isolated_shim).unwrap(), third_party_bytes);
+            assert_eq!(live_store.read_user_path().unwrap().unwrap(), baseline_value);
+
+            let conflict_uninst = uninstall_current_cli_with_elevation(false);
+            assert!(conflict_uninst.removed.is_empty());
+            assert_eq!(conflict_uninst.skipped.len(), 1);
+            assert_eq!(fs::read(&isolated_shim).unwrap(), third_party_bytes);
+            assert_eq!(live_store.read_user_path().unwrap().unwrap(), baseline_value);
+
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

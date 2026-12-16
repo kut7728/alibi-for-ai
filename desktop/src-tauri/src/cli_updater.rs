@@ -4870,36 +4870,43 @@ fn emit_cli_updater_status<R: Runtime>(app: &AppHandle<R>, snapshot: &CliUpdater
 }
 
 fn inspect_runtime_cli_status() -> CliStatus {
-    let target_link = configured_target_link_path();
-    let path_dirs = current_path_dirs();
-    let extra_dirs = configured_extra_search_dirs();
-    let sidecar = resolve_sidecar_path().ok();
-    let home = current_home_dir();
-    let user_managed_root = managed_cli_root_dir();
-    let global_managed_root = global_managed_cli_root_dir();
-    let global_policy = GlobalRootOwnershipPolicy::strict_root();
-    let receipt_path = cli_install_receipt_path();
-    let receipt = receipt_path
-        .as_deref()
-        .and_then(load_cli_install_receipt_from_path);
-    let global_receipt = load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
-        .ok()
-        .flatten();
-    inspect_cli_status_with_roots_and_receipt_path(
-        &target_link,
-        sidecar.as_deref(),
-        &path_dirs,
-        &extra_dirs,
-        home.as_deref(),
-        user_managed_root.as_deref(),
-        Some(global_managed_root.as_path()),
-        &global_policy,
-        receipt.as_ref(),
-        global_receipt.as_ref(),
-        receipt_path.as_deref(),
-        current_user_is_admin(),
-        true,
-    )
+    #[cfg(windows)]
+    {
+        return crate::cli_install::inspect_current_cli_status(true);
+    }
+    #[cfg(not(windows))]
+    {
+        let target_link = configured_target_link_path();
+        let path_dirs = current_path_dirs();
+        let extra_dirs = configured_extra_search_dirs();
+        let sidecar = resolve_sidecar_path().ok();
+        let home = current_home_dir();
+        let user_managed_root = managed_cli_root_dir();
+        let global_managed_root = global_managed_cli_root_dir();
+        let global_policy = GlobalRootOwnershipPolicy::strict_root();
+        let receipt_path = cli_install_receipt_path();
+        let receipt = receipt_path
+            .as_deref()
+            .and_then(load_cli_install_receipt_from_path);
+        let global_receipt = load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
+            .ok()
+            .flatten();
+        inspect_cli_status_with_roots_and_receipt_path(
+            &target_link,
+            sidecar.as_deref(),
+            &path_dirs,
+            &extra_dirs,
+            home.as_deref(),
+            user_managed_root.as_deref(),
+            Some(global_managed_root.as_path()),
+            &global_policy,
+            receipt.as_ref(),
+            global_receipt.as_ref(),
+            receipt_path.as_deref(),
+            current_user_is_admin(),
+            true,
+        )
+    }
 }
 
 pub fn current_cli_updater_snapshot<R: Runtime>(app: &AppHandle<R>) -> CliUpdaterStatusSnapshot {

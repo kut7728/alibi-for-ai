@@ -101,6 +101,7 @@ pub struct DesktopStateSnapshot {
     pub runs_table_columns: Option<RunsTableColumns>,
     pub reduce_transparency: bool,
     pub desktop_session_token: String,
+    pub cli_link_path: String,
     pub pending_settings: Option<OpenSettingsPayload>,
 }
 
@@ -119,6 +120,9 @@ fn build_desktop_state_snapshot(
         runs_table_columns: prefs.runs_table_columns.clone(),
         reduce_transparency: macos_reduce_transparency(),
         desktop_session_token: app.state::<DesktopSessionToken>().0.clone(),
+        cli_link_path: cli_install::configured_target_link_path()
+            .display()
+            .to_string(),
         pending_settings,
     }
 }

@@ -232,8 +232,19 @@ jobs:
         run: |
           ./desktop/scripts/build-sidecar.sh --target x86_64-pc-windows-msvc
           node desktop/scripts/verify-sidecar.mjs
+      - name: Run Windows store comments crash-recovery regression test
+        shell: pwsh
+        run: |
+          npm run build
+          node --test test/store-comments-recovery.test.js
       - name: Run Desktop Rust tests
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Run isolated Windows product-path CLI install/shell/uninstall E2E
+        shell: pwsh
+        run: |
+          $sidecar = Resolve-Path "desktop/src-tauri/binaries/alibai-sidecar-x86_64-pc-windows-msvc.exe"
+          $env:ALIBAI_SIDECAR_BIN = $sidecar.Path
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml windows_e2e_product_cli_install_fresh_shell_and_uninstall -- --ignored --nocapture
       - name: Build Windows NSIS installer
         working-directory: desktop/src-tauri
         run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config tauri.windows.conf.json -- --locked

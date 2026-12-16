@@ -594,6 +594,10 @@
       return status === "installed_bundled" || status === "installed_standalone";
     }
 
+    function defaultCliLinkPath() {
+      return state.desktopState?.cliLinkPath || "/usr/local/bin/alibai";
+    }
+
     function cliManualCommand(cli) {
       return state.cliPermissionManualCmd || cli?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
     }
@@ -660,7 +664,7 @@
           state.cliPermissionManualCmd = null;
           state.cliManualExpanded = false;
           void loadCliUpdaterStatus();
-          showToast(t("obCliToastInstalled", { path: res.status?.linkPath || "/usr/local/bin/alibai" }));
+          showToast(t("obCliToastInstalled", { path: res.status?.linkPath || defaultCliLinkPath() }));
         } else if (res?.outcome === "switched") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
@@ -2232,7 +2236,7 @@
             removed: [],
             skipped: [],
             failed: [{
-              path: state.cliStatus?.linkPath || "/usr/local/bin/alibai",
+              path: state.cliStatus?.linkPath || defaultCliLinkPath(),
               code: "failed",
               error: String(err?.message ?? err),
               manualCommand: null,
@@ -2886,7 +2890,7 @@
     }
 
     function buildCliPrivilegeNotice(cli, inSettings) {
-      const linkPath = cli?.linkPath || "/usr/local/bin/alibai";
+      const linkPath = cli?.linkPath || defaultCliLinkPath();
       const isAdmin = cliIsAdminUser(cli);
       const userScopeReady = Boolean(cli?.userScopeAvailable && cli?.userScopeLinkPath) && (cli?.status ?? "not_installed") === "not_installed";
       const actions = [];
@@ -3008,7 +3012,7 @@
             "info",
             "info",
             t("obCliNpmTitle"),
-            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: "/usr/local/bin/alibai" }),
+            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cli.linkPath || defaultCliLinkPath() }),
             actions,
           ));
           parts.push(buildCodeCard(npmCmd));
@@ -3068,7 +3072,7 @@
           ),
           node("div", "al-row al-row--kv",
             node("div", "al-row__main", node("span", "al-kv-label", t("obCliPathRow"))),
-            node("div", "al-row__end", node("span", "al-kv-val", cli?.linkPath || "/usr/local/bin/alibai")),
+            node("div", "al-row__end", node("span", "al-kv-val", cli?.linkPath || defaultCliLinkPath())),
           ),
           node("div", "al-row al-row--kv",
             node("div", "al-row__main", node("span", "al-kv-label", t("obCliTargetRow"))),
@@ -3130,7 +3134,7 @@
               node("div", "al-row__main",
                 node("div", "al-row__title", t("obCliPathRow")),
                 node("div", "al-row__sub",
-                  node("span", "al-inline-code", cli?.linkPath || "/usr/local/bin/alibai"),
+                  node("span", "al-inline-code", cli?.linkPath || defaultCliLinkPath()),
                   cli?.targetPath ? document.createTextNode(` → ${cli.targetPath}`) : null,
                 ),
               ),
@@ -3219,7 +3223,7 @@
             "info",
             "info",
             t("obCliNpmTitle"),
-            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: "/usr/local/bin/alibai" }),
+            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cli.linkPath || defaultCliLinkPath() }),
             [copyBtn, recheckBtn, keepBtn],
           ));
           parts.push(buildCodeCard(npmCmd));
@@ -3458,7 +3462,7 @@
           cliRowEnd = btn;
         }
 
-        const linkPathDisplay = cli?.existingPath || cli?.linkPath || "/usr/local/bin/alibai";
+        const linkPathDisplay = cli?.existingPath || cli?.linkPath || defaultCliLinkPath();
         const versionTag = formatVersion(cli?.bundledVersion || "0.10.0");
         const cliRows = node("div", "ob-rows",
           node("div", "ob-row",
@@ -5588,7 +5592,7 @@
             cmdExtra = node("div", "al-st-row__extra", buildManualTerminalDisclosure(cli, "al-st-cli-manual-panel"));
           }
         } else if (needsPriv) {
-          const linkPath = cli?.linkPath || "/usr/local/bin/alibai";
+          const linkPath = cli?.linkPath || defaultCliLinkPath();
           const isAdmin = cliIsAdminUser(cli);
           const userScopeReady = Boolean(cli?.userScopeAvailable && cli?.userScopeLinkPath) && status === "not_installed";
           cmdCtl.append(buildSettingsStatus("idle", t("obCliStatusPermDenied")));
@@ -5698,7 +5702,7 @@
             recheckBtn.disabled = state.cliBusy;
             recheckBtn.addEventListener("click", () => void loadCliStatus());
             extraChildren.push(
-              node("div", "al-st-row__sub", t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: "/usr/local/bin/alibai" })),
+              node("div", "al-st-row__sub", t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cli.linkPath || defaultCliLinkPath() })),
               buildCodeCard(npmCmd),
               node("div", "al-inline-actions", copyBtn, recheckBtn),
             );
@@ -5741,7 +5745,7 @@
           cmdCtl.append(buildSettingsStatus("idle", t("obCliStatusNotInstalled")));
         }
 
-        const linkFull = cli?.linkPath || "/usr/local/bin/alibai";
+        const linkFull = cli?.linkPath || defaultCliLinkPath();
         const linkVal = node("span", "al-st-row__val al-st-row__val--mono", middleEllipsisPath(linkFull));
         linkVal.title = linkFull;
 
