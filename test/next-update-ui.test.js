@@ -3865,20 +3865,165 @@ test("case detail live testing chip, header spacing polish, centered 0-evidence 
     overflowX: false,
   });
 
-  for (const [w, h] of [[800, 460], [390, 480]]) {
+  for (const [w, h] of [[800, 460], [640, 480], [390, 480]]) {
     await send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: w <= 520 });
-    await evaluate("window.scrollTo(0, 0); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
-    const shortAudit = await evaluate(`(() => {
-      const hdrR = document.querySelector(".case-sticky-header").getBoundingClientRect();
-      const emptyR = document.querySelector(".evidence .empty-state").getBoundingClientRect();
-      return {
-        noOverlapWithHeader: emptyR.top >= hdrR.bottom - 1,
-        scrollable: document.documentElement.scrollHeight >= ${h},
-        overflowX: document.documentElement.scrollWidth > ${w},
-      };
-    })()`);
-    assert.deepEqual(shortAudit, { noOverlapWithHeader: true, scrollable: true, overflowX: false }, `${w}x${h}`);
+    for (const scheme of ["dark", "light"]) {
+      for (const motion of ["reduce", "no-preference"]) {
+        await send("Emulation.setEmulatedMedia", {
+          features: [
+            { name: "prefers-color-scheme", value: scheme },
+            { name: "prefers-reduced-motion", value: motion },
+          ],
+        });
+        const sweep = await evaluate(`(async () => {
+          const parseRgba = (value) => {
+            const parts = value.match(/[\\d.]+/g)?.map(Number) ?? [0, 0, 0, 1];
+            return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0, parts[3] ?? 1];
+          };
+          const blend = (fg, bg) => {
+            const a = fg[3];
+            return [
+              fg[0] * a + bg[0] * (1 - a),
+              fg[1] * a + bg[1] * (1 - a),
+              fg[2] * a + bg[2] * (1 - a),
+              1,
+            ];
+          };
+          const lum = ([r, g, b]) => [r, g, b].map((c) => {
+            const s = c / 255;
+            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          }).reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+          const contrastRatio = (c1, c2) => {
+            const l1 = lum(c1);
+            const l2 = lum(c2);
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          };
+          const effectiveOpacity = (node) => {
+            let op = 1;
+            let cur = node;
+            while (cur && cur.nodeType === 1) {
+              const st = getComputedStyle(cur);
+              if (st.display === "none" || st.visibility === "hidden") return 0;
+              op *= Number(st.opacity);
+              cur = cur.parentElement;
+            }
+            return op;
+          };
+          const isUnclippedIn = (rect, box) =>
+            rect.width > 0 && rect.height > 0 &&
+            rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1 &&
+            rect.left >= box.left - 1 && rect.right <= box.right + 1;
+
+          window.scrollTo(0, 0);
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+          const positions = [...new Set([
+            0,
+            Math.min(1, maxScroll),
+            Math.min(2, maxScroll),
+            Math.min(12, maxScroll),
+            Math.round(maxScroll * 0.25),
+            Math.round(maxScroll * 0.5),
+            Math.round(maxScroll * 0.75),
+            maxScroll,
+          ])].sort((a, b) => a - b);
+
+          const samples = [];
+          const bodyBg = parseRgba(getComputedStyle(document.body).backgroundColor);
+          for (const y of positions) {
+            window.scrollTo(0, y);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const hdr = document.querySelector(".case-sticky-header");
+            const clip = hdr.querySelector(".case-header-clip");
+            const empty = document.querySelector(".evidence .empty-state");
+            const mascot = empty.querySelector(".empty-mascot");
+            const title = empty.querySelector("h2");
+            const copy = empty.querySelector("p");
+            const hdrR = hdr.getBoundingClientRect();
+            const clipR = clip.getBoundingClientRect();
+            const emptyR = empty.getBoundingClientRect();
+            const mascotR = mascot.getBoundingClientRect();
+            const titleR = title.getBoundingClientRect();
+            const copyR = copy.getBoundingClientRect();
+            const vpBox = { top: 0, left: 0, bottom: window.innerHeight, right: window.innerWidth };
+            const hdrBg = blend(parseRgba(getComputedStyle(hdr).backgroundColor), bodyBg);
+
+            const chips = [
+              { kind: "expanded", node: hdr.querySelector(".case-header-meta-top .status-chip--live"), clipBox: clipR },
+              { kind: "collapsed", node: hdr.querySelector(".case-collapsed-status .status-chip--live"), clipBox: hdrR },
+            ].map(({ kind, node, clipBox }) => {
+              const effOp = node ? effectiveOpacity(node) : 0;
+              const rect = node ? node.getBoundingClientRect() : null;
+              const unclipped = Boolean(rect && effOp > 0 && isUnclippedIn(rect, clipBox) && isUnclippedIn(rect, hdrR) && isUnclippedIn(rect, vpBox));
+              let contrast = 0;
+              if (node && effOp > 0) {
+                const st = getComputedStyle(node);
+                const chipBgRaw = parseRgba(st.backgroundColor);
+                const chipFgRaw = parseRgba(st.color);
+                const compBg = blend([chipBgRaw[0], chipBgRaw[1], chipBgRaw[2], chipBgRaw[3] * effOp], hdrBg);
+                const compFg = blend([chipFgRaw[0], chipFgRaw[1], chipFgRaw[2], chipFgRaw[3] * effOp], compBg);
+                contrast = contrastRatio(compFg, compBg);
+              }
+              return { kind, effOp, unclipped, contrast };
+            });
+
+            const visibleChips = chips.filter((c) => c.effOp > 0.01);
+            const bestChip = visibleChips.find((c) => c.unclipped) ?? null;
+            const fullCardVisible =
+              emptyR.top >= hdrR.bottom - 1 &&
+              emptyR.bottom <= window.innerHeight + 1 &&
+              mascotR.top >= hdrR.bottom - 1 &&
+              mascotR.bottom <= window.innerHeight + 1 &&
+              titleR.top >= hdrR.bottom - 1 &&
+              titleR.bottom <= window.innerHeight + 1 &&
+              copyR.top >= hdrR.bottom - 1 &&
+              copyR.bottom <= window.innerHeight + 1;
+
+            samples.push({
+              y,
+              scrollY: Math.round(window.scrollY),
+              progress: Number(hdr.dataset.collapseProgress),
+              hdrBottom: Math.round(hdrR.bottom),
+              emptyTop: Math.round(emptyR.top),
+              emptyBottom: Math.round(emptyR.bottom),
+              noOverlapWithHeader: emptyR.top >= hdrR.bottom - 1,
+              fullCardVisible,
+              visibleChipCount: visibleChips.length,
+              bestChipKind: bestChip?.kind ?? null,
+              bestChipOpacity: bestChip ? Number(bestChip.effOp.toFixed(3)) : 0,
+              bestChipContrast: bestChip ? Number(bestChip.contrast.toFixed(2)) : 0,
+              overflowX: document.documentElement.scrollWidth > window.innerWidth,
+            });
+          }
+          window.scrollTo(0, 0);
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return { maxScroll, samples };
+        })()`);
+
+        assert.ok(sweep.maxScroll > 0, `${w}x${h} ${scheme} ${motion} should be scrollable`);
+        for (const s of sweep.samples) {
+          const ctx = `${w}x${h} ${scheme} ${motion} y=${s.y} (p=${s.progress})`;
+          assert.equal(s.overflowX, false, `${ctx}: horizontal overflow`);
+          assert.equal(s.noOverlapWithHeader, true, `${ctx}: headerBottom=${s.hdrBottom} > emptyTop=${s.emptyTop}`);
+          assert.equal(s.visibleChipCount, 1, `${ctx}: expected exactly 1 visible testing chip, got ${s.visibleChipCount}`);
+          assert.ok(s.bestChipKind !== null, `${ctx}: visible testing chip must be unclipped`);
+          assert.ok(s.bestChipContrast >= 4.5, `${ctx}: effective contrast ${s.bestChipContrast} < 4.5 (opacity=${s.bestChipOpacity})`);
+        }
+        const atBottom = sweep.samples.at(-1);
+        assert.equal(
+          atBottom.fullCardVisible,
+          true,
+          `${w}x${h} ${scheme} ${motion} at maxScroll=${sweep.maxScroll}: full empty card + mascot + title + body must be visible unobstructed (hdrBottom=${atBottom.hdrBottom}, emptyTop=${atBottom.emptyTop}, emptyBottom=${atBottom.emptyBottom})`,
+        );
+      }
+    }
   }
+  await send("Emulation.setEmulatedMedia", {
+    features: [
+      { name: "prefers-color-scheme", value: "dark" },
+      { name: "prefers-reduced-motion", value: "no-preference" },
+    ],
+  });
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false });
 
   // 5. i18n coverage (ko / en / ja) for live 0-item, finished 0-item, and static HTML export (buildReport)
@@ -3967,7 +4112,7 @@ test("case detail live testing chip, header spacing polish, centered 0-evidence 
     { id: STEP_3, order: 3, action: "결제 승인", before: "screenshots/before.webp", after: "screenshots/after.webp", note: "완료 확인", result: "pass", createdAt: "2026-12-15T10:03:00.000Z" },
   ];
   await writeRun(liveRun);
-  await waitFor('document.querySelectorAll(".timeline .exhibit").length === 3 && !document.querySelector(".evidence .empty-state")');
+  await waitFor('document.querySelectorAll(".timeline .exhibit").length === 3 && !document.querySelector(".evidence .empty-state") && [...document.querySelectorAll(".exhibit img.shot")].length === 6 && [...document.querySelectorAll(".exhibit img.shot")].every((img) => img.complete && img.naturalWidth > 0)');
 
   const afterFirstEvidence = await evaluate(`(async () => {
     const focusPreserved = document.activeElement === window.__backLink;
@@ -3993,6 +4138,21 @@ test("case detail live testing chip, header spacing polish, centered 0-evidence 
     collapsedStatusOpacity: 1,
   });
 
+  // Verify tall/wide 1280x840 intermediate scroll status handoff (no dead zone) & next/prev case navigation
+  const tallMidCheck = await evaluate(`(async () => {
+    window.scrollTo(0, 45);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const hdr = document.querySelector(".case-sticky-header");
+    const p = Number(hdr.dataset.collapseProgress);
+    const collapsedOp = Number(getComputedStyle(hdr.querySelector(".case-collapsed-status")).opacity);
+    window.scrollTo(0, 700);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return { p, collapsedOp, reCollapsed: hdr.classList.contains("is-collapsed") };
+  })()`);
+  assert.ok(tallMidCheck.p > 0 && tallMidCheck.p < 1, `Expected tall mid-scroll p in (0, 1), got ${tallMidCheck.p}`);
+  assert.equal(tallMidCheck.collapsedOp, 1, "Collapsed live chip must stay at full opacity during tall mid-scroll");
+  assert.equal(tallMidCheck.reCollapsed, true);
+
   // Now complete the run live -> BOTH header & collapsed sticky header swap to Passed badge in same slot
   await writeRun({ ...liveRun, verdict: "pass", summary: "모든 결제 검수 완료", endedAt: "2026-12-15T10:05:00.000Z" });
   await waitFor('Boolean(document.querySelector(".case-header .badge.pass")) && Boolean(document.querySelector(".case-collapsed-status .badge.pass"))');
@@ -4008,6 +4168,12 @@ test("case detail live testing chip, header spacing polish, centered 0-evidence 
     collapsedBadge: "통과",
     focusPreserved: true,
   });
+
+  // Verify prev/next case navigation remains intact after collapse
+  await evaluate('document.querySelectorAll(".case-navigation a.icon-control")[0].click()');
+  await waitFor(`location.hash === "#case/${RUN_FIN_ZERO}" && Boolean(document.querySelector(".evidence .empty-state"))`);
+  await evaluate('document.querySelectorAll(".case-navigation a.icon-control")[0].click()');
+  await waitFor(`location.hash === "#case/${RUN_LIVE}" && document.querySelectorAll(".timeline .exhibit").length === 3`);
 
   assert.deepEqual(await evaluate("window.__cspViolations"), []);
 });
