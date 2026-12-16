@@ -167,4 +167,14 @@ git push origin desktop-v0.1.0
 ```
 
 4. Monitor **Actions → Release Desktop (macOS)** until signing, notarization, verification, and `desktop-latest/latest.json` mirroring all succeed.
-5. Verify that existing `Alibai.app` installs detect the update via **Menubar → Check for Updates...** and that the repo's **Latest** release badge still points to the latest npm `v*` release.
+5. Verify the published versioned Universal DMG and auto-updater feed live:
+
+```sh
+curl -fsIL "https://github.com/kut7728/alibi-for-ai/releases/download/desktop-v<version>/Alibai_<version>_universal.dmg"
+curl -fsSL "https://github.com/kut7728/alibi-for-ai/releases/download/desktop-latest/latest.json"
+```
+
+6. Verify that existing `Alibai.app` installs detect the update via **Settings → Updates** (or **Menubar → Check for Updates…**) and that the repo's **Latest** release badge still points to the latest npm `v*` release.
+7. Update the versioned official DMG links in `README.md`, `README.ko.md`, and `README.ja.md`:
+   - Before a new desktop release is published, `README.md`, `README.ko.md`, and `README.ja.md` link to the current live official versioned Universal DMG (currently `desktop-v0.2.1/Alibai_0.2.1_universal.dmg`).
+   - After a new desktop release (`desktop-v0.2.2`, and each future `desktop-vX.Y.Z`) publishes and its versioned DMG passes HTTP 200 plus Developer ID signing and Apple notarization verification, update the download links in `README.md`, `README.ko.md`, and `README.ja.md` to `https://github.com/kut7728/alibi-for-ai/releases/download/desktop-vX.Y.Z/Alibai_X.Y.Z_universal.dmg`.

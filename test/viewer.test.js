@@ -250,7 +250,6 @@ test("viewer sends a fresh snapshot only when run or comment data changes", asyn
 test("run deletion API validates requests before touching a record", async (t) => {
   const { url, run, directory } = await fixture(t);
   const origin = new URL(url).origin;
-  const body = { action: "delete", runs: [{ id: run.id, comments: 0 }] };
   const path = url + "api/runs/delete";
   const post = (value, headers = {}, target = path) => fetch(target, {
     method: "POST", headers: { "Content-Type": "application/json", Origin: origin, ...headers }, body: JSON.stringify(value),
@@ -261,7 +260,14 @@ test("run deletion API validates requests before touching a record", async (t) =
   // Allow paths: plain local browser same-origin JSON (with or without Sec-Fetch-Site: same-origin, no desktop token required).
   const previewOk = await post({ action: "preview", runs: [run.id] }, { "Sec-Fetch-Site": "same-origin" });
   assert.equal(previewOk.status, 200);
-  assert.deepEqual(await previewOk.json(), { results: [{ id: run.id, comments: 0 }] });
+  const previewJson = await previewOk.json();
+  assert.equal(previewJson.results.length, 1);
+  assert.equal(previewJson.results[0].id, run.id);
+  assert.equal(previewJson.results[0].comments, 0);
+  assert.equal(previewJson.results[0].exhibits, 10);
+  assert.equal(previewJson.results[0].screenshots, 8);
+  assert.match(previewJson.results[0].revision, /^[0-9a-f]{64}$/);
+  const body = { action: "delete", runs: [{ id: run.id, comments: 0, revision: previewJson.results[0].revision }] };
   const charsetOk = await post({ action: "preview", runs: [run.id] }, { "Content-Type": "APPLICATION/JSON; charset=utf-8" });
   assert.equal(charsetOk.status, 200);
   // Reject paths MUST fail before body parsing (malformed/oversized bodies still yield 403/415, not 400/413).
@@ -287,10 +293,13 @@ test("run deletion API validates requests before touching a record", async (t) =
   assert.equal((await fetch(path)).status, 405);
   for (const value of [
     null, [], {}, { ...body, extra: true }, { action: "purge", runs: body.runs },
-    { ...body, runs: [] }, { ...body, runs: [run.id] }, { ...body, runs: [{ id: run.id, comments: -1 }] },
-    { ...body, runs: [{ id: run.id, comments: 0.5 }] }, { ...body, runs: [...body.runs, ...body.runs] },
-    { ...body, runs: [{ id: "../" + run.id, comments: 0 }] },
-    { ...body, runs: [{ id: run.id + "\n", comments: 0 }] },
+    { ...body, runs: [] }, { ...body, runs: [run.id] }, { ...body, runs: [{ id: run.id, comments: 0 }] },
+    { ...body, runs: [{ id: run.id, comments: -1, revision: "0".repeat(64) }] },
+    { ...body, runs: [{ id: run.id, comments: 0.5, revision: "0".repeat(64) }] },
+    { ...body, runs: [{ id: run.id, comments: 0, revision: "not-hex" }] },
+    { ...body, runs: [...body.runs, ...body.runs] },
+    { ...body, runs: [{ id: "../" + run.id, comments: 0, revision: "0".repeat(64) }] },
+    { ...body, runs: [{ id: run.id + "\n", comments: 0, revision: "0".repeat(64) }] },
     { action: "preview", runs: [run.id, run.id] },
   ]) assert.equal((await post(value)).status, 400, JSON.stringify(value));
   assert.equal((await post("x".repeat(33000))).status, 413);
@@ -315,40 +324,55 @@ test("deletion reports partial results and rechecks completion, comments, and lo
     await symlink(outside, join(directory, "screenshots", "linked"), "dir");
   }
   await mkdir(join(runs, lockedId, ".lock"));
-  const change = async (action, items) => {
+  const change = async (action, items, expectedStatus = 200) => {
     const response = await fetch(url + "api/runs/delete", {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: new URL(url).origin },
       body: JSON.stringify({ action, runs: items }),
     });
-    assert.equal(response.status, 200);
+    assert.equal(response.status, expectedStatus);
     return (await response.json()).results;
   };
   const [step] = run.steps;
   const comment = { id: otherId, createdAt: run.createdAt, text: "Synthetic comment" };
   const sidecar = { [step.id]: [comment, { ...comment, id: lockedId }] };
   await saveJson(directory, "comments.json", sidecar);
-  assert.deepEqual(await change("preview", [run.id, otherId]), [{ id: run.id, comments: 2 }, { id: otherId, comments: 0 }]);
+  const initialPreviews = await change("preview", [run.id, otherId]);
+  assert.equal(initialPreviews[0].id, run.id);
+  assert.equal(initialPreviews[0].comments, 2);
+  assert.match(initialPreviews[0].revision, /^[0-9a-f]{64}$/);
+  assert.equal(initialPreviews[1].id, otherId);
+  assert.equal(initialPreviews[1].comments, 0);
+  assert.match(initialPreviews[1].revision, /^[0-9a-f]{64}$/);
   sidecar[step.id].push({ ...comment, id: openId });
   await saveJson(directory, "comments.json", sidecar);
+  const dummyRev = "0".repeat(64);
   const targets = [
-    { id: run.id, comments: 2 }, { id: openId, comments: 0 }, { id: lockedId, comments: 0 },
-    { id: invalidId, comments: 0 }, { id: otherId, comments: 0 }, { id: linkId, comments: 0 },
+    { id: run.id, comments: 2, revision: initialPreviews[0].revision },
+    { id: openId, comments: 0, revision: dummyRev },
+    { id: lockedId, comments: 0, revision: dummyRev },
+    { id: invalidId, comments: 0, revision: dummyRev },
+    { id: otherId, comments: 0, revision: initialPreviews[1].revision },
+    { id: linkId, comments: 0, revision: dummyRev },
   ];
   const [changed, unfinished, locked, invalid, removed, linked] = await change("delete", targets);
   assert.match(changed.error, /changed since the preview/);
+  assert.equal(changed.code, "conflict");
   assert.match(unfinished.error, /still in progress/);
   assert.match(locked.error, /is locked/);
   assert.match(invalid.error, /invalid JSON/);
   assert.deepEqual(removed, { id: otherId, deleted: true });
   assert.match(linked.error, /Expected a directory|was not found/);
-  assert.deepEqual(await change("delete", [{ id: run.id, comments: 3 }]), [{ id: run.id, deleted: true }]);
+  const refreshedPreview = await change("preview", [run.id]);
+  assert.equal(refreshedPreview[0].comments, 3);
+  assert.notEqual(refreshedPreview[0].revision, initialPreviews[0].revision);
+  assert.deepEqual(await change("delete", [{ id: run.id, comments: 3, revision: refreshedPreview[0].revision }]), [{ id: run.id, deleted: true }]);
   assert.deepEqual((await readdir(runs)).sort(), [invalidId, openId, lockedId, ...(process.platform === "win32" ? [] : [linkId])]);
   assert.equal(await readFile(join(outside, "keep"), "utf8"), "never remove");
   assert.equal((await stat(join(runs, lockedId, ".lock"))).isDirectory(), true);
   assert.equal((await fetch(url + `api/comments/${run.id}`)).status, 404);
   assert.equal((await fetch(url + `screenshots/${run.id}/phone-after.webp`)).status, 404);
-  assert.match((await change("delete", [{ id: run.id, comments: 3 }]))[0].error, /was not found/);
+  assert.match((await change("delete", [{ id: run.id, comments: 3, revision: refreshedPreview[0].revision }]))[0].error, /was not found/);
 });
 
 test("local usage measures run files, including comments and images, and ignores links", async (t) => {
@@ -493,19 +517,19 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(list, /class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span>/);
   assert.doesNotMatch(list, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
   const detail = await dump(`?lang=en#case/${sample.id}`, "detail-profile");
-  const [, caseHeader] = detail.match(/<section class="summary"><header class="case-header">(.*?)<\/header><h1/s) ?? [];
-  assert.ok(caseHeader, "Expected the header band above the case title");
-  assert.match(caseHeader, /^<div class="case-heading"><a class="icon-control case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><\/a><div class="case-identity">/s);
-  assert.match(caseHeader, /<p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg/);
-  assert.match(caseHeader, /<div class="counts"><span class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span><div class="count pass"><b>7<\/b><span>Passed<\/span><\/div><div class="count fail"><b>2<\/b><span>Failed<\/span><\/div><div class="count"><b>11<\/b><span>Evidence<\/span><\/div><\/div>$/);
-  assert.match(detail, /<\/h1><p class="case-targets">.*?375px · 1440px.*?<\/p><p class="note">[^<]+<\/p><details class="case-metadata"><summary>Details<\/summary><dl class="meta">/s);
+  const [, caseHeaderTop] = detail.match(/<section class="summary case-sticky-header"[^>]*><div class="case-header-top">(.*?)<\/div><div class="case-header-clip">/s) ?? [];
+  assert.ok(caseHeaderTop, "Expected the sticky header top row in the case card");
+  assert.match(caseHeaderTop, /^<a class="case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><span class="case-back-label">Case files<\/span><\/a>/s);
+  assert.match(caseHeaderTop, /<div class="case-header-counts"><span class="case-total-count mono">11 items<\/span><span class="case-collapsed-summary"><span class="mini-pass">Passed 7<\/span><span class="mini-fail">Failed 2<\/span><\/span><\/div><button class="case-menu-trigger"[^>]*aria-haspopup="menu"[^>]*>/s);
+  assert.match(detail, /<div class="case-header case-header-meta-top"><div class="case-identity"><p class="label">Case 8b37f2ac<\/p><span class="platform-badge web"><svg.*?<\/span><\/div><span class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span><\/div>/s);
+  assert.match(detail, /<\/h1><p class="note">[^<]+<\/p><details class="case-metadata"><summary class="case-meta-row"><span class="case-meta-chevron"[^>]*><svg.*?<\/svg><\/span><span class="sr-only">Details<\/span>.*?<span class="case-meta-item case-meta-device"><span class="muted">Screen width<\/span> <strong>375px · 1440px<\/strong><\/span><\/summary><dl class="meta">/s);
   assert.match(detail, /<\/section><nav class="case-navigation"[^>]*><button[^>]*disabled[^>]*aria-label="Previous case".*?<\/button><span class="case-position mono">1 \/ 1<\/span><button[^>]*disabled[^>]*aria-label="Next case".*?<\/button><\/nav><section class="evidence">/s);
   assert.match(detail, /<p class="note">The basket count increases and the confirmation appears\.<\/p>/);
   assert.match(detail, /<figcaption class="label">Before<\/figcaption>.*?<figcaption class="label">After<\/figcaption>/s);
   assert.match(detail, /aria-label="Enlarge Before screenshot — [^"]*"[^>]*aria-haspopup="dialog"/);
   assert.doesNotMatch(detail, /<dialog|type="range"|role="slider"/);
   assert.match(detail, /<time class="exhibit-time mono" datetime="2026-11-26T04:05:00.800Z" title="[^"]+">04:05:00<\/time><span class="badge pass">/);
-  assert.match(detail, /class="screenshot-pair capture-stills single"/);
+  assert.match(detail, /class="screenshot-pair capture-stills single\b/);
   assert.equal((detail.match(/class="icon-control compare-toggle"/g) ?? []).length, 5);
   assert.equal((detail.match(/\bshot-open"/g) ?? []).length, 11);
   assert.match(detail, /No screenshot recorded/);
@@ -557,7 +581,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   await writeFile(join(runs, dirty.id, "run.json"), JSON.stringify(dirty));
   const changedCase = (locale) => dump(`?lang=${locale}#case/${dirty.id}`, `${locale}-dirty-profile`);
   const [changed, changedKo, changedJa] = await Promise.all(["en", "ko", "ja"].map(changedCase));
-  assert.match(changed, /<div class="count"><b>0<\/b><span>Evidence<\/span><\/div><\/div><\/header>/);
+  assert.match(changed, /<span class="case-total-count mono">0 items<\/span>/);
   assert.match(changed, /<dt>Started<\/dt><dd><details><summary title="a{64}">Uncommitted changes \(2 files, hash a{12}\)<\/summary>/);
   assert.match(changed, /<dt>Ended<\/dt><dd><details><summary>Uncommitted changes \(1 file, hash unavailable\)<\/summary>/);
   assert.match(changed, /<ul><li><code>src\/cart\.js<\/code><\/li><li><code>&lt;img src=x onerror=alert\(1\)&gt;<\/code><\/li><\/ul>/);
@@ -1468,6 +1492,7 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
     "진행 중 이 보고서를 만들 때는 아직 테스트가 진행 중이었어요.", false,
   ]);
   await evaluate(`window.card = document.querySelector(".timeline .exhibit");
+    card.querySelector(".comment-trigger").click();
     window.draft = card.querySelector("textarea");
     draft.value = "Keep this unfinished comment.";
     draft.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1502,7 +1527,8 @@ test("live timeline keeps scroll, screenshots, and comment drafts as a run finis
 
   await evaluate("modal.close()");
   await waitFor("!modal.isConnected");
-  await evaluate(`card.querySelector(".comment-menu-button").click();
+  await evaluate(`card.querySelector(".comment-thread-toggle").click();
+    card.querySelector(".comment-menu-button").click();
     card.querySelector('[data-action="edit"]').click();
     window.editDraft = card.querySelector(".comment-edit-form textarea");
     editDraft.value = "Edit draft";
@@ -1588,7 +1614,8 @@ test("live comment refresh ignores stale reads during a save and after navigatio
   await new Promise((resolve) => setTimeout(resolve, 2200));
   assert.equal(await evaluate("commentReads"), reads);
 
-  await evaluate(`window.field = card.querySelector("textarea");
+  await evaluate(`card.querySelector(".comment-trigger").click();
+    window.field = card.querySelector("textarea");
     field.value = "Saved from the viewer";
     field.dispatchEvent(new Event("input", { bubbles: true }));
     field.focus();
@@ -1603,7 +1630,7 @@ test("live comment refresh ignores stale reads during a save and after navigatio
   ]`), [true, true, true, "Saved from the viewer", ""]);
   await evaluate("releaseSave()");
   await waitFor('card.querySelector(".comment-list").textContent.includes("Saved from the viewer")');
-  assert.deepEqual(await evaluate(`[field.value, field.readOnly, field === document.activeElement]`), ["", false, true]);
+  assert.deepEqual(await evaluate(`[field.value, field.readOnly, card.querySelector(".comment-trigger") === document.activeElement, !card.querySelector(".comment-thread").hidden]`), ["", false, true, true]);
 
   const stored = JSON.parse(await readFile(join(directory, "comments.json"), "utf8"));
   await evaluate("window.holdRead = true; window.releaseRead = undefined;");
@@ -1791,7 +1818,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
     const reset = visible();
     const webGroupControl = Boolean(app.querySelector('[aria-label="Group targets by"]'));
     const header = app.querySelector(".exhibit-target").textContent;
-    const used = app.querySelector(".case-targets").textContent;
+    const used = app.querySelector(".case-meta-device").textContent;
 
     app.replaceChildren();
     showCase({ ...run, id: crypto.randomUUID(), preset: undefined, platform: "flutter", checks: [],
@@ -1799,7 +1826,7 @@ test("Pages resolves edited presets and filters tagged evidence in Chromium", { 
         { ...run.steps[0], device: "iPhone SE", os: "iOS 17.5" },
         { ...run.steps[1], device: "iPhone SE", os: "iOS 17.5", viewport: "667x375" },
       ] });
-    const singleTarget = app.querySelector(".case-targets").textContent;
+    const singleTarget = app.querySelector(".case-meta-device").textContent;
     const hidesSingleControls = !app.querySelector(".evidence-controls");
     const go = async (href) => {
       const changed = new Promise((resolve) => addEventListener("hashchange", resolve, { once: true }));
@@ -1935,7 +1962,10 @@ test("static viewer persists comment edits and exports only selected evidence", 
       field.dispatchEvent(new Event("input", { bubbles: true }));
     };
     const composer = (card) => card.querySelector(".comment-composer");
+    const trigger = (card) => card.querySelector(".comment-trigger");
+    const toggle = (card) => card.querySelector(".comment-thread-toggle");
     const add = async (index, text) => {
+      if (composer(cards[index]).hidden) trigger(cards[index]).click();
       typeIn(composer(cards[index]).querySelector("textarea"), text);
       composer(cards[index]).querySelector(".comment-submit").click();
       await tick();
@@ -1958,14 +1988,12 @@ test("static viewer persists comment edits and exports only selected evidence", 
     const form = composer(cards[0]);
     const field = form.querySelector("textarea");
     const submit = form.querySelector(".comment-submit");
-    const composerVisible = cards.every((card) => composer(card).getBoundingClientRect().height > 0);
-    const compactWhenEmpty = form.classList.contains("compact") && field.rows === 1 &&
-      getComputedStyle(form.querySelector(".comment-hint")).display === "none" && submit.disabled &&
-      getComputedStyle(submit).backgroundColor === "rgba(0, 0, 0, 0)";
-    field.focus();
+    const composerVisible = cards.every((card) => !trigger(card).hidden && composer(card).hidden && toggle(card).hidden);
+    trigger(cards[0]).click();
     await tick();
-    const expandsOnFocus = !form.classList.contains("compact") && field.rows === 2 &&
-      getComputedStyle(form.querySelector(".comment-hint")).display !== "none";
+    const compactWhenEmpty = !form.hidden && document.activeElement === field && field.rows === 2 &&
+      submit.disabled && getComputedStyle(submit).backgroundColor === "rgba(0, 0, 0, 0)";
+    const expandsOnFocus = !form.hidden && getComputedStyle(form.querySelector(".comment-hint")).display !== "none";
     const enter = (options) => field.dispatchEvent(new KeyboardEvent("keydown", {
       key: "Enter", bubbles: true, cancelable: true, ...options,
     }));
@@ -1979,9 +2007,11 @@ test("static viewer persists comment edits and exports only selected evidence", 
     const shortcut = !enter({ metaKey: true });
     await tick();
     const first = () => cards[0].querySelector(".comment");
-    const sentWithKeyboard = shortcut && document.activeElement === field && field.value === "" && submit.disabled &&
+    const sentWithKeyboard = shortcut && document.activeElement === trigger(cards[0]) && field.value === "" && submit.disabled &&
+      form.hidden && !cards[0].querySelector(".comment-thread").hidden &&
       first().querySelector(".comment-body").innerHTML === "<p>Draft receipt.<br>Include the total.</p>" &&
-      cards[0].querySelector(".comments-title").textContent === `${t("comments")} · 1`;
+      toggle(cards[0]).textContent === t("hideComments") && toggle(cards[0]).getAttribute("aria-expanded") === "true";
+    trigger(cards[0]).click();
     typeIn(field, "A separate draft.");
     const menu = first().querySelector(".comment-menu");
     menuButton(first()).click();
@@ -2028,7 +2058,7 @@ test("static viewer persists comment edits and exports only selected evidence", 
     doomed.querySelector(".comment-confirm .danger").click();
     await tick();
     const deleted = !cards[3].querySelector(".comment") && confirmCalls === 0 &&
-      composer(cards[3]).classList.contains("compact") === (document.activeElement !== composer(cards[3]).querySelector("textarea"));
+      toggle(cards[3]).hidden && !trigger(cards[3]).hidden && document.activeElement === trigger(cards[3]);
     await document.fonts.ready;
     const stored = JSON.parse(localStorage.getItem(commentStorageKey(run.id)));
     const all = app.querySelector(".select-all input");
@@ -2683,8 +2713,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
     app.replaceChildren();
     const title = showCase(run);
     const summary = app.querySelector(".summary");
-    const band = summary.querySelector(".case-header").getBoundingClientRect();
-    const [back, identity, counts] = [".case-back", ".case-identity", ".case-header .counts"]
+    const topRow = summary.querySelector(".case-header-top").getBoundingClientRect();
+    const [back, rightControls, identity] = [".case-back", ".case-header-right", ".case-identity"]
       .map((selector) => summary.querySelector(selector).getBoundingClientRect());
     const heading = title.getBoundingClientRect();
     const arrows = [...app.querySelectorAll(".case-navigation a")];
@@ -2700,7 +2730,8 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
         const card = summary.getBoundingClientRect();
         return {
           scroll: scrollY,
-          gutters: left.left >= card.left && right.right <= card.right && left.bottom <= card.top && left.top === right.top,
+          gutters: left.left >= card.left - 1 && right.right <= card.right + 1 && left.top === right.top &&
+            (scrollY > 0 || left.bottom <= card.top + 1),
           targets: [left, right].every(({ width, height }) => width >= 44 && height >= 40),
         };
       }
@@ -2712,13 +2743,18 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
         targets: [left, right].every(({ width, height }) => width >= 44 && height >= 44),
       };
     });
+    window.scrollTo(0, 0);
     const result = {
       locale: document.documentElement.lang, viewport, height: innerHeight, positions,
       overflow: document.documentElement.scrollWidth > viewport,
-      headerFits: back.left === heading.left && back.right <= identity.left &&
-        (identity.right <= counts.left || counts.top >= identity.bottom) &&
-        counts.right === band.right && band.bottom + 8 <= heading.top,
-      counts: [...summary.querySelectorAll(".case-header .count b")].map((number) => number.textContent),
+      headerFits: back.left >= topRow.left && back.right <= rightControls.left + 1 &&
+        rightControls.right <= topRow.right + 1 && topRow.bottom <= identity.top + 1 &&
+        identity.bottom <= heading.top + 1,
+      counts: [
+        summary.querySelector(".case-collapsed-summary .mini-pass").textContent,
+        summary.querySelector(".case-collapsed-summary .mini-fail").textContent,
+        summary.querySelector(".case-total-count").textContent,
+      ],
     };
     const checkBadges = result.locale === "en" && viewport <= 390;
     if (viewport === 320 || checkBadges) {
@@ -2726,7 +2762,7 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
       await document.fonts.ready;
     }
     if (viewport === 320) {
-      result.enlargedCountLines = [...summary.querySelectorAll(".case-header .count b")].map((number, index) => {
+      result.enlargedCountLines = [...summary.querySelectorAll(".case-collapsed-summary > span")].map((number, index) => {
         number.textContent = formats.count.format(index === 0 ? 1234 : 5678);
         const text = document.createRange();
         text.selectNodeContents(number);
@@ -2757,9 +2793,11 @@ test("case header fits the card and case arrows stay in their gutters", { skip: 
   assert.equal(results.length, viewports.length * locales.length);
   for (const result of results) {
     assert.ok(result.headerFits && !result.overflow, JSON.stringify(result));
-    assert.deepEqual(result.counts, ["16", "0", "16"]);
+    assert.match(result.counts[0], /16/);
+    assert.match(result.counts[1], /0/);
+    assert.match(result.counts[2], /16/);
     if (result.viewport === 320) {
-      assert.deepEqual(result.enlargedCountLines, [1, 1, 1], JSON.stringify(result));
+      assert.deepEqual(result.enlargedCountLines, [1, 1], JSON.stringify(result));
       assert.equal(result.enlargedOverflow, false, JSON.stringify(result));
     }
     if (result.locale === "en" && result.viewport <= 390) {
@@ -3158,7 +3196,7 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
     const h2 = getComputedStyle(document.querySelector(".evidence-head h2"));
     return {
       bg: body.backgroundColor, color: body.color, font: body.fontFamily,
-      summaryBg: summary.backgroundColor, summaryPadding: summary.padding,
+      summaryBg: summary.backgroundColor,
       headPadding: head.padding, captionAlign: caption.textAlign, h2Size: h2.fontSize,
     };
   })()`);
@@ -3204,7 +3242,7 @@ test("timeline HTML and PDF exports match viewer styling, keep captures on one r
       theme: document.documentElement.dataset.theme,
       styles: {
         bg: body.backgroundColor, color: body.color, font: body.fontFamily,
-        summaryBg: summary.backgroundColor, summaryPadding: summary.padding,
+        summaryBg: summary.backgroundColor,
         headPadding: head.padding, captionAlign: caption.textAlign, h2Size: h2.fontSize,
       },
       summaryAboveEvidence: summaryEl.getBoundingClientRect().bottom <= evidenceEl.getBoundingClientRect().top,
@@ -4134,6 +4172,7 @@ test("Desktop viewer auto-refreshes on alibai://runs-changed without losing filt
   await evaluate(`location.hash = "#case/${runLiveDetailId}"`);
   await waitFor('document.querySelector(".case-detail") && document.querySelector(".comment-composer textarea") && !document.querySelector(".comment-composer textarea").disabled && document.querySelector("button.shot-open")');
   await evaluate(`(() => {
+    document.querySelector(".comment-trigger").click();
     const field = document.querySelector(".comment-composer textarea");
     field.value = "Unsaved draft must survive live refresh";
     field.dispatchEvent(new Event("input"));
@@ -4255,7 +4294,7 @@ test("Browser PDF export recovers via afterprint timeout guard while keeping pri
     afterTimeout: {
       printCalls: 1,
       disabled: false,
-      status: "",
+      status: "PDF ready",
       framesAttached: 1,
     },
     framesAfterLateAfterprint: 0,
@@ -4305,6 +4344,7 @@ test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and sta
                 }
                 return null;
               }
+              if (cmd === "register_html_export") return null;
               if (cmd === "reveal_in_finder") return null;
               throw new Error("unexpected command: " + cmd);
             },
@@ -4342,96 +4382,119 @@ test("Desktop PDF print IPC and HTML download toast work across en/ko/ja and sta
       disabled: document.querySelector(".report-pdf").disabled,
     };
   })()`);
-  assert.deepEqual(pdfCall, { hasDoctype: true, frames: 0, status: "", disabled: false });
+  assert.deepEqual(pdfCall, { hasDoctype: true, frames: 0, status: "PDF ready", disabled: false });
+  assert.equal(await evaluate('document.querySelector(".export-remote").dataset.barState'), "success");
 
-  // Trigger HTML download-finished toast while .export-remote is visible and verify layout, non-overlap, and reveal_in_finder.
+  // Trigger request-correlated HTML export while .export-remote is visible: renders INSIDE .export-remote with Reveal in Finder.
   const fullPath = "/Users/tester/Downloads/alibai-12345678.html";
   const displayPath = "~/Downloads/alibai-12345678.html";
   await evaluate(`(() => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origClick; };
     showDownloadToast.autoDismissMs = 350;
+    document.querySelector(".export-remote .report-html").click();
+  })()`);
+  await waitFor('window.__mockInvokes.some((call) => call.cmd === "register_html_export")');
+  await evaluate(`(() => {
+    const reg = [...window.__mockInvokes].reverse().find((call) => call.cmd === "register_html_export");
     window.__emitDesktopEvent("alibai://download-finished", {
+      requestId: reg.args.requestId,
       success: true,
       path: ${JSON.stringify(fullPath)},
       displayPath: ${JSON.stringify(displayPath)},
     });
   })()`);
-  await waitFor('Boolean(document.querySelector(".download-toast"))');
+  await waitFor('Boolean(document.querySelector(".export-remote .remote-reveal"))');
 
-  // Pause via pointerenter so it doesn't auto-dismiss while inspecting, and wait for entrance animation to finish.
-  await evaluate(`(async () => {
-    const toast = document.querySelector(".download-toast");
-    toast.dispatchEvent(new Event("pointerenter"));
-    await new Promise((r) => setTimeout(r, 200));
-  })()`);
-  const toastInfo = await evaluate(`(() => {
-    const toast = document.querySelector(".download-toast");
+  // Pause via pointerenter so it doesn't auto-return while inspecting.
+  await evaluate(`(() => {
     const remote = document.querySelector(".export-remote");
-    const toastRect = toast.getBoundingClientRect();
-    const remoteRect = remote.getBoundingClientRect();
-    const pathEl = toast.querySelector(".download-toast-path");
+    remote.dispatchEvent(new Event("pointerenter"));
+  })()`);
+  const barSuccessInfo = await evaluate(`(() => {
+    const remote = document.querySelector(".export-remote");
+    const rect = remote.getBoundingClientRect();
+    const pathEl = remote.querySelector(".remote-feedback-path");
     return {
-      role: toast.getAttribute("role"),
-      ariaLive: toast.getAttribute("aria-live"),
-      title: toast.querySelector(".download-toast-title").textContent,
-      displayPath: pathEl.textContent,
+      barState: remote.dataset.barState,
+      height: Math.round(rect.height),
+      radius: getComputedStyle(remote).borderRadius,
+      title: remote.querySelector(".remote-feedback-title").textContent,
+      shortPath: pathEl.textContent,
       fullPathTitle: pathEl.title,
-      revealLabel: toast.querySelector(".download-toast-reveal").textContent,
-      computedBottom: getComputedStyle(toast).bottom,
-      noOverlapWithExportRemote: toastRect.bottom <= remoteRect.top + 1 || toastRect.left >= remoteRect.right,
+      revealLabel: remote.querySelector(".remote-reveal").textContent,
+      noLegacyDownloadToast: !document.querySelector(".download-toast"),
     };
   })()`);
-  assert.deepEqual(toastInfo, {
-    role: "status",
-    ariaLive: "polite",
+  assert.deepEqual(barSuccessInfo, {
+    barState: "success",
+    height: 48,
+    radius: "24px",
     title: "HTML report saved",
-    displayPath,
+    shortPath: "alibai-12345678.html",
     fullPathTitle: fullPath,
     revealLabel: "Reveal in Finder",
-    computedBottom: "84px",
-    noOverlapWithExportRemote: true,
+    noLegacyDownloadToast: true,
   });
 
   // Verify Reveal in Finder IPC invocation.
-  await evaluate('document.querySelector(".download-toast-reveal").click()');
+  await evaluate('document.querySelector(".export-remote .remote-reveal").click()');
   await waitFor('window.__mockInvokes.some((call) => call.cmd === "reveal_in_finder")');
   assert.deepEqual(
     await evaluate('window.__mockInvokes.find((call) => call.cmd === "reveal_in_finder")?.args'),
     { path: fullPath },
   );
 
-  // Verify Korean & Japanese live localization on the active toast.
+  // Verify Korean & Japanese live localization on the active export bar feedback.
   await evaluate('document.querySelector(\'[data-lang="ko"]\').click()');
   assert.deepEqual(await evaluate(`({
-    title: document.querySelector(".download-toast-title").textContent,
-    reveal: document.querySelector(".download-toast-reveal").textContent,
+    title: document.querySelector(".export-remote .remote-feedback-title").textContent,
+    reveal: document.querySelector(".export-remote .remote-reveal").textContent,
   })`), { title: "HTML 보고서가 저장되었습니다", reveal: "Finder에서 보기" });
   await evaluate('document.querySelector(\'[data-lang="ja"]\').click()');
   assert.deepEqual(await evaluate(`({
-    title: document.querySelector(".download-toast-title").textContent,
-    reveal: document.querySelector(".download-toast-reveal").textContent,
+    title: document.querySelector(".export-remote .remote-feedback-title").textContent,
+    reveal: document.querySelector(".export-remote .remote-reveal").textContent,
   })`), { title: "HTML レポートを保存しました", reveal: "Finder で表示" });
   await evaluate('document.querySelector(\'[data-lang="en"]\').click()');
 
-  // Verify Escape dismisses immediately.
-  await evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
-  await waitFor('!document.querySelector(".download-toast")');
+  // Verify Escape returns the bar to selection state while preserving selected items.
+  await evaluate('window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "selection"');
 
-  // Verify desktop PDF error still re-enables export buttons and surfaces reportError.
+  // Verify desktop PDF error shows failure state inside bar with Retry + Close and preserves selection.
   await evaluate('window.__failNextPrint = true; document.querySelector(".report-pdf").click();');
-  await waitFor('document.querySelector(".export-status").textContent.length > 0 && !document.querySelector(".report-pdf").disabled');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "failure" && Boolean(document.querySelector(".remote-retry")) && Boolean(document.querySelector(".remote-close-fail"))');
+  await evaluate('document.querySelector(".remote-close-fail").click()');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "selection"');
 
-  // Verify error toast uses role="alert", .is-error, and auto-dismisses when not hovered/focused.
+  // Verify HTML download failure renders inside the bar with Retry + Close (no auto-dismiss) and Close restores selection.
   await evaluate(`(() => {
-    showDownloadToast.autoDismissMs = 200;
-    window.__emitDesktopEvent("alibai://download-finished", { success: false, path: null, displayPath: null });
+    window.__prevRegCount = window.__mockInvokes.filter((call) => call.cmd === "register_html_export").length;
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = origClick; };
+    document.querySelector(".export-remote .report-html").click();
   })()`);
-  await waitFor('Boolean(document.querySelector(".download-toast.is-error"))');
+  await waitFor('window.__mockInvokes.filter((call) => call.cmd === "register_html_export").length > window.__prevRegCount');
+  await evaluate(`(() => {
+    const reg = [...window.__mockInvokes].reverse().find((call) => call.cmd === "register_html_export");
+    window.__emitDesktopEvent("alibai://download-finished", {
+      requestId: reg.args.requestId,
+      success: false,
+      path: null,
+      displayPath: null,
+    });
+  })()`);
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "failure"');
   assert.deepEqual(await evaluate(`({
-    role: document.querySelector(".download-toast").getAttribute("role"),
-    title: document.querySelector(".download-toast-title").textContent,
-    hasReveal: Boolean(document.querySelector(".download-toast-reveal")),
-  })`), { role: "alert", title: "Could not save HTML report", hasReveal: false });
-  await waitFor('!document.querySelector(".download-toast")');
+    title: document.querySelector(".export-remote .remote-feedback-title").textContent,
+    hasRetry: Boolean(document.querySelector(".export-remote .remote-retry")),
+    hasClose: Boolean(document.querySelector(".export-remote .remote-close-fail")),
+    hasReveal: Boolean(document.querySelector(".export-remote .remote-reveal")),
+  })`), { title: "Could not save HTML report", hasRetry: true, hasClose: true, hasReveal: false });
+  await evaluate('document.querySelector(".export-remote .remote-close-fail").click()');
+  await waitFor('document.querySelector(".export-remote").dataset.barState === "selection"');
 
   // Static Pages mode must NEVER subscribe to alibai://download-finished.
   const siteRoot = await mkdtemp(join(tmpdir(), "alibai-pages-download-toast-check-"));

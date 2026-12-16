@@ -276,6 +276,9 @@
     let pendingManualUpdateCheck = null;
     let manualUpdateCheckSeq = 0;
     let updaterNonCheckingEventSeq = 0;
+    let pendingManualCliUpdateCheck = null;
+    let manualCliUpdateCheckSeq = 0;
+    let cliUpdaterNonCheckingEventSeq = 0;
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
@@ -370,6 +373,11 @@
       // Updater state
       updaterStatus: null,
       updaterManualErrorSeq: 0,
+
+      // Standalone terminal CLI updater state
+      cliUpdaterStatus: null,
+      cliUpdaterManualErrorSeq: 0,
+      cliUpdaterBusyLocal: false,
 
       // Settings Cleanup & Reset state
       cleanupConfirmScope: null, // null | 'cli_and_skills' | 'all' | 'pending_runs'
@@ -582,6 +590,10 @@
       return cli?.isAdminUser !== false;
     }
 
+    function isAppManagedCliStatus(status) {
+      return status === "installed_bundled" || status === "installed_standalone";
+    }
+
     function cliManualCommand(cli) {
       return state.cliPermissionManualCmd || cli?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
     }
@@ -602,7 +614,7 @@
         state.cliPermissionManualCmd = null;
         state.cliConfirmSwitch = false;
         state.cliPendingAction = null;
-        if (nextStatus?.status === "installed_bundled") {
+        if (isAppManagedCliStatus(nextStatus?.status)) {
           state.cliManualExpanded = false;
         }
       } catch (err) {
@@ -647,18 +659,21 @@
           state.cliPendingAction = null;
           state.cliPermissionManualCmd = null;
           state.cliManualExpanded = false;
+          void loadCliUpdaterStatus();
           showToast(t("obCliToastInstalled", { path: res.status?.linkPath || "/usr/local/bin/alibai" }));
         } else if (res?.outcome === "switched") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
           state.cliPermissionManualCmd = null;
           state.cliManualExpanded = false;
+          void loadCliUpdaterStatus();
           showToast(t("obCliToastSwitched"));
         } else if (res?.outcome === "repaired") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
           state.cliPermissionManualCmd = null;
           state.cliManualExpanded = false;
+          void loadCliUpdaterStatus();
           showToast(t("obCliToastRepaired"));
         } else if (res?.outcome === "auth_canceled") {
           // User canceled native macOS authorization: return cleanly to normal neutral state without error.
@@ -684,33 +699,56 @@
       }
     }
 
-    async function runCliRepair({ elevate = false } = {}) {
+    async function runCliRepair({ elevate = false, metadataRecoveryOnly = false } = {}) {
       const seq = ++cliActionSeq;
       const navToken = state.obNavToken;
       const startMode = state.mode;
       const isElevated = Boolean(elevate);
-      state.cliPendingAction = { kind: "repair", elevate: isElevated };
+      const isMetadataRecoveryOnly = Boolean(metadataRecoveryOnly);
+      const wasStandaloneMetadataRecovery =
+        isMetadataRecoveryOnly ||
+        (state.cliStatus?.status === "installed_standalone" &&
+          Boolean(state.cliStatus?.metadataNeedsRecovery || state.cliUpdaterStatus?.metadataNeedsRecovery));
+      state.cliPendingAction = {
+        kind: "repair",
+        elevate: isElevated,
+        metadataRecoveryOnly: isMetadataRecoveryOnly,
+      };
       state.cliBusy = true;
       state.cliActionError = null;
       if (!isElevated) state.cliPermissionManualCmd = null;
       renderForSettingsTabs(["cli"]);
       try {
-        const res = isElevated
-          ? await host.desktopInvoke("repair_cli_command", { elevate: true })
+        const invokeArgs = {};
+        if (isElevated) invokeArgs.elevate = true;
+        if (isMetadataRecoveryOnly) invokeArgs.metadataRecoveryOnly = true;
+        const res = Object.keys(invokeArgs).length > 0
+          ? await host.desktopInvoke("repair_cli_command", invokeArgs)
           : await host.desktopInvoke("repair_cli_command");
         if (seq !== cliActionSeq || (startMode === "onboarding" && (state.mode !== "onboarding" || state.obNavToken !== navToken))) {
           return;
         }
         if (res?.status) state.cliStatus = res.status;
-        if (res?.outcome === "repaired" || res?.outcome === "installed") {
+        if (res?.outcome === "repaired" || res?.outcome === "installed" || res?.outcome === "already_installed") {
           state.cliPendingAction = null;
           state.cliPermissionManualCmd = null;
           state.cliManualExpanded = false;
-          showToast(t("obCliToastRepaired"));
+          void loadCliUpdaterStatus();
+          if (wasStandaloneMetadataRecovery) {
+            showToast(t("stCliRecoverMetadataToast", {
+              version: res.status?.activeVersion || state.cliStatus?.activeVersion || "",
+            }));
+          } else {
+            showToast(t("obCliToastRepaired"));
+          }
         } else if (res?.outcome === "auth_canceled") {
           state.cliActionError = null;
         } else if (res?.outcome === "permission_denied") {
-          state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
+          if (wasStandaloneMetadataRecovery && !res.manualCommand) {
+            state.cliActionError = res.message || t("stCliRecoverMetadataPermError");
+          } else {
+            state.cliPermissionManualCmd = res.manualCommand || res.status?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
+          }
         } else if (res?.outcome === "failed" || res?.outcome === "sidecar_missing") {
           state.cliActionError = res.message || res.status?.error || "Failed to repair CLI.";
         }
@@ -730,13 +768,23 @@
     async function runCliElevatedAction() {
       const pending = state.cliPendingAction;
       const status = state.cliStatus?.status ?? "not_installed";
-      if (pending?.kind === "repair" || status === "broken_symlink") {
-        await runCliRepair({ elevate: true });
+      if (pending?.kind === "repair") {
+        await runCliRepair({
+          elevate: true,
+          metadataRecoveryOnly: Boolean(pending.metadataRecoveryOnly),
+        });
       } else if (
         pending?.kind === "switch" ||
         ((status === "existing_npm" || status === "existing_other") && state.cliConfirmSwitch)
       ) {
         await runCliInstall(true, { elevate: true });
+      } else if (status === "broken_symlink") {
+        await runCliRepair({ elevate: true });
+      } else if (
+        status === "installed_standalone" &&
+        Boolean(state.cliStatus?.metadataNeedsRecovery || state.cliUpdaterStatus?.metadataNeedsRecovery)
+      ) {
+        await runCliRepair({ elevate: true, metadataRecoveryOnly: true });
       } else {
         await runCliInstall(false, { elevate: true });
       }
@@ -745,7 +793,10 @@
     async function retryPendingCliAction() {
       const pending = state.cliPendingAction;
       if (pending?.kind === "repair") {
-        await runCliRepair({ elevate: Boolean(pending.elevate) });
+        await runCliRepair({
+          elevate: Boolean(pending.elevate),
+          metadataRecoveryOnly: Boolean(pending.metadataRecoveryOnly),
+        });
       } else if (pending?.kind === "switch") {
         await runCliInstall(true, { elevate: Boolean(pending.elevate) });
       } else if (pending?.kind === "user") {
@@ -1463,6 +1514,149 @@
       renderForSettingsTabs(["updates"]);
     }
 
+    function isCliUpdaterBusyPhase(phase) {
+      return phase === "checking" || phase === "downloading" || phase === "verifying" || phase === "installing";
+    }
+
+    async function loadCliUpdaterStatus() {
+      try {
+        const snap = await host.desktopInvoke("get_cli_updater_status");
+        if (snap && typeof snap === "object") {
+          state.cliUpdaterStatus = snap;
+        }
+      } catch {
+        // Standalone CLI updater command unavailable in partial mock.
+      }
+      renderForSettingsTabs(["cli"]);
+    }
+
+    function settleManualCliUpdateCheck(nextStatus) {
+      const phase = nextStatus?.phase || "idle";
+      if (isCliUpdaterBusyPhase(phase)) {
+        renderForSettingsTabs(["cli"]);
+        return;
+      }
+      state.cliUpdaterBusyLocal = false;
+      const pending = pendingManualCliUpdateCheck;
+      if (pending) pending.settled = true;
+      pendingManualCliUpdateCheck = null;
+      if (pending && (phase === "error" || phase === "permission_denied")) {
+        state.cliUpdaterManualErrorSeq++;
+      }
+      renderForSettingsTabs(["cli"]);
+      if (pending?.sourceFocusKey && state.mode === "settings" && state.settingsTab === "cli" && overlayEl) {
+        if (typeof pending.scrollTop === "number" && pending.scrollTop > 0) {
+          const paneBodyEl = overlayEl.querySelector(".al-settings-pane-body");
+          if (paneBodyEl) {
+            const maxScroll = Math.max(0, paneBodyEl.scrollHeight - paneBodyEl.clientHeight);
+            paneBodyEl.scrollTop = Math.min(pending.scrollTop, maxScroll);
+          }
+        }
+        const ae = document.activeElement;
+        const canRestore =
+          !ae ||
+          ae === document.body ||
+          ae === document.documentElement ||
+          !overlayEl.contains(ae) ||
+          Boolean(ae.matches?.(
+            '[data-focus-key="st-cli-update-check"], [data-focus-key="st-cli-update-retry"], [data-focus-key="st-cli-update-install"], [data-settings-tab="cli"], [data-settings-page-trigger="true"], .al-settings-pane-body',
+          ));
+        if (canRestore) {
+          const target =
+            overlayEl.querySelector(`button[data-focus-key="${pending.sourceFocusKey}"]:not([disabled])`) ||
+            overlayEl.querySelector('button[data-focus-key="st-cli-update-check"]:not([disabled])');
+          if (target && typeof target.focus === "function") {
+            target.focus({ preventScroll: true });
+          }
+        }
+      }
+    }
+
+    async function triggerCliUpdateCheck(sourceFocusKey = null) {
+      if (state.cliUpdaterBusyLocal || isCliUpdaterBusyPhase(state.cliUpdaterStatus?.phase) || state.cleanupBusy) {
+        return;
+      }
+      const shouldRestoreFocus = Boolean(
+        sourceFocusKey && state.mode === "settings" && state.settingsTab === "cli",
+      );
+      const scrollBeforeCheck = shouldRestoreFocus
+        ? (overlayEl?.querySelector(".al-settings-pane-body")?.scrollTop ?? null)
+        : null;
+      const checkSeq = ++manualCliUpdateCheckSeq;
+      const nonCheckingSeqAtStart = cliUpdaterNonCheckingEventSeq;
+      const checkReq = {
+        sourceFocusKey: shouldRestoreFocus ? sourceFocusKey : null,
+        scrollTop: scrollBeforeCheck,
+        settled: false,
+      };
+      pendingManualCliUpdateCheck = checkReq;
+      state.cliUpdaterBusyLocal = true;
+      renderForSettingsTabs(["cli"]);
+      let nextStatus = null;
+      try {
+        nextStatus = await host.desktopInvoke("check_for_cli_updates");
+      } catch (err) {
+        nextStatus = {
+          ...(state.cliUpdaterStatus ?? {}),
+          phase: "error",
+          currentAppVersion: state.appVersion,
+          error: String(err?.message ?? err),
+          errorCode: "network_error",
+        };
+      } finally {
+        state.cliUpdaterBusyLocal = false;
+      }
+      if (checkSeq !== manualCliUpdateCheckSeq) {
+        return;
+      }
+      if (
+        nextStatus?.phase === "checking" &&
+        (checkReq.settled || cliUpdaterNonCheckingEventSeq !== nonCheckingSeqAtStart)
+      ) {
+        return;
+      }
+      state.cliUpdaterStatus = nextStatus;
+      settleManualCliUpdateCheck(state.cliUpdaterStatus);
+    }
+
+    async function triggerCliUpdateInstall() {
+      if (state.cliUpdaterBusyLocal || isCliUpdaterBusyPhase(state.cliUpdaterStatus?.phase) || state.cliBusy || state.cleanupBusy) {
+        return;
+      }
+      const needsAdminElevation = Boolean(
+        state.cliUpdaterStatus?.requiresAdmin ||
+        state.cliStatus?.cliScope === "global" ||
+        state.cliStatus?.requiresAdmin,
+      );
+      state.cliUpdaterBusyLocal = true;
+      renderForSettingsTabs(["cli"]);
+      let nextStatus = null;
+      try {
+        const args = needsAdminElevation ? { elevate: true } : {};
+        nextStatus = await host.desktopInvoke("install_available_cli_update", args);
+      } catch (err) {
+        nextStatus = {
+          ...(state.cliUpdaterStatus ?? {}),
+          phase: "error",
+          currentAppVersion: state.appVersion,
+          error: String(err?.message ?? err),
+          errorCode: "install_failed",
+        };
+      } finally {
+        state.cliUpdaterBusyLocal = false;
+      }
+      if (nextStatus && typeof nextStatus === "object") {
+        state.cliUpdaterStatus = nextStatus;
+        if (nextStatus.phase === "updated") {
+          showToast(t("stCliUpdateToastUpdated", { version: nextStatus.currentCliVersion || "" }));
+          void loadCliStatus();
+        } else if (nextStatus.phase === "error" || nextStatus.phase === "permission_denied") {
+          state.cliUpdaterManualErrorSeq++;
+        }
+      }
+      renderForSettingsTabs(["cli"]);
+    }
+
     function resetOnboardingTransientState() {
       state.cliBusy = false;
       state.cliManualExpanded = false;
@@ -1907,6 +2101,7 @@
       const skipDevicesReload = wasOpen && state.stDevicesMode === "edit";
       await Promise.all([
         loadCliStatus(),
+        loadCliUpdaterStatus(),
         loadSkills(false),
         skipDevicesReload ? Promise.resolve() : loadDevices(false),
         loadUpdaterStatus(),
@@ -2098,8 +2293,10 @@
           state.cliPermissionManualCmd = null;
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
+          void loadCliUpdaterStatus();
         } else {
           void loadCliStatus();
+          void loadCliUpdaterStatus();
         }
 
         state.skillsLastResult = null;
@@ -2151,12 +2348,14 @@
       if (reason === "pending_dir_replaced") return t("stCleanupReasonPendingDirReplaced");
       if (reason === "modified_pending_artifact") return t("stCleanupReasonModifiedPendingArtifact");
       if (reason === "unexpected_pending_entry") return t("stCleanupReasonUnexpectedPendingEntry");
+      if (reason === "still_referenced") return t("stCleanupReasonStillReferenced");
       return t("stCleanupReasonOwnershipUncertain");
     }
 
     function cleanupFailureCodeLabel(code) {
       if (code === "permission_denied") return t("stCleanupFailPerm");
       if (code === "locked") return t("stCleanupFailLocked");
+      if (code === "conflict") return t("stCleanupFailConflict");
       return t("stCleanupFailGeneric");
     }
 
@@ -2648,7 +2847,7 @@
       if (hasActionError || cli?.status === "sidecar_missing") return buildBadge("fail", "alert", t("obCliStatusFailed"));
       if (needsPriv) return buildBadge("skip", null, t("obCliStatusPermDenied"));
       if (!cli || cli.status === "not_installed") return buildBadge("skip", null, t("obCliStatusNotInstalled"));
-      if (cli.status === "installed_bundled") return buildBadge("pass", "check", state.mode === "settings" ? t("obCliStatusConnected") : t("obCliStatusInstalled"));
+      if (isAppManagedCliStatus(cli.status)) return buildBadge("pass", "check", state.mode === "settings" ? t("obCliStatusConnected") : t("obCliStatusInstalled"));
       if (cli.status === "broken_symlink") return buildBadge("fail", "alert", t("obCliStatusBroken"));
       if (cli.status === "existing_npm") return buildBadge("accent", null, state.mode === "settings" ? t("obCliStatusNpmUsing") : t("obCliStatusNpm"));
       return buildBadge("accent", null, t("obCliStatusOther"));
@@ -2770,7 +2969,7 @@
         }
       } else if (needsPriv) {
         parts.push(...buildCliPrivilegeNotice(cli, inSettings));
-      } else if (status === "installed_bundled") {
+      } else if (isAppManagedCliStatus(status)) {
         if (!inSettings) {
           parts.push(buildBanner("pass", "check", t("obCliInstalledTitle"), t("obCliInstalledDesc")));
         }
@@ -2940,7 +3139,7 @@
             node("div", "al-row",
               node("div", "al-row__main",
                 node("div", "al-row__title", t("obCliBundledRow")),
-                node("div", "al-row__sub", status === "installed_bundled" ? t("obCliInstalledSub") : t("obCliBundledSub")),
+                node("div", "al-row__sub", isAppManagedCliStatus(status) ? t("obCliInstalledSub") : t("obCliBundledSub")),
               ),
               node("div", "al-row__end", node("span", "al-tag", formatVersion(cli?.bundledVersion || "0.10.0"))),
             ),
@@ -2997,7 +3196,7 @@
         }
       } else if (needsPriv) {
         parts.push(...buildCliPrivilegeNotice(cli, false));
-      } else if (status === "installed_bundled") {
+      } else if (isAppManagedCliStatus(status)) {
         if (cli?.shadowedPath) {
           parts.push(buildBanner("info", "info", null, t("obCliShadowedNote", { path: cli.shadowedPath })));
         }
@@ -3211,7 +3410,7 @@
         let statusText;
         if (hasFail) statusText = t("obCliStatusFailed");
         else if (needsPriv) statusText = t("obCliStatusPermDenied");
-        else if (status === "installed_bundled") statusText = t("obCliStatusConnected");
+        else if (isAppManagedCliStatus(status)) statusText = t("obCliStatusConnected");
         else if (status === "broken_symlink") statusText = t("obCliStatusBroken");
         else if (status === "existing_npm") statusText = t("obCliStatusNpm");
         else if (status === "existing_other") statusText = t("obCliStatusOther");
@@ -3221,7 +3420,7 @@
         if (hasFail || needsPriv) {
           // Single-button discipline: the notice/error banner below owns the single primary CTA or Retry button.
           cliRowEnd = cliStatusBadge(cli, needsPriv, hasFail);
-        } else if (status === "installed_bundled") {
+        } else if (isAppManagedCliStatus(status)) {
           const btn = node("button", "ob-btn", t("obCliInstalledCta"));
           btn.type = "button";
           btn.disabled = true;
@@ -3272,7 +3471,7 @@
         );
         content.append(cliRows, ...renderOnboardingCliBanners());
 
-        if (status !== "installed_bundled") {
+        if (!isAppManagedCliStatus(status)) {
           const laterBtn = node("button", "ob-btn ob-btn--quiet", t("obCliLaterCta"));
           laterBtn.type = "button";
           laterBtn.disabled = state.cliBusy;
@@ -4792,7 +4991,9 @@
     }
 
     function computeSettingsAlerts() {
-      const cliAlert = state.cliStatus?.status === "broken_symlink";
+      const cliBroken = state.cliStatus?.status === "broken_symlink";
+      const cliUpdateAvail = state.cliUpdaterStatus?.phase === "available";
+      const cliAlert = cliBroken || cliUpdateAvail;
       const outdatedAgents = (state.skillsSnapshot?.agents ?? []).filter((a) => a.status === "outdated");
       const outdatedCount = state.skillsSnapshot?.outdatedCount ?? outdatedAgents.length;
       const failedSkillsCount = state.skillsLastResult?.failed?.length ?? 0;
@@ -4805,7 +5006,7 @@
         byId: {
           general: { alert: false, alertLabel: "" },
           updates: { alert: updateAlert, alertLabel: t("stBadgeNewVersion") },
-          cli: { alert: cliAlert, alertLabel: t("stBadgeRepair") },
+          cli: { alert: cliAlert, alertLabel: cliBroken ? t("stBadgeRepair") : t("stBadgeNewVersion") },
           agents: { alert: agentAlert, alertLabel: `${outdatedCount || failedSkillsCount}+` },
           devices: { alert: false, alertLabel: "" },
         },
@@ -5426,10 +5627,53 @@
           const privNote = node("div", "al-st-row__sub", privDesc);
           privNote.dataset.cliPrivilegeNotice = "true";
           cmdExtra = node("div", "al-st-row__extra", privNote, buildManualTerminalDisclosure(cli, "al-st-cli-manual-panel"));
-        } else if (status === "installed_bundled") {
-          cmdCtl.append(buildSettingsStatus("ok", t("obCliStatusConnected")));
-          if (cli?.shadowedPath) {
-            cmdExtra = node("div", "al-st-row__extra", node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+        } else if (isAppManagedCliStatus(status)) {
+          const metadataNeedsRecovery =
+            status === "installed_standalone" &&
+            Boolean(cli?.metadataNeedsRecovery || state.cliUpdaterStatus?.metadataNeedsRecovery);
+          if (metadataNeedsRecovery) {
+            const recoveryNeedsAdmin = cli?.cliScope === "global" || Boolean(cli?.requiresAdmin);
+            const isAdmin = cliIsAdminUser(cli);
+            const activeVer = cli?.activeVersion || cli?.managedCliVersion || "";
+            cmdCtl.append(buildSettingsStatus("new", t("stCliMetadataRecoveryBadge")));
+            if (!recoveryNeedsAdmin || isAdmin) {
+              const recoverBtn = node(
+                "button",
+                "al-btn al-btn--prominent",
+                recoveryNeedsAdmin ? t("stCliRecoverMetadataAdminCta") : t("stCliRecoverMetadataCta"),
+              );
+              recoverBtn.type = "button";
+              recoverBtn.disabled = state.cliBusy || state.cleanupBusy;
+              recoverBtn.dataset.stCliRecoverMetadata = "true";
+              recoverBtn.dataset.focusKey = "st-cli-recover-metadata";
+              recoverBtn.addEventListener("click", () => void runCliRepair({
+                elevate: recoveryNeedsAdmin,
+                metadataRecoveryOnly: true,
+              }));
+              cmdCtl.append(recoverBtn);
+            }
+            const extraNodes = [];
+            const recoveryDesc = node(
+              "div",
+              "al-st-row__sub",
+              t("stCliRecoverMetadataDesc", { version: activeVer }),
+            );
+            recoveryDesc.dataset.stCliMetadataRecoveryNotice = "true";
+            extraNodes.push(recoveryDesc);
+            if (recoveryNeedsAdmin && !isAdmin) {
+              const nonAdminNote = node("div", "al-st-row__sub", t("stCliRecoverMetadataNonAdminNote"));
+              nonAdminNote.dataset.cliPrivilegeNotice = "true";
+              extraNodes.push(nonAdminNote);
+            }
+            if (cli?.shadowedPath) {
+              extraNodes.push(node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+            }
+            cmdExtra = node("div", "al-st-row__extra", ...extraNodes);
+          } else {
+            cmdCtl.append(buildSettingsStatus("ok", t("obCliStatusConnected")));
+            if (cli?.shadowedPath) {
+              cmdExtra = node("div", "al-st-row__extra", node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+            }
           }
         } else if (status === "broken_symlink") {
           cmdCtl.append(buildSettingsStatus("bad", t("obCliStatusBroken")));
@@ -5524,6 +5768,27 @@
             node("div", "al-st-row__ctl", targetVal),
           ),
         );
+        if (isAppManagedCliStatus(status)) {
+          const activeVer = cli?.activeVersion || (status === "installed_standalone" ? cli?.managedCliVersion : cli?.bundledVersion) || "0.10.0";
+          const sourceLabel = status === "installed_standalone" ? t("stCliSourceStandalone") : t("stCliSourceBundled");
+          const scopeLabel = cli?.cliScope === "global"
+            ? t("stCliScopeGlobal")
+            : cli?.cliScope === "user"
+              ? t("stCliScopeUser")
+              : "";
+          const activeVal = node("span", "al-st-row__val",
+            scopeLabel
+              ? `${formatVersion(activeVer)} · ${sourceLabel} · ${scopeLabel}`
+              : `${formatVersion(activeVer)} · ${sourceLabel}`,
+          );
+          activeVal.dataset.stCliActiveVersion = "true";
+          cliStateRows.append(
+            node("div", "al-st-row al-st-row--keep",
+              node("div", "al-st-row__main", node("div", "al-st-row__title", t("stCliActiveVersionRow"))),
+              node("div", "al-st-row__ctl", activeVal),
+            ),
+          );
+        }
         if (cli?.existingVersion) {
           cliStateRows.append(
             node("div", "al-st-row al-st-row--keep",
@@ -5539,23 +5804,233 @@
           ),
         );
 
+        // Standalone CLI Update section
+        const cliUp = state.cliUpdaterStatus ?? {
+          phase: "idle",
+          currentCliVersion: cli?.activeVersion || cli?.bundledVersion || null,
+          currentCliSource: cli?.cliSource || (status === "installed_standalone" ? "standalone" : status === "installed_bundled" ? "bundled" : null),
+          cliScope: cli?.cliScope || null,
+          bundledCliVersion: cli?.bundledVersion || null,
+          currentAppVersion: state.appVersion,
+          availableVersion: null,
+          minAppVersion: null,
+          maxAppVersion: null,
+          releaseNotes: null,
+          downloadedBytes: 0,
+          totalBytes: null,
+          lastCheckedAt: null,
+          configured: true,
+          canUpdateCli: isAppManagedCliStatus(status),
+          metadataNeedsRecovery: Boolean(cli?.metadataNeedsRecovery),
+          requiresAdmin: cli?.cliScope === "global" || Boolean(cli?.requiresAdmin),
+          manualCommand: null,
+          error: null,
+          errorCode: null,
+        };
+        const cliUpPhase = cliUp.phase || "idle";
+        const cliUpBusy = state.cliUpdaterBusyLocal || isCliUpdaterBusyPhase(cliUpPhase) || state.cliBusy || state.cleanupBusy;
+        const cliUpCheckedLabel = cliUp.lastCheckedAt
+          ? new Date(cliUp.lastCheckedAt).toLocaleString()
+          : t("stUpdatesNeverChecked");
+        const canUpdateCli = typeof cliUp.canUpdateCli === "boolean"
+          ? cliUp.canUpdateCli && isAppManagedCliStatus(status)
+          : isAppManagedCliStatus(status);
+        const needsAdminElevation = Boolean(
+          cliUp.requiresAdmin || cli?.cliScope === "global" || cli?.requiresAdmin,
+        );
+
+        const cliUpCheckBtn = node("button", "al-btn",
+          cliUpPhase === "checking" ? t("stCliUpdateChecking") : t("stCliUpdateCheckCta"),
+        );
+        cliUpCheckBtn.type = "button";
+        cliUpCheckBtn.dataset.stCliUpdateCheck = "true";
+        cliUpCheckBtn.dataset.focusKey = "st-cli-update-check";
+        cliUpCheckBtn.disabled = cliUpBusy;
+        cliUpCheckBtn.addEventListener("click", () => void triggerCliUpdateCheck("st-cli-update-check"));
+
+        const cliUpCtl = node("div", "al-st-row__ctl");
+        if (cliUpPhase === "up_to_date") {
+          cliUpCtl.append(buildSettingsStatus("ok", t("stCliUpdateLatestBadge")));
+        } else if (cliUpPhase === "updated") {
+          cliUpCtl.append(buildSettingsStatus("ok", t("stCliUpdateUpdatedBadge")));
+        } else if (cliUpPhase === "available" || cliUpPhase === "downloading" || cliUpPhase === "verifying" || cliUpPhase === "installing") {
+          cliUpCtl.append(buildSettingsStatus("new", t("stBadgeNewVersion")));
+        } else if (cliUpPhase === "incompatible") {
+          cliUpCtl.append(buildSettingsStatus("bad", t("stCliUpdateIncompatibleBadge")));
+        } else if (cliUpPhase === "error" || cliUpPhase === "permission_denied") {
+          cliUpCtl.append(buildSettingsStatus("bad", t("stCliUpdateErrorBadge")));
+        }
+        cliUpCtl.append(cliUpCheckBtn);
+
+        let cliUpErr = null;
+        if (cliUpPhase === "auth_canceled") {
+          cliUpErr = node("div", "al-st-row__extra",
+            node("div", "al-st-row__sub", cliUp.error || t("stCliUpdateAuthCanceled")),
+          );
+          cliUpErr.dataset.cliUpdaterAuthCanceled = "true";
+        } else if (cliUpPhase === "error" || cliUpPhase === "permission_denied" || cliUpPhase === "unconfigured") {
+          const errChildren = [
+            node("div", "al-st-row__err",
+              createIcon("alert"),
+              node("span", "", cliUp.error || (cliUpPhase === "unconfigured" ? t("stCliUpdateUnconfigured") : t("stCliUpdateErrorFallback"))),
+            ),
+          ];
+          const actionRow = node("div", "al-inline-actions");
+          if (cliUp.manualCommand) {
+            errChildren.push(buildCodeCard(cliUp.manualCommand));
+            const copyManualBtn = node("button", "al-btn", createIcon("copy"), t("obCopy"));
+            copyManualBtn.type = "button";
+            copyManualBtn.addEventListener("click", () => void copyToClipboard(cliUp.manualCommand));
+            actionRow.append(copyManualBtn);
+          }
+          if (cliUpPhase !== "unconfigured") {
+            const retryCliUpBtn = node("button", "al-btn al-btn--prominent", createIcon("refresh"), t("obRetry"));
+            retryCliUpBtn.type = "button";
+            retryCliUpBtn.dataset.stCliUpdateRetry = "true";
+            retryCliUpBtn.dataset.focusKey = "st-cli-update-retry";
+            retryCliUpBtn.disabled = cliUpBusy;
+            retryCliUpBtn.addEventListener("click", () => void triggerCliUpdateCheck("st-cli-update-retry"));
+            actionRow.append(retryCliUpBtn);
+          }
+          if (actionRow.childElementCount > 0) {
+            errChildren.push(actionRow);
+          }
+          cliUpErr = node("div", "al-st-row__extra", ...errChildren);
+          cliUpErr.setAttribute("role", "alert");
+          cliUpErr.dataset.cliUpdaterAlert = "true";
+          cliUpErr.dataset.cliUpdaterErrorSeq = String(state.cliUpdaterManualErrorSeq);
+        }
+
+        const cliUpdateRows = node("div", "al-st-rows",
+          node("div", "al-st-row",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stCliUpdateRowTitle")),
+              node("div", "al-st-row__sub", t("stCliUpdateRowSub", { checked: cliUpCheckedLabel })),
+            ),
+            cliUpCtl,
+            cliUpErr,
+          ),
+        );
+
+        if (cliUpPhase === "available" || cliUpPhase === "downloading" || cliUpPhase === "verifying" || cliUpPhase === "installing") {
+          const percent = cliUp.totalBytes && cliUp.totalBytes > 0
+            ? Math.min(100, Math.round((cliUp.downloadedBytes / cliUp.totalBytes) * 100))
+            : 0;
+          const currentVerLabel = cliUp.currentCliVersion || cli?.activeVersion || cli?.bundledVersion || "0.10.0";
+          let subText;
+          if (cliUpPhase === "downloading") {
+            subText = t("stCliUpdateDownloading", { percent });
+          } else if (cliUpPhase === "verifying") {
+            subText = t("stCliUpdateVerifying");
+          } else if (cliUpPhase === "installing") {
+            subText = t("stCliUpdateInstalling");
+          } else if (!canUpdateCli) {
+            if (status === "existing_npm" || status === "existing_other") {
+              subText = t("stCliUpdateBlockedThirdParty");
+            } else if (status === "broken_symlink") {
+              subText = t("stCliUpdateBlockedBroken");
+            } else {
+              subText = t("stCliUpdateBlockedNotInstalled");
+            }
+          } else {
+            subText = needsAdminElevation
+              ? `${t("stCliUpdateAvailableSub", { current: currentVerLabel })} ${t("stCliUpdateGlobalAdminNote")}`
+              : `${t("stCliUpdateAvailableSub", { current: currentVerLabel })} ${t("stCliUpdateUserScopeNote")}`;
+          }
+
+          const updateBtn = node("button", "al-btn al-btn--prominent",
+            needsAdminElevation ? t("stCliUpdateAdminCta") : t("stCliUpdateCta"),
+          );
+          updateBtn.type = "button";
+          updateBtn.dataset.stCliUpdateInstall = "true";
+          updateBtn.dataset.focusKey = "st-cli-update-install";
+          updateBtn.disabled = cliUpPhase !== "available" || !canUpdateCli || cliUpBusy;
+          updateBtn.addEventListener("click", () => void triggerCliUpdateInstall());
+
+          cliUpdateRows.append(
+            node("div", "al-st-row",
+              node("div", "al-st-row__main",
+                node("div", "al-st-row__title",
+                  t("stCliUpdateAvailableTitle", { version: cliUp.availableVersion || "" }),
+                  buildSettingsStatus("new", t("stBadgeNewVersion")),
+                ),
+                node("div", "al-st-row__sub", subText),
+                cliUpPhase === "downloading"
+                  ? (() => {
+                      const bar = node("progress", "al-progress");
+                      bar.max = 100;
+                      bar.value = percent;
+                      return bar;
+                    })()
+                  : null,
+              ),
+              node("div", "al-st-row__ctl", updateBtn),
+            ),
+          );
+          if (cliUp.releaseNotes) {
+            cliUpdateRows.append(
+              node("div", "al-st-row",
+                node("div", "al-st-row__main",
+                  node("div", "al-st-row__title", t("stUpdatesNotesTitle")),
+                  node("pre", "al-release-notes-pre", cliUp.releaseNotes),
+                ),
+              ),
+            );
+          }
+        } else if (cliUpPhase === "incompatible") {
+          const openAppUpdatesBtn = node("button", "al-btn al-btn--prominent", t("stCliUpdateOpenAppUpdates"));
+          openAppUpdatesBtn.type = "button";
+          openAppUpdatesBtn.dataset.stCliOpenAppUpdates = "true";
+          openAppUpdatesBtn.addEventListener("click", () => switchSettingsTab("updates", false));
+          const compatRow = node("div", "al-st-row",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stCliUpdateIncompatibleTitle", {
+                version: cliUp.availableVersion || "",
+                minAppVersion: cliUp.minAppVersion || "",
+              })),
+              node("div", "al-st-row__sub", cliUp.error || t("stCliUpdateIncompatibleSub", {
+                currentApp: cliUp.currentAppVersion || state.appVersion,
+              })),
+            ),
+            node("div", "al-st-row__ctl", openAppUpdatesBtn),
+          );
+          compatRow.setAttribute("role", "alert");
+          compatRow.dataset.cliUpdaterIncompatible = "true";
+          cliUpdateRows.append(compatRow);
+        }
+
+        const cliUpdateSection = buildSettingsSection(t("stCliUpdateGroup"), cliUpdateRows, {
+          dataset: { cliUpdaterSection: "true" },
+        });
+
         const checkBtn = node("button", "al-btn al-btn--outline", t("stCliRecheckCta"));
         checkBtn.type = "button";
         checkBtn.dataset.stCliRecheck = "true";
         checkBtn.disabled = state.cliBusy;
         checkBtn.addEventListener("click", () => void loadCliStatus());
 
-        const manageLabel = status === "not_installed" ? t("obCliInstallCta") : t("stCliReinstallCta");
+        const isStandaloneInstalled = status === "installed_standalone";
+        const manageLabel = status === "not_installed"
+          ? t("obCliInstallCta")
+          : isStandaloneInstalled
+            ? t("stCliReinstallBundledCta")
+            : t("stCliReinstallCta");
+        const manageSubText = isStandaloneInstalled
+          ? t("stCliReinstallBundledSub", { bundled: formatVersion(cli?.bundledVersion || "0.10.0") })
+          : t("stCliReinstallSub");
         let manageAction = null;
         if (!needsPriv && !hasFail) {
           manageAction = node("button", `al-btn${status === "not_installed" ? " al-btn--prominent" : ""}`, manageLabel);
           manageAction.type = "button";
           manageAction.dataset.focusKey = "st-cli-manage";
+          if (isStandaloneInstalled) {
+            manageAction.dataset.stCliManageReinstallBundled = "true";
+          }
           manageAction.disabled = state.cliBusy;
           manageAction.addEventListener("click", () => {
             if (status === "broken_symlink") void runCliRepair();
             else if (status === "not_installed") void runCliInstall(false);
-            else if (status === "installed_bundled") void runCliInstall(true);
+            else if (isAppManagedCliStatus(status)) void runCliInstall(true);
             else {
               state.cliConfirmSwitch = true;
               render();
@@ -5567,7 +6042,7 @@
           node("div", "al-st-row",
             node("div", "al-st-row__main",
               node("div", "al-st-row__title", t("stCliReinstallTitle")),
-              node("div", "al-st-row__sub", t("stCliReinstallSub")),
+              node("div", "al-st-row__sub", manageSubText),
             ),
             node("div", "al-st-row__ctl", checkBtn, manageAction),
           ),
@@ -5614,6 +6089,7 @@
 
         paneCol.append(
           buildSettingsSection(t("stCliStateGroup"), cliStateRows),
+          cliUpdateSection,
           buildSettingsSection(t("stCliManageGroup"), manageRows),
           cleanupSection,
         );
@@ -6483,7 +6959,11 @@
               node("div", "al-st-row__title", t("stUpdatesCliCardTitle")),
               node("div", "al-st-row__sub", t("stUpdatesCliCardSub")),
             ),
-            node("div", "al-st-row__ctl", node("span", "al-st-row__val", t("stUpdatesCliAutoBadge"))),
+            node("div", "al-st-row__ctl", node("span", "al-st-row__val",
+              state.cliStatus?.status === "installed_standalone" && state.cliStatus?.activeVersion
+                ? t("stUpdatesCliStandaloneBadge", { version: state.cliStatus.activeVersion })
+                : t("stUpdatesCliAutoBadge"),
+            )),
           ),
           node("div", "al-st-row al-st-row--keep",
             node("div", "al-st-row__main",
@@ -6696,18 +7176,20 @@
           }
           return;
         }
-        if (state.settingsTab === "updates") {
-          const prevAlert = overlayEl.querySelector('[data-updater-alert="true"]');
-          const nextAlert = next.querySelector('[data-updater-alert="true"]');
+        if (state.settingsTab === "updates" || state.settingsTab === "cli") {
+          const alertAttr = state.settingsTab === "updates" ? "data-updater-alert" : "data-cli-updater-alert";
+          const seqKey = state.settingsTab === "updates" ? "updaterErrorSeq" : "cliUpdaterErrorSeq";
+          const prevAlert = overlayEl.querySelector(`[${alertAttr}="true"]`);
+          const nextAlert = next.querySelector(`[${alertAttr}="true"]`);
           if (
             prevAlert &&
             nextAlert &&
-            prevAlert.dataset.updaterErrorSeq !== nextAlert.dataset.updaterErrorSeq
+            prevAlert.dataset[seqKey] !== nextAlert.dataset[seqKey]
           ) {
-            const nextSeq = nextAlert.dataset.updaterErrorSeq;
-            nextAlert.dataset.updaterErrorSeq = prevAlert.dataset.updaterErrorSeq;
+            const nextSeq = nextAlert.dataset[seqKey];
+            nextAlert.dataset[seqKey] = prevAlert.dataset[seqKey];
             const onlyAlertSeqChanged = isDomTreeEquivalent(overlayEl, next);
-            nextAlert.dataset.updaterErrorSeq = nextSeq;
+            nextAlert.dataset[seqKey] = nextSeq;
             if (onlyAlertSeqChanged) {
               const alertHadFocus = prevAlert.contains(document.activeElement);
               prevAlert.replaceWith(nextAlert);
@@ -7041,6 +7523,26 @@
               settleManualUpdateCheck(event.payload);
             } else {
               renderForSettingsTabs(["updates"]);
+            }
+          }
+        }).catch(() => {});
+
+        host.desktopListen("alibai://cli-updater-status", (event) => {
+          if (event?.payload && typeof event.payload === "object") {
+            const nextPayload = event.payload;
+            const prevPhase = state.cliUpdaterStatus?.phase;
+            if (nextPayload.phase !== "checking") {
+              cliUpdaterNonCheckingEventSeq++;
+            }
+            state.cliUpdaterStatus = nextPayload;
+            if (nextPayload.phase === "updated" && prevPhase !== "updated") {
+              showToast(t("stCliUpdateToastUpdated", { version: nextPayload.currentCliVersion || "" }));
+              void loadCliStatus();
+            }
+            if (pendingManualCliUpdateCheck) {
+              settleManualCliUpdateCheck(nextPayload);
+            } else {
+              renderForSettingsTabs(["cli"]);
             }
           }
         }).catch(() => {});

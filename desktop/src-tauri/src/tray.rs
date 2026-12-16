@@ -66,7 +66,7 @@ pub struct TrayMenuSnapshot {
 
 fn cli_menu_label(status: CliStatusKind) -> &'static str {
     match status {
-        CliStatusKind::InstalledBundled => "CLI: Connected",
+        CliStatusKind::InstalledBundled | CliStatusKind::InstalledStandalone => "CLI: Connected",
         CliStatusKind::BrokenSymlink => "Repair 'alibai' Command...",
         CliStatusKind::ExistingNpm => "CLI: Using npm (Switch in Settings...)",
         CliStatusKind::ExistingOther => "CLI: Custom Binary (Settings...)",

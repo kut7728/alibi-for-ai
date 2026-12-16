@@ -192,7 +192,7 @@ function openGroupedCell(run, row, columns, names, index, trigger) {
     position.textContent = t("casePosition", { current: current + 1, total: targets.length });
     nav.update(current, targets.length);
     chips.forEach((chip, index) => chip.setAttribute("aria-pressed", String(index === current)));
-    body.replaceChildren(kind === "logic" ? renderCheck(item) : renderScreenshots(run.id, item));
+    body.replaceChildren(kind === "logic" ? renderCheck(item) : renderScreenshots(run.id, item, undefined, run.platform));
   }
   function move(offset) {
     const next = current + offset;

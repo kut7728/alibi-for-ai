@@ -32,13 +32,19 @@ let autostartPending = false;
 let autostartRequest = 0;
 let autostartFailed = false;
 const DOWNLOAD_TOAST_TIMEOUT_MS = 7000;
-let downloadToast = null;
-let downloadToastTimer = null;
-let downloadToastRemaining = 0;
-let downloadToastStartedAt = 0;
-let downloadToastPausedByPointer = false;
-let downloadToastPausedByFocus = false;
-let downloadToastState = null;
+const GENERAL_TOAST_TIMEOUT_MS = 3500;
+const EXPORT_BAR_SUCCESS_TIMEOUT_MS = 6000;
+const reducedMotionQuery = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
+let activeToast = null;
+let activeToastTimer = null;
+let activeToastRemaining = 0;
+let activeToastStartedAt = 0;
+let activeToastPausedByPointer = false;
+let activeToastPausedByFocus = false;
+let activeToastState = null;
+let toastDock = null;
+let activeExportBarHandler = null;
+let cleanupCurrentView = null;
 const storageUsage = demoRunsUrl ? null : el("p", "settings-section settings-usage");
 let usage;
 let usageRequest = 0;
@@ -62,8 +68,10 @@ let projectInitialized = false;
 let refreshView;
 let activeComments;
 let currentCaseId = null;
+let lastOpenedListRunId = null;
 let captureListState = null;
 const selections = new Map();
+const preservedExportBarStates = new Map();
 const exhibitGroups = { width: "screenWidth", device: "deviceLabel", os: "osLabel" };
 
 const verdicts = { pass: "holdsVerdict", fail: "brokenVerdict", info: "informational", skip: "skip" };
@@ -801,13 +809,84 @@ async function requestRunDeletion(action, runs) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, runs: batch }),
       });
-      if (!response.ok) throw new Error(String(response.status));
-      results.push(...(await response.json()).results);
+      let data = null;
+      try { data = await response.json(); } catch { /* Non-JSON response */ }
+      if (Array.isArray(data?.results)) {
+        results.push(...data.results);
+      } else {
+        throw new Error(String(response.status));
+      }
     } catch {
-      results.push(...batch.map((run) => ({ id: typeof run === "string" ? run : run.id, error: "" })));
+      results.push(...batch.map((run) => ({ id: typeof run === "string" ? run : run.id, error: "", code: "failed" })));
     }
   }
   return results;
+}
+
+async function requestPendingCleanup() {
+  const response = await fetch("./api/runs/cleanup-pending", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+
+async function runPendingCleanupRetry(button) {
+  if (button) {
+    button.disabled = true;
+    button.textContent = t("pendingLeftoverRetrying");
+  }
+  try {
+    const cleanupResult = await requestPendingCleanup();
+    await refreshRunsNow();
+    if (cleanupResult.failed?.length || cleanupResult.pendingLeftovers?.length) {
+      showToast({ message: t("pendingLeftoverFailed"), tone: "error", key: "pendingLeftoverFailed" });
+    } else if (cleanupResult.restored?.length) {
+      showToast({ message: t("pendingLeftoverRestored"), tone: "success", key: "pendingLeftoverRestored" });
+    } else if (!cleanupResult.removed?.length && cleanupResult.skipped?.some((entry) => entry.reason === "still_referenced")) {
+      showToast({ message: t("pendingLeftoverPreserved"), tone: "success", key: "pendingLeftoverPreserved" });
+    } else {
+      showToast({ message: t("pendingLeftoverCleaned"), tone: "success", key: "pendingLeftoverCleaned" });
+    }
+    return cleanupResult;
+  } catch {
+    showToast({ message: t("pendingLeftoverFailed"), tone: "error", key: "pendingLeftoverFailed" });
+    return null;
+  } finally {
+    if (button?.isConnected) {
+      button.disabled = false;
+      button.textContent = t("pendingLeftoverRetry");
+    }
+  }
+}
+
+async function requestRunItemsDeletion(payload) {
+  const response = await fetch("./api/runs/items/delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  let data = null;
+  try { data = await response.json(); } catch { /* Non-JSON error response */ }
+  if (!response.ok) {
+    const error = new Error(data?.error || String(response.status));
+    error.status = response.status;
+    error.code = data?.code || "failed";
+    throw error;
+  }
+  return data;
+}
+
+function commitUpdatedRun(updatedRun) {
+  if (!updatedRun || !files) return;
+  runsRevision++;
+  files = {
+    ...files,
+    runs: files.runs.map((item) => item.id === updatedRun.id ? updatedRun : item),
+  };
+  if (isPopoverOpen(settings)) refreshStorageUsage();
 }
 
 function commitDeletedRuns(ids) {
@@ -886,7 +965,8 @@ function runDeletionDialog(trigger, runs, finish) {
 
   async function deleteRecords() {
     cancel.disabled = remove.disabled = true;
-    const results = await requestRunDeletion("delete", ready);
+    const payload = ready.map(({ id, comments, revision }) => ({ id, comments, revision }));
+    const results = await requestRunDeletion("delete", payload);
     const deleted = results.filter((result) => result.deleted).map(({ id }) => id);
     const failed = skipped.concat(results.filter((result) => "error" in result));
     finish(deleted, failed, runs);
@@ -1433,6 +1513,9 @@ function showList(preservedState = null) {
       const result = run.verdict;
       const exhibits = [...run.steps, ...run.checks];
       const caseLink = link(run.title, `#case/${run.id}`);
+      caseLink.addEventListener("click", () => {
+        lastOpenedListRunId = run.id;
+      });
       const titleId = `run-title-${run.id}`;
       const caseName = cleaning ? el(result ? "label" : "strong", "", run.title) : caseLink;
       caseName.title = run.title;
@@ -1552,11 +1635,23 @@ function showList(preservedState = null) {
   const warningTitle = el("summary", "");
   const warningList = el("ul", "");
   const warning = el("details", "warning", warningTitle, warningList);
+  const pendingTitle = el("strong", "");
+  const pendingList = el("ul", "");
+  const pendingRetryBtn = el("button", "evidence-button", t("pendingLeftoverRetry"));
+  pendingRetryBtn.type = "button";
+  pendingRetryBtn.addEventListener("click", () => {
+    void runPendingCleanupRetry(pendingRetryBtn);
+  });
+  const pendingBanner = el("section", "pending-cleanup-banner",
+    el("div", "pending-cleanup-banner-copy", pendingTitle, pendingList),
+    pendingRetryBtn);
+  pendingBanner.setAttribute("role", "status");
+  pendingBanner.hidden = true;
   const empty = el("section", "empty-state",
     emptyStateMascot(),
     el("h2", "", t("noCases")),
     el("p", "", t("startCase")));
-  app.append(warning, controls);
+  app.append(warning, ...(!demoRunsUrl ? [pendingBanner] : []), controls);
   if (!demoRunsUrl) app.append(receipt, cleanup);
   app.append(runsListRegion, branchMetaPopover, status, empty);
   refreshView = () => {
@@ -1598,6 +1693,15 @@ function showList(preservedState = null) {
     warningTitle.textContent = t(count === 1 ? "invalidRun" : "invalidRuns", { count: formats.count.format(count) });
     warningList.replaceChildren(...files.invalidRuns.map(({ path, error }) =>
       el("li", "", el("code", "", path), el("p", "", error))));
+    const leftovers = demoRunsUrl ? [] : (files.pendingLeftovers ?? []);
+    pendingBanner.hidden = leftovers.length === 0;
+    if (leftovers.length > 0) {
+      pendingTitle.textContent = t(leftovers.length === 1 ? "pendingLeftoverOne" : "pendingLeftoverMany", {
+        count: formats.count.format(leftovers.length),
+      });
+      pendingList.replaceChildren(...leftovers.map((item) => el("li", "", item.title || item.id)));
+      if (!pendingRetryBtn.disabled) pendingRetryBtn.textContent = t("pendingLeftoverRetry");
+    }
     for (const { key, label, button } of buttons) {
       const count = scopedRuns.filter((run) => key === "all" || run.verdict === key).length;
       button.textContent = t("filterCount", { label: t(label), count: formats.count.format(count) });
@@ -1712,8 +1816,209 @@ function renderCaseSummary(run, exhibits, back) {
   return { summary, title };
 }
 
+function makeSvgIcon(viewBox, draw) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", viewBox);
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  draw(svg, (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  });
+  return svg;
+}
+
+function chevronLeftIcon() {
+  return makeSvgIcon("0 0 16 16", (svg, n) => {
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.9");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.append(n("path", { d: "M10 3L5 8l5 5" }));
+  });
+}
+
+function chevronRightIcon() {
+  return makeSvgIcon("0 0 16 16", (svg, n) => {
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.9");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.append(n("path", { d: "M6 3l5 5-5 5" }));
+  });
+}
+
+function moreVerticalIcon() {
+  return makeSvgIcon("0 0 16 16", (svg, n) => {
+    svg.setAttribute("fill", "currentColor");
+    svg.append(
+      n("circle", { cx: 8, cy: 3.2, r: 1.4 }),
+      n("circle", { cx: 8, cy: 8, r: 1.4 }),
+      n("circle", { cx: 8, cy: 12.8, r: 1.4 }),
+    );
+  });
+}
+
+function closeXIcon() {
+  return makeSvgIcon("0 0 12 12", (svg, n) => {
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.6");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.append(n("path", { d: "M3 3l6 6M9 3l-6 6" }));
+  });
+}
+
+function editPencilIcon() {
+  return makeSvgIcon("0 0 16 16", (svg, n) => {
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.5");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.append(n("path", { d: "M10.5 2.5l3 3L6 13H3v-3z" }));
+  });
+}
+
+function trashIcon() {
+  return makeSvgIcon("0 0 16 16", (svg, n) => {
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.5");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.append(n("path", { d: "M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9" }));
+  });
+}
+
+function openConfirmSheet({ container, trigger, titleText, confirmLabel, onLoad, onConfirm }) {
+  const titleId = `confirm-sheet-title-${crypto.randomUUID()}`;
+  const bodyId = `confirm-sheet-body-${crypto.randomUUID()}`;
+  const headingNode = el("h3", "confirm-sheet-title", titleText);
+  headingNode.id = titleId;
+  const body = el("div", "confirm-sheet-body");
+  body.id = bodyId;
+  const errorBox = el("p", "confirm-sheet-error");
+  errorBox.setAttribute("role", "alert");
+  errorBox.hidden = true;
+  const cancel = el("button", "confirm-sheet-btn confirm-sheet-cancel", t("cancel"));
+  cancel.type = "button";
+  cancel.autofocus = true;
+  const confirmBtn = el("button", "confirm-sheet-btn confirm-sheet-danger", confirmLabel);
+  confirmBtn.type = "button";
+  confirmBtn.disabled = Boolean(onLoad);
+  const actions = el("div", "confirm-sheet-actions", cancel, confirmBtn);
+  const sheet = el("div", "confirm-sheet-panel", headingNode, body, errorBox, actions);
+  const dialog = el("dialog", "confirm-sheet", sheet);
+  dialog.setAttribute("role", "alertdialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", titleId);
+  dialog.setAttribute("aria-describedby", bodyId);
+
+  let busy = false;
+  let loadedData = null;
+
+  const setError = (message) => {
+    errorBox.textContent = message || "";
+    errorBox.hidden = !message;
+  };
+
+  const runLoad = async () => {
+    if (!onLoad) return true;
+    confirmBtn.disabled = true;
+    try {
+      const result = await onLoad({ body, setError, confirmBtn });
+      if (!dialog.open) return false;
+      if (result && result.ready) {
+        loadedData = result.data;
+        confirmBtn.hidden = false;
+        confirmBtn.disabled = false;
+        return true;
+      }
+      loadedData = null;
+      confirmBtn.disabled = true;
+      if (result?.error) setError(result.error);
+      return false;
+    } catch (error) {
+      if (!dialog.open) return false;
+      loadedData = null;
+      confirmBtn.disabled = true;
+      setError(error?.message || t("runDeleteUnavailable"));
+      return false;
+    }
+  };
+
+  cancel.addEventListener("click", () => {
+    if (!busy) dialog.close("cancel");
+  });
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog && !busy) dialog.close("cancel");
+  });
+  dialog.addEventListener("cancel", (event) => {
+    if (busy) event.preventDefault();
+  });
+
+  confirmBtn.addEventListener("click", async () => {
+    if (busy || confirmBtn.disabled) return;
+    busy = true;
+    cancel.disabled = true;
+    confirmBtn.disabled = true;
+    setError("");
+    let outcome = false;
+    try {
+      outcome = await onConfirm({
+        data: loadedData,
+        setError,
+        close: () => dialog.close("confirm"),
+        reload: runLoad,
+      });
+      if (outcome === true && dialog.open) dialog.close("confirm");
+    } catch (error) {
+      setError(error?.message || t("caseRecordDeleteFailed"));
+    } finally {
+      busy = false;
+      if (dialog.open) {
+        cancel.disabled = false;
+        if (outcome === "retry") {
+          confirmBtn.hidden = false;
+          confirmBtn.disabled = loadedData === null;
+          cancel.textContent = t("cancel");
+        } else {
+          confirmBtn.hidden = true;
+          cancel.textContent = t("closeAction");
+        }
+        cancel.focus({ preventScroll: true });
+      }
+    }
+  });
+
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    const resolveTarget = typeof trigger === "function" ? trigger : () => trigger;
+    const focusTarget = resolveTarget();
+    if (focusTarget?.isConnected && !focusTarget.disabled) {
+      focusTarget.focus({ preventScroll: true });
+    }
+  }, { once: true });
+
+  for (const stale of document.querySelectorAll("dialog.confirm-sheet:not([open])")) stale.remove();
+  (container ?? document.body).append(dialog);
+  dialog.showModal();
+  cancel.focus({ preventScroll: true });
+
+  if (onLoad) {
+    void runLoad();
+  }
+  return { dialog, body, cancel, confirmBtn, setError };
+}
+
 function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = null) {
   let exhibits = timeline(run);
+  const cleanup = new AbortController();
+  const { signal } = cleanup;
+
   const navigation = el("nav", "case-navigation");
   navigation.setAttribute("aria-label", t("caseNavigation"));
   let neighbors;
@@ -1738,17 +2043,661 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
         current: formats.count.format(position + 1), total: formats.count.format(cases.length) })),
       arrow(next, "nextCase", "m9 5 7 7-7 7"));
   }
-  const makeSummary = () => renderCaseSummary(run, exhibits,
-    iconControl(link("", "#", "icon-control case-back"), t("back"), "M19 12H5m7-7-7 7 7 7"));
-  const { summary: initialSummary, title } = makeSummary();
-  let summary = initialSummary;
+
+  // Unified collapsible case header card (SAME DOM nodes stay mounted across scroll & refresh).
+  const backLink = el("a", "case-back", chevronLeftIcon(), el("span", "case-back-label", t("caseFiles")));
+  backLink.href = "#";
+  backLink.setAttribute("aria-label", t("back"));
+  backLink.title = t("back");
+
+  const editCancelBtn = el("button", "case-hdr-btn case-edit-cancel", t("cancel"));
+  editCancelBtn.type = "button";
+  const editLeft = el("div", "case-edit-left", editCancelBtn);
+
+  const collapsedTitle = el("span", "case-collapsed-title", run.title);
+  collapsedTitle.setAttribute("aria-hidden", "true");
+
+  const miniPass = el("span", "mini-pass");
+  const miniFail = el("span", "mini-fail");
+  const collapsedSummary = el("span", "case-collapsed-summary", miniPass, miniFail);
+
+  const totalCountBadge = el("span", "case-total-count mono");
+  const headerCounts = el("div", "case-header-counts", totalCountBadge, collapsedSummary);
+
+  const menuTrigger = demoRunsUrl ? null : el("button", "case-menu-trigger", moreVerticalIcon());
+  if (menuTrigger) {
+    menuTrigger.type = "button";
+    menuTrigger.setAttribute("aria-haspopup", "menu");
+    menuTrigger.setAttribute("aria-expanded", "false");
+    menuTrigger.setAttribute("aria-label", t("caseActions"));
+    menuTrigger.title = t("caseActions");
+  }
+
+  const editPendingLabel = el("span", "case-edit-pending", t("markedForDeleteCount", { count: formats.count.format(0) }));
+  const editDoneBtn = el("button", "case-hdr-btn primary case-edit-done", t("doneAction"));
+  editDoneBtn.type = "button";
+  const editRight = el("div", "case-edit-right", editPendingLabel, editDoneBtn);
+
+  const headerRight = el("div", "case-header-right",
+    headerCounts,
+    ...(menuTrigger ? [menuTrigger] : []),
+    editRight);
+
+  const headerTopRow = el("div", "case-header-top", backLink, editLeft, collapsedTitle, headerRight);
+
+  const title = heading(run.title);
+  title.classList.add("case-title-heading");
+  const identityRow = el("div", "case-header case-header-meta-top");
+  const progressBox = el("p", "case-progress");
+  const noteNode = el("p", "note");
+  const detailsSummary = el("summary", "case-meta-row");
+  const detailsEl = el("details", "case-metadata", detailsSummary);
+  const metaList = el("dl", "meta");
+  detailsEl.append(metaList);
+
+  const headerBody = el("div", "case-header-body",
+    identityRow, title, detailsEl);
+  const headerClip = el("div", "case-header-clip", headerBody);
+  const summary = el("section", "summary case-sticky-header", headerTopRow, headerClip);
+  const headerSpacer = el("div", "case-header-spacer");
+  headerSpacer.setAttribute("aria-hidden", "true");
+
+  function syncSummaryContent() {
+    const result = run.verdict;
+    const countOf = (kind) => exhibits.filter(({ item }) => item.result === kind).length;
+    const passCount = countOf("pass");
+    const failCount = countOf("fail");
+    const totalCount = exhibits.length;
+
+    title.textContent = run.title;
+    collapsedTitle.textContent = run.title;
+    totalCountBadge.textContent = t(totalCount === 1 ? "caseTotalEvidenceOne" : "caseTotalEvidence", {
+      count: formats.count.format(totalCount),
+    });
+
+    miniPass.textContent = t("collapsedPassed", { count: formats.count.format(passCount) });
+    miniPass.classList.toggle("is-zero", passCount === 0);
+    miniFail.textContent = t("collapsedFailed", { count: formats.count.format(failCount) });
+    miniFail.classList.toggle("is-zero", failCount === 0);
+    collapsedSummary.hidden = totalCount === 0;
+
+    const caseIdentity = el("div", "case-identity",
+      el("p", "label", t("caseNumber", { id: run.id.slice(0, 8) })),
+      platformBadge(run.platform));
+    identityRow.replaceChildren(caseIdentity, ...(result ? [badge(result, verdicts[result])] : []));
+
+    if (!result) {
+      progressBox.replaceChildren(
+        el("strong", "run-progress", t("inProgress")),
+        " ",
+        t(!demoRunsUrl ? "testingNow" : "testingAtExport"),
+      );
+      if (!progressBox.isConnected) title.after(progressBox);
+    } else {
+      progressBox.remove();
+    }
+
+    if (run.summary) {
+      noteNode.textContent = run.summary;
+      if (!noteNode.isConnected) {
+        const anchor = progressBox.isConnected ? progressBox : title;
+        anchor.after(noteNode);
+      }
+    } else {
+      noteNode.remove();
+    }
+
+    const compactItems = [];
+    if (run.git?.branch) compactItems.push(el("span", "case-meta-item", `${t("branch")} `, el("code", "", run.git.branch)));
+    if (run.createdAt) compactItems.push(el("span", "case-meta-item", runsStartedTimestamp(run.createdAt)));
+    if (run.agent) compactItems.push(el("span", "case-meta-item", run.agent));
+
+    const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
+    let deviceItem = null;
+    if (targets.length || run.preset) {
+      deviceItem = el("span", "case-meta-item case-meta-device");
+      if (targets.length) {
+        const targetLabel = run.platform === "web" ? t("screenWidth") : t("deviceLabel");
+        deviceItem.append(el("span", "muted", targetLabel), " ", el("strong", "", targets.join(" · ")));
+      }
+      if (run.preset) deviceItem.append(targets.length ? " · " : "", t("casePreset", { name: run.preset }));
+    }
+
+    const chevron = el("span", "case-meta-chevron", chevronRightIcon());
+    chevron.setAttribute("aria-hidden", "true");
+    const detailsLabel = compactItems.length || deviceItem
+      ? el("span", "sr-only", t("details"))
+      : el("span", "case-meta-item", t("details"));
+    detailsSummary.replaceChildren(
+      chevron,
+      detailsLabel,
+      ...compactItems,
+      ...(deviceItem ? [deviceItem] : []),
+    );
+
+    const sha = (value) => {
+      const code = el("code", "", value?.slice(0, 12) ?? "—");
+      if (value) code.title = value;
+      return code;
+    };
+    const worktreeValue = run.project?.worktree ? (() => {
+      const node = el("code", "", runWorktreeName(run));
+      node.title = run.project.worktree;
+      return node;
+    })() : null;
+    metaList.replaceChildren();
+    for (const [label, value] of [
+      ...(run.project ? [["project", run.project.name], ["worktreeName", worktreeValue]] : []),
+      ["branch", branchChip(run.git.branch)],
+      ["commit", sha(run.git.headSha)],
+      ["base", sha(run.git.baseSha)],
+      ["worktree", t(run.git.dirty === undefined ? "notRecorded" : run.git.dirty ? "dirty" : "clean")],
+      ...(run.agent ? [["agent", run.agent]] : []),
+      ["started", timestamp(run.createdAt)],
+      ...(run.verdict ? [["ended", timestamp(run.endedAt)]] : []),
+    ]) {
+      metaList.append(el("div", "", el("dt", "", t(label)), el("dd", "", value)));
+    }
+    appendGitChanges(metaList, run.git);
+  }
+
+  syncSummaryContent();
   if (Array.isArray(preservedDetailsOpen)) {
     summary.querySelectorAll("details").forEach((details, index) => {
       details.open = Boolean(preservedDetailsOpen[index]);
     });
   }
+
+  let editMode = false;
+  const markedForDelete = new Set();
+  let menuOpen = false;
+  let menuEl = null;
+
+  const caseDetail = el("div", "case-detail");
   const evidence = el("section", "evidence");
-  let updateEvidence;
+  let evidenceCtrl = null;
+
+  function updateEditPending() {
+    editPendingLabel.textContent = t("markedForDeleteCount", { count: formats.count.format(markedForDelete.size) });
+  }
+
+  function setEditMode(next, { restoreMenuFocus = false } = {}) {
+    if (editMode === next) return;
+    editMode = next;
+    markedForDelete.clear();
+    caseDetail.classList.toggle("is-editing", editMode);
+    summary.classList.toggle("is-editing", editMode);
+    updateEditPending();
+    evidenceCtrl?.setEditMode(editMode, markedForDelete);
+    scheduleHeaderLayout(true);
+    if (editMode) {
+      editCancelBtn.focus({ preventScroll: true });
+    } else if (restoreMenuFocus && menuTrigger?.isConnected) {
+      menuTrigger.focus({ preventScroll: true });
+    }
+  }
+
+  function positionMenu() {
+    if (!menuEl || !menuTrigger?.isConnected) return;
+    const rect = menuTrigger.getBoundingClientRect();
+    const menuW = menuEl.offsetWidth || 224;
+    const menuH = menuEl.offsetHeight || 96;
+    const vw = document.documentElement.clientWidth;
+    const vh = document.documentElement.clientHeight;
+    const left = Math.max(8, Math.min(rect.right - menuW, vw - menuW - 8));
+    const below = rect.bottom + 6;
+    const top = below + menuH + 8 <= vh ? below : Math.max(8, rect.top - menuH - 6);
+    menuEl.style.setProperty("--menu-left", `${Math.round(left)}px`);
+    menuEl.style.setProperty("--menu-top", `${Math.round(top)}px`);
+  }
+
+  function closeMenu({ restoreFocus = false } = {}) {
+    if (!menuOpen) return;
+    menuOpen = false;
+    document.documentElement.classList.remove("is-case-menu-open");
+    menuTrigger?.setAttribute("aria-expanded", "false");
+    menuTrigger?.classList.remove("is-open");
+    menuEl?.remove();
+    menuEl = null;
+    if (restoreFocus && menuTrigger?.isConnected) {
+      menuTrigger.focus({ preventScroll: true });
+    }
+  }
+
+  function openCaseDeleteSheet() {
+    closeMenu();
+    if (!run.verdict) return;
+    openConfirmSheet({
+      container: caseDetail,
+      trigger: () => menuTrigger,
+      titleText: t("confirmDeleteCaseTitle"),
+      confirmLabel: t("deleteAction"),
+      onLoad: async ({ body }) => {
+        body.replaceChildren(
+          el("p", "confirm-sheet-quote", `“${run.title}”`),
+          el("p", "confirm-sheet-status", t("countingRunComments")),
+        );
+        const previews = await requestRunDeletion("preview", [run.id]);
+        const preview = previews[0];
+        if (!preview || "error" in preview || typeof preview.revision !== "string") {
+          return { ready: false, error: preview?.error || t("runDeleteUnavailable") };
+        }
+        const displayTitle = preview.title || run.title;
+        const exhibitCount = preview.exhibits ?? (run.steps.length + run.checks.length);
+        const screenshotCount = preview.screenshots ?? (() => {
+          const screenshotPaths = new Set();
+          for (const step of run.steps) {
+            for (const [, path] of Object.values(screenshotSides(step))) {
+              if (path) screenshotPaths.add(path);
+            }
+          }
+          return screenshotPaths.size;
+        })();
+        const commentCount = preview.comments ?? 0;
+        const list = el("ul", "confirm-sheet-list",
+          el("li", "", t("confirmDeleteCaseCounts", {
+            exhibits: formats.count.format(exhibitCount),
+            screenshots: formats.count.format(screenshotCount),
+            comments: formats.count.format(commentCount),
+          })),
+          el("li", "", run.git?.branch
+            ? t("confirmDeleteCaseBranchNote", { branch: run.git.branch })
+            : t("confirmDeleteCaseNoBranchNote")));
+        body.replaceChildren(
+          el("p", "confirm-sheet-quote", `“${displayTitle}”`),
+          list,
+          el("p", "confirm-sheet-irreversible", t("runDeleteIrreversible")),
+        );
+        return { ready: true, data: { comments: commentCount, revision: preview.revision } };
+      },
+      onConfirm: async ({ data, setError, close, reload }) => {
+        const results = await requestRunDeletion("delete", [{
+          id: run.id,
+          comments: data.comments,
+          revision: data.revision,
+        }]);
+        const result = results[0];
+        if (!result || !result.deleted) {
+          if (result?.code === "conflict") {
+            void refreshRunsNow();
+            const reloaded = await reload();
+            setError(t("caseRecordDeleteConflict"));
+            return reloaded ? "retry" : false;
+          }
+          if (result?.code === "pending_leftover") {
+            void refreshRunsNow();
+          }
+          setError(result?.error || t("caseRecordDeleteFailed"));
+          return false;
+        }
+        commitDeletedRuns([run.id]);
+        close();
+        location.hash = "#";
+        showToast({ message: t("caseRecordDeleted"), tone: "success", key: "caseRecordDeleted" });
+        return true;
+      },
+    });
+  }
+
+  function openTimelineDeleteSheet() {
+    if (!markedForDelete.size) {
+      setEditMode(false, { restoreMenuFocus: true });
+      return;
+    }
+    const itemIds = [...markedForDelete];
+    const countText = formats.count.format(itemIds.length);
+    openConfirmSheet({
+      container: caseDetail,
+      trigger: () => (editMode ? editDoneBtn : menuTrigger),
+      titleText: t(itemIds.length === 1 ? "confirmDeleteItemsTitleOne" : "confirmDeleteItemsTitle", { count: countText }),
+      confirmLabel: t("deleteAction"),
+      onLoad: async ({ body }) => {
+        body.replaceChildren(el("p", "confirm-sheet-status", t("confirmDeleteItemsPreview")));
+        try {
+          const preview = await requestRunItemsDeletion({ action: "preview", runId: run.id, items: itemIds });
+          const impact = el("p", "", t("confirmDeleteItemsImpact", {
+            screenshots: formats.count.format(preview.screenshots),
+            comments: formats.count.format(preview.comments),
+          }));
+          const nodes = [impact];
+          if (preview.sharedScreenshots > 0) {
+            nodes.push(el("p", "confirm-sheet-shared", t("confirmDeleteItemsSharedNote", {
+              count: formats.count.format(preview.sharedScreenshots),
+            })));
+          }
+          nodes.push(el("p", "confirm-sheet-irreversible", t("runDeleteIrreversible")));
+          body.replaceChildren(...nodes);
+          return { ready: true, data: preview };
+        } catch (error) {
+          if (error?.code === "conflict") void refreshRunsNow();
+          const msg = error?.code === "in_progress"
+            ? t("timelineItemsDeleteInProgress")
+            : error?.code === "conflict"
+              ? t("timelineItemsDeleteConflict")
+              : t("timelineItemsDeleteError");
+          body.replaceChildren();
+          return { ready: false, error: msg };
+        }
+      },
+      onConfirm: async ({ data, setError, close }) => {
+        try {
+          const result = await requestRunItemsDeletion({
+            action: "delete",
+            runId: run.id,
+            items: itemIds,
+            revision: data.revision,
+          });
+          commitUpdatedRun(result.run);
+          const selected = selections.get(run.id);
+          if (selected) {
+            for (const deletedId of result.deletedIds) selected.delete(deletedId);
+          }
+          run = result.run;
+          exhibits = timeline(run);
+          setEditMode(false, { restoreMenuFocus: false });
+          syncSummaryContent();
+          if (evidenceCtrl && exhibits.length) {
+            evidenceCtrl.update(run, exhibits, true);
+          } else {
+            activeComments?.stop();
+            activeComments = undefined;
+            evidenceCtrl?.destroy?.();
+            evidenceCtrl = null;
+            mountEvidence();
+          }
+          scheduleHeaderLayout(true);
+          close();
+          const deletedCount = result.deletedIds.length;
+          const failedScreenshots = Array.isArray(result.failedScreenshots) ? result.failedScreenshots : [];
+          if (result.partialCleanupFailure || failedScreenshots.length > 0) {
+            void refreshRunsNow();
+            const fileNames = failedScreenshots.map(pathBasename).filter(Boolean).join(", ");
+            const key = deletedCount === 1 && failedScreenshots.length === 1
+              ? "timelineItemsDeletedPartialWarningOne"
+              : "timelineItemsDeletedPartialWarning";
+            const values = {
+              count: formats.count.format(deletedCount),
+              failed: formats.count.format(failedScreenshots.length),
+              files: fileNames || formats.count.format(failedScreenshots.length),
+            };
+            const detailTitle = Array.isArray(result.failedScreenshotDetails) && result.failedScreenshotDetails.length
+              ? result.failedScreenshotDetails.map(({ path, error }) => `${path}: ${error}`).join("\n")
+              : result.warning || "";
+            showToast({
+              message: t(key, values),
+              tone: "warning",
+              key,
+              values,
+              title: detailTitle,
+              timeoutMs: DOWNLOAD_TOAST_TIMEOUT_MS,
+              action: {
+                label: t("pendingLeftoverRetry"),
+                key: "pendingLeftoverRetry",
+                onClick: (btn) => { void runPendingCleanupRetry(btn); },
+              },
+            });
+          } else {
+            showToast({
+              message: t(deletedCount === 1 ? "timelineItemsDeletedOne" : "timelineItemsDeleted", {
+                count: formats.count.format(deletedCount),
+              }),
+              tone: "success",
+              key: deletedCount === 1 ? "timelineItemsDeletedOne" : "timelineItemsDeleted",
+              values: { count: formats.count.format(deletedCount) },
+            });
+          }
+          return true;
+        } catch (error) {
+          if (error?.code === "conflict") void refreshRunsNow();
+          const msg = error?.code === "in_progress"
+            ? t("timelineItemsDeleteInProgress")
+            : error?.code === "conflict"
+              ? t("timelineItemsDeleteConflict")
+              : t("timelineItemsDeleteError");
+          setError(msg);
+          return false;
+        }
+      },
+    });
+  }
+
+  function openMenu() {
+    if (!menuTrigger || menuOpen) return;
+    menuOpen = true;
+    document.documentElement.classList.add("is-case-menu-open");
+    menuTrigger.setAttribute("aria-expanded", "true");
+    menuTrigger.classList.add("is-open");
+
+    const inProgress = !run.verdict;
+    const noItems = exhibits.length === 0;
+    const editBtn = el("button", "case-menu-item", editPencilIcon(), el("span", "", t("editTimeline")));
+    editBtn.type = "button";
+    editBtn.setAttribute("role", "menuitem");
+    editBtn.dataset.caseMenuAction = "edit-timeline";
+    if (inProgress || noItems) {
+      editBtn.disabled = true;
+      editBtn.title = inProgress ? t("editInProgressDisabled") : t("editEmptyTimelineDisabled");
+    }
+    editBtn.addEventListener("click", () => {
+      if (editBtn.disabled) return;
+      closeMenu();
+      setEditMode(true);
+    });
+
+    const deleteBtn = el("button", "case-menu-item is-danger", trashIcon(), el("span", "", t("deleteCaseRecord")));
+    deleteBtn.type = "button";
+    deleteBtn.setAttribute("role", "menuitem");
+    deleteBtn.dataset.caseMenuAction = "delete-case";
+    if (inProgress) {
+      deleteBtn.disabled = true;
+      deleteBtn.title = t("runningRunProtected");
+    }
+    deleteBtn.addEventListener("click", () => {
+      if (deleteBtn.disabled) return;
+      openCaseDeleteSheet();
+    });
+
+    const items = [editBtn, deleteBtn];
+    menuEl = el("div", "case-menu", editBtn, el("hr", ""), deleteBtn);
+    menuEl.setAttribute("role", "menu");
+    menuEl.setAttribute("aria-label", t("caseActions"));
+    menuEl.tabIndex = -1;
+    menuEl.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMenu({ restoreFocus: true });
+        return;
+      }
+      if (event.key === "Tab") {
+        // Close menu and release scroll-lock cleanly before Tab advances from the trigger.
+        closeMenu({ restoreFocus: true });
+        return;
+      }
+      const enabled = items.filter((item) => !item.disabled);
+      if (!enabled.length) return;
+      const idx = enabled.indexOf(document.activeElement);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        enabled[(idx + 1) % enabled.length].focus({ preventScroll: true });
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        enabled[(idx - 1 + enabled.length) % enabled.length].focus({ preventScroll: true });
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        enabled[0].focus({ preventScroll: true });
+      } else if (event.key === "End") {
+        event.preventDefault();
+        enabled[enabled.length - 1].focus({ preventScroll: true });
+      }
+    });
+    caseDetail.append(menuEl);
+    positionMenu();
+    const firstEnabled = items.find((item) => !item.disabled);
+    (firstEnabled ?? menuEl).focus({ preventScroll: true });
+  }
+
+  menuTrigger?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (menuOpen) closeMenu({ restoreFocus: true });
+    else openMenu();
+  });
+
+  editCancelBtn.addEventListener("click", () => {
+    setEditMode(false, { restoreMenuFocus: true });
+  });
+
+  editDoneBtn.addEventListener("click", () => {
+    openTimelineDeleteSheet();
+  });
+
+  document.addEventListener("pointerdown", (event) => {
+    if (!menuOpen || !menuEl) return;
+    if (!menuEl.contains(event.target) && !menuTrigger?.contains(event.target)) {
+      const interactive = event.target?.closest?.("a, button, input, textarea, select, summary, [tabindex]");
+      if (!interactive) event.preventDefault();
+      closeMenu({ restoreFocus: !interactive });
+    }
+  }, { capture: true, signal });
+
+  document.addEventListener("focusin", (event) => {
+    if (!menuOpen || !menuEl) return;
+    if (!menuEl.contains(event.target) && event.target !== menuTrigger) {
+      closeMenu({ restoreFocus: false });
+    }
+  }, { signal });
+
+  window.addEventListener("keydown", (event) => {
+    if (!caseDetail.isConnected || event.defaultPrevented) return;
+    if (document.documentElement.classList.contains("al-overlay-open") || document.querySelector(".al-desktop-overlay")) return;
+    if (document.querySelector("dialog[open]")) return;
+    if (event.key === "Escape") {
+      if (menuOpen) {
+        event.preventDefault();
+        closeMenu({ restoreFocus: true });
+        return;
+      }
+      if (editMode) {
+        event.preventDefault();
+        setEditMode(false, { restoreMenuFocus: true });
+        return;
+      }
+      if (activeToast) {
+        event.preventDefault();
+        dismissToast();
+        return;
+      }
+      if (activeExportBarHandler?.dismissFeedback?.()) {
+        event.preventDefault();
+        return;
+      }
+      if (event.target?.matches?.("input, textarea, select, [contenteditable]")) return;
+      if (document.querySelector(":popover-open")) return;
+      event.preventDefault();
+      location.hash = "#";
+      return;
+    }
+    if (event.metaKey && !event.ctrlKey && !event.altKey && event.key === "[") {
+      if (event.target?.matches?.("input, textarea, select, [contenteditable]")) return;
+      event.preventDefault();
+      location.hash = "#";
+    }
+  }, { signal });
+
+  // Scroll-linked smooth header collapse (respecting prefers-reduced-motion, preserving DOM & focus).
+  let measuredFullH = 196;
+
+  function measureExpandedHeight() {
+    if (document.querySelector("dialog[open]")) return;
+    const spacerW = headerSpacer.getBoundingClientRect().width;
+    if (spacerW > 0) {
+      summary.style.setProperty("--hdr-col-w", `${spacerW.toFixed(2)}px`);
+    }
+    const topH = headerTopRow.offsetHeight || 28;
+    const bodyH = headerBody.scrollHeight || 140;
+    const nextH = Math.max(120, Math.ceil(topH + bodyH + 34));
+    if (nextH !== measuredFullH) {
+      measuredFullH = nextH;
+      headerSpacer.style.setProperty("--hdr-spacer-h", `${measuredFullH}px`);
+    }
+  }
+
+  function applyHeaderCollapse(remeasure = false) {
+    if (!summary.isConnected || !headerSpacer.isConnected) return;
+    if (document.querySelector("dialog[open]")) return;
+    if (remeasure) measureExpandedHeight();
+    const minH = 52;
+    const scrollTop = window.scrollY || document.documentElement.scrollTop || 0;
+    const vw = document.documentElement.clientWidth || window.innerWidth || 960;
+    const spacerRect = headerSpacer.getBoundingClientRect();
+    const top0 = Math.max(12, Math.round(spacerRect.top + scrollTop));
+    const range = Math.max(72, top0 + measuredFullH - minH);
+    let p = Math.max(0, Math.min(1, scrollTop / range));
+    if (reducedMotionQuery.matches) p = scrollTop >= range ? 1 : 0;
+
+    const colLeft = Math.max(12, spacerRect.left);
+    const colW = spacerRect.width > 0 ? spacerRect.width : Math.min(vw - 32, 920);
+    const lerp = (a, b, tVal) => a + (b - a) * tVal;
+    const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
+    const x = lerp(colLeft, 0, p);
+    const y = lerp(top0, 0, p);
+    const w = lerp(colW, vw, p);
+    const h = lerp(measuredFullH, minH, p);
+    const r = lerp(16, 0, p);
+    const rowTop = lerp(16, 12, p);
+    const padX = lerp(20, 16, p);
+    const bodyOp = 1 - clamp01((p - 0.08) / 0.37);
+    const titleOp = clamp01((p - 0.25) / 0.35);
+    const miniOp = vw >= 720 ? 1 : 1 - clamp01((p - 0.15) / 0.3);
+
+    summary.style.setProperty("--hdr-x", `${x.toFixed(2)}px`);
+    summary.style.setProperty("--hdr-y", `${y.toFixed(2)}px`);
+    summary.style.setProperty("--hdr-w", `${w.toFixed(2)}px`);
+    summary.style.setProperty("--hdr-h", `${h.toFixed(2)}px`);
+    summary.style.setProperty("--hdr-r", `${r.toFixed(2)}px`);
+    summary.style.setProperty("--hdr-row-top", `${rowTop.toFixed(2)}px`);
+    summary.style.setProperty("--hdr-pad-x", `${padX.toFixed(2)}px`);
+    summary.style.setProperty("--hdr-body-y", `${(-p * Math.max(0, measuredFullH - minH)).toFixed(2)}px`);
+    summary.style.setProperty("--hdr-body-op", `${bodyOp.toFixed(3)}`);
+    summary.style.setProperty("--hdr-title-op", `${titleOp.toFixed(3)}`);
+    summary.style.setProperty("--hdr-mini-op", `${miniOp.toFixed(3)}`);
+    summary.style.setProperty("--hdr-bg-pct", `${(100 - 14 * p).toFixed(1)}%`);
+    summary.dataset.collapseProgress = p.toFixed(3);
+    summary.classList.toggle("is-collapsing", p > 0);
+    summary.classList.toggle("is-collapsed", p >= 1);
+    summary.classList.toggle("is-narrow-hdr", vw < 720);
+    summary.classList.toggle("is-narrow-collapsed", vw < 720 && p >= 0.35);
+
+    const bodyHidden = p >= 0.45 || bodyOp <= 0.01;
+    if (bodyHidden && headerClip.contains(document.activeElement)) {
+      const fallbackControl = editMode
+        ? (editCancelBtn.isConnected ? editCancelBtn : editDoneBtn)
+        : (backLink.isConnected ? backLink : menuTrigger);
+      fallbackControl?.focus({ preventScroll: true });
+    }
+    headerClip.classList.toggle("is-body-hidden", bodyHidden);
+    if ("inert" in headerClip) headerClip.inert = bodyHidden;
+    if (bodyHidden) headerClip.setAttribute("aria-hidden", "true");
+    else headerClip.removeAttribute("aria-hidden");
+
+    if (menuOpen) positionMenu();
+  }
+
+  function scheduleHeaderLayout(remeasure = false) {
+    applyHeaderCollapse(remeasure);
+  }
+
+  window.addEventListener("scroll", () => scheduleHeaderLayout(false), { passive: true, signal });
+  window.addEventListener("resize", () => scheduleHeaderLayout(true), { passive: true, signal });
+  detailsEl.addEventListener("toggle", () => scheduleHeaderLayout(true), { signal });
+  if (typeof reducedMotionQuery.addEventListener === "function") {
+    reducedMotionQuery.addEventListener("change", () => applyHeaderCollapse(false), { signal });
+  }
+  const resizeObserver = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => scheduleHeaderLayout(true))
+    : null;
+
   function mountEvidence() {
     if (!exhibits.length) {
       evidence.replaceChildren(el("h2", "", t("timeline")), el("p", "empty", t("noExhibits")));
@@ -1765,21 +2714,80 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
       const legacyKey = JSON.stringify([legacyTarget, ["os", "deviceOs", "device+os"].includes(by) ? item.os ?? null : null]);
       return rawValue === column.key || rawValue === legacyKey ? [column.key] : [];
     }));
-    updateEvidence = showEvidence(evidence, run, exhibits, {
+    evidenceCtrl = showEvidence(evidence, run, exhibits, {
       groupBy,
       value: matches.size === 1 ? matches.values().next().value : null,
       view: params.get("view") === "grouped" ? "grouped" : "timeline",
+    }, {
+      onToggleMark: (id) => {
+        if (markedForDelete.has(id)) markedForDelete.delete(id);
+        else markedForDelete.add(id);
+        updateEditPending();
+      },
     });
   }
+
   updateNavigation();
   mountEvidence();
+  const casePendingTitle = el("strong", "");
+  const casePendingList = el("ul", "");
+  const casePendingRetryBtn = el("button", "evidence-button", t("pendingLeftoverRetry"));
+  casePendingRetryBtn.type = "button";
+  casePendingRetryBtn.addEventListener("click", () => {
+    void runPendingCleanupRetry(casePendingRetryBtn);
+  });
+  const casePendingBanner = el("section", "pending-cleanup-banner",
+    el("div", "pending-cleanup-banner-copy", casePendingTitle, casePendingList),
+    casePendingRetryBtn);
+  casePendingBanner.setAttribute("role", "status");
+  casePendingBanner.hidden = true;
+  function syncCasePendingBanner() {
+    if (demoRunsUrl) {
+      casePendingBanner.hidden = true;
+      casePendingBanner.remove();
+      return;
+    }
+    const matchingLeftovers = (files?.pendingLeftovers ?? []).filter(
+      (item) => item.runId === run.id || item.id === run.id || (typeof item.id === "string" && item.id.startsWith(`${run.id}/`)),
+    );
+    if (matchingLeftovers.length === 0) {
+      casePendingBanner.hidden = true;
+      casePendingBanner.remove();
+      return;
+    }
+    casePendingBanner.hidden = false;
+    casePendingTitle.textContent = t(matchingLeftovers.length === 1 ? "pendingLeftoverOne" : "pendingLeftoverMany", {
+      count: formats.count.format(matchingLeftovers.length),
+    });
+    casePendingList.replaceChildren(...matchingLeftovers.map((item) => el("li", "", item.title || item.id)));
+    if (!casePendingRetryBtn.disabled) casePendingRetryBtn.textContent = t("pendingLeftoverRetry");
+    if (!casePendingBanner.isConnected && navigation.isConnected) {
+      navigation.after(casePendingBanner);
+    }
+  }
   const announcement = el("span", "sr-only");
   announcement.setAttribute("role", "status");
-  app.append(el("div", "case-detail", summary, navigation, evidence, announcement));
+  caseDetail.append(headerSpacer, summary, navigation, evidence, announcement);
+  syncCasePendingBanner();
+  app.append(caseDetail);
+
+  resizeObserver?.observe(headerSpacer);
+  applyHeaderCollapse(true);
+
+  cleanupCurrentView = () => {
+    cleanup.abort();
+    resizeObserver?.disconnect();
+    closeMenu();
+    evidenceCtrl?.destroy?.();
+    activeExportBarHandler = null;
+    document.documentElement.classList.remove("is-case-menu-open");
+  };
+
   refreshView = () => {
     const latest = files.runs.find(({ id }) => id === run.id);
     if (!latest) return render();
     updateNavigation();
+    syncCasePendingBanner();
     if (sameData(run, latest)) return;
     const exhibitsChanged = run.platform !== latest.platform ||
       !sameData(run.steps, latest.steps) || !sameData(run.checks, latest.checks);
@@ -1788,32 +2796,39 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
       announcement.lang = locale;
     }
     run = latest;
-    if (exhibitsChanged) exhibits = timeline(run);
-    const next = makeSummary().summary;
-    const opened = [...summary.querySelectorAll("details")].map((details) => details.open);
-    next.querySelectorAll("details").forEach((details, index) => { details.open = opened[index] ?? false; });
-    summary.replaceWith(next);
-    summary = next;
+    if (exhibitsChanged) {
+      exhibits = timeline(run);
+      const validIds = new Set(exhibits.map(({ item }) => item.id));
+      for (const id of [...markedForDelete]) {
+        if (!validIds.has(id)) markedForDelete.delete(id);
+      }
+      updateEditPending();
+    }
+    syncSummaryContent();
+    scheduleHeaderLayout(true);
     document.title = `${run.title} · alibai`;
-    if (updateEvidence && exhibits.length) updateEvidence(run, exhibits, exhibitsChanged);
-    else if (exhibitsChanged) {
+    if (evidenceCtrl && exhibits.length) {
+      evidenceCtrl.update(run, exhibits, exhibitsChanged);
+    } else if (exhibitsChanged) {
       activeComments?.stop();
       activeComments = undefined;
-      updateEvidence = undefined;
+      evidenceCtrl?.destroy?.();
+      evidenceCtrl = null;
       mountEvidence();
     }
   };
   return title;
 }
 
-function showEvidence(evidence, run, exhibits, state) {
+function showEvidence(evidence, run, exhibits, state, hooks = {}) {
   const selected = selections.get(run.id) ?? new Set();
   selections.set(run.id, selected);
   const all = el("input", "");
   all.type = "checkbox";
   const headCount = el("span", "head-count");
   const title = el("h2", "");
-  const tools = el("div", "evidence-tools", headCount, el("label", "select-all", all, t("selectAll")));
+  const selectAllLabel = el("label", "select-all", all, t("selectAll"));
+  const tools = el("div", "evidence-tools", headCount, selectAllLabel);
   const toolbar = el("div", "evidence-head", title, tools);
   const contents = el("div", "evidence-content");
   let timelineList;
@@ -1822,6 +2837,21 @@ function showEvidence(evidence, run, exhibits, state) {
   let controls;
   let visible = [];
   let rowSelections = [];
+  let editMode = false;
+  let markedIds = new Set();
+
+  function applyCardEditState(id, entry) {
+    const marked = editMode && markedIds.has(id);
+    entry.card.classList.toggle("is-marked-delete", marked);
+    entry.selectLabel.hidden = editMode;
+    entry.removeBtn.hidden = !editMode;
+    entry.removeBtn.setAttribute("aria-pressed", String(marked));
+    const tag = entry.card.querySelector(".tag")?.textContent ?? "";
+    entry.removeBtn.setAttribute("aria-label", t(marked ? "unmarkItemForDelete" : "markItemForDelete", { exhibit: tag }));
+    entry.undoBtn.hidden = !marked;
+    entry.badgeEl.hidden = marked;
+  }
+
   function updateTimeline() {
     const initial = !timelineList;
     if (initial) {
@@ -1844,20 +2874,41 @@ function showEvidence(evidence, run, exhibits, state) {
       const selectionLabel = t("selectExhibit", { exhibit: tag });
       if (!entry) {
         const card = renderExhibit(run, exhibit, index);
-        const label = selectionInput([id], selectionLabel);
-        card.querySelector(".exhibit-head").prepend(label);
+        const selectLabel = selectionInput([id], selectionLabel);
+        const removeBtn = el("button", "timeline-remove-btn");
+        removeBtn.type = "button";
+        removeBtn.hidden = true;
+        removeBtn.addEventListener("click", () => {
+          hooks.onToggleMark?.(id);
+          applyCardEditState(id, entry);
+        });
+        const undoBtn = el("button", "timeline-undo-btn", t("undoAction"));
+        undoBtn.type = "button";
+        undoBtn.hidden = true;
+        undoBtn.addEventListener("click", () => {
+          hooks.onToggleMark?.(id);
+          applyCardEditState(id, entry);
+        });
+        const head = card.querySelector(".exhibit-head");
+        const badgeEl = head.querySelector(".badge");
+        head.prepend(selectLabel, removeBtn);
+        head.append(undoBtn);
         const thread = renderCommentThread(run.id, id);
         card.append(thread.section);
         comments.threads.set(id, thread.show);
         if (comments.data !== undefined) thread.show(comments.data);
-        entry = { exhibit, card, box: label.firstChild };
+        entry = { exhibit, card, box: selectLabel.firstChild, selectLabel, removeBtn, undoBtn, badgeEl };
         cards.set(id, entry);
       } else if (!sameData(entry.exhibit, exhibit)) {
         const fresh = renderExhibit(run, exhibit, index);
         const [header, body] = entry.card.children;
         const dialog = body.querySelector("dialog[open]");
-        fresh.firstChild.prepend(entry.box.parentNode);
-        header.replaceWith(fresh.firstChild);
+        const freshHead = fresh.firstChild;
+        const freshBadge = freshHead.querySelector(".badge");
+        freshHead.prepend(entry.selectLabel, entry.removeBtn);
+        freshHead.append(entry.undoBtn);
+        header.replaceWith(freshHead);
+        entry.badgeEl = freshBadge;
         if (dialog) {
           if (!entry.nextBody) dialog.addEventListener("close", () => {
             body.replaceWith(entry.nextBody);
@@ -1871,6 +2922,7 @@ function showEvidence(evidence, run, exhibits, state) {
       const label = entry.card.querySelector(".tag");
       if (label.textContent !== tag) label.textContent = tag;
       entry.box.setAttribute("aria-label", selectionLabel);
+      applyCardEditState(id, entry);
       if (entry.card.parentNode !== timelineList || entry.card.nextSibling !== next) {
         timelineList.insertBefore(entry.card, next);
       }
@@ -1878,6 +2930,7 @@ function showEvidence(evidence, run, exhibits, state) {
     }
     if (initial) comments.refresh();
   }
+
   function selectionInput(ids, label) {
     const box = el("input", "");
     box.type = "checkbox";
@@ -1887,71 +2940,435 @@ function showEvidence(evidence, run, exhibits, state) {
         if (box.checked) selected.add(id);
         else selected.delete(id);
       }
+      if (barMode === "success" || barMode === "failure") clearBarFeedback();
       updateSelection();
     });
     return el("label", "exhibit-select", box);
   }
+
+  // Stable bottom selection/export bar (constant 48px height & 24px radius across all states).
   const count = el("span", "selection-count");
   count.setAttribute("aria-live", "polite");
   const clear = el("button", "clear-selection", t("clearSelection"));
   clear.type = "button";
-  const html = el("button", "evidence-button primary report-html", t("htmlReport"));
+  const remoteSelection = el("div", "remote-selection", count, clear);
+  const barSep = el("span", "bar-sep");
+  barSep.setAttribute("aria-hidden", "true");
   const pdf = el("button", "evidence-button report-pdf", "PDF");
-  const exportStatus = el("p", "export-status");
+  pdf.type = "button";
+  const html = el("button", "evidence-button primary report-html", t("htmlReport"));
+  html.type = "button";
+  const reportActions = el("div", "report-actions", pdf, html);
+
+  const feedbackBox = el("div", "remote-feedback");
+  feedbackBox.hidden = true;
+
+  const exportStatus = el("p", "export-status sr-only");
   exportStatus.setAttribute("role", "status");
+  exportStatus.setAttribute("aria-live", "polite");
+
   const remote = el("div", "export-remote glass",
-    el("div", "remote-selection", count, clear), el("div", "report-actions", pdf, html), exportStatus);
+    remoteSelection, barSep, reportActions, feedbackBox, exportStatus);
   remote.setAttribute("role", "group");
   remote.setAttribute("aria-label", t("reportActions"));
+
   let exporting = false;
+  let preparingKind = null; // "pdf" | "html" | null
+  let barMode = "selection"; // "selection" | "preparing" | "success" | "failure"
+  let barData = null;
+  let barSuccessTimer = null;
+  let barSuccessRemaining = 0;
+  let barSuccessStartedAt = 0;
+  let barPausedByPointer = false;
+  let barPausedByFocus = false;
+  let pendingDownloadResolve = null;
+  let pendingDownloadTimer = null;
+  let activeHtmlExportRequestId = null;
+
+  const restoredBar = preservedExportBarStates.get(run.id);
+  if (restoredBar) {
+    preservedExportBarStates.delete(run.id);
+    if (restoredBar.barMode === "success" || restoredBar.barMode === "failure") {
+      barMode = restoredBar.barMode;
+      barData = restoredBar.barData;
+      barSuccessRemaining = restoredBar.barSuccessRemaining ?? 0;
+      barPausedByPointer = Boolean(restoredBar.barPausedByPointer);
+    }
+  }
+
+  function stopSuccessTimer() {
+    if (barSuccessTimer) {
+      clearTimeout(barSuccessTimer);
+      barSuccessTimer = null;
+    }
+  }
+
+  function pauseSuccessTimer() {
+    if (!barSuccessTimer) return;
+    stopSuccessTimer();
+    barSuccessRemaining = Math.max(0, barSuccessRemaining - (Date.now() - barSuccessStartedAt));
+  }
+
+  function scheduleSuccessAutoReturn() {
+    if (barMode !== "success" || barPausedByPointer || barPausedByFocus) return;
+    stopSuccessTimer();
+    barSuccessStartedAt = Date.now();
+    barSuccessTimer = setTimeout(() => {
+      if (barMode === "success") {
+        clearBarFeedback();
+        updateSelection();
+      }
+    }, Math.max(0, barSuccessRemaining));
+  }
+
+  function clearBarFeedback() {
+    stopSuccessTimer();
+    barMode = exporting ? "preparing" : "selection";
+    barData = null;
+    barSuccessRemaining = 0;
+    barPausedByPointer = false;
+    barPausedByFocus = false;
+    feedbackBox.replaceChildren();
+    feedbackBox.hidden = true;
+    remote.removeAttribute("data-bar-state");
+    remote.removeAttribute("data-failure-reason");
+    remote.classList.remove("is-success", "is-failure", "is-preparing");
+  }
+
+  function renderExportButtonContent(button, kind, defaultLabel) {
+    const busy = exporting && preparingKind === kind;
+    button.classList.toggle("is-busy", busy);
+    if (busy) {
+      button.setAttribute("aria-busy", "true");
+      const spinner = el("span", "bar-spinner");
+      spinner.setAttribute("aria-hidden", "true");
+      button.replaceChildren(spinner, el("span", "", t("preparingShort")));
+    } else {
+      button.removeAttribute("aria-busy");
+      button.textContent = defaultLabel;
+    }
+  }
+
+  function renderBarFeedback() {
+    if (barMode !== "success" && barMode !== "failure") {
+      feedbackBox.hidden = true;
+      feedbackBox.replaceChildren();
+      remoteSelection.hidden = false;
+      barSep.hidden = false;
+      reportActions.hidden = false;
+      remote.dataset.barState = barMode;
+      remote.classList.toggle("is-preparing", barMode === "preparing");
+      remote.classList.remove("is-success", "is-failure");
+      return;
+    }
+
+    remoteSelection.hidden = true;
+    barSep.hidden = true;
+    reportActions.hidden = true;
+    feedbackBox.hidden = false;
+    remote.dataset.barState = barMode;
+    remote.classList.toggle("is-success", barMode === "success");
+    remote.classList.toggle("is-failure", barMode === "failure");
+    remote.classList.remove("is-preparing");
+
+    if (barMode === "success") {
+      remote.removeAttribute("data-failure-reason");
+      const iconEl = el("span", "bar-icon ok");
+      iconEl.setAttribute("aria-hidden", "true");
+      const titleKey = barData?.kind === "pdf" ? "pdfExportReady" : "downloadSavedTitle";
+      const titleText = t(titleKey);
+      const labelWrap = el("div", "remote-feedback-label", iconEl, el("b", "remote-feedback-title", titleText));
+      const shortPath = barData?.displayPath ? pathBasename(barData.displayPath) : barData?.filename || "";
+      if (shortPath) {
+        const pathEl = el("span", "remote-feedback-path", shortPath);
+        pathEl.title = barData?.path || barData?.displayPath || shortPath;
+        labelWrap.append(pathEl);
+      }
+      const actions = [];
+      if (barData?.path && desktopInvoke) {
+        const revealBtn = el("button", "evidence-button remote-reveal", t("revealInFinder"));
+        revealBtn.type = "button";
+        revealBtn.addEventListener("click", async () => {
+          revealBtn.disabled = true;
+          try {
+            await desktopInvoke("reveal_in_finder", { path: barData.path });
+          } catch {
+            showToast({ message: t("revealInFinderError"), tone: "error", key: "revealInFinderError" });
+          } finally {
+            revealBtn.disabled = false;
+          }
+        });
+        actions.push(revealBtn);
+      }
+      const dismissBtn = el("button", "remote-dismiss", closeXIcon());
+      dismissBtn.type = "button";
+      dismissBtn.setAttribute("aria-label", t("closeAction"));
+      dismissBtn.title = t("closeAction");
+      dismissBtn.addEventListener("click", () => {
+        clearBarFeedback();
+        updateSelection();
+      });
+      actions.push(dismissBtn);
+      feedbackBox.replaceChildren(labelWrap, el("div", "remote-feedback-actions", ...actions));
+      exportStatus.textContent = titleText;
+      return;
+    }
+
+    // Failure state inside bar: Retry + Close, preserving selection.
+    const iconEl = el("span", "bar-icon bad");
+    iconEl.setAttribute("aria-hidden", "true");
+    const failKey = barData?.kind === "pdf"
+      ? "pdfExportFailed"
+      : barData?.timedOut
+        ? "downloadTimeoutTitle"
+        : "downloadFailedTitle";
+    const failText = t(failKey);
+    if (barData?.timedOut) remote.dataset.failureReason = "timeout";
+    else remote.removeAttribute("data-failure-reason");
+    const labelWrap = el("div", "remote-feedback-label", iconEl, el("b", "remote-feedback-title", failText));
+    const retryBtn = el("button", "evidence-button remote-retry", t("retryAction"));
+    retryBtn.type = "button";
+    retryBtn.addEventListener("click", () => {
+      const retryKind = barData?.kind === "pdf" ? "pdf" : "html";
+      void runExport(retryKind === "pdf");
+    });
+    const closeBtn = el("button", "evidence-button remote-close-fail", t("closeAction"));
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => {
+      clearBarFeedback();
+      updateSelection();
+    });
+    feedbackBox.replaceChildren(labelWrap, el("div", "remote-feedback-actions", retryBtn, closeBtn));
+    exportStatus.textContent = failText;
+  }
+
+  function showBarSuccess(data) {
+    stopSuccessTimer();
+    barMode = "success";
+    barData = data;
+    const timeoutMs = Number.isFinite(showDownloadToast.autoDismissMs) && showDownloadToast.autoDismissMs > 0
+      ? showDownloadToast.autoDismissMs
+      : EXPORT_BAR_SUCCESS_TIMEOUT_MS;
+    barSuccessRemaining = timeoutMs;
+    renderBarFeedback();
+    updateSelection();
+    scheduleSuccessAutoReturn();
+  }
+
+  function showBarFailure(data) {
+    stopSuccessTimer();
+    barMode = "failure";
+    barData = data;
+    renderBarFeedback();
+    updateSelection();
+  }
+
+  remote.addEventListener("pointerenter", () => {
+    if (barMode === "success") {
+      barPausedByPointer = true;
+      pauseSuccessTimer();
+    }
+  });
+  remote.addEventListener("pointerleave", () => {
+    if (barMode === "success") {
+      barPausedByPointer = false;
+      scheduleSuccessAutoReturn();
+    }
+  });
+  remote.addEventListener("focusin", () => {
+    if (barMode === "success") {
+      barPausedByFocus = true;
+      pauseSuccessTimer();
+    }
+  });
+  remote.addEventListener("focusout", (event) => {
+    if (barMode === "success" && !remote.contains(event.relatedTarget)) {
+      barPausedByFocus = false;
+      scheduleSuccessAutoReturn();
+    }
+  });
+
   function updateSelection() {
     for (const [id, { box }] of cards) box.checked = selected.has(id);
     for (const { ids, box } of rowSelections) {
       box.checked = ids.every((id) => selected.has(id));
       box.indeterminate = !box.checked && ids.some((id) => selected.has(id));
     }
-    all.disabled = visible.length === 0;
+    all.disabled = visible.length === 0 || editMode;
     all.checked = !all.disabled && visible.every((id) => selected.has(id));
     all.indeterminate = !all.checked && visible.some((id) => selected.has(id));
     count.textContent = t("selectedCount", { count: formats.count.format(selected.size) });
-    headCount.textContent = selected.size ? count.textContent : "";
-    remote.hidden = selected.size === 0;
+    headCount.textContent = !editMode && selected.size ? count.textContent : "";
+    const showBar = !editMode && (selected.size > 0 || barMode === "success" || barMode === "failure" || exporting);
+    remote.hidden = !showBar;
+    clear.disabled = exporting;
     html.disabled = pdf.disabled = exporting;
+    renderExportButtonContent(pdf, "pdf", "PDF");
+    renderExportButtonContent(html, "html", t("htmlReport"));
+    renderBarFeedback();
   }
+
   all.addEventListener("change", () => {
     for (const id of visible) {
       if (all.checked) selected.add(id);
       else selected.delete(id);
     }
+    if (barMode === "success" || barMode === "failure") clearBarFeedback();
     updateSelection();
   });
+
   clear.addEventListener("click", () => {
+    if (exporting) return;
     selected.clear();
+    clearBarFeedback();
     all.focus({ preventScroll: true });
     updateSelection();
   });
-  for (const [button, print] of [[html, false], [pdf, true]]) {
-    button.addEventListener("click", async () => {
-      exporting = true;
-      updateSelection();
-      exportStatus.textContent = t("preparingReport");
-      try {
-        const group = state.view === "grouped" ? state.groupBy : undefined;
-        await exportReport(run, exhibits, new Set(selected), print, group);
-        exportStatus.textContent = "";
-      } catch {
-        exportStatus.textContent = t("reportError");
-      } finally {
+
+  async function runExport(print) {
+    if (exporting || selected.size === 0) return;
+    stopSuccessTimer();
+    exporting = true;
+    preparingKind = print ? "pdf" : "html";
+    barMode = "preparing";
+    barData = null;
+    exportStatus.textContent = t("preparingReport");
+    updateSelection();
+    const requestId = print ? null : crypto.randomUUID();
+    try {
+      const group = state.view === "grouped" ? state.groupBy : undefined;
+      const snapshotSelected = new Set(selected);
+      if (!print && desktopInvoke) {
+        activeHtmlExportRequestId = requestId;
+        let downloadEventPayload = null;
+        let downloadSettled = false;
+        let startDownloadTimeout = () => {};
+        const waitForDownload = new Promise((resolve) => {
+          pendingDownloadResolve = (payload) => {
+            if (downloadSettled || activeHtmlExportRequestId !== requestId) return false;
+            if (!payload || typeof payload.requestId !== "string" || payload.requestId !== requestId) {
+              return false;
+            }
+            downloadSettled = true;
+            clearTimeout(pendingDownloadTimer);
+            pendingDownloadTimer = null;
+            pendingDownloadResolve = null;
+            activeHtmlExportRequestId = null;
+            downloadEventPayload = payload;
+            resolve(payload);
+            return true;
+          };
+          startDownloadTimeout = () => {
+            if (downloadSettled || activeHtmlExportRequestId !== requestId) return;
+            const waitMs = Number.isFinite(exportReport.desktopDownloadTimeoutMs) && exportReport.desktopDownloadTimeoutMs > 0
+              ? exportReport.desktopDownloadTimeoutMs
+              : 8000;
+            pendingDownloadTimer = setTimeout(() => {
+              if (downloadSettled) return;
+              downloadSettled = true;
+              pendingDownloadTimer = null;
+              if (activeHtmlExportRequestId === requestId) {
+                activeHtmlExportRequestId = null;
+                pendingDownloadResolve = null;
+              }
+              resolve(null);
+            }, waitMs);
+          };
+        });
+        const result = await exportReport(run, exhibits, snapshotSelected, false, group, { requestId });
+        startDownloadTimeout();
+        const eventResult = await waitForDownload;
         exporting = false;
-        updateSelection();
+        preparingKind = null;
+        if (eventResult?.success && eventResult.requestId === requestId) {
+          showBarSuccess({
+            kind: "html",
+            path: eventResult.path || "",
+            displayPath: eventResult.displayPath || eventResult.path || "",
+            filename: result?.filename || "",
+          });
+        } else {
+          showBarFailure({ kind: "html", timedOut: !eventResult && !downloadEventPayload });
+        }
+        return;
       }
-    });
+
+      const result = await exportReport(run, exhibits, snapshotSelected, print, group, requestId ? { requestId } : undefined);
+      exporting = false;
+      preparingKind = null;
+      if (print || (result?.confirmed === true && result?.requestId === requestId)) {
+        showBarSuccess({
+          kind: print ? "pdf" : "html",
+          path: result?.path || "",
+          displayPath: result?.displayPath || result?.path || "",
+          filename: result?.filename || "",
+        });
+      } else {
+        // Browser `<a download>` has no verified save-completion signal: preserve selection without fake saved success.
+        clearBarFeedback();
+        updateSelection();
+        exportStatus.textContent = t("downloadStartedStatus");
+      }
+    } catch {
+      if (pendingDownloadTimer) {
+        clearTimeout(pendingDownloadTimer);
+        pendingDownloadTimer = null;
+      }
+      if (requestId && activeHtmlExportRequestId === requestId) {
+        activeHtmlExportRequestId = null;
+        pendingDownloadResolve = null;
+      }
+      exporting = false;
+      preparingKind = null;
+      showBarFailure({ kind: print ? "pdf" : "html" });
+    }
   }
+
+  html.addEventListener("click", () => { void runExport(false); });
+  pdf.addEventListener("click", () => { void runExport(true); });
+
+  activeExportBarHandler = {
+    handleDownloadFinished(payload) {
+      const eventRequestId = typeof payload?.requestId === "string" ? payload.requestId.trim() : "";
+      if (!activeHtmlExportRequestId || !pendingDownloadResolve || !eventRequestId || eventRequestId !== activeHtmlExportRequestId) {
+        // Ignore stray or stale completion events when no matching HTML export request is pending.
+        return false;
+      }
+      const success = Boolean(payload?.success);
+      const fullPath = typeof payload?.path === "string" && payload.path.trim() ? payload.path.trim() : "";
+      const displayPath = typeof payload?.displayPath === "string" && payload.displayPath.trim()
+        ? payload.displayPath.trim()
+        : fullPath;
+      return pendingDownloadResolve({ requestId: eventRequestId, success, path: fullPath, displayPath });
+    },
+    refreshLocale() {
+      if (!remote.isConnected) return;
+      clear.textContent = t("clearSelection");
+      remote.setAttribute("aria-label", t("reportActions"));
+      updateSelection();
+    },
+    dismissFeedback() {
+      if (barMode === "success" || barMode === "failure") {
+        clearBarFeedback();
+        updateSelection();
+        return true;
+      }
+      return false;
+    },
+    captureState() {
+      if (barMode !== "success" && barMode !== "failure") return null;
+      const remaining = barSuccessTimer
+        ? Math.max(0, barSuccessRemaining - (Date.now() - barSuccessStartedAt))
+        : barSuccessRemaining;
+      return { barMode, barData, barSuccessRemaining: remaining, barPausedByPointer };
+    },
+  };
+
   function showView(model, ids) {
     rowSelections = [];
     toolbar.classList.toggle("grouped-evidence-head", Boolean(model));
     title.textContent = t(model ? "groupedEvidence" : "timeline");
-    if (model) {
+    if (model && !editMode) {
       visible = exhibits.map(({ item }) => item.id);
       const previous = demoRunsUrl ? null : contents.querySelector(".grouped-view");
       const grouped = renderGroupedView(run, model, {
@@ -1966,14 +3383,18 @@ function showEvidence(evidence, run, exhibits, state) {
       if (!previous) contents.replaceChildren(grouped);
     } else {
       if (!timelineList) updateTimeline();
-      visible = ids ?? exhibits.map(({ item }) => item.id);
+      visible = editMode ? exhibits.map(({ item }) => item.id) : (ids ?? exhibits.map(({ item }) => item.id));
       const visibleIds = new Set(visible);
-      for (const [id, { card }] of cards) card.hidden = !visibleIds.has(id);
+      for (const [id, entry] of cards) {
+        entry.card.hidden = !visibleIds.has(id);
+        applyCardEditState(id, entry);
+      }
       if (contents.firstChild !== timelineList) contents.replaceChildren(timelineList);
       clearGroupedLayout();
     }
     updateSelection();
   }
+
   function updateView() {
     const targets = caseTargetLabels(run.platform, exhibits.map(({ item }) => item));
     const targetCount = run.platform === "web" ? new Set(exhibits.flatMap(({ item }) => {
@@ -1981,21 +3402,47 @@ function showEvidence(evidence, run, exhibits, state) {
       return item.viewport ? [key] : [];
     })).size : targets.length;
     controls?.remove();
-    if (state.view === "grouped" || targetCount > 1) {
+    selectAllLabel.hidden = editMode;
+    if (!editMode && (state.view === "grouped" || targetCount > 1)) {
       controls = renderExhibitTargetFilters(run, exhibits, state, showView);
       toolbar.insertBefore(controls, tools);
     } else showView();
   }
+
   updateView();
   evidence.replaceChildren(toolbar, contents, remote);
-  return (latest, nextExhibits, changed) => {
-    run = latest;
-    exhibits = nextExhibits;
-    if (!changed) return;
-    const ids = new Set(exhibits.map(({ item }) => item.id));
-    for (const id of selected) if (!ids.has(id)) selected.delete(id);
-    if (timelineList) updateTimeline();
-    updateView();
+  if (barMode === "success" && barSuccessRemaining > 0) {
+    scheduleSuccessAutoReturn();
+  }
+
+  return {
+    update(latest, nextExhibits, changed) {
+      run = latest;
+      exhibits = nextExhibits;
+      if (!changed) return;
+      const ids = new Set(exhibits.map(({ item }) => item.id));
+      for (const id of selected) if (!ids.has(id)) selected.delete(id);
+      if (timelineList) updateTimeline();
+      updateView();
+    },
+    setEditMode(nextEdit, marked) {
+      editMode = nextEdit;
+      markedIds = marked;
+      if (editMode) {
+        if (barMode === "success" || barMode === "failure") clearBarFeedback();
+      }
+      updateView();
+    },
+    destroy() {
+      stopSuccessTimer();
+      if (pendingDownloadTimer) {
+        clearTimeout(pendingDownloadTimer);
+        pendingDownloadTimer = null;
+      }
+      pendingDownloadResolve = null;
+      activeHtmlExportRequestId = null;
+      if (activeExportBarHandler) activeExportBarHandler = null;
+    },
   };
 }
 
@@ -2092,7 +3539,7 @@ function renderExhibit(run, { kind, item }, index, reportImages) {
     header.append(time);
   }
   header.append(badge(item.result, item.result));
-  const content = isStep ? renderScreenshots(run.id, item, reportImages) : renderCheck(item);
+  const content = isStep ? renderScreenshots(run.id, item, reportImages, run.platform) : renderCheck(item);
   return el("li", `exhibit ${item.result}`, header, content);
 }
 
@@ -2190,19 +3637,28 @@ function screenshotImage(runId, step, [side, path], lazy = false) {
   return image;
 }
 
-function renderScreenshots(runId, step, reportImages) {
+function renderScreenshots(runId, step, reportImages, platform) {
   const sides = screenshotSides(step);
-  if (!reportImages) return renderLiveScreenshots(runId, step, sides);
+  if (!reportImages) return renderLiveScreenshots(runId, step, sides, platform);
   const imageEntry = (path) => {
     const entry = reportImages.get(path);
     return typeof entry === "string" ? { src: entry, portrait: false } : entry ?? null;
   };
   const groups = screenshotGroups(sides, ([, path]) => Boolean(imageEntry(path)?.src));
   const ordered = groups.flatMap(({ sides }) => sides);
-  const availableCount = ordered.filter(([, path]) => Boolean(imageEntry(path)?.src)).length;
+  const loadedEntries = ordered.map(([, path]) => imageEntry(path)).filter((entry) => Boolean(entry?.src));
+  const availableCount = loadedEntries.length;
+  const allPortrait = availableCount > 0 && loadedEntries.every((entry) => Boolean(entry.portrait));
+  const firstPortrait = ordered.length === 2 && Boolean(imageEntry(ordered[0][1])?.portrait);
+  const secondPortrait = ordered.length === 2 && Boolean(imageEntry(ordered[1][1])?.portrait);
+  const isMixedPair = ordered.length === 2 && availableCount === 2 && firstPortrait !== secondPortrait;
   const stills = el("div", "screenshot-pair capture-stills");
   stills.classList.toggle("capture-trio", ordered.length === 3);
   stills.classList.toggle("single", availableCount < 2);
+  stills.classList.toggle("is-portrait-pair", ordered.length === 2 && allPortrait);
+  stills.classList.toggle("is-portrait-single", ordered.length === 1 && allPortrait);
+  stills.classList.toggle("is-mixed-portrait-first", isMixedPair && firstPortrait);
+  stills.classList.toggle("is-mixed-portrait-last", isMixedPair && secondPortrait);
   for (const [side, path] of ordered) {
     const label = t(side);
     const entry = imageEntry(path);
@@ -2228,7 +3684,7 @@ function renderScreenshots(runId, step, reportImages) {
   return gallery;
 }
 
-function renderLiveScreenshots(runId, step, sides) {
+function renderLiveScreenshots(runId, step, sides, platform) {
   const loading = el("p", "muted", t("loadingScreenshots"));
   loading.setAttribute("role", "status");
   const gallery = el("div", "exhibit-body capture-gallery", loading);
@@ -2247,15 +3703,58 @@ function renderLiveScreenshots(runId, step, sides) {
     const ordered = groups.flatMap(({ sides }) => sides);
     const pair = groups.find(({ sides }) => sides.length === 2 && sides.every((side) => pictures.has(side)))?.sides;
     const frameUrl = (side) => side === sides.design ? step.design.frameUrl : undefined;
+    const targetSubtitle = platform ? evidenceTargetLabel(platform, step) : [step.device, step.os].filter(Boolean).join(" · ");
+
+    // Build exact display-order photo list for THIS timeline item only (including broken-path screenshots).
+    const itemPhotos = [];
+    const photoBySide = new Map();
+    for (const side of ordered) {
+      const [labelKey, path] = side;
+      if (!path) continue;
+      const entry = {
+        side: labelKey,
+        action: step.action,
+        targetSubtitle,
+        src: screenshotUrl(runId, path),
+        frameUrl: frameUrl(side),
+        image: pictures.get(side) ?? null,
+        trigger: null,
+      };
+      photoBySide.set(side, entry);
+      itemPhotos.push(entry);
+    }
 
     function still(side) {
       const [label, path] = side;
       const image = pictures.get(side);
+      const photoEntry = photoBySide.get(side);
       const thumb = el("div", "thumb");
       if (image) {
         thumb.classList.toggle("portrait", image.naturalWidth < image.naturalHeight);
-        thumb.append(...screenshotActions(gallery, step.action, label, image, frameUrl(side)));
-      } else thumb.append(el("div", "missing", t(path ? "screenshotError" : "noScreenshot")));
+        const [enlarge, tools] = screenshotActions(gallery, step.action, label, image, frameUrl(side), true, {
+          photos: itemPhotos,
+          index: itemPhotos.indexOf(photoEntry),
+        });
+        if (photoEntry) photoEntry.trigger = enlarge;
+        thumb.append(enlarge, tools);
+      } else if (path && photoEntry) {
+        const brokenLabel = t("enlargeScreenshot", { label: t(label), action: step.action });
+        const brokenBtn = el("button", "shot-open shot-open-broken", el("div", "missing", t("screenshotError")));
+        brokenBtn.type = "button";
+        brokenBtn.setAttribute("aria-label", brokenLabel);
+        brokenBtn.setAttribute("aria-haspopup", "dialog");
+        brokenBtn.addEventListener("click", () => {
+          openPhotoZoomDialog({
+            container: brokenBtn.closest("dialog") ?? gallery,
+            photos: itemPhotos,
+            startIndex: itemPhotos.indexOf(photoEntry),
+          });
+        });
+        photoEntry.trigger = brokenBtn;
+        thumb.append(brokenBtn);
+      } else {
+        thumb.append(el("div", "missing", t(path ? "screenshotError" : "noScreenshot")));
+      }
       return el("figure", "", el("figcaption", "label", t(label)), thumb);
     }
 
@@ -2284,9 +3783,22 @@ function renderLiveScreenshots(runId, step, sides) {
       return figure;
     }
 
+    const loadedImages = ordered.map((side) => pictures.get(side)).filter(Boolean);
+    const allPortrait = loadedImages.length > 0 && loadedImages.every((img) => img.naturalWidth < img.naturalHeight);
+    const isPortraitSide = (side) => {
+      const img = pictures.get(side);
+      return Boolean(img && img.naturalWidth < img.naturalHeight);
+    };
+    const firstPortrait = ordered.length === 2 && isPortraitSide(ordered[0]);
+    const secondPortrait = ordered.length === 2 && isPortraitSide(ordered[1]);
+    const isMixedPair = ordered.length === 2 && loadedImages.length === 2 && firstPortrait !== secondPortrait;
     const stills = el("div", "screenshot-pair capture-stills", ...ordered.map(still));
     stills.classList.toggle("capture-trio", ordered.length === 3);
     stills.classList.toggle("single", pictures.size < 2);
+    stills.classList.toggle("is-portrait-pair", ordered.length === 2 && allPortrait);
+    stills.classList.toggle("is-portrait-single", ordered.length === 1 && allPortrait);
+    stills.classList.toggle("is-mixed-portrait-first", isMixedPair && firstPortrait);
+    stills.classList.toggle("is-mixed-portrait-last", isMixedPair && secondPortrait);
     loading.replaceWith(stills);
     const note = step.note ? el("p", "note", step.note) : null;
     if (!pair) {
@@ -2384,7 +3896,202 @@ function renderLiveScreenshots(runId, step, sides) {
   return gallery;
 }
 
-function screenshotActions(container, action, side, image, frameUrl, standalone = true) {
+function openPhotoZoomDialog({ container, photos, startIndex = 0, returnTrigger = null }) {
+  if (!photos?.length) return;
+  let currentIndex = Math.max(0, Math.min(startIndex, photos.length - 1));
+  let renderToken = 0;
+  let swapTimer = 0;
+
+  const titleNode = el("h2", "zoom-title");
+  const subtitleNode = el("p", "zoom-subtitle");
+  const titleGroup = el("div", "zoom-title-group", titleNode, subtitleNode);
+
+  const copyBtn = iconControl(el("button", "icon-control shot-copy"), "", "M8 8h12v12H8z M16 8V4H4v12h4");
+  copyBtn.type = "button";
+  const figmaLink = iconControl(link("", "#", "icon-control shot-link"), t("figmaLink"), "M13 5h6v6m0-6-9 9m7-1v6H5V7h6");
+  figmaLink.target = "_blank";
+  figmaLink.rel = "noopener noreferrer";
+  figmaLink.hidden = true;
+  const closeBtn = el("button", "dialog-close", t("closeScreenshot"));
+  closeBtn.type = "button";
+  closeBtn.autofocus = true;
+  const headActions = el("div", "zoom-head-actions", copyBtn, figmaLink, closeBtn);
+  const head = el("header", "compare-head zoom-head", titleGroup, headActions);
+
+  const img = el("img", "shot zoom-image");
+  const brokenPanel = el("div", "zoom-broken",
+    el("p", "missing", t("screenshotError")));
+  brokenPanel.hidden = true;
+  const viewport = el("div", "image-viewport zoom-viewport", img, brokenPanel);
+
+  const prevBtn = el("button", "zoom-nav-btn zoom-prev", chevronLeftIcon());
+  prevBtn.type = "button";
+  prevBtn.setAttribute("aria-label", t("previousPhoto"));
+  prevBtn.title = t("previousPhoto");
+  const posNode = el("span", "zoom-pos mono");
+  const nextBtn = el("button", "zoom-nav-btn zoom-next", chevronRightIcon());
+  nextBtn.type = "button";
+  nextBtn.setAttribute("aria-label", t("nextPhoto"));
+  nextBtn.title = t("nextPhoto");
+  const pill = el("div", "zoom-pill glass", prevBtn, posNode, nextBtn);
+  pill.setAttribute("role", "group");
+  pill.setAttribute("aria-label", t("photoNavigation"));
+  const hint = el("span", "zoom-hint",
+    el("kbd", "", "←"), el("kbd", "", "→"), " ", t("photoNavHint"));
+  hint.setAttribute("aria-hidden", "true");
+  const nav = el("div", "zoom-nav", pill, hint);
+  const live = el("span", "sr-only zoom-live");
+  live.setAttribute("aria-live", "polite");
+
+  const dialog = el("dialog", "screenshot-dialog zoom-dialog", head, viewport, nav, live);
+  const single = photos.length < 2;
+  dialog.classList.toggle("is-single", single);
+  nav.hidden = single;
+
+  let currentBroken = false;
+  let currentCopyLabel = "";
+
+  copyBtn.addEventListener("click", () => {
+    if (currentBroken || copyBtn.disabled) return;
+    copyScreenshot(img, copyBtn, currentCopyLabel);
+  });
+
+  function preloadNeighbor(idx) {
+    const neighbor = photos[idx];
+    if (!neighbor?.src) return;
+    const loader = new Image();
+    loader.src = neighbor.src;
+  }
+
+  function showPhoto(index, immediate = false) {
+    currentIndex = index;
+    const token = ++renderToken;
+    clearTimeout(swapTimer);
+    const photo = photos[currentIndex];
+    const sideLabel = t(photo.side);
+    const altText = t("screenshotAlt", { label: sideLabel, action: photo.action });
+    currentCopyLabel = sideLabel;
+
+    titleNode.textContent = altText;
+    dialog.setAttribute("aria-label", altText);
+    const subParts = [photo.targetSubtitle, sideLabel].filter(Boolean);
+    subtitleNode.textContent = subParts.join(" · ");
+    subtitleNode.hidden = subParts.length === 0;
+
+    copyBtn.setAttribute("aria-label", t("copyScreenshot", { label: sideLabel, action: photo.action }));
+    copyBtn.title = t("copyScreenshot", { label: sideLabel, action: photo.action });
+    if (photo.frameUrl) {
+      figmaLink.href = photo.frameUrl;
+      figmaLink.hidden = false;
+    } else {
+      figmaLink.hidden = true;
+    }
+
+    if (!single) {
+      posNode.replaceChildren(
+        `${formats.count.format(currentIndex + 1)} `,
+        el("small", "", `/ ${formats.count.format(photos.length)}`),
+      );
+      const focusedPrev = document.activeElement === prevBtn;
+      const focusedNext = document.activeElement === nextBtn;
+      prevBtn.disabled = currentIndex === 0;
+      nextBtn.disabled = currentIndex === photos.length - 1;
+      if (focusedPrev && prevBtn.disabled && !nextBtn.disabled) nextBtn.focus({ preventScroll: true });
+      if (focusedNext && nextBtn.disabled && !prevBtn.disabled) prevBtn.focus({ preventScroll: true });
+      live.textContent = t("photoAnnounce", {
+        current: formats.count.format(currentIndex + 1),
+        total: formats.count.format(photos.length),
+        label: subParts.join(" · ") || sideLabel,
+      });
+    }
+
+    const applySource = () => {
+      if (token !== renderToken) return;
+      currentBroken = false;
+      brokenPanel.hidden = true;
+      img.hidden = false;
+      copyBtn.disabled = false;
+      img.alt = altText;
+      img.onload = () => {
+        if (token !== renderToken) return;
+        currentBroken = false;
+        brokenPanel.hidden = true;
+        img.hidden = false;
+        copyBtn.disabled = false;
+        img.classList.remove("is-swapping");
+      };
+      img.onerror = () => {
+        if (token !== renderToken) return;
+        currentBroken = true;
+        img.hidden = true;
+        img.classList.remove("is-swapping");
+        brokenPanel.hidden = false;
+        copyBtn.disabled = true;
+      };
+      // Force reload when switching or retrying broken source.
+      img.src = photo.src;
+      if (img.complete) {
+        if (img.naturalWidth > 0) img.onload();
+        else img.onerror();
+      }
+    };
+
+    if (immediate || reducedMotionQuery.matches) {
+      img.classList.remove("is-swapping");
+      applySource();
+    } else {
+      img.classList.add("is-swapping");
+      swapTimer = setTimeout(applySource, 120);
+    }
+
+    if (!single) {
+      preloadNeighbor(currentIndex - 1);
+      preloadNeighbor(currentIndex + 1);
+    }
+  }
+
+  function go(delta) {
+    if (single) return;
+    const next = currentIndex + delta;
+    if (next < 0 || next >= photos.length) return;
+    showPhoto(next, false);
+  }
+
+  prevBtn.addEventListener("click", () => go(-1));
+  nextBtn.addEventListener("click", () => go(1));
+  closeBtn.addEventListener("click", () => dialog.close());
+
+  dialog.addEventListener("keydown", (event) => {
+    if (!dialog.open) return;
+    if (event.metaKey || event.altKey || event.ctrlKey) return;
+    if (event.target?.matches?.("input, textarea, select, [contenteditable]")) return;
+    if (single) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      event.stopPropagation();
+      go(-1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      event.stopPropagation();
+      go(1);
+    }
+  });
+
+  dialog.addEventListener("close", () => {
+    clearTimeout(swapTimer);
+    const target = returnTrigger ?? photos[currentIndex]?.trigger;
+    dialog.remove();
+    if (target?.isConnected && !target.disabled) {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView?.({ block: "nearest" });
+    }
+  }, { once: true });
+
+  showPhoto(currentIndex, true);
+  showScreenshotDialog(container, dialog, () => returnTrigger ?? photos[currentIndex]?.trigger);
+}
+
+function screenshotActions(container, action, side, image, frameUrl, standalone = true, zoomContext = null) {
   const label = t(side);
   const enlargeLabel = t("enlargeScreenshot", { label, action });
   const enlarge = standalone ? el("button", "shot-open", image)
@@ -2393,14 +4100,28 @@ function screenshotActions(container, action, side, image, frameUrl, standalone 
   enlarge.setAttribute("aria-label", enlargeLabel);
   enlarge.setAttribute("aria-haspopup", "dialog");
   enlarge.addEventListener("click", () => {
-    const picture = image.cloneNode();
-    picture.classList.remove("after");
-    const viewport = el("div", "image-viewport", picture);
-    if (frameUrl) viewport.append(screenshotTools(action, side, picture, frameUrl));
-    picture.addEventListener("error", () => picture.replaceWith(el("p", "missing", t("screenshotError"))), { once: true });
-    const dialog = screenshotDialog(image.alt, image.alt, "closeScreenshot", viewport);
-    dialog.addEventListener("close", () => dialog.remove(), { once: true });
-    showScreenshotDialog(enlarge.closest("dialog") ?? container, dialog, enlarge);
+    if (standalone && zoomContext?.photos?.length) {
+      openPhotoZoomDialog({
+        container: enlarge.closest("dialog") ?? container,
+        photos: zoomContext.photos,
+        startIndex: zoomContext.index >= 0 ? zoomContext.index : 0,
+      });
+      return;
+    }
+    openPhotoZoomDialog({
+      container: enlarge.closest("dialog") ?? container,
+      photos: [{
+        side,
+        action,
+        targetSubtitle: "",
+        src: image.src,
+        frameUrl,
+        image,
+        trigger: enlarge,
+      }],
+      startIndex: 0,
+      returnTrigger: enlarge,
+    });
   });
   return [enlarge, screenshotTools(action, side, image, frameUrl)];
 }
@@ -2431,8 +4152,10 @@ function showScreenshotDialog(container, dialog, trigger) {
         copyStatus.textContent = "";
         document.body.append(copyStatus);
       }
-      if (!dialog.open && trigger.isConnected && (focused === document.body || dialog.contains(focused))) {
-        trigger.focus({ preventScroll: true });
+      const target = typeof trigger === "function" ? trigger() : trigger;
+      if (!dialog.open && target?.isConnected && (focused === document.body || dialog.contains(focused))) {
+        target.focus({ preventScroll: true });
+        target.scrollIntoView?.({ block: "nearest" });
       }
     });
     container.append(dialog);
@@ -2645,6 +4368,12 @@ function render(moveFocus = false) {
     ? [...app.querySelectorAll(".case-detail .summary details")].map((details) => details.open)
     : null;
   const previousScroll = !moveFocus ? { x: window.scrollX || 0, y: window.scrollY || 0 } : null;
+  if (!moveFocus && previousCaseId) {
+    const capturedBar = activeExportBarHandler?.captureState?.();
+    if (capturedBar) preservedExportBarStates.set(previousCaseId, capturedBar);
+  }
+  cleanupCurrentView?.();
+  cleanupCurrentView = null;
   currentCaseId = null;
   captureListState = null;
   activeComments?.stop();
@@ -2652,6 +4381,7 @@ function render(moveFocus = false) {
   refreshView = undefined;
   copyStatus.textContent = "";
   app.classList.remove("is-empty-list");
+  document.documentElement.classList.remove("is-case-detail", "is-case-menu-open");
   clearGroupedLayout();
   const targets = onTargets();
   caseFilesTab.toggleAttribute("aria-current", !targets);
@@ -2659,6 +4389,7 @@ function render(moveFocus = false) {
   (targets ? targetsTab : caseFilesTab).setAttribute("aria-current", "page");
   document.title = `${t(targets ? "testTargets" : "caseFiles")} · alibai`;
   if (targets) {
+    lastOpenedListRunId = null;
     if (location.hash === "#targets") history.replaceState(history.state, "", "#targets/app");
     const { page, title } = renderTargets();
     app.replaceChildren(page);
@@ -2690,6 +4421,7 @@ function render(moveFocus = false) {
       history.replaceState(history.state, "", `#case/${id}${caseParams.size ? `?${caseParams}` : ""}`);
     }
     currentCaseId = run.id;
+    document.documentElement.classList.add("is-case-detail");
     title = showCase(run, caseParams, previousCaseId === run.id ? previousCaseDetailsOpen : null);
   }
   else if (id) {
@@ -2700,8 +4432,20 @@ function render(moveFocus = false) {
     };
   } else title = showList(previousListState);
   if (moveFocus) {
-    title.focus({ preventScroll: true });
-    window.scrollTo(0, 0);
+    const returnRunId = !run && !id && previousCaseId && lastOpenedListRunId === previousCaseId
+      ? previousCaseId
+      : null;
+    if (!run && !id) lastOpenedListRunId = null;
+    const returnLink = returnRunId
+      ? app.querySelector(`tr[data-run-id="${escapeAttrSelector(returnRunId)}"] .case-title a`)
+      : null;
+    if (returnLink) {
+      returnLink.focus({ preventScroll: true });
+      returnLink.scrollIntoView?.({ block: "nearest" });
+    } else {
+      title.focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    }
   } else if (previousScroll && ((run && previousCaseId === run.id) || (!run && !id && previousListState))) {
     window.scrollTo(previousScroll.x, previousScroll.y);
   }
@@ -2779,128 +4523,139 @@ async function pollRuns() {
   }
 }
 
-function onDownloadToastKeydown(event) {
-  if (event.key === "Escape") dismissDownloadToast();
-}
-
-function pauseDownloadToast() {
-  if (!downloadToastTimer) return;
-  clearTimeout(downloadToastTimer);
-  downloadToastTimer = null;
-  downloadToastRemaining = Math.max(0, downloadToastRemaining - (Date.now() - downloadToastStartedAt));
-}
-
-function scheduleDownloadToastDismiss() {
-  if (!downloadToast || downloadToastPausedByPointer || downloadToastPausedByFocus) return;
-  clearTimeout(downloadToastTimer);
-  downloadToastStartedAt = Date.now();
-  downloadToastTimer = setTimeout(dismissDownloadToast, Math.max(0, downloadToastRemaining));
-}
-
-function dismissDownloadToast() {
-  if (downloadToastTimer) {
-    clearTimeout(downloadToastTimer);
-    downloadToastTimer = null;
+function ensureToastDock() {
+  if (!toastDock || !toastDock.isConnected) {
+    toastDock = el("div", "viewer-toast-dock");
+    document.body.append(toastDock);
   }
-  document.removeEventListener("keydown", onDownloadToastKeydown);
-  downloadToast?.remove();
-  downloadToast = null;
-  downloadToastState = null;
-  downloadToastRemaining = 0;
-  downloadToastPausedByPointer = false;
-  downloadToastPausedByFocus = false;
+  return toastDock;
 }
+
+function onActiveToastKeydown(event) {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  if (document.documentElement.classList.contains("al-overlay-open") || document.querySelector(".al-desktop-overlay")) return;
+  if (document.querySelector("dialog[open]")) return;
+  if (document.querySelector(".case-menu")) return;
+  if (activeToast) {
+    event.preventDefault();
+    dismissToast();
+  }
+}
+
+function pauseActiveToast() {
+  if (!activeToastTimer) return;
+  clearTimeout(activeToastTimer);
+  activeToastTimer = null;
+  activeToastRemaining = Math.max(0, activeToastRemaining - (Date.now() - activeToastStartedAt));
+}
+
+function scheduleActiveToastDismiss() {
+  if (!activeToast || activeToastPausedByPointer || activeToastPausedByFocus || !activeToastRemaining) return;
+  clearTimeout(activeToastTimer);
+  activeToastStartedAt = Date.now();
+  activeToastTimer = setTimeout(dismissToast, Math.max(0, activeToastRemaining));
+}
+
+function dismissToast() {
+  if (activeToastTimer) {
+    clearTimeout(activeToastTimer);
+    activeToastTimer = null;
+  }
+  document.removeEventListener("keydown", onActiveToastKeydown);
+  activeToast?.remove();
+  activeToast = null;
+  activeToastState = null;
+  activeToastRemaining = 0;
+  activeToastPausedByPointer = false;
+  activeToastPausedByFocus = false;
+}
+
+const dismissDownloadToast = dismissToast;
 
 function refreshDownloadToastLocale() {
-  if (!downloadToastState) return;
-  const { success, titleNode, closeButton, revealButton, errorNode } = downloadToastState;
-  titleNode.textContent = t(success ? "downloadSavedTitle" : "downloadFailedTitle");
-  closeButton.setAttribute("aria-label", t("dismissToast"));
-  if (revealButton) revealButton.textContent = t("revealInFinder");
-  if (errorNode && !errorNode.hidden) errorNode.textContent = t("revealInFinderError");
+  activeExportBarHandler?.refreshLocale?.();
+  if (!activeToastState) return;
+  const { key, values, textNode, closeButton, actionButton, actionKey } = activeToastState;
+  if (key && textNode) textNode.textContent = t(key, values);
+  if (closeButton) closeButton.setAttribute("aria-label", t("dismissToast"));
+  if (actionButton && actionKey) actionButton.textContent = t(actionKey);
 }
 
-function showDownloadToast(payload) {
-  dismissDownloadToast();
-  const success = Boolean(payload?.success);
-  const fullPath = typeof payload?.path === "string" && payload.path.trim() ? payload.path.trim() : "";
-  const displayPath = typeof payload?.displayPath === "string" && payload.displayPath.trim()
-    ? payload.displayPath.trim()
-    : fullPath;
-
-  const toast = el("div", success ? "download-toast" : "download-toast is-error");
-  toast.setAttribute("role", success ? "status" : "alert");
-  toast.setAttribute("aria-live", success ? "polite" : "assertive");
+function showToast({ message, tone = "info", key = null, values = null, action = null, title = "", timeoutMs = GENERAL_TOAST_TIMEOUT_MS } = {}) {
+  dismissToast();
+  const isError = tone === "error";
+  const isWarning = tone === "warning";
+  const isAlert = isError || isWarning;
+  const toneClass = isError ? " is-error" : isWarning ? " is-warning" : tone === "success" ? " is-success" : "";
+  const toast = el("div", `viewer-toast glass${toneClass}`);
+  toast.setAttribute("role", isAlert ? "alert" : "status");
+  toast.setAttribute("aria-live", isAlert ? "assertive" : "polite");
   toast.setAttribute("aria-atomic", "true");
 
-  const titleNode = el("p", "download-toast-title", t(success ? "downloadSavedTitle" : "downloadFailedTitle"));
-  const copy = el("div", "download-toast-copy", titleNode);
-  if (displayPath) {
-    const pathNode = el("p", "download-toast-path", displayPath);
-    pathNode.title = fullPath || displayPath;
-    copy.append(pathNode);
+  if (tone === "success" || tone === "error" || tone === "warning") {
+    const iconKind = tone === "success" ? "ok" : tone === "warning" ? "warn" : "bad";
+    const iconEl = el("span", `bar-icon ${iconKind}`);
+    iconEl.setAttribute("aria-hidden", "true");
+    toast.append(iconEl);
+  }
+  const textNode = el("span", "viewer-toast-text", message);
+  if (title) textNode.title = title;
+  toast.append(textNode);
+
+  let actionButton = null;
+  if (action?.label && typeof action.onClick === "function") {
+    actionButton = el("button", "viewer-toast-action", action.label);
+    actionButton.type = "button";
+    actionButton.addEventListener("click", () => action.onClick(actionButton));
+    toast.append(actionButton);
   }
 
-  const closeButton = el("button", "download-toast-close", "×");
+  const closeButton = el("button", "viewer-toast-close", closeXIcon());
   closeButton.type = "button";
   closeButton.setAttribute("aria-label", t("dismissToast"));
-  closeButton.addEventListener("click", dismissDownloadToast);
-
-  toast.append(el("div", "download-toast-head", copy, closeButton));
-
-  let revealButton = null;
-  let errorNode = null;
-  if (success && fullPath && desktopInvoke) {
-    revealButton = el("button", "evidence-button download-toast-reveal", t("revealInFinder"));
-    revealButton.type = "button";
-    errorNode = el("p", "download-toast-error");
-    errorNode.setAttribute("role", "alert");
-    errorNode.hidden = true;
-    revealButton.addEventListener("click", async () => {
-      revealButton.disabled = true;
-      errorNode.hidden = true;
-      try {
-        await desktopInvoke("reveal_in_finder", { path: fullPath });
-      } catch {
-        errorNode.textContent = t("revealInFinderError");
-        errorNode.hidden = false;
-      } finally {
-        revealButton.disabled = false;
-      }
-    });
-    toast.append(el("div", "download-toast-actions", revealButton, errorNode));
-  }
+  closeButton.addEventListener("click", dismissToast);
+  toast.append(closeButton);
 
   toast.addEventListener("pointerenter", () => {
-    downloadToastPausedByPointer = true;
-    pauseDownloadToast();
+    activeToastPausedByPointer = true;
+    pauseActiveToast();
   });
   toast.addEventListener("pointerleave", () => {
-    downloadToastPausedByPointer = false;
-    scheduleDownloadToastDismiss();
+    activeToastPausedByPointer = false;
+    scheduleActiveToastDismiss();
   });
   toast.addEventListener("focusin", () => {
-    downloadToastPausedByFocus = true;
-    pauseDownloadToast();
+    activeToastPausedByFocus = true;
+    pauseActiveToast();
   });
   toast.addEventListener("focusout", (event) => {
     if (!toast.contains(event.relatedTarget)) {
-      downloadToastPausedByFocus = false;
-      scheduleDownloadToastDismiss();
+      activeToastPausedByFocus = false;
+      scheduleActiveToastDismiss();
     }
   });
 
-  const timeoutMs = Number.isFinite(showDownloadToast.autoDismissMs) && showDownloadToast.autoDismissMs > 0
-    ? showDownloadToast.autoDismissMs
-    : DOWNLOAD_TOAST_TIMEOUT_MS;
-  downloadToast = toast;
-  downloadToastState = { success, titleNode, closeButton, revealButton, errorNode };
-  downloadToastRemaining = timeoutMs;
-  document.body.append(toast);
-  document.addEventListener("keydown", onDownloadToastKeydown);
-  scheduleDownloadToastDismiss();
+  const resolvedTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : GENERAL_TOAST_TIMEOUT_MS;
+  activeToast = toast;
+  activeToastState = {
+    key,
+    values,
+    textNode,
+    closeButton,
+    actionButton,
+    actionKey: action?.key ?? null,
+  };
+  activeToastRemaining = resolvedTimeout;
+  ensureToastDock().replaceChildren(toast);
+  document.addEventListener("keydown", onActiveToastKeydown);
+  scheduleActiveToastDismiss();
+  return toast;
 }
-showDownloadToast.autoDismissMs = DOWNLOAD_TOAST_TIMEOUT_MS;
+
+function showDownloadToast(payload) {
+  return Boolean(activeExportBarHandler?.handleDownloadFinished?.(payload));
+}
+showDownloadToast.autoDismissMs = EXPORT_BAR_SUCCESS_TIMEOUT_MS;
 
 if (desktopListen) {
   desktopListen("alibai://runs-changed", () => {
@@ -2908,7 +4663,7 @@ if (desktopListen) {
     void refreshRunsNow();
   }).catch(() => {});
   desktopListen("alibai://download-finished", (event) => {
-    showDownloadToast(event?.payload ?? {});
+    activeExportBarHandler?.handleDownloadFinished?.(event?.payload ?? {});
   }).catch(() => {});
 }
 
@@ -2962,6 +4717,9 @@ function captureAppFocus(target) {
     if (target.matches("button.run-delete-bulk")) return { kind: "selector", selector: "#app button.run-delete-bulk" };
     if (target.matches("thead input.run-select")) return { kind: "selector", selector: "#app thead input.run-select" };
     if (target.matches("a.case-back")) return { kind: "selector", selector: "#app a.case-back" };
+    if (target.matches("button.case-menu-trigger")) return { kind: "selector", selector: "#app button.case-menu-trigger" };
+    if (target.matches("button.case-edit-cancel")) return { kind: "selector", selector: "#app button.case-edit-cancel" };
+    if (target.matches("button.case-edit-done")) return { kind: "selector", selector: "#app button.case-edit-done" };
     if (target.closest(".case-navigation")) {
       const navControls = [...app.querySelectorAll(".case-navigation > a, .case-navigation > button")];
       const index = navControls.indexOf(target);
