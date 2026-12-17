@@ -15671,9 +15671,17 @@ mod tests {
                 hooks_src.contains("${FileExists} \"$INSTDIR\\${MAINBINARYNAME}.exe\""),
                 "NSIS_HOOK_PREUNINSTALL must verify the installed binary exists before executing it"
             );
+            let check_running_call =
+                "!insertmacro CheckIfAppIsRunning \"$INSTDIR\\${MAINBINARYNAME}.exe\" \"${PRODUCTNAME}\"";
+            let check_pos = hooks_src
+                .find(check_running_call)
+                .expect("NSIS_HOOK_PREUNINSTALL must reuse Tauri's CheckIfAppIsRunning before CLI cleanup");
+            let cleanup_pos = hooks_src
+                .find(WINDOWS_UNINSTALL_CLI_CLEANUP_ARG)
+                .expect("NSIS_HOOK_PREUNINSTALL must invoke the headless cleanup flag");
             assert!(
-                hooks_src.contains(WINDOWS_UNINSTALL_CLI_CLEANUP_ARG),
-                "NSIS_HOOK_PREUNINSTALL must invoke the headless cleanup flag"
+                check_pos < cleanup_pos,
+                "CheckIfAppIsRunning must run BEFORE --uninstall-cli-cleanup so cancel/close failure preserves CLI & PATH"
             );
             assert!(
                 !hooks_src
