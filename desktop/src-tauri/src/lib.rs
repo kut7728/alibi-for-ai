@@ -889,8 +889,26 @@ fn configured_port() -> u16 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
+pub fn maybe_run_windows_uninstall_cli_cleanup_from_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    if !cli_install::args_request_windows_uninstall_cli_cleanup(args) {
+        return false;
+    }
+    let _ = cli_install::windows_cli::uninstall_current_windows_cli_for_app_uninstall();
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if maybe_run_windows_uninstall_cli_cleanup_from_args(std::env::args_os()) {
+        return;
+    }
+
     let mut builder = tauri::Builder::default();
 
     // Per Tauri 2 guidelines, single-instance must be registered first so secondary

@@ -33,6 +33,20 @@ const EXTRA_SEARCH_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "linux", all(unix, test)))]
 const LINUX_BUNDLED_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(windows, test))]
+pub const WINDOWS_UNINSTALL_CLI_CLEANUP_ARG: &str = "--uninstall-cli-cleanup";
+
+#[cfg(any(windows, test))]
+pub fn args_request_windows_uninstall_cli_cleanup<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter()
+        .skip(1)
+        .any(|arg| arg.as_ref() == std::ffi::OsStr::new(WINDOWS_UNINSTALL_CLI_CLEANUP_ARG))
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn expected_bundled_cli_version() -> &'static str {
     use std::sync::OnceLock;
@@ -11388,8 +11402,25 @@ pub(crate) mod windows_cli {
                 }
             }
             remove_windows_path_ownership_if_regular(target_shim);
-            // Remove empty bin directory only (never remove_dir_all).
-            let _ = fs::remove_dir(bin_dir);
+            // Remove empty bin directory only (never remove_dir_all), and only remove
+            // its parent `Alibai` directory if that too is completely empty.
+            if fs::remove_dir(bin_dir).is_ok() {
+                if bin_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+                {
+                    if let Some(parent_dir) = bin_dir.parent() {
+                        if parent_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("Alibai"))
+                        {
+                            let _ = fs::remove_dir(parent_dir);
+                        }
+                    }
+                }
+            }
         }
 
         let updated_receipt = receipt_path.and_then(load_cli_install_receipt_from_path);
@@ -11844,6 +11875,24 @@ pub(crate) mod windows_cli {
             &store,
             receipt_path.as_deref(),
             true,
+            &default_env_lookup,
+        )
+    }
+
+    /// Headless CLI cleanup invoked by the Windows NSIS uninstaller hook on final user uninstall.
+    /// Reuses the exact app-owned shim & HKCU PATH ownership cleanup without probing or requiring
+    /// the bundled sidecar executable to still be runnable.
+    #[cfg(windows)]
+    pub fn uninstall_current_windows_cli_for_app_uninstall() -> CliUninstallResult {
+        let target_shim = configured_target_link_path();
+        let receipt_path = cli_install_receipt_path();
+        let store = HkcuPathStore::live();
+        uninstall_windows_cli_with_store(
+            &target_shim,
+            None,
+            &store,
+            receipt_path.as_deref(),
+            false,
             &default_env_lookup,
         )
     }
@@ -15570,6 +15619,249 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
         }
 
+        #[test]
+        fn windows_uninstall_cli_cleanup_arg_and_nsis_hook_wiring() {
+            assert!(!args_request_windows_uninstall_cli_cleanup::<_, &str>([]));
+            assert!(!args_request_windows_uninstall_cli_cleanup(["Alibai.exe"]));
+            assert!(!args_request_windows_uninstall_cli_cleanup([
+                WINDOWS_UNINSTALL_CLI_CLEANUP_ARG
+            ]));
+            assert!(!args_request_windows_uninstall_cli_cleanup([
+                "Alibai.exe",
+                "--uninstall-cli-cleanup=1"
+            ]));
+            assert!(!args_request_windows_uninstall_cli_cleanup([
+                "Alibai.exe",
+                "alibai://run/123"
+            ]));
+            assert!(args_request_windows_uninstall_cli_cleanup([
+                "Alibai.exe",
+                WINDOWS_UNINSTALL_CLI_CLEANUP_ARG
+            ]));
+            assert!(args_request_windows_uninstall_cli_cleanup([
+                "C:\\Users\\tester\\AppData\\Local\\Alibai\\Alibai.exe",
+                "--other",
+                WINDOWS_UNINSTALL_CLI_CLEANUP_ARG
+            ]));
+
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let win_conf_path = manifest_dir.join("tauri.windows.conf.json");
+            let win_conf_raw = fs::read_to_string(&win_conf_path)
+                .expect("tauri.windows.conf.json must be readable");
+            let win_conf: serde_json::Value = serde_json::from_str(&win_conf_raw)
+                .expect("tauri.windows.conf.json must be valid JSON");
+            let hooks_rel = win_conf["bundle"]["windows"]["nsis"]["installerHooks"]
+                .as_str()
+                .expect("tauri.windows.conf.json must configure bundle.windows.nsis.installerHooks");
+            assert_eq!(hooks_rel, "./nsis/hooks.nsh");
+
+            let hooks_path = manifest_dir.join(hooks_rel);
+            let hooks_src =
+                fs::read_to_string(&hooks_path).expect("NSIS hooks script must exist on disk");
+            assert!(
+                hooks_src.contains("!macro NSIS_HOOK_PREUNINSTALL")
+                    && hooks_src.contains("!macroend"),
+                "hooks.nsh must define NSIS_HOOK_PREUNINSTALL macro"
+            );
+            assert!(
+                hooks_src.contains("${If} $UpdateMode <> 1"),
+                "NSIS_HOOK_PREUNINSTALL must guard against Tauri v2 update mode ($UpdateMode <> 1)"
+            );
+            assert!(
+                hooks_src.contains("${FileExists} \"$INSTDIR\\${MAINBINARYNAME}.exe\""),
+                "NSIS_HOOK_PREUNINSTALL must verify the installed binary exists before executing it"
+            );
+            assert!(
+                hooks_src.contains(WINDOWS_UNINSTALL_CLI_CLEANUP_ARG),
+                "NSIS_HOOK_PREUNINSTALL must invoke the headless cleanup flag"
+            );
+            assert!(
+                !hooks_src
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with(';'))
+                    .any(|line| line.contains("DeleteAppDataCheckboxState")),
+                "NSIS_HOOK_PREUNINSTALL must NOT gate CLI cleanup on $DeleteAppDataCheckboxState"
+            );
+        }
+
+        #[test]
+        fn windows_app_uninstall_cleanup_removes_owned_shim_and_path_preserves_user_data_and_reinstalls(
+        ) {
+            let root = make_win_test_dir("app-uninstall-cleanup");
+            let app_root = root.join("Alibai");
+            let bin_dir = app_root.join("bin");
+            let target_shim = bin_dir.join("alibai.cmd");
+            let runs_dir = app_root.join("runs").join("case-keep-1");
+            let run_json = runs_dir.join("run.json");
+            let config_dir = root.join("config");
+            let receipt_path = config_dir.join("cli-install-receipt.json");
+            let sidecar = root.join("install").join("alibai-sidecar.exe");
+            fs::create_dir_all(&runs_dir).unwrap();
+            fs::create_dir_all(&config_dir).unwrap();
+            create_mock_sidecar(&sidecar);
+            let run_bytes = br#"{"id":"case-keep-1","title":"Keep me"}"#.to_vec();
+            fs::write(&run_json, &run_bytes).unwrap();
+
+            let git_entry = r"C:\Program Files\Git\cmd";
+            let custom_entry = r"C:\Users\tester\Tools\bin";
+            let pre_existing_path = format!("{git_entry};{custom_entry}");
+            let store = MockWindowsPathStore::new(
+                Some(WindowsRegistryPathValue {
+                    raw: pre_existing_path.clone(),
+                    is_expand_sz: true,
+                }),
+                Some(r"C:\Windows\System32"),
+            );
+            let local_appdata = root.display().to_string();
+            let lookup = |name: &str| -> Option<String> {
+                if name.eq_ignore_ascii_case("LOCALAPPDATA") {
+                    Some(local_appdata.clone())
+                } else {
+                    None
+                }
+            };
+
+            // 1. Install app-owned Windows CLI shim & PATH entry.
+            let inst = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions::default(),
+                false,
+                &lookup,
+            );
+            assert_eq!(inst.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(inst.status.status, CliStatusKind::InstalledBundled);
+            assert!(target_shim.is_file());
+            assert!(receipt_path.is_file());
+            let installed_path = store.read_user_path().unwrap().unwrap();
+            assert!(installed_path.raw.starts_with(&pre_existing_path));
+            assert_ne!(installed_path.raw, pre_existing_path);
+
+            // 2. Upgrade / reinstall / self-update (cleanup NOT invoked) preserves shim, ownership, and PATH.
+            let upgrade_status = inspect_windows_cli_status_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &store,
+                load_cli_install_receipt_from_path(&receipt_path).as_ref(),
+                false,
+                &lookup,
+            );
+            assert_eq!(upgrade_status.status, CliStatusKind::InstalledBundled);
+            assert!(upgrade_status.in_path);
+            assert!(load_windows_path_ownership(&target_shim, &lookup).is_some());
+
+            // 3. Final user uninstall with "keep user data" & sidecar unavailable (sidecar_bin=None,
+            //    probe_versions=false) -> removes app-owned shim, ownership file, receipt, empty `bin`,
+            //    and ONLY Alibai's added PATH entry; preserves `Alibai\runs`, Git, and user PATH!
+            let cleanup = uninstall_windows_cli_with_store(
+                &target_shim,
+                None,
+                &store,
+                Some(&receipt_path),
+                false,
+                &lookup,
+            );
+            assert!(!cleanup.already_absent);
+            assert_eq!(cleanup.removed.len(), 1);
+            assert!(cleanup.skipped.is_empty());
+            assert!(cleanup.failed.is_empty());
+            assert!(!target_shim.exists(), "app-owned alibai.cmd must be removed");
+            assert!(
+                !bin_dir.exists(),
+                "empty Alibai\\bin directory must be removed when no sibling files exist"
+            );
+            assert!(
+                !receipt_path.exists(),
+                "CLI install receipt must be cleaned up"
+            );
+            assert_eq!(
+                fs::read(&run_json).unwrap(),
+                run_bytes,
+                "user case data under Alibai\\runs must be preserved byte-for-byte"
+            );
+            let after_cleanup_path = store.read_user_path().unwrap().unwrap();
+            assert_eq!(after_cleanup_path.raw, pre_existing_path);
+            assert!(after_cleanup_path.is_expand_sz);
+            assert!(store.broadcast_count.get() >= 2);
+
+            // 4. Reinstall after final uninstall succeeds cleanly.
+            let reinstall = install_windows_cli_with_store(
+                &target_shim,
+                Some(&sidecar),
+                &store,
+                Some(&receipt_path),
+                CliInstallOptions::default(),
+                false,
+                &lookup,
+            );
+            assert_eq!(reinstall.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(reinstall.status.status, CliStatusKind::InstalledBundled);
+            assert!(reinstall.status.in_path);
+            assert!(target_shim.is_file());
+
+            // 5. Sibling user file inside Alibai\bin + equivalent pre-existing %LOCALAPPDATA%\Alibai\bin
+            //    spelling in PATH -> cleanup removes ONLY app-owned alibai.cmd and Alibai's exact entry,
+            //    preserving sibling file, bin_dir, and the user's %LOCALAPPDATA% PATH spelling!
+            let sibling_tool = bin_dir.join("user-sibling-tool.cmd");
+            let sibling_bytes = b"@echo off\r\necho KEEP-SIBLING\r\n";
+            fs::write(&sibling_tool, sibling_bytes).unwrap();
+            let user_env_spelling = r"%LOCALAPPDATA%\Alibai\bin";
+            let path_with_user_spelling = WindowsRegistryPathValue {
+                raw: format!("{};{user_env_spelling}", store.read_user_path().unwrap().unwrap().raw),
+                is_expand_sz: true,
+            };
+            store.write_user_path(&path_with_user_spelling).unwrap();
+
+            let cleanup_with_sibling = uninstall_windows_cli_with_store(
+                &target_shim,
+                None,
+                &store,
+                Some(&receipt_path),
+                false,
+                &lookup,
+            );
+            assert!(cleanup_with_sibling.failed.is_empty());
+            assert!(!target_shim.exists(), "app-owned alibai.cmd must be removed");
+            assert!(bin_dir.is_dir(), "bin_dir containing sibling file must be kept");
+            assert_eq!(
+                fs::read(&sibling_tool).unwrap(),
+                sibling_bytes,
+                "sibling file in Alibai\\bin must be preserved"
+            );
+            assert_eq!(
+                store.read_user_path().unwrap().unwrap().raw,
+                format!("{pre_existing_path};{user_env_spelling}"),
+                "user equivalent PATH spelling and Git PATH must be preserved"
+            );
+
+            // 6. Foreign (non-Alibai) alibai.cmd in Alibai\bin -> NEVER deleted and PATH untouched!
+            let foreign_bytes = b"@echo off\r\necho FOREIGN-ALIBAI\r\n";
+            fs::write(&target_shim, foreign_bytes).unwrap();
+            let foreign_cleanup = uninstall_windows_cli_with_store(
+                &target_shim,
+                None,
+                &store,
+                Some(&receipt_path),
+                false,
+                &lookup,
+            );
+            assert!(foreign_cleanup.removed.is_empty());
+            assert_eq!(foreign_cleanup.skipped.len(), 1);
+            assert_eq!(
+                fs::read(&target_shim).unwrap(),
+                foreign_bytes,
+                "foreign alibai.cmd must never be deleted during app uninstall"
+            );
+            assert_eq!(
+                store.read_user_path().unwrap().unwrap().raw,
+                format!("{pre_existing_path};{user_env_spelling}")
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
         /// Real product-path isolated E2E test for `windows-latest` CI:
         /// Exercises the actual product `inspect_current_cli_status`,
         /// `install_current_cli_with_options`, and `uninstall_current_cli_with_elevation`
@@ -15951,6 +16243,58 @@ mod tests {
                 expected_after_exact_uninst,
                 "real HKCU uninstall must remove ONLY Alibai's exact entry and preserve user-added equivalent entry"
             );
+
+            // 12. Headless NSIS app-uninstall cleanup entrypoint (`--uninstall-cli-cleanup`):
+            //     installs CLI cleanly alongside preserved user `runs` data -> invokes headless cleanup ->
+            //     verifies shim, empty `bin`, and app-added PATH are removed while user `runs` & baseline PATH
+            //     remain untouched and fresh PowerShell no longer resolves `alibai` (no 9009), then reinstalls!
+            let _ = fs::remove_file(&non_alibai_tool);
+            live_store.write_user_path(&baseline_value).unwrap();
+            let runs_file = root.join("Alibai").join("runs").join("sample-run").join("run.json");
+            fs::create_dir_all(runs_file.parent().unwrap()).unwrap();
+            fs::write(&runs_file, br#"{"id":"sample-run"}"#).unwrap();
+
+            let nsis_pre_inst = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(nsis_pre_inst.outcome, CliActionOutcomeKind::Installed);
+            assert!(isolated_shim.is_file());
+
+            assert!(crate::maybe_run_windows_uninstall_cli_cleanup_from_args([
+                "Alibai.exe",
+                WINDOWS_UNINSTALL_CLI_CLEANUP_ARG,
+            ]));
+            assert!(!isolated_shim.exists(), "headless cleanup must remove alibai.cmd");
+            assert!(
+                !bin_dir.exists(),
+                "headless cleanup must remove empty Alibai\\bin directory"
+            );
+            assert_eq!(
+                fs::read(&runs_file).unwrap(),
+                br#"{"id":"sample-run"}"#,
+                "headless cleanup must preserve Alibai\\runs user data"
+            );
+            assert_eq!(
+                live_store.read_user_path().unwrap().unwrap(),
+                baseline_value,
+                "headless cleanup must restore exact baseline HKCU\\Environment\\Path"
+            );
+            let ps_after_cleanup = Command::new(ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User'); if (Get-Command alibai -ErrorAction SilentlyContinue) { exit 2 } else { exit 0 }",
+                ])
+                .output()
+                .expect("spawn post-cleanup PowerShell");
+            assert!(
+                ps_after_cleanup.status.success(),
+                "fresh PowerShell must not find stale alibai command after headless cleanup"
+            );
+
+            let nsis_reinst = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(nsis_reinst.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(nsis_reinst.status.status, CliStatusKind::InstalledBundled);
+            assert!(nsis_reinst.status.in_path);
+            let _ = uninstall_current_cli_with_elevation(false);
 
             let _ = fs::remove_dir_all(&root);
         }
