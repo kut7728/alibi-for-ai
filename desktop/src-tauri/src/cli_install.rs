@@ -14566,6 +14566,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     mod linux_cli_tests {
         use super::*;
 
