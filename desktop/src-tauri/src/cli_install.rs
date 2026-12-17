@@ -34,7 +34,31 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "linux", all(unix, test)))]
 const LINUX_BUNDLED_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(any(target_os = "linux", test))]
-const EXPECTED_BUNDLED_CLI_VERSION: &str = env!("ALIBAI_EXPECTED_CLI_VERSION");
+fn expected_bundled_cli_version() -> &'static str {
+    use std::sync::OnceLock;
+
+    #[derive(Deserialize)]
+    struct RootPackageManifest {
+        version: String,
+    }
+
+    static EXPECTED: OnceLock<String> = OnceLock::new();
+    EXPECTED.get_or_init(|| {
+        const ROOT_PACKAGE_JSON: &str = include_str!("../../../package.json");
+        let manifest: RootPackageManifest = serde_json::from_str(ROOT_PACKAGE_JSON)
+            .expect("root package.json must be valid JSON with a string version field");
+        let trimmed = manifest.version.trim();
+        let (maj, min, pat) = parse_semver_tuple(trimmed).unwrap_or_else(|| {
+            panic!("root package.json version must be valid MAJOR.MINOR.PATCH, got '{trimmed}'")
+        });
+        let canonical = format!("{maj}.{min}.{pat}");
+        assert_eq!(
+            trimmed, canonical,
+            "root package.json version must be strict MAJOR.MINOR.PATCH, got '{trimmed}'"
+        );
+        canonical
+    })
+}
 const CLI_INSTALL_RECEIPT_FILE: &str = "cli-install-receipt.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3045,7 +3069,7 @@ fn validate_bundled_sidecar_with_timeout(
     probe_timeout: Duration,
 ) -> Result<(PathBuf, Option<String>), String> {
     #[cfg(target_os = "linux")]
-    let expected_version = Some(EXPECTED_BUNDLED_CLI_VERSION);
+    let expected_version = Some(expected_bundled_cli_version());
     #[cfg(not(target_os = "linux"))]
     let expected_version: Option<&str> = None;
 
@@ -4456,7 +4480,7 @@ where
         }
     };
 
-    let refresh_status = || {
+    let refresh_status_with_probe = |probe_versions: bool| {
         let refreshed_user_receipt = user_receipt_path_to_save
             .and_then(load_cli_install_receipt_from_path);
         let refreshed_global_receipt = global_managed_root.and_then(|gr| {
@@ -4477,9 +4501,12 @@ where
             refreshed_global_receipt.as_ref().or(global_receipt),
             user_receipt_path_to_save,
             is_admin_user,
-            true,
+            probe_versions,
         )
     };
+    let refresh_status = || refresh_status_with_probe(true);
+    #[cfg(target_os = "linux")]
+    let refresh_status_without_probe = || refresh_status_with_probe(false);
 
     let acquire_scope_lock_fail_closed = |scope: CliInstallScope| -> Result<Option<ScopeFileLock>, ScopeLockError> {
         match scope {
@@ -4620,11 +4647,12 @@ where
             };
         }
         #[cfg(target_os = "linux")]
-        let rollback = InstallRollbackGuard::capture(&user_link, user_receipt_path_to_save);
+        let rollback = InstallRollbackGuard::capture(&user_link);
         if let Err(err) = ensure_parent_and_create_symlink(&sidecar_canonical, &user_link) {
             return handle_link_error(err, &user_link, &sidecar_canonical, locked, false);
         }
         let verified = points_to_canonical_target(&user_link, &sidecar_canonical);
+        #[cfg(not(target_os = "linux"))]
         if verified {
             save_receipt_under_lock(&user_link, &sidecar_canonical);
         }
@@ -4632,6 +4660,7 @@ where
         #[cfg(target_os = "linux")]
         {
             if verified && linux_post_install_verified(&user_link, &sidecar_canonical, &updated) {
+                save_receipt_under_lock(&user_link, &sidecar_canonical);
                 return CliActionResult {
                     outcome: CliActionOutcomeKind::Installed,
                     status: updated,
@@ -4639,8 +4668,20 @@ where
                     message: None,
                 };
             }
-            rollback.revert(&sidecar_canonical);
-            return linux_post_install_failure_result(&user_link, updated);
+            let rollback_result = rollback.revert(&sidecar_canonical);
+            let post_rollback = if rollback_result.is_ok()
+                && updated.status == CliStatusKind::InstalledBundled
+            {
+                Some(refresh_status_without_probe())
+            } else {
+                None
+            };
+            return linux_post_install_failure_result(
+                &user_link,
+                updated,
+                post_rollback,
+                rollback_result,
+            );
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -4998,16 +5039,32 @@ where
             }
 
             #[cfg(target_os = "linux")]
-            let rollback = InstallRollbackGuard::capture(&link_to_update, user_receipt_path_to_save);
+            let rollback = InstallRollbackGuard::capture(&link_to_update);
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &link_to_update) {
                 return handle_link_error(err, &link_to_update, &sidecar_canonical, locked, true);
             }
+            #[cfg(not(target_os = "linux"))]
             save_receipt_under_lock(&link_to_update, &sidecar_canonical);
             let updated = refresh_status();
             #[cfg(target_os = "linux")]
-            if !linux_post_install_verified(&link_to_update, &sidecar_canonical, &updated) {
-                rollback.revert(&sidecar_canonical);
-                return linux_post_install_failure_result(&link_to_update, updated);
+            {
+                if !linux_post_install_verified(&link_to_update, &sidecar_canonical, &updated) {
+                    let rollback_result = rollback.revert(&sidecar_canonical);
+                    let post_rollback = if rollback_result.is_ok()
+                        && updated.status == CliStatusKind::InstalledBundled
+                    {
+                        Some(refresh_status_without_probe())
+                    } else {
+                        None
+                    };
+                    return linux_post_install_failure_result(
+                        &link_to_update,
+                        updated,
+                        post_rollback,
+                        rollback_result,
+                    );
+                }
+                save_receipt_under_lock(&link_to_update, &sidecar_canonical);
             }
             CliActionResult {
                 outcome: success_outcome,
@@ -5100,16 +5157,32 @@ where
             }
 
             #[cfg(target_os = "linux")]
-            let rollback = InstallRollbackGuard::capture(&broken_link, user_receipt_path_to_save);
+            let rollback = InstallRollbackGuard::capture(&broken_link);
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &broken_link) {
                 return handle_link_error(err, &broken_link, &sidecar_canonical, locked, true);
             }
+            #[cfg(not(target_os = "linux"))]
             save_receipt_under_lock(&broken_link, &sidecar_canonical);
             let updated = refresh_status();
             #[cfg(target_os = "linux")]
-            if !linux_post_install_verified(&broken_link, &sidecar_canonical, &updated) {
-                rollback.revert(&sidecar_canonical);
-                return linux_post_install_failure_result(&broken_link, updated);
+            {
+                if !linux_post_install_verified(&broken_link, &sidecar_canonical, &updated) {
+                    let rollback_result = rollback.revert(&sidecar_canonical);
+                    let post_rollback = if rollback_result.is_ok()
+                        && updated.status == CliStatusKind::InstalledBundled
+                    {
+                        Some(refresh_status_without_probe())
+                    } else {
+                        None
+                    };
+                    return linux_post_install_failure_result(
+                        &broken_link,
+                        updated,
+                        post_rollback,
+                        rollback_result,
+                    );
+                }
+                save_receipt_under_lock(&broken_link, &sidecar_canonical);
             }
             CliActionResult {
                 outcome: CliActionOutcomeKind::Repaired,
@@ -5207,16 +5280,32 @@ where
             }
 
             #[cfg(target_os = "linux")]
-            let rollback = InstallRollbackGuard::capture(target_link, user_receipt_path_to_save);
+            let rollback = InstallRollbackGuard::capture(target_link);
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, locked, true);
             }
+            #[cfg(not(target_os = "linux"))]
             save_receipt_under_lock(target_link, &sidecar_canonical);
             let updated = refresh_status();
             #[cfg(target_os = "linux")]
-            if !linux_post_install_verified(target_link, &sidecar_canonical, &updated) {
-                rollback.revert(&sidecar_canonical);
-                return linux_post_install_failure_result(target_link, updated);
+            {
+                if !linux_post_install_verified(target_link, &sidecar_canonical, &updated) {
+                    let rollback_result = rollback.revert(&sidecar_canonical);
+                    let post_rollback = if rollback_result.is_ok()
+                        && updated.status == CliStatusKind::InstalledBundled
+                    {
+                        Some(refresh_status_without_probe())
+                    } else {
+                        None
+                    };
+                    return linux_post_install_failure_result(
+                        target_link,
+                        updated,
+                        post_rollback,
+                        rollback_result,
+                    );
+                }
+                save_receipt_under_lock(target_link, &sidecar_canonical);
             }
             CliActionResult {
                 outcome: CliActionOutcomeKind::Switched,
@@ -5291,16 +5380,32 @@ where
             }
 
             #[cfg(target_os = "linux")]
-            let rollback = InstallRollbackGuard::capture(target_link, user_receipt_path_to_save);
+            let rollback = InstallRollbackGuard::capture(target_link);
             if let Err(err) = ensure_parent_and_create_symlink(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, locked, false);
             }
+            #[cfg(not(target_os = "linux"))]
             save_receipt_under_lock(target_link, &sidecar_canonical);
             let updated = refresh_status();
             #[cfg(target_os = "linux")]
-            if !linux_post_install_verified(target_link, &sidecar_canonical, &updated) {
-                rollback.revert(&sidecar_canonical);
-                return linux_post_install_failure_result(target_link, updated);
+            {
+                if !linux_post_install_verified(target_link, &sidecar_canonical, &updated) {
+                    let rollback_result = rollback.revert(&sidecar_canonical);
+                    let post_rollback = if rollback_result.is_ok()
+                        && updated.status == CliStatusKind::InstalledBundled
+                    {
+                        Some(refresh_status_without_probe())
+                    } else {
+                        None
+                    };
+                    return linux_post_install_failure_result(
+                        target_link,
+                        updated,
+                        post_rollback,
+                        rollback_result,
+                    );
+                }
+                save_receipt_under_lock(target_link, &sidecar_canonical);
             }
             CliActionResult {
                 outcome: CliActionOutcomeKind::Installed,
@@ -5401,130 +5506,162 @@ pub(crate) fn replace_symlink_atomic(target: &Path, link_path: &Path) -> std::io
 }
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PriorLinkSnapshot {
     Absent,
     Symlink(PathBuf),
     RegularFile { bytes: Vec<u8>, mode: u32 },
-}
-
-#[cfg(any(target_os = "linux", all(unix, test)))]
-#[derive(Debug, Clone)]
-enum PriorReceiptSnapshot {
-    Absent,
-    Present { bytes: Vec<u8>, mode: u32 },
+    Unknown(String),
 }
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
 struct InstallRollbackGuard {
     link_path: PathBuf,
     prior_link: PriorLinkSnapshot,
-    receipt_path: Option<PathBuf>,
-    prior_receipt: PriorReceiptSnapshot,
 }
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
 impl InstallRollbackGuard {
-    fn capture(link_path: &Path, receipt_path: Option<&Path>) -> Self {
+    fn capture(link_path: &Path) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let prior_link = match fs::symlink_metadata(link_path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => PriorLinkSnapshot::Absent,
+            Err(err) => PriorLinkSnapshot::Unknown(format!(
+                "could not inspect prior link {}: {err}",
+                link_path.display()
+            )),
             Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(link_path) {
                 Ok(target) => PriorLinkSnapshot::Symlink(target),
-                Err(_) => PriorLinkSnapshot::Absent,
+                Err(err) => PriorLinkSnapshot::Unknown(format!(
+                    "could not read prior symlink target at {}: {err}",
+                    link_path.display()
+                )),
             },
             Ok(meta) if meta.is_file() => match fs::read(link_path) {
                 Ok(bytes) => PriorLinkSnapshot::RegularFile {
                     bytes,
                     mode: meta.permissions().mode() & 0o7777,
                 },
-                Err(_) => PriorLinkSnapshot::Absent,
+                Err(err) => PriorLinkSnapshot::Unknown(format!(
+                    "could not read prior regular file at {}: {err}",
+                    link_path.display()
+                )),
             },
-            _ => PriorLinkSnapshot::Absent,
-        };
-        let prior_receipt = match receipt_path {
-            Some(path) => match fs::symlink_metadata(path) {
-                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                    match fs::read(path) {
-                        Ok(bytes) => PriorReceiptSnapshot::Present {
-                            bytes,
-                            mode: meta.permissions().mode() & 0o7777,
-                        },
-                        Err(_) => PriorReceiptSnapshot::Absent,
-                    }
-                }
-                _ => PriorReceiptSnapshot::Absent,
-            },
-            None => PriorReceiptSnapshot::Absent,
+            Ok(meta) => PriorLinkSnapshot::Unknown(format!(
+                "unsupported prior entry type at {} ({:?})",
+                link_path.display(),
+                meta.file_type()
+            )),
         };
         Self {
             link_path: link_path.to_path_buf(),
             prior_link,
-            receipt_path: receipt_path.map(Path::to_path_buf),
-            prior_receipt,
         }
     }
 
-    fn revert(&self, attempted_target: &Path) {
+    fn revert(&self, attempted_target: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
 
-        let still_our_attempt = fs::symlink_metadata(&self.link_path)
-            .ok()
-            .is_some_and(|m| m.file_type().is_symlink())
-            && fs::read_link(&self.link_path).ok().as_deref() == Some(attempted_target);
-
-        if still_our_attempt {
-            match &self.prior_link {
-                PriorLinkSnapshot::Absent => {
-                    let _ = fs::remove_file(&self.link_path);
-                }
-                PriorLinkSnapshot::Symlink(prev_target) => {
-                    let _ = replace_symlink_atomic(prev_target, &self.link_path);
-                }
-                PriorLinkSnapshot::RegularFile { bytes, mode } => {
-                    if let Some(parent) = self.link_path.parent() {
-                        let nanos = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        let tmp = parent.join(format!(
-                            ".alibai-rollback-tmp-{}-{nanos}",
-                            std::process::id()
-                        ));
-                        if fs::write(&tmp, bytes).is_ok() {
-                            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(*mode));
-                            if fs::rename(&tmp, &self.link_path).is_err() {
-                                let _ = fs::remove_file(&tmp);
-                            }
-                        }
-                    }
-                }
-            }
+        if let PriorLinkSnapshot::Unknown(reason) = &self.prior_link {
+            return Err(format!(
+                "refusing to delete {} because prior link state was unknown ({reason})",
+                self.link_path.display()
+            ));
         }
 
-        if let Some(rpath) = &self.receipt_path {
-            match &self.prior_receipt {
-                PriorReceiptSnapshot::Absent => {
-                    let _ = fs::remove_file(rpath);
-                }
-                PriorReceiptSnapshot::Present { bytes, mode } => {
-                    if let Some(parent) = rpath.parent() {
-                        let nanos = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        let tmp = parent.join(format!(
-                            ".cli-install-receipt.rollback.{}.{nanos}",
-                            std::process::id()
-                        ));
-                        if fs::write(&tmp, bytes).is_ok() {
-                            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(*mode));
-                            if fs::rename(&tmp, rpath).is_err() {
-                                let _ = fs::remove_file(&tmp);
-                            }
-                        }
-                    }
-                }
+        let meta = match fs::symlink_metadata(&self.link_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return match &self.prior_link {
+                    PriorLinkSnapshot::Absent => Ok(()),
+                    _ => Err(format!(
+                        "link {} disappeared before rollback could restore prior state",
+                        self.link_path.display()
+                    )),
+                };
             }
+            Err(err) => {
+                return Err(format!(
+                    "could not inspect {} during rollback: {err}",
+                    self.link_path.display()
+                ));
+            }
+        };
+
+        let current_target = if meta.file_type().is_symlink() {
+            fs::read_link(&self.link_path).map_err(|err| {
+                format!(
+                    "could not read symlink {} during rollback: {err}",
+                    self.link_path.display()
+                )
+            })?
+        } else {
+            return Err(format!(
+                "refusing to overwrite {} during rollback because it is no longer our symlink",
+                self.link_path.display()
+            ));
+        };
+        if current_target != attempted_target {
+            return Err(format!(
+                "refusing to overwrite {} during rollback because symlink target changed",
+                self.link_path.display()
+            ));
+        }
+
+        match &self.prior_link {
+            PriorLinkSnapshot::Absent => fs::remove_file(&self.link_path).map_err(|err| {
+                format!(
+                    "failed to remove rolled-back symlink {}: {err}",
+                    self.link_path.display()
+                )
+            }),
+            PriorLinkSnapshot::Symlink(prev_target) => {
+                replace_symlink_atomic(prev_target, &self.link_path).map_err(|err| {
+                    format!(
+                        "failed to restore prior symlink {} -> {}: {err}",
+                        self.link_path.display(),
+                        prev_target.display()
+                    )
+                })
+            }
+            PriorLinkSnapshot::RegularFile { bytes, mode } => {
+                let parent = self.link_path.parent().ok_or_else(|| {
+                    format!(
+                        "cannot restore prior file {}: path has no parent directory",
+                        self.link_path.display()
+                    )
+                })?;
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp = parent.join(format!(
+                    ".alibai-rollback-tmp-{}-{nanos}",
+                    std::process::id()
+                ));
+                fs::write(&tmp, bytes).map_err(|err| {
+                    format!(
+                        "failed to write rollback staging file {}: {err}",
+                        tmp.display()
+                    )
+                })?;
+                if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(*mode)) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!(
+                        "failed to restore permissions on rollback staging file {}: {err}",
+                        tmp.display()
+                    ));
+                }
+                if let Err(err) = fs::rename(&tmp, &self.link_path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!(
+                        "failed to restore prior file {}: {err}",
+                        self.link_path.display()
+                    ));
+                }
+                Ok(())
+            }
+            PriorLinkSnapshot::Unknown(_) => unreachable!("handled above"),
         }
     }
 }
@@ -5535,31 +5672,46 @@ fn linux_post_install_verified(
     sidecar_canonical: &Path,
     updated: &CliStatus,
 ) -> bool {
+    let expected_version = expected_bundled_cli_version();
     points_to_canonical_target(link_path, sidecar_canonical)
         && updated.status == CliStatusKind::InstalledBundled
-        && updated.active_version.as_deref() == Some(EXPECTED_BUNDLED_CLI_VERSION)
-        && updated.bundled_version.as_deref() == Some(EXPECTED_BUNDLED_CLI_VERSION)
+        && updated.active_version.as_deref() == Some(expected_version)
+        && updated.bundled_version.as_deref() == Some(expected_version)
         && updated.error.is_none()
 }
 
-#[cfg(target_os = "linux")]
-fn linux_post_install_failure_result(link_path: &Path, updated: CliStatus) -> CliActionResult {
-    let outcome = if updated.status == CliStatusKind::SidecarMissing {
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn linux_post_install_failure_result(
+    link_path: &Path,
+    failed_status: CliStatus,
+    post_rollback_status: Option<CliStatus>,
+    rollback_result: Result<(), String>,
+) -> CliActionResult {
+    let outcome = if failed_status.status == CliStatusKind::SidecarMissing {
         CliActionOutcomeKind::SidecarMissing
     } else {
         CliActionOutcomeKind::Failed
     };
-    let message = updated.error.clone().or_else(|| {
-        Some(format!(
+    let base_message = failed_status.error.clone().unwrap_or_else(|| {
+        format!(
             "Post-install verification failed for {}.",
             link_path.display()
-        ))
+        )
     });
+    let rollback_failed = rollback_result.is_err();
+    let message = match rollback_result {
+        Ok(()) => base_message,
+        Err(rollback_err) => format!("{base_message} Rollback failed: {rollback_err}"),
+    };
+    let mut status = post_rollback_status.unwrap_or(failed_status);
+    if rollback_failed || status.error.is_none() {
+        status.error = Some(message.clone());
+    }
     CliActionResult {
         outcome,
-        status: updated,
+        status,
         manual_command: None,
-        message,
+        message: Some(message),
     }
 }
 
@@ -12154,19 +12306,26 @@ mod tests {
 
     #[test]
     fn expected_bundled_cli_version_matches_valid_semver() {
+        let expected = expected_bundled_cli_version();
+        let parsed = parse_semver_tuple(expected);
         assert!(
-            parse_semver_tuple(EXPECTED_BUNDLED_CLI_VERSION).is_some(),
-            "build.rs ALIBAI_EXPECTED_CLI_VERSION must be valid semver, got {EXPECTED_BUNDLED_CLI_VERSION}"
+            parsed.is_some(),
+            "serde_json package.json version must be valid semver, got {expected}"
         );
+        let (maj, min, pat) = parsed.unwrap();
+        assert_eq!(expected, format!("{maj}.{min}.{pat}"));
     }
 
     #[cfg(unix)]
     #[test]
     fn bundled_sidecar_version_mismatch_rejected_and_rollback_guard_restores_prior_state() {
+        use std::os::unix::fs::PermissionsExt;
+
         let root = make_temp_dir("version-mismatch-and-rollback");
         let fake_home = root.join("home");
         let local_bin = fake_home.join(".local/bin");
         fs::create_dir_all(&local_bin).unwrap();
+        let expected = expected_bundled_cli_version();
 
         // 1. Default Linux user-scope bin classification helper distinguishes ~/.local/bin vs custom dir.
         assert!(is_default_linux_user_cli_link_for_home(
@@ -12187,51 +12346,196 @@ mod tests {
             Some(&wrong_ver),
             true,
             Duration::from_secs(2),
-            Some(EXPECTED_BUNDLED_CLI_VERSION),
+            Some(expected),
         )
         .expect_err("mismatched semver exiting 0 must fail validation");
         assert!(
             mismatch_err.contains("version mismatch")
                 && mismatch_err.contains("0.9.9")
-                && mismatch_err.contains(EXPECTED_BUNDLED_CLI_VERSION),
+                && mismatch_err.contains(expected),
             "unexpected mismatch error: {mismatch_err}"
         );
 
         let matching_ver = create_fake_binary(
             &root.join("matching-ver-sidecar"),
-            &format!("#!/bin/sh\nprintf '{EXPECTED_BUNDLED_CLI_VERSION}\\n'\n"),
+            &format!("#!/bin/sh\nprintf '{expected}\\n'\n"),
         );
         let (_, ok_ver) = validate_bundled_sidecar_with_timeout_and_expected_version(
             Some(&matching_ver),
             true,
             Duration::from_secs(2),
-            Some(EXPECTED_BUNDLED_CLI_VERSION),
+            Some(expected),
         )
         .expect("matching semver must pass validation");
-        assert_eq!(ok_ver.as_deref(), Some(EXPECTED_BUNDLED_CLI_VERSION));
+        assert_eq!(ok_ver.as_deref(), Some(expected));
 
-        // 3. Scoped rollback removes newly created link & receipt on fresh install failure.
+        // 3. Scoped rollback removes newly created link on fresh install failure.
         let target_link = local_bin.join("alibai");
-        let receipt_path = fake_home.join(".config/alibai/cli-install-receipt.json");
-        let fresh_guard = InstallRollbackGuard::capture(&target_link, Some(&receipt_path));
+        let fresh_guard = InstallRollbackGuard::capture(&target_link);
+        assert_eq!(fresh_guard.prior_link, PriorLinkSnapshot::Absent);
         ensure_parent_and_create_symlink(&matching_ver, &target_link).unwrap();
-        save_cli_install_receipt_to_path(&receipt_path, &target_link, &matching_ver).unwrap();
-        fresh_guard.revert(&matching_ver);
+        fresh_guard
+            .revert(&matching_ver)
+            .expect("fresh link rollback must succeed");
         assert!(fs::symlink_metadata(&target_link).is_err());
-        assert!(fs::symlink_metadata(&receipt_path).is_err());
 
-        // 4. Scoped rollback restores prior symlink & prior receipt byte-for-byte on repair failure.
+        // 4. Scoped rollback restores prior symlink on repair failure.
         let prior_target = create_fake_binary(&root.join("prior-sidecar"), "#!/bin/sh\necho 0.10.0\n");
         std::os::unix::fs::symlink(&prior_target, &target_link).unwrap();
-        save_cli_install_receipt_to_path(&receipt_path, &target_link, &prior_target).unwrap();
-        let orig_receipt = fs::read(&receipt_path).unwrap();
 
-        let repair_guard = InstallRollbackGuard::capture(&target_link, Some(&receipt_path));
+        let repair_guard = InstallRollbackGuard::capture(&target_link);
+        assert_eq!(
+            repair_guard.prior_link,
+            PriorLinkSnapshot::Symlink(prior_target.clone())
+        );
         replace_symlink_atomic(&matching_ver, &target_link).unwrap();
-        save_cli_install_receipt_to_path(&receipt_path, &target_link, &matching_ver).unwrap();
-        repair_guard.revert(&matching_ver);
+        repair_guard
+            .revert(&matching_ver)
+            .expect("repair symlink rollback must succeed");
         assert_eq!(fs::read_link(&target_link).unwrap(), prior_target);
-        assert_eq!(fs::read(&receipt_path).unwrap(), orig_receipt);
+        fs::remove_file(&target_link).unwrap();
+
+        // 5. Unknown link state (directory or unreadable regular file) is NEVER treated as Absent,
+        //    and revert() refuses to delete it and returns Err(...).
+        let dir_slot = local_bin.join("alibai-dir");
+        fs::create_dir_all(&dir_slot).unwrap();
+        let dir_guard = InstallRollbackGuard::capture(&dir_slot);
+        assert!(
+            matches!(dir_guard.prior_link, PriorLinkSnapshot::Unknown(_)),
+            "directory slot must classify as Unknown, got {:?}",
+            dir_guard.prior_link
+        );
+        let dir_err = dir_guard
+            .revert(&matching_ver)
+            .expect_err("revert must refuse to delete an Unknown directory slot");
+        assert!(
+            dir_err.contains("unknown"),
+            "expected unknown-state rollback refusal, got {dir_err}"
+        );
+        assert!(
+            dir_slot.is_dir(),
+            "Unknown directory slot must remain intact after revert refusal"
+        );
+
+        let unreadable_slot = local_bin.join("alibai-unreadable");
+        fs::write(&unreadable_slot, b"secret-existing-binary").unwrap();
+        fs::set_permissions(&unreadable_slot, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_guard = InstallRollbackGuard::capture(&unreadable_slot);
+        if current_effective_uid() != 0 {
+            assert!(
+                matches!(unreadable_guard.prior_link, PriorLinkSnapshot::Unknown(_)),
+                "unreadable file must classify as Unknown, got {:?}",
+                unreadable_guard.prior_link
+            );
+            let unreadable_err = unreadable_guard
+                .revert(&matching_ver)
+                .expect_err("revert must refuse to delete an Unknown unreadable slot");
+            assert!(
+                unreadable_err.contains("unknown"),
+                "expected unknown-state rollback refusal, got {unreadable_err}"
+            );
+            assert!(
+                fs::symlink_metadata(&unreadable_slot).is_ok(),
+                "unreadable slot must not be deleted on revert"
+            );
+        }
+        fs::set_permissions(&unreadable_slot, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 6. Rollback failures are surfaced explicitly (never silently discarded) and honest
+        //    post-rollback status replaces stale InstalledBundled when rollback succeeds.
+        let ro_parent = root.join("readonly-bin");
+        fs::create_dir_all(&ro_parent).unwrap();
+        let ro_link = ro_parent.join("alibai");
+        let ro_guard = InstallRollbackGuard::capture(&ro_link);
+        ensure_parent_and_create_symlink(&matching_ver, &ro_link).unwrap();
+        let mut fake_failed = inspect_cli_status_with_roots(
+            &ro_link,
+            Some(&matching_ver),
+            &[ro_parent.clone()],
+            &[],
+            Some(&fake_home),
+            None,
+            None,
+            &GlobalRootOwnershipPolicy::for_isolated_test(current_effective_uid(), root.clone()),
+            None,
+            None,
+            false,
+            false,
+        );
+        fake_failed.status = CliStatusKind::SidecarMissing;
+        fake_failed.error = Some("Post-install probe failed".to_owned());
+
+        if current_effective_uid() != 0 {
+            fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_revert = ro_guard.revert(&matching_ver);
+            fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                ro_revert.is_err(),
+                "revert in read-only parent directory must return Err"
+            );
+            let surfaced = linux_post_install_failure_result(&ro_link, fake_failed, None, ro_revert);
+            let msg = surfaced.message.as_deref().unwrap_or_default();
+            assert!(
+                msg.contains("Post-install probe failed") && msg.contains("Rollback failed:"),
+                "rollback error must be surfaced in CliActionResult.message, got {msg}"
+            );
+            assert!(
+                surfaced
+                    .status
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Rollback failed:"),
+                "rollback error must also be surfaced in CliStatus.error, got {:?}",
+                surfaced.status.error
+            );
+        }
+
+        let stale_installed = inspect_cli_status_with_roots(
+            &ro_link,
+            Some(&matching_ver),
+            &[ro_parent.clone()],
+            &[],
+            Some(&fake_home),
+            None,
+            None,
+            &GlobalRootOwnershipPolicy::for_isolated_test(current_effective_uid(), root.clone()),
+            None,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(stale_installed.status, CliStatusKind::InstalledBundled);
+        ro_guard
+            .revert(&matching_ver)
+            .expect("revert after restoring directory permissions must succeed");
+        let honest_after_rollback = inspect_cli_status_with_roots(
+            &ro_link,
+            Some(&matching_ver),
+            &[ro_parent.clone()],
+            &[],
+            Some(&fake_home),
+            None,
+            None,
+            &GlobalRootOwnershipPolicy::for_isolated_test(current_effective_uid(), root.clone()),
+            None,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(honest_after_rollback.status, CliStatusKind::NotInstalled);
+        let honest_res = linux_post_install_failure_result(
+            &ro_link,
+            stale_installed,
+            Some(honest_after_rollback),
+            Ok(()),
+        );
+        assert_eq!(honest_res.outcome, CliActionOutcomeKind::Failed);
+        assert_eq!(
+            honest_res.status.status,
+            CliStatusKind::NotInstalled,
+            "returned status after successful rollback must not falsely report InstalledBundled"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -12239,6 +12543,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_bundled_install_rejects_version_mismatch_and_rolls_back_post_install_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
         let root = make_temp_dir("linux-ver-and-rollback");
         let fake_home = root.join("home");
         let local_bin = fake_home.join(".local/bin");
@@ -12246,6 +12552,7 @@ mod tests {
         let receipt_path = fake_home.join(".config/alibai/cli-install-receipt.json");
         let target_link = local_bin.join("alibai");
         let path_dirs = vec![local_bin.clone()];
+        let expected = expected_bundled_cli_version();
         fs::create_dir_all(&fake_home).unwrap();
         let global_policy =
             GlobalRootOwnershipPolicy::for_isolated_test(current_effective_uid(), root.clone());
@@ -12287,8 +12594,8 @@ mod tests {
         assert!(fs::symlink_metadata(&receipt_path).is_err());
 
         // 2. Fresh install where pre-checks pass with matching version, then post-install probe fails
-        //    ONLY after the symlink exists -> fails and rolls back ONLY this attempt's link & receipt,
-        //    preserving sibling user commands untouched.
+        //    ONLY after the symlink exists -> rolls back newly created link, NEVER writes a receipt,
+        //    and preserves sibling user commands untouched.
         fs::create_dir_all(&local_bin).unwrap();
         let sibling_cmd = create_fake_binary(
             &local_bin.join("user-sibling"),
@@ -12298,7 +12605,7 @@ mod tests {
         let flaky_fresh_sidecar = create_fake_binary(
             &root.join("usr/bin/flaky-fresh-sidecar"),
             &format!(
-                "#!/bin/sh\nif [ -L '{}' ]; then\n  exit 1\nfi\nprintf '{EXPECTED_BUNDLED_CLI_VERSION}\\n'\n",
+                "#!/bin/sh\nif [ -L '{}' ]; then\n  exit 1\nfi\nprintf '{expected}\\n'\n",
                 target_link.display()
             ),
         );
@@ -12320,13 +12627,14 @@ mod tests {
             |_| panic!("Linux install must not elevate"),
         );
         assert_eq!(fresh_fail.outcome, CliActionOutcomeKind::SidecarMissing);
+        assert_ne!(fresh_fail.status.status, CliStatusKind::InstalledBundled);
         assert!(
             fs::symlink_metadata(&target_link).is_err(),
             "failed post-install fresh attempt must roll back newly created symlink"
         );
         assert!(
             fs::symlink_metadata(&receipt_path).is_err(),
-            "failed post-install fresh attempt must roll back newly created receipt"
+            "failed post-install fresh attempt must never create a receipt"
         );
         assert_eq!(
             fs::read(&sibling_cmd).unwrap(),
@@ -12334,10 +12642,10 @@ mod tests {
             "sibling user command must be preserved untouched"
         );
 
-        // 3. Normal fresh install with matching build version succeeds cleanly.
+        // 3. Normal fresh install with matching build version succeeds cleanly and writes receipt AFTER verification.
         let good_sidecar = create_fake_binary(
             &root.join("usr/bin/alibai-sidecar"),
-            &format!("#!/bin/sh\nprintf '{EXPECTED_BUNDLED_CLI_VERSION}\\n'\n"),
+            &format!("#!/bin/sh\nprintf '{expected}\\n'\n"),
         );
         let ok_install = install_cli_with_roots_receipt_path_and_runner(
             &target_link,
@@ -12358,21 +12666,18 @@ mod tests {
         );
         assert_eq!(ok_install.outcome, CliActionOutcomeKind::Installed);
         assert_eq!(ok_install.status.status, CliStatusKind::InstalledBundled);
-        assert_eq!(
-            ok_install.status.active_version.as_deref(),
-            Some(EXPECTED_BUNDLED_CLI_VERSION)
-        );
+        assert_eq!(ok_install.status.active_version.as_deref(), Some(expected));
         assert!(receipt_path.is_file());
         let saved_good_receipt = fs::read(&receipt_path).unwrap();
 
         // 4. Repair/reinstall where pre-checks pass then post-install verification fails ->
-        //    fails and restores the prior symlink & prior receipt byte-for-byte!
+        //    rolls back symlink AND leaves pre-existing readable receipt 100% untouched byte-for-byte.
         let prior_broken_target = root.join("opt/old-alibai/alibai-sidecar");
         replace_symlink_atomic(&prior_broken_target, &target_link).unwrap();
         let flaky_repair_sidecar = create_fake_binary(
             &root.join("usr/bin/flaky-repair-sidecar"),
             &format!(
-                "#!/bin/sh\ncur=\"$(readlink '{}' 2>/dev/null || true)\"\nif [ \"$cur\" = '{}' ]; then\n  printf '0.9.9\\n'\n  exit 0\nfi\nprintf '{EXPECTED_BUNDLED_CLI_VERSION}\\n'\n",
+                "#!/bin/sh\ncur=\"$(readlink '{}' 2>/dev/null || true)\"\nif [ \"$cur\" = '{}' ]; then\n  printf '0.9.9\\n'\n  exit 0\nfi\nprintf '{expected}\\n'\n",
                 target_link.display(),
                 fs::canonicalize(&root.join("usr/bin")).unwrap().join("flaky-repair-sidecar").display()
             ),
@@ -12398,6 +12703,7 @@ mod tests {
             |_| panic!("Linux repair must not elevate"),
         );
         assert_eq!(repair_fail.outcome, CliActionOutcomeKind::SidecarMissing);
+        assert_ne!(repair_fail.status.status, CliStatusKind::InstalledBundled);
         assert_eq!(
             fs::read_link(&target_link).unwrap(),
             prior_broken_target,
@@ -12406,7 +12712,55 @@ mod tests {
         assert_eq!(
             fs::read(&receipt_path).unwrap(),
             saved_good_receipt,
-            "failed repair must restore prior receipt byte-for-byte"
+            "failed repair must leave pre-existing receipt untouched byte-for-byte"
+        );
+
+        // 4b. Pre-existing UNREADABLE (chmod 0o000) receipt also remains 100% untouched on failed
+        //     post-install verification because receipt writing is deferred until after verification!
+        fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_receipt_fail = install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            Some(&flaky_repair_sidecar),
+            &path_dirs,
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            CliInstallOptions {
+                repair_only: true,
+                ..Default::default()
+            },
+            false,
+            |_| panic!("Linux repair must not elevate"),
+        );
+        let mode_after_fail = fs::symlink_metadata(&receipt_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            unreadable_receipt_fail.outcome,
+            CliActionOutcomeKind::SidecarMissing
+        );
+        assert_eq!(
+            fs::read_link(&target_link).unwrap(),
+            prior_broken_target,
+            "failed repair with unreadable receipt must still restore prior symlink target"
+        );
+        assert_eq!(
+            mode_after_fail, 0o000,
+            "unreadable pre-existing receipt permissions must remain untouched"
+        );
+        assert_eq!(
+            fs::read(&receipt_path).unwrap(),
+            saved_good_receipt,
+            "unreadable pre-existing receipt contents must remain untouched byte-for-byte"
         );
 
         // 5. Subsequent repair with matching build version succeeds cleanly!
