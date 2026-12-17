@@ -31,6 +31,8 @@ pub const MAX_RECEIPT_FILE_BYTES: u64 = 64 * 1024;
 pub const NPM_UNINSTALL_COMMAND: &str = "npm uninstall -g alibai";
 const EXTRA_SEARCH_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "linux", all(unix, test)))]
+const LINUX_BUNDLED_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLI_INSTALL_RECEIPT_FILE: &str = "cli-install-receipt.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2996,9 +2998,32 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn bundled_sidecar_version_probe_timeout() -> Duration {
+    #[cfg(target_os = "linux")]
+    {
+        LINUX_BUNDLED_VERSION_PROBE_TIMEOUT
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        VERSION_PROBE_TIMEOUT
+    }
+}
+
 fn validate_bundled_sidecar(
     sidecar_bin: Option<&Path>,
     require_version_probe: bool,
+) -> Result<(PathBuf, Option<String>), String> {
+    validate_bundled_sidecar_with_timeout(
+        sidecar_bin,
+        require_version_probe,
+        bundled_sidecar_version_probe_timeout(),
+    )
+}
+
+fn validate_bundled_sidecar_with_timeout(
+    sidecar_bin: Option<&Path>,
+    require_version_probe: bool,
+    probe_timeout: Duration,
 ) -> Result<(PathBuf, Option<String>), String> {
     let Some(path) = sidecar_bin else {
         return Err("Bundled sidecar path could not be resolved.".to_owned());
@@ -3020,7 +3045,7 @@ fn validate_bundled_sidecar(
     if !require_version_probe {
         return Ok((canonical, None));
     }
-    match probe_cli_version(&canonical) {
+    match probe_cli_version_with_timeout(&canonical, probe_timeout) {
         Some(version) => Ok((canonical, Some(version))),
         None => Err(format!(
             "Bundled sidecar failed executable version check: {}",
@@ -3246,7 +3271,7 @@ pub fn is_legacy_outdated_version(version: Option<&str>) -> bool {
     (major, minor) < (0, 10)
 }
 
-pub(crate) fn probe_cli_version(binary: &Path) -> Option<String> {
+pub(crate) fn probe_cli_version_with_timeout(binary: &Path, timeout: Duration) -> Option<String> {
     if !is_executable_file(binary) {
         return None;
     }
@@ -3263,7 +3288,7 @@ pub(crate) fn probe_cli_version(binary: &Path) -> Option<String> {
     }
     let mut child = cmd.spawn().ok()?;
 
-    let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -3286,6 +3311,10 @@ pub(crate) fn probe_cli_version(binary: &Path) -> Option<String> {
             Err(_) => return None,
         }
     }
+}
+
+pub(crate) fn probe_cli_version(binary: &Path) -> Option<String> {
+    probe_cli_version_with_timeout(binary, VERSION_PROBE_TIMEOUT)
 }
 
 pub(crate) fn paths_refer_to_same_slot(a: &Path, b: &Path) -> bool {
@@ -11619,6 +11648,219 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn bundled_sidecar_probe_timeout_is_10s_on_linux_and_2s_elsewhere() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            bundled_sidecar_version_probe_timeout(),
+            Duration::from_secs(10)
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            bundled_sidecar_version_probe_timeout(),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_sidecar_timeout_accepts_slow_over_2s_and_kills_hanging_child() {
+        let root = make_temp_dir("probe-timeout-policy");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target_link = bin_dir.join("alibai");
+
+        // 1. Healthy sidecar taking >2s (2.2s): fails under the default 2s probe,
+        //    but passes under the 10s Linux bundled timeout.
+        let slow_sidecar = create_fake_binary(
+            &root.join("slow-alibai-sidecar"),
+            "#!/bin/sh\nsleep 2.2\nprintf '0.10.0\\n'\n",
+        );
+        assert_eq!(
+            probe_cli_version(&slow_sidecar),
+            None,
+            "default 2s probe must still time out on >2s binary"
+        );
+        assert_eq!(
+            probe_cli_version_with_timeout(&slow_sidecar, LINUX_BUNDLED_VERSION_PROBE_TIMEOUT)
+                .as_deref(),
+            Some("0.10.0")
+        );
+        let (_, validated_ver) = validate_bundled_sidecar_with_timeout(
+            Some(&slow_sidecar),
+            true,
+            LINUX_BUNDLED_VERSION_PROBE_TIMEOUT,
+        )
+        .expect("slow valid sidecar must pass 10s bundled validation");
+        assert_eq!(validated_ver.as_deref(), Some("0.10.0"));
+
+        // 2. Hanging sidecar exceeding finite timeout: fails cleanly, kills & reaps child
+        //    promptly (no leaked process), and creates no symlink.
+        let pid_file = root.join("hanging.pid");
+        let hanging_sidecar = create_fake_binary(
+            &root.join("hanging-alibai-sidecar"),
+            &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+        );
+        let started = Instant::now();
+        assert_eq!(
+            probe_cli_version_with_timeout(&hanging_sidecar, Duration::from_millis(400)),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed-out probe must terminate promptly, took {:?}",
+            started.elapsed()
+        );
+        let pid_text = fs::read_to_string(&pid_file)
+            .expect("hanging child must have started and recorded its pid");
+        let pid = pid_text.trim();
+        assert!(!pid.is_empty());
+        let alive = Command::new("/bin/sh")
+            .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+            .status()
+            .expect("kill -0 check")
+            .success();
+        assert!(
+            !alive,
+            "timed-out child pid {pid} must be killed and reaped without leaking"
+        );
+
+        let err = validate_bundled_sidecar_with_timeout(
+            Some(&hanging_sidecar),
+            true,
+            Duration::from_millis(250),
+        )
+        .expect_err("hanging sidecar must fail bundled validation");
+        assert!(err.contains("Bundled sidecar failed executable version check:"));
+        assert!(fs::symlink_metadata(&target_link).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_slow_bundled_sidecar_over_2s_installs_passes_post_install_lookup_and_preserves_existing() {
+        let root = make_temp_dir("linux-slow-sidecar");
+        let fake_home = root.join("home");
+        let local_bin = fake_home.join(".local/bin");
+        let user_managed = fake_home.join(".local/share/dev.alibai.desktop/cli");
+        let receipt_path = fake_home.join(".config/alibai/cli-install-receipt.json");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let slow_sidecar = create_fake_binary(
+            &root.join("usr/bin/alibai-sidecar"),
+            "#!/bin/sh\nsleep 2.2\nprintf '0.10.0\\n'\n",
+        );
+        let target_link = local_bin.join("alibai");
+        let path_with_local_bin = vec![local_bin.clone()];
+        let global_policy =
+            GlobalRootOwnershipPolicy::for_isolated_test(current_effective_uid(), root.clone());
+
+        // 1. Pre-install status inspection passes (>2s) and resolves 0.10.0.
+        let pre = inspect_cli_status_with_roots_and_receipt_path(
+            &target_link,
+            Some(&slow_sidecar),
+            &path_with_local_bin,
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            true,
+        );
+        assert_eq!(pre.status, CliStatusKind::NotInstalled);
+        assert_eq!(pre.bundled_version.as_deref(), Some("0.10.0"));
+        assert!(pre.error.is_none());
+
+        // 2. Install creates ~/.local/bin/alibai cleanly without elevation.
+        let installed = install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            Some(&slow_sidecar),
+            &path_with_local_bin,
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            CliInstallOptions::default(),
+            false,
+            |_| panic!("Linux user-scope install must not elevate"),
+        );
+        assert_eq!(installed.outcome, CliActionOutcomeKind::Installed);
+        assert_eq!(installed.status.status, CliStatusKind::InstalledBundled);
+        assert_eq!(installed.status.bundled_version.as_deref(), Some("0.10.0"));
+        assert_eq!(installed.status.active_version.as_deref(), Some("0.10.0"));
+        assert!(installed.status.error.is_none());
+        assert_eq!(
+            fs::canonicalize(&target_link).unwrap(),
+            fs::canonicalize(&slow_sidecar).unwrap()
+        );
+
+        // 3. Immediate post-install app status lookup (both with and without ~/.local/bin on PATH)
+        //    reports InstalledBundled with matching bundled & active version 0.10.0 and no error.
+        for path_dirs in [&path_with_local_bin[..], &[][..]] {
+            let post = inspect_cli_status_with_roots_and_receipt_path(
+                &target_link,
+                Some(&slow_sidecar),
+                path_dirs,
+                &[],
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                true,
+            );
+            assert_eq!(post.status, CliStatusKind::InstalledBundled);
+            assert_eq!(post.bundled_version.as_deref(), Some("0.10.0"));
+            assert_eq!(post.active_version.as_deref(), Some("0.10.0"));
+            assert!(post.error.is_none());
+        }
+
+        // 4. Existing external user command on PATH is preserved untouched.
+        fs::remove_file(&target_link).unwrap();
+        let ext_dir = root.join("usr-local-bin");
+        let ext_cmd = create_fake_binary(
+            &ext_dir.join("alibai"),
+            "#!/bin/sh\necho user-owned-alibai\n",
+        );
+        let orig_bytes = fs::read(&ext_cmd).unwrap();
+        let conflict = install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            Some(&slow_sidecar),
+            &[ext_dir.clone(), local_bin.clone()],
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            CliInstallOptions::default(),
+            false,
+            |_| panic!("conflict detection must not elevate"),
+        );
+        assert_eq!(conflict.outcome, CliActionOutcomeKind::ExistingCommandFound);
+        assert_eq!(conflict.status.status, CliStatusKind::ExistingOther);
+        assert!(fs::symlink_metadata(&target_link).is_err());
+        assert_eq!(fs::read(&ext_cmd).unwrap(), orig_bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn does_not_execute_arbitrary_unrecognized_other_binary_during_inspection() {
@@ -14988,8 +15230,11 @@ mod tests {
 
             let sidecar_path = resolve_sidecar_path()
                 .expect("ALIBAI_SIDECAR_BIN or bundled sidecar must exist for Linux E2E test");
-            let expected_version =
-                probe_cli_version(&sidecar_path).expect("built alibai-sidecar must print semver");
+            let expected_version = probe_cli_version_with_timeout(
+                &sidecar_path,
+                bundled_sidecar_version_probe_timeout(),
+            )
+            .expect("built alibai-sidecar must print semver");
 
             // 1. Fresh state (no ~/.local/bin yet) -> NotInstalled, requires_admin=false.
             let initial = inspect_current_cli_status(true);
@@ -15022,6 +15267,20 @@ mod tests {
                 fs::symlink_metadata("/usr/local/bin/alibai").is_err(),
                 "/usr/local/bin/alibai must NOT be touched"
             );
+
+            // 2b. Immediate post-install app status lookup reports InstalledBundled with
+            //     matching bundled & active version and no error.
+            let post_install = inspect_current_cli_status(true);
+            assert_eq!(post_install.status, CliStatusKind::InstalledBundled);
+            assert_eq!(
+                post_install.bundled_version.as_deref(),
+                Some(expected_version.as_str())
+            );
+            assert_eq!(
+                post_install.active_version.as_deref(),
+                Some(expected_version.as_str())
+            );
+            assert!(post_install.error.is_none());
 
             // 3. Reinstall idempotence -> AlreadyInstalled, repair -> Repaired.
             let again = install_current_cli_with_options(CliInstallOptions::default());
