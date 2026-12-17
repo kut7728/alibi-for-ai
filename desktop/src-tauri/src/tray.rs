@@ -66,16 +66,25 @@ pub struct TrayMenuSnapshot {
     pub launch_at_login: bool,
     pub cli_status: CliStatusKind,
     pub cli_in_path: bool,
+    pub cli_uses_default_user_bin: bool,
 }
 
-fn cli_menu_label(status: CliStatusKind, in_path: bool) -> &'static str {
+fn cli_menu_label(
+    status: CliStatusKind,
+    in_path: bool,
+    uses_default_user_bin: bool,
+) -> &'static str {
     match status {
         CliStatusKind::InstalledBundled | CliStatusKind::InstalledStandalone => {
             #[cfg(target_os = "linux")]
             if !in_path {
-                return "CLI: Installed (Re-login needed)";
+                return if uses_default_user_bin {
+                    "CLI: Installed (Re-login needed)"
+                } else {
+                    "CLI: Installed (Add to PATH)"
+                };
             }
-            let _ = in_path;
+            let _ = (in_path, uses_default_user_bin);
             "CLI: Connected"
         }
         CliStatusKind::BrokenSymlink => "Repair 'alibai' Command...",
@@ -84,6 +93,18 @@ fn cli_menu_label(status: CliStatusKind, in_path: bool) -> &'static str {
         CliStatusKind::NotInstalled | CliStatusKind::SidecarMissing => {
             "Install 'alibai' Command..."
         }
+    }
+}
+
+fn cli_uses_default_user_bin_for_tray(link_path: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::cli_install::is_default_linux_user_cli_link(Path::new(link_path))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = link_path;
+        false
     }
 }
 
@@ -342,7 +363,11 @@ fn build_menu<R: Runtime>(
         .build(app)?;
     let install_cli_item = MenuItemBuilder::with_id(
         MENU_INSTALL_CLI,
-        cli_menu_label(snapshot.cli_status, snapshot.cli_in_path),
+        cli_menu_label(
+            snapshot.cli_status,
+            snapshot.cli_in_path,
+            snapshot.cli_uses_default_user_bin,
+        ),
     )
             .build(app)?;
     let check_updates_item =
@@ -368,6 +393,7 @@ pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         launch_at_login: autostart_is_enabled(app),
         cli_status: cli.status,
         cli_in_path: cli.in_path,
+        cli_uses_default_user_bin: cli_uses_default_user_bin_for_tray(&cli.link_path),
     };
     let menu = build_menu(app, &snapshot)?;
 
@@ -429,6 +455,7 @@ fn refresh_tray_menu<R: Runtime>(
         launch_at_login: autostart_override.unwrap_or_else(|| autostart_is_enabled(app)),
         cli_status: cli.status,
         cli_in_path: cli.in_path,
+        cli_uses_default_user_bin: cli_uses_default_user_bin_for_tray(&cli.link_path),
     };
 
     if let Ok(guard) = app.state::<TrayMenuState>().0.lock() {
@@ -687,28 +714,40 @@ mod tests {
     #[test]
     fn cli_menu_label_distinguishes_linux_relogin_when_not_in_path() {
         assert_eq!(
-            cli_menu_label(CliStatusKind::InstalledBundled, true),
+            cli_menu_label(CliStatusKind::InstalledBundled, true, true),
+            "CLI: Connected"
+        );
+        assert_eq!(
+            cli_menu_label(CliStatusKind::InstalledBundled, true, false),
             "CLI: Connected"
         );
         #[cfg(target_os = "linux")]
         {
             assert_eq!(
-                cli_menu_label(CliStatusKind::InstalledBundled, false),
+                cli_menu_label(CliStatusKind::InstalledBundled, false, true),
                 "CLI: Installed (Re-login needed)"
             );
             assert_eq!(
-                cli_menu_label(CliStatusKind::InstalledStandalone, false),
+                cli_menu_label(CliStatusKind::InstalledStandalone, false, true),
                 "CLI: Installed (Re-login needed)"
+            );
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledBundled, false, false),
+                "CLI: Installed (Add to PATH)"
+            );
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledStandalone, false, false),
+                "CLI: Installed (Add to PATH)"
             );
         }
         #[cfg(not(target_os = "linux"))]
         {
             assert_eq!(
-                cli_menu_label(CliStatusKind::InstalledBundled, false),
+                cli_menu_label(CliStatusKind::InstalledBundled, false, true),
                 "CLI: Connected"
             );
             assert_eq!(
-                cli_menu_label(CliStatusKind::InstalledStandalone, false),
+                cli_menu_label(CliStatusKind::InstalledStandalone, false, false),
                 "CLI: Connected"
             );
         }

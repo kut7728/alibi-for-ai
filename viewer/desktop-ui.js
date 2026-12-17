@@ -599,8 +599,46 @@
       return state.desktopState?.platform === "linux";
     }
 
-    function cliNeedsLinuxRelogin(cli) {
-      return isLinuxDesktop() && isAppManagedCliStatus(cli?.status) && cli?.inPath === false;
+    function linkParentDir(linkPath) {
+      if (!linkPath || typeof linkPath !== "string") return "";
+      const trimmed = linkPath.replace(/\/+$/, "");
+      const idx = trimmed.lastIndexOf("/");
+      if (idx < 0) return "";
+      return idx === 0 ? "/" : trimmed.slice(0, idx);
+    }
+
+    function isDefaultLinuxUserBinDir(parentDir) {
+      if (!parentDir || typeof parentDir !== "string") return false;
+      const normalized = parentDir.replace(/\/+$/, "");
+      if (normalized === "~/.local/bin") return true;
+      return /^\/(?:(?:var\/)?home\/[^/]+|root)\/\.local\/bin$/.test(normalized);
+    }
+
+    function cliLinuxPathGuidance(cli) {
+      if (!isLinuxDesktop() || !isAppManagedCliStatus(cli?.status) || cli?.inPath !== false) {
+        return null;
+      }
+      const linkPath = cli?.linkPath || defaultCliLinkPath();
+      const parentDir = linkParentDir(linkPath);
+      if (isDefaultLinuxUserBinDir(parentDir)) {
+        return {
+          kind: "relogin",
+          statusText: t("obCliStatusReloginNeeded"),
+          badgeText: t("obCliStatusReloginBadge"),
+          title: t("obCliReloginTitle"),
+          desc: t("obCliReloginDesc", { path: linkPath, dir: "~/.local/bin" }),
+          toast: t("obCliToastInstalledRelogin", { path: linkPath }),
+        };
+      }
+      const dir = parentDir || linkPath;
+      return {
+        kind: "add_to_path",
+        statusText: t("obCliStatusPathNeeded"),
+        badgeText: t("obCliStatusPathNeededBadge"),
+        title: t("obCliAddToPathTitle", { dir }),
+        desc: t("obCliAddToPathDesc", { path: linkPath, dir }),
+        toast: t("obCliToastInstalledAddToPath", { path: linkPath, dir }),
+      };
     }
 
     function defaultCliLinkPath() {
@@ -680,9 +718,10 @@
           state.cliPermissionManualCmd = null;
           state.cliManualExpanded = false;
           void loadCliUpdaterStatus();
+          const pathGuidance = cliLinuxPathGuidance(res.status);
           showToast(
-            cliNeedsLinuxRelogin(res.status)
-              ? t("obCliToastInstalledRelogin", { path: res.status?.linkPath || defaultCliLinkPath() })
+            pathGuidance
+              ? pathGuidance.toast
               : t("obCliToastInstalled", { path: res.status?.linkPath || defaultCliLinkPath() }),
           );
         } else if (res?.outcome === "switched") {
@@ -762,10 +801,9 @@
             showToast(t("stCliRecoverMetadataToast", {
               version: res.status?.activeVersion || state.cliStatus?.activeVersion || "",
             }));
-          } else if (cliNeedsLinuxRelogin(res.status)) {
-            showToast(t("obCliToastInstalledRelogin", { path: res.status?.linkPath || defaultCliLinkPath() }));
           } else {
-            showToast(t("obCliToastRepaired"));
+            const pathGuidance = cliLinuxPathGuidance(res.status);
+            showToast(pathGuidance ? pathGuidance.toast : t("obCliToastRepaired"));
           }
         } else if (res?.outcome === "auth_canceled") {
           state.cliActionError = null;
@@ -2874,8 +2912,9 @@
       if (needsPriv) return buildBadge("skip", null, t("obCliStatusPermDenied"));
       if (!cli || cli.status === "not_installed") return buildBadge("skip", null, t("obCliStatusNotInstalled"));
       if (isAppManagedCliStatus(cli.status)) {
-        if (cliNeedsLinuxRelogin(cli)) {
-          return buildBadge("accent", "info", t("obCliStatusReloginBadge"));
+        const pathGuidance = cliLinuxPathGuidance(cli);
+        if (pathGuidance) {
+          return buildBadge("accent", "info", pathGuidance.badgeText);
         }
         return buildBadge("pass", "check", state.mode === "settings" ? t("obCliStatusConnected") : t("obCliStatusInstalled"));
       }
@@ -3001,15 +3040,14 @@
       } else if (needsPriv) {
         parts.push(...buildCliPrivilegeNotice(cli, inSettings));
       } else if (isAppManagedCliStatus(status)) {
-        if (cliNeedsLinuxRelogin(cli)) {
-          const reloginBanner = buildBanner(
-            "info",
-            "info",
-            t("obCliReloginTitle"),
-            t("obCliReloginDesc", { path: cli?.linkPath || defaultCliLinkPath() }),
-          );
-          reloginBanner.dataset.cliReloginNotice = "true";
-          parts.push(reloginBanner);
+        const pathGuidance = cliLinuxPathGuidance(cli);
+        if (pathGuidance) {
+          const pathBanner = buildBanner("info", "info", pathGuidance.title, pathGuidance.desc);
+          pathBanner.dataset.cliPathNotice = pathGuidance.kind;
+          if (pathGuidance.kind === "relogin") {
+            pathBanner.dataset.cliReloginNotice = "true";
+          }
+          parts.push(pathBanner);
         } else if (!inSettings) {
           parts.push(buildBanner("pass", "check", t("obCliInstalledTitle"), t("obCliInstalledDesc")));
         }
@@ -3237,15 +3275,14 @@
       } else if (needsPriv) {
         parts.push(...buildCliPrivilegeNotice(cli, false));
       } else if (isAppManagedCliStatus(status)) {
-        if (cliNeedsLinuxRelogin(cli)) {
-          const reloginBanner = buildBanner(
-            "info",
-            "info",
-            t("obCliReloginTitle"),
-            t("obCliReloginDesc", { path: cli?.linkPath || defaultCliLinkPath() }),
-          );
-          reloginBanner.dataset.cliReloginNotice = "true";
-          parts.push(reloginBanner);
+        const pathGuidance = cliLinuxPathGuidance(cli);
+        if (pathGuidance) {
+          const pathBanner = buildBanner("info", "info", pathGuidance.title, pathGuidance.desc);
+          pathBanner.dataset.cliPathNotice = pathGuidance.kind;
+          if (pathGuidance.kind === "relogin") {
+            pathBanner.dataset.cliReloginNotice = "true";
+          }
+          parts.push(pathBanner);
         }
         if (cli?.shadowedPath) {
           parts.push(buildBanner("info", "info", null, t("obCliShadowedNote", { path: cli.shadowedPath })));
@@ -3442,7 +3479,7 @@
         const status = cli?.status ?? "not_installed";
         const needsPriv = cliNeedsPrivilege(cli);
         const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
-        const needsLinuxRelogin = cliNeedsLinuxRelogin(cli);
+        const pathGuidance = cliLinuxPathGuidance(cli);
 
         const descParts = t("obCliDesc").split("alibai");
         const descP = node("p", "");
@@ -3461,7 +3498,7 @@
         let statusText;
         if (hasFail) statusText = t("obCliStatusFailed");
         else if (needsPriv) statusText = t("obCliStatusPermDenied");
-        else if (isAppManagedCliStatus(status)) statusText = needsLinuxRelogin ? t("obCliStatusReloginNeeded") : t("obCliStatusConnected");
+        else if (isAppManagedCliStatus(status)) statusText = pathGuidance ? pathGuidance.statusText : t("obCliStatusConnected");
         else if (status === "broken_symlink") statusText = t("obCliStatusBroken");
         else if (status === "existing_npm") statusText = t("obCliStatusNpm");
         else if (status === "existing_other") statusText = t("obCliStatusOther");
@@ -3472,9 +3509,9 @@
           // Single-button discipline: the notice/error banner below owns the single primary CTA or Retry button.
           cliRowEnd = cliStatusBadge(cli, needsPriv, hasFail);
         } else if (isAppManagedCliStatus(status)) {
-          if (needsLinuxRelogin) {
+          if (pathGuidance) {
             const badge = cliStatusBadge(cli, needsPriv, hasFail);
-            badge.dataset.obCliStatus = "relogin-needed";
+            badge.dataset.obCliStatus = pathGuidance.kind === "relogin" ? "relogin-needed" : "path-needed";
             cliRowEnd = badge;
           } else {
             const btn = node("button", "ob-btn", t("obCliInstalledCta"));
@@ -5625,7 +5662,7 @@
         const status = cli?.status ?? "not_installed";
         const needsPriv = cliNeedsPrivilege(cli);
         const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
-        const needsLinuxRelogin = cliNeedsLinuxRelogin(cli);
+        const pathGuidance = cliLinuxPathGuidance(cli);
 
         // Build Row 1 status + inline actions + inline error / workflow extras
         const cmdCtl = node("div", "al-st-row__ctl");
@@ -5727,22 +5764,24 @@
               extraNodes.push(node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
             }
             cmdExtra = node("div", "al-st-row__extra", ...extraNodes);
-          } else if (needsLinuxRelogin) {
-            const reloginStatus = buildSettingsStatus("new", t("obCliStatusReloginNeeded"));
-            reloginStatus.dataset.stCliReloginStatus = "true";
-            cmdCtl.append(reloginStatus);
-            const reloginNodes = [];
-            const reloginNote = node(
-              "div",
-              "al-st-row__sub",
-              t("obCliReloginDesc", { path: cli?.linkPath || defaultCliLinkPath() }),
-            );
-            reloginNote.dataset.cliReloginNotice = "true";
-            reloginNodes.push(reloginNote);
-            if (cli?.shadowedPath) {
-              reloginNodes.push(node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+          } else if (pathGuidance) {
+            const pathStatus = buildSettingsStatus("new", pathGuidance.statusText);
+            pathStatus.dataset.stCliPathStatus = pathGuidance.kind;
+            if (pathGuidance.kind === "relogin") {
+              pathStatus.dataset.stCliReloginStatus = "true";
             }
-            cmdExtra = node("div", "al-st-row__extra", ...reloginNodes);
+            cmdCtl.append(pathStatus);
+            const pathNodes = [];
+            const pathNote = node("div", "al-st-row__sub", pathGuidance.desc);
+            pathNote.dataset.cliPathNotice = pathGuidance.kind;
+            if (pathGuidance.kind === "relogin") {
+              pathNote.dataset.cliReloginNotice = "true";
+            }
+            pathNodes.push(pathNote);
+            if (cli?.shadowedPath) {
+              pathNodes.push(node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+            }
+            cmdExtra = node("div", "al-st-row__extra", ...pathNodes);
           } else {
             cmdCtl.append(buildSettingsStatus("ok", t("obCliStatusConnected")));
             if (cli?.shadowedPath) {

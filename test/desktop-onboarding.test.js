@@ -10984,7 +10984,9 @@ test("Linux CLI re-login guidance covers en/ko/ja, onboarding inPath=true, and l
     const ob = await evaluate(`(() => ({
       cardText: document.querySelector(".ob-card")?.textContent || "",
       hasReloginBadge: Boolean(document.querySelector('[data-ob-cli-status="relogin-needed"]')),
+      hasPathNeededBadge: Boolean(document.querySelector('[data-ob-cli-status="path-needed"]')),
       hasReloginNotice: Boolean(document.querySelector('[data-cli-relogin-notice="true"]')),
+      pathNoticeKind: document.querySelector('[data-cli-path-notice]')?.dataset?.cliPathNotice || "",
       hasInstalledBtn: Boolean(document.querySelector('button[data-ob-cli-action="installed"]')),
       hasFailBadge: Boolean(document.querySelector(".ob-card .al-badge--fail")),
       nextDisabled: Boolean(document.querySelector('button[data-ob-nav="next"]')?.disabled),
@@ -11001,7 +11003,10 @@ test("Linux CLI re-login guidance covers en/ko/ja, onboarding inPath=true, and l
       paneText: document.querySelector(".al-settings-pane-body")?.textContent || "",
       okStatusText: document.querySelector(".al-st-status--ok")?.textContent || "",
       reloginStatusText: document.querySelector('[data-st-cli-relogin-status="true"]')?.textContent || "",
+      pathStatusText: document.querySelector('[data-st-cli-path-status]')?.textContent || "",
+      pathStatusKind: document.querySelector('[data-st-cli-path-status]')?.dataset?.stCliPathStatus || "",
       hasReloginNotice: Boolean(document.querySelector('[data-cli-relogin-notice="true"]')),
+      pathNoticeKind: document.querySelector('[data-cli-path-notice]')?.dataset?.cliPathNotice || "",
       hasBadStatus: Boolean(document.querySelector(".al-st-status--bad")),
     }))()`);
 
@@ -11009,19 +11014,23 @@ test("Linux CLI re-login guidance covers en/ko/ja, onboarding inPath=true, and l
     return { ob, st };
   };
 
-  // 1. Linux installed + inPath=false across en, ko, ja
+  // 1. Linux installed + inPath=false with default ~/.local/bin across en, ko, ja
   const linuxEn = await runScenario({ platform: "linux", lang: "en", inPath: false, linkPath: "/home/ubuntu/.local/bin/alibai" });
   assert.equal(linuxEn.ob.hasReloginBadge, true);
+  assert.equal(linuxEn.ob.hasPathNeededBadge, false);
   assert.equal(linuxEn.ob.hasReloginNotice, true);
+  assert.equal(linuxEn.ob.pathNoticeKind, "relogin");
   assert.equal(linuxEn.ob.hasInstalledBtn, false);
   assert.equal(linuxEn.ob.hasFailBadge, false);
   assert.equal(linuxEn.ob.nextDisabled, false);
   assert.match(linuxEn.ob.cardText, /Installed · Re-login needed/);
   assert.match(linuxEn.ob.cardText, /Sign out and back in/);
+  assert.match(linuxEn.ob.cardText, /~\/\.local\/bin/);
   assert.doesNotMatch(linuxEn.ob.cardText, /\bConnected\b/);
   assert.equal(linuxEn.st.okStatusText, "");
   assert.equal(linuxEn.st.reloginStatusText, "Installed · Re-login needed");
   assert.equal(linuxEn.st.hasReloginNotice, true);
+  assert.match(linuxEn.st.paneText, /~\/\.local\/bin/);
   assert.equal(linuxEn.st.hasBadStatus, false);
 
   const linuxKo = await runScenario({ platform: "linux", lang: "ko", inPath: false, linkPath: "/home/ubuntu/.local/bin/alibai" });
@@ -11029,8 +11038,10 @@ test("Linux CLI re-login guidance covers en/ko/ja, onboarding inPath=true, and l
   assert.equal(linuxKo.ob.hasReloginNotice, true);
   assert.match(linuxKo.ob.cardText, /설치됨 · 재로그인 필요/);
   assert.match(linuxKo.ob.cardText, /로그아웃 후 다시 로그인/);
+  assert.match(linuxKo.ob.cardText, /~\/\.local\/bin/);
   assert.doesNotMatch(linuxKo.ob.cardText, /연결됨|연결 완료/);
   assert.equal(linuxKo.st.reloginStatusText, "설치됨 · 재로그인 필요");
+  assert.match(linuxKo.st.paneText, /~\/\.local\/bin/);
   assert.equal(linuxKo.st.okStatusText, "");
 
   const linuxJa = await runScenario({ platform: "linux", lang: "ja", inPath: false, linkPath: "/home/ubuntu/.local/bin/alibai" });
@@ -11038,21 +11049,69 @@ test("Linux CLI re-login guidance covers en/ko/ja, onboarding inPath=true, and l
   assert.equal(linuxJa.ob.hasReloginNotice, true);
   assert.match(linuxJa.ob.cardText, /インストール済み・再ログインが必要/);
   assert.match(linuxJa.ob.cardText, /サインアウトして再ログイン/);
+  assert.match(linuxJa.ob.cardText, /~\/\.local\/bin/);
   assert.doesNotMatch(linuxJa.ob.cardText, /接続済み|接続完了/);
   assert.equal(linuxJa.st.reloginStatusText, "インストール済み・再ログインが必要");
+  assert.match(linuxJa.st.paneText, /~\/\.local\/bin/);
   assert.equal(linuxJa.st.okStatusText, "");
 
-  // 2. Linux installed + inPath=true -> normal Connected state in BOTH Onboarding & Settings
-  const linuxReady = await runScenario({ platform: "linux", lang: "en", inPath: true, linkPath: "/home/ubuntu/.local/bin/alibai" });
-  assert.equal(linuxReady.ob.hasInstalledBtn, true);
-  assert.equal(linuxReady.ob.hasReloginBadge, false);
-  assert.equal(linuxReady.ob.hasReloginNotice, false);
-  assert.match(linuxReady.ob.cardText, /\bConnected\b/);
-  assert.equal(linuxReady.st.okStatusText, "Connected");
-  assert.equal(linuxReady.st.reloginStatusText, "");
-  assert.equal(linuxReady.st.hasReloginNotice, false);
+  // 2. Linux installed + inPath=false with CUSTOM directory across en, ko, ja:
+  //    must show actual parent directory, must NOT mention ~/.local/bin or claim re-login fixes PATH!
+  const customEn = await runScenario({ platform: "linux", lang: "en", inPath: false, linkPath: "/opt/custom/bin/alibai" });
+  assert.equal(customEn.ob.hasPathNeededBadge, true);
+  assert.equal(customEn.ob.hasReloginBadge, false);
+  assert.equal(customEn.ob.hasReloginNotice, false);
+  assert.equal(customEn.ob.pathNoticeKind, "add_to_path");
+  assert.equal(customEn.ob.hasInstalledBtn, false);
+  assert.equal(customEn.ob.hasFailBadge, false);
+  assert.equal(customEn.ob.nextDisabled, false);
+  assert.match(customEn.ob.cardText, /Installed · Add to PATH/);
+  assert.match(customEn.ob.cardText, /Add \/opt\/custom\/bin to PATH/);
+  assert.match(customEn.ob.cardText, /\/opt\/custom\/bin\/alibai/);
+  assert.doesNotMatch(customEn.ob.cardText, /~\/\.local\/bin/);
+  assert.doesNotMatch(customEn.ob.cardText, /Re-login|Sign out|sign out|\bConnected\b/);
+  assert.equal(customEn.st.okStatusText, "");
+  assert.equal(customEn.st.pathStatusKind, "add_to_path");
+  assert.equal(customEn.st.pathStatusText, "Installed · Add to PATH");
+  assert.equal(customEn.st.hasReloginNotice, false);
+  assert.equal(customEn.st.pathNoticeKind, "add_to_path");
+  assert.match(customEn.st.paneText, /Add \/opt\/custom\/bin to your shell PATH/);
+  assert.doesNotMatch(customEn.st.paneText, /~\/\.local\/bin|Re-login|sign out|\bConnected\b/);
 
-  // 3. macOS & Windows non-regression -> even if inPath=false, Linux re-login warning MUST NOT appear
+  const customKo = await runScenario({ platform: "linux", lang: "ko", inPath: false, linkPath: "/home/tester/custom-bin/alibai" });
+  assert.equal(customKo.ob.hasPathNeededBadge, true);
+  assert.equal(customKo.ob.pathNoticeKind, "add_to_path");
+  assert.match(customKo.ob.cardText, /설치됨 · PATH 추가 필요/);
+  assert.match(customKo.ob.cardText, /\/home\/tester\/custom-bin/);
+  assert.doesNotMatch(customKo.ob.cardText, /~\/\.local\/bin|재로그인|로그아웃|연결됨|연결 완료/);
+  assert.equal(customKo.st.pathStatusText, "설치됨 · PATH 추가 필요");
+  assert.match(customKo.st.paneText, /\/home\/tester\/custom-bin/);
+  assert.doesNotMatch(customKo.st.paneText, /~\/\.local\/bin|재로그인|로그아웃|연결됨/);
+
+  const customJa = await runScenario({ platform: "linux", lang: "ja", inPath: false, linkPath: "/home/tester/custom-bin/alibai" });
+  assert.equal(customJa.ob.hasPathNeededBadge, true);
+  assert.equal(customJa.ob.pathNoticeKind, "add_to_path");
+  assert.match(customJa.ob.cardText, /インストール済み・PATH 追加が必要/);
+  assert.match(customJa.ob.cardText, /\/home\/tester\/custom-bin/);
+  assert.doesNotMatch(customJa.ob.cardText, /~\/\.local\/bin|再ログイン|サインアウト|接続済み|接続完了/);
+  assert.equal(customJa.st.pathStatusText, "インストール済み・PATH 追加が必要");
+  assert.match(customJa.st.paneText, /\/home\/tester\/custom-bin/);
+  assert.doesNotMatch(customJa.st.paneText, /~\/\.local\/bin|再ログイン|サインアウト|接続済み/);
+
+  // 3. Linux installed + inPath=true -> normal Connected state in BOTH Onboarding & Settings (default AND custom path)
+  for (const linkPath of ["/home/ubuntu/.local/bin/alibai", "/opt/custom/bin/alibai"]) {
+    const linuxReady = await runScenario({ platform: "linux", lang: "en", inPath: true, linkPath });
+    assert.equal(linuxReady.ob.hasInstalledBtn, true);
+    assert.equal(linuxReady.ob.hasReloginBadge, false);
+    assert.equal(linuxReady.ob.hasPathNeededBadge, false);
+    assert.equal(linuxReady.ob.pathNoticeKind, "");
+    assert.match(linuxReady.ob.cardText, /\bConnected\b/);
+    assert.equal(linuxReady.st.okStatusText, "Connected");
+    assert.equal(linuxReady.st.pathStatusText, "");
+    assert.equal(linuxReady.st.pathNoticeKind, "");
+  }
+
+  // 4. macOS & Windows non-regression -> even if inPath=false, Linux PATH/re-login warning MUST NOT appear
   for (const [platform, linkPath] of [
     ["macos", "/usr/local/bin/alibai"],
     ["windows", "C:\\Users\\tester\\AppData\\Local\\Alibai\\bin\\alibai.cmd"],
@@ -11060,8 +11119,9 @@ test("Linux CLI re-login guidance covers en/ko/ja, onboarding inPath=true, and l
     const res = await runScenario({ platform, lang: "en", inPath: false, linkPath });
     assert.equal(res.ob.hasInstalledBtn, true, `${platform} must keep normal Connected button`);
     assert.equal(res.ob.hasReloginBadge, false, `${platform} must not show Linux re-login badge`);
-    assert.equal(res.ob.hasReloginNotice, false, `${platform} must not show Linux re-login notice`);
+    assert.equal(res.ob.hasPathNeededBadge, false, `${platform} must not show Linux PATH badge`);
+    assert.equal(res.ob.pathNoticeKind, "", `${platform} must not show Linux PATH notice`);
     assert.equal(res.st.okStatusText, "Connected", `${platform} Settings must keep green Connected`);
-    assert.equal(res.st.hasReloginNotice, false, `${platform} Settings must not show Linux re-login notice`);
+    assert.equal(res.st.pathNoticeKind, "", `${platform} Settings must not show Linux PATH notice`);
   }
 });

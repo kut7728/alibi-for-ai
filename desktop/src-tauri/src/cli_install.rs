@@ -33,6 +33,8 @@ const EXTRA_SEARCH_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "linux", all(unix, test)))]
 const LINUX_BUNDLED_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "linux", test))]
+const EXPECTED_BUNDLED_CLI_VERSION: &str = env!("ALIBAI_EXPECTED_CLI_VERSION");
 const CLI_INSTALL_RECEIPT_FILE: &str = "cli-install-receipt.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2918,6 +2920,23 @@ pub fn default_linux_cli_link_path_for_home(home: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CLI_LINK_PATH))
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) fn is_default_linux_user_cli_link_for_home(
+    link_path: &Path,
+    home: Option<&Path>,
+) -> bool {
+    let Some(bin_dir) = user_scope_bin_dir(home) else {
+        return false;
+    };
+    paths_refer_to_same_slot(link_path, &bin_dir.join("alibai"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_default_linux_user_cli_link(link_path: &Path) -> bool {
+    let home = current_home_dir();
+    is_default_linux_user_cli_link_for_home(link_path, home.as_deref())
+}
+
 pub fn configured_target_link_path_from(
     env_override: Option<&str>,
     home: Option<&Path>,
@@ -3025,6 +3044,25 @@ fn validate_bundled_sidecar_with_timeout(
     require_version_probe: bool,
     probe_timeout: Duration,
 ) -> Result<(PathBuf, Option<String>), String> {
+    #[cfg(target_os = "linux")]
+    let expected_version = Some(EXPECTED_BUNDLED_CLI_VERSION);
+    #[cfg(not(target_os = "linux"))]
+    let expected_version: Option<&str> = None;
+
+    validate_bundled_sidecar_with_timeout_and_expected_version(
+        sidecar_bin,
+        require_version_probe,
+        probe_timeout,
+        expected_version,
+    )
+}
+
+fn validate_bundled_sidecar_with_timeout_and_expected_version(
+    sidecar_bin: Option<&Path>,
+    require_version_probe: bool,
+    probe_timeout: Duration,
+    expected_version: Option<&str>,
+) -> Result<(PathBuf, Option<String>), String> {
     let Some(path) = sidecar_bin else {
         return Err("Bundled sidecar path could not be resolved.".to_owned());
     };
@@ -3046,7 +3084,19 @@ fn validate_bundled_sidecar_with_timeout(
         return Ok((canonical, None));
     }
     match probe_cli_version_with_timeout(&canonical, probe_timeout) {
-        Some(version) => Ok((canonical, Some(version))),
+        Some(version) => {
+            if let Some(expected) = expected_version {
+                if version != expected {
+                    return Err(format!(
+                        "Bundled sidecar version mismatch at {}: got {}, expected {}",
+                        canonical.display(),
+                        version,
+                        expected,
+                    ));
+                }
+            }
+            Ok((canonical, Some(version)))
+        }
         None => Err(format!(
             "Bundled sidecar failed executable version check: {}",
             canonical.display()
@@ -4569,6 +4619,8 @@ where
                 )),
             };
         }
+        #[cfg(target_os = "linux")]
+        let rollback = InstallRollbackGuard::capture(&user_link, user_receipt_path_to_save);
         if let Err(err) = ensure_parent_and_create_symlink(&sidecar_canonical, &user_link) {
             return handle_link_error(err, &user_link, &sidecar_canonical, locked, false);
         }
@@ -4577,23 +4629,39 @@ where
             save_receipt_under_lock(&user_link, &sidecar_canonical);
         }
         let updated = refresh_status();
-        if verified && updated.status == CliStatusKind::InstalledBundled {
+        #[cfg(target_os = "linux")]
+        {
+            if verified && linux_post_install_verified(&user_link, &sidecar_canonical, &updated) {
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::Installed,
+                    status: updated,
+                    manual_command: None,
+                    message: None,
+                };
+            }
+            rollback.revert(&sidecar_canonical);
+            return linux_post_install_failure_result(&user_link, updated);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if verified && updated.status == CliStatusKind::InstalledBundled {
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::Installed,
+                    status: updated,
+                    manual_command: None,
+                    message: None,
+                };
+            }
             return CliActionResult {
-                outcome: CliActionOutcomeKind::Installed,
+                outcome: CliActionOutcomeKind::Failed,
                 status: updated,
                 manual_command: None,
-                message: None,
+                message: Some(format!(
+                    "Created link at {}, but it could not be verified on PATH.",
+                    user_link.display()
+                )),
             };
         }
-        return CliActionResult {
-            outcome: CliActionOutcomeKind::Failed,
-            status: updated,
-            manual_command: None,
-            message: Some(format!(
-                "Created link at {}, but it could not be verified on PATH.",
-                user_link.display()
-            )),
-        };
     }
 
     // ALWAYS require a valid executable bundled sidecar + version probe before writing any symlink,
@@ -4903,6 +4971,14 @@ where
             ) && paths_refer_to_same_slot(&locked_link, &link_to_update)
                 && classify_cli_link_scope(&locked_link, home, global_managed_root) == link_scope;
             if !slot_still_app_owned {
+                if locked.status == CliStatusKind::SidecarMissing {
+                    return CliActionResult {
+                        outcome: CliActionOutcomeKind::SidecarMissing,
+                        message: locked.error.clone(),
+                        manual_command: None,
+                        status: locked,
+                    };
+                }
                 return CliActionResult {
                     outcome: if matches!(
                         locked.status,
@@ -4921,11 +4997,18 @@ where
                 };
             }
 
+            #[cfg(target_os = "linux")]
+            let rollback = InstallRollbackGuard::capture(&link_to_update, user_receipt_path_to_save);
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &link_to_update) {
                 return handle_link_error(err, &link_to_update, &sidecar_canonical, locked, true);
             }
             save_receipt_under_lock(&link_to_update, &sidecar_canonical);
             let updated = refresh_status();
+            #[cfg(target_os = "linux")]
+            if !linux_post_install_verified(&link_to_update, &sidecar_canonical, &updated) {
+                rollback.revert(&sidecar_canonical);
+                return linux_post_install_failure_result(&link_to_update, updated);
+            }
             CliActionResult {
                 outcome: success_outcome,
                 status: updated,
@@ -4990,6 +5073,14 @@ where
             ) && paths_refer_to_same_slot(&locked_link, &broken_link)
                 && classify_cli_link_scope(&locked_link, home, global_managed_root) == link_scope;
             if !slot_still_repairable {
+                if locked.status == CliStatusKind::SidecarMissing {
+                    return CliActionResult {
+                        outcome: CliActionOutcomeKind::SidecarMissing,
+                        message: locked.error.clone(),
+                        manual_command: None,
+                        status: locked,
+                    };
+                }
                 return CliActionResult {
                     outcome: if matches!(
                         locked.status,
@@ -5008,11 +5099,18 @@ where
                 };
             }
 
+            #[cfg(target_os = "linux")]
+            let rollback = InstallRollbackGuard::capture(&broken_link, user_receipt_path_to_save);
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, &broken_link) {
                 return handle_link_error(err, &broken_link, &sidecar_canonical, locked, true);
             }
             save_receipt_under_lock(&broken_link, &sidecar_canonical);
             let updated = refresh_status();
+            #[cfg(target_os = "linux")]
+            if !linux_post_install_verified(&broken_link, &sidecar_canonical, &updated) {
+                rollback.revert(&sidecar_canonical);
+                return linux_post_install_failure_result(&broken_link, updated);
+            }
             CliActionResult {
                 outcome: CliActionOutcomeKind::Repaired,
                 status: updated,
@@ -5081,6 +5179,14 @@ where
 
             // Post-lock re-verification: ensure no path conflict appeared while waiting for lock.
             let locked = refresh_status();
+            if locked.status == CliStatusKind::SidecarMissing {
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::SidecarMissing,
+                    message: locked.error.clone(),
+                    manual_command: None,
+                    status: locked,
+                };
+            }
             if locked.path_conflict
                 || !locked.can_replace_directly
                 || !paths_refer_to_same_slot(Path::new(&locked.link_path), target_link)
@@ -5100,11 +5206,18 @@ where
                 };
             }
 
+            #[cfg(target_os = "linux")]
+            let rollback = InstallRollbackGuard::capture(target_link, user_receipt_path_to_save);
             if let Err(err) = replace_symlink_atomic(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, locked, true);
             }
             save_receipt_under_lock(target_link, &sidecar_canonical);
             let updated = refresh_status();
+            #[cfg(target_os = "linux")]
+            if !linux_post_install_verified(target_link, &sidecar_canonical, &updated) {
+                rollback.revert(&sidecar_canonical);
+                return linux_post_install_failure_result(target_link, updated);
+            }
             CliActionResult {
                 outcome: CliActionOutcomeKind::Switched,
                 status: updated,
@@ -5151,6 +5264,14 @@ where
 
             // Post-lock re-verification: ensure slot is STILL NotInstalled and absent on disk!
             let locked = refresh_status();
+            if locked.status == CliStatusKind::SidecarMissing {
+                return CliActionResult {
+                    outcome: CliActionOutcomeKind::SidecarMissing,
+                    message: locked.error.clone(),
+                    manual_command: None,
+                    status: locked,
+                };
+            }
             if locked.status != CliStatusKind::NotInstalled
                 || fs::symlink_metadata(target_link).is_ok()
             {
@@ -5169,11 +5290,18 @@ where
                 };
             }
 
+            #[cfg(target_os = "linux")]
+            let rollback = InstallRollbackGuard::capture(target_link, user_receipt_path_to_save);
             if let Err(err) = ensure_parent_and_create_symlink(&sidecar_canonical, target_link) {
                 return handle_link_error(err, target_link, &sidecar_canonical, locked, false);
             }
             save_receipt_under_lock(target_link, &sidecar_canonical);
             let updated = refresh_status();
+            #[cfg(target_os = "linux")]
+            if !linux_post_install_verified(target_link, &sidecar_canonical, &updated) {
+                rollback.revert(&sidecar_canonical);
+                return linux_post_install_failure_result(target_link, updated);
+            }
             CliActionResult {
                 outcome: CliActionOutcomeKind::Installed,
                 status: updated,
@@ -5270,6 +5398,169 @@ pub(crate) fn replace_symlink_atomic(target: &Path, link_path: &Path) -> std::io
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[derive(Debug, Clone)]
+enum PriorLinkSnapshot {
+    Absent,
+    Symlink(PathBuf),
+    RegularFile { bytes: Vec<u8>, mode: u32 },
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[derive(Debug, Clone)]
+enum PriorReceiptSnapshot {
+    Absent,
+    Present { bytes: Vec<u8>, mode: u32 },
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+struct InstallRollbackGuard {
+    link_path: PathBuf,
+    prior_link: PriorLinkSnapshot,
+    receipt_path: Option<PathBuf>,
+    prior_receipt: PriorReceiptSnapshot,
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+impl InstallRollbackGuard {
+    fn capture(link_path: &Path, receipt_path: Option<&Path>) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let prior_link = match fs::symlink_metadata(link_path) {
+            Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(link_path) {
+                Ok(target) => PriorLinkSnapshot::Symlink(target),
+                Err(_) => PriorLinkSnapshot::Absent,
+            },
+            Ok(meta) if meta.is_file() => match fs::read(link_path) {
+                Ok(bytes) => PriorLinkSnapshot::RegularFile {
+                    bytes,
+                    mode: meta.permissions().mode() & 0o7777,
+                },
+                Err(_) => PriorLinkSnapshot::Absent,
+            },
+            _ => PriorLinkSnapshot::Absent,
+        };
+        let prior_receipt = match receipt_path {
+            Some(path) => match fs::symlink_metadata(path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    match fs::read(path) {
+                        Ok(bytes) => PriorReceiptSnapshot::Present {
+                            bytes,
+                            mode: meta.permissions().mode() & 0o7777,
+                        },
+                        Err(_) => PriorReceiptSnapshot::Absent,
+                    }
+                }
+                _ => PriorReceiptSnapshot::Absent,
+            },
+            None => PriorReceiptSnapshot::Absent,
+        };
+        Self {
+            link_path: link_path.to_path_buf(),
+            prior_link,
+            receipt_path: receipt_path.map(Path::to_path_buf),
+            prior_receipt,
+        }
+    }
+
+    fn revert(&self, attempted_target: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let still_our_attempt = fs::symlink_metadata(&self.link_path)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+            && fs::read_link(&self.link_path).ok().as_deref() == Some(attempted_target);
+
+        if still_our_attempt {
+            match &self.prior_link {
+                PriorLinkSnapshot::Absent => {
+                    let _ = fs::remove_file(&self.link_path);
+                }
+                PriorLinkSnapshot::Symlink(prev_target) => {
+                    let _ = replace_symlink_atomic(prev_target, &self.link_path);
+                }
+                PriorLinkSnapshot::RegularFile { bytes, mode } => {
+                    if let Some(parent) = self.link_path.parent() {
+                        let nanos = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let tmp = parent.join(format!(
+                            ".alibai-rollback-tmp-{}-{nanos}",
+                            std::process::id()
+                        ));
+                        if fs::write(&tmp, bytes).is_ok() {
+                            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(*mode));
+                            if fs::rename(&tmp, &self.link_path).is_err() {
+                                let _ = fs::remove_file(&tmp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(rpath) = &self.receipt_path {
+            match &self.prior_receipt {
+                PriorReceiptSnapshot::Absent => {
+                    let _ = fs::remove_file(rpath);
+                }
+                PriorReceiptSnapshot::Present { bytes, mode } => {
+                    if let Some(parent) = rpath.parent() {
+                        let nanos = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let tmp = parent.join(format!(
+                            ".cli-install-receipt.rollback.{}.{nanos}",
+                            std::process::id()
+                        ));
+                        if fs::write(&tmp, bytes).is_ok() {
+                            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(*mode));
+                            if fs::rename(&tmp, rpath).is_err() {
+                                let _ = fs::remove_file(&tmp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_post_install_verified(
+    link_path: &Path,
+    sidecar_canonical: &Path,
+    updated: &CliStatus,
+) -> bool {
+    points_to_canonical_target(link_path, sidecar_canonical)
+        && updated.status == CliStatusKind::InstalledBundled
+        && updated.active_version.as_deref() == Some(EXPECTED_BUNDLED_CLI_VERSION)
+        && updated.bundled_version.as_deref() == Some(EXPECTED_BUNDLED_CLI_VERSION)
+        && updated.error.is_none()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_post_install_failure_result(link_path: &Path, updated: CliStatus) -> CliActionResult {
+    let outcome = if updated.status == CliStatusKind::SidecarMissing {
+        CliActionOutcomeKind::SidecarMissing
+    } else {
+        CliActionOutcomeKind::Failed
+    };
+    let message = updated.error.clone().or_else(|| {
+        Some(format!(
+            "Post-install verification failed for {}.",
+            link_path.display()
+        ))
+    });
+    CliActionResult {
+        outcome,
+        status: updated,
+        manual_command: None,
+        message,
+    }
 }
 
 fn handle_link_error(
@@ -11857,6 +12148,294 @@ mod tests {
         assert_eq!(conflict.status.status, CliStatusKind::ExistingOther);
         assert!(fs::symlink_metadata(&target_link).is_err());
         assert_eq!(fs::read(&ext_cmd).unwrap(), orig_bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expected_bundled_cli_version_matches_valid_semver() {
+        assert!(
+            parse_semver_tuple(EXPECTED_BUNDLED_CLI_VERSION).is_some(),
+            "build.rs ALIBAI_EXPECTED_CLI_VERSION must be valid semver, got {EXPECTED_BUNDLED_CLI_VERSION}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_sidecar_version_mismatch_rejected_and_rollback_guard_restores_prior_state() {
+        let root = make_temp_dir("version-mismatch-and-rollback");
+        let fake_home = root.join("home");
+        let local_bin = fake_home.join(".local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+
+        // 1. Default Linux user-scope bin classification helper distinguishes ~/.local/bin vs custom dir.
+        assert!(is_default_linux_user_cli_link_for_home(
+            &local_bin.join("alibai"),
+            Some(&fake_home)
+        ));
+        assert!(!is_default_linux_user_cli_link_for_home(
+            &fake_home.join("custom-bin/alibai"),
+            Some(&fake_home)
+        ));
+
+        // 2. Mismatched version exiting 0 is rejected when an expected build version is enforced.
+        let wrong_ver = create_fake_binary(
+            &root.join("wrong-ver-sidecar"),
+            "#!/bin/sh\nprintf '0.9.9\\n'\n",
+        );
+        let mismatch_err = validate_bundled_sidecar_with_timeout_and_expected_version(
+            Some(&wrong_ver),
+            true,
+            Duration::from_secs(2),
+            Some(EXPECTED_BUNDLED_CLI_VERSION),
+        )
+        .expect_err("mismatched semver exiting 0 must fail validation");
+        assert!(
+            mismatch_err.contains("version mismatch")
+                && mismatch_err.contains("0.9.9")
+                && mismatch_err.contains(EXPECTED_BUNDLED_CLI_VERSION),
+            "unexpected mismatch error: {mismatch_err}"
+        );
+
+        let matching_ver = create_fake_binary(
+            &root.join("matching-ver-sidecar"),
+            &format!("#!/bin/sh\nprintf '{EXPECTED_BUNDLED_CLI_VERSION}\\n'\n"),
+        );
+        let (_, ok_ver) = validate_bundled_sidecar_with_timeout_and_expected_version(
+            Some(&matching_ver),
+            true,
+            Duration::from_secs(2),
+            Some(EXPECTED_BUNDLED_CLI_VERSION),
+        )
+        .expect("matching semver must pass validation");
+        assert_eq!(ok_ver.as_deref(), Some(EXPECTED_BUNDLED_CLI_VERSION));
+
+        // 3. Scoped rollback removes newly created link & receipt on fresh install failure.
+        let target_link = local_bin.join("alibai");
+        let receipt_path = fake_home.join(".config/alibai/cli-install-receipt.json");
+        let fresh_guard = InstallRollbackGuard::capture(&target_link, Some(&receipt_path));
+        ensure_parent_and_create_symlink(&matching_ver, &target_link).unwrap();
+        save_cli_install_receipt_to_path(&receipt_path, &target_link, &matching_ver).unwrap();
+        fresh_guard.revert(&matching_ver);
+        assert!(fs::symlink_metadata(&target_link).is_err());
+        assert!(fs::symlink_metadata(&receipt_path).is_err());
+
+        // 4. Scoped rollback restores prior symlink & prior receipt byte-for-byte on repair failure.
+        let prior_target = create_fake_binary(&root.join("prior-sidecar"), "#!/bin/sh\necho 0.10.0\n");
+        std::os::unix::fs::symlink(&prior_target, &target_link).unwrap();
+        save_cli_install_receipt_to_path(&receipt_path, &target_link, &prior_target).unwrap();
+        let orig_receipt = fs::read(&receipt_path).unwrap();
+
+        let repair_guard = InstallRollbackGuard::capture(&target_link, Some(&receipt_path));
+        replace_symlink_atomic(&matching_ver, &target_link).unwrap();
+        save_cli_install_receipt_to_path(&receipt_path, &target_link, &matching_ver).unwrap();
+        repair_guard.revert(&matching_ver);
+        assert_eq!(fs::read_link(&target_link).unwrap(), prior_target);
+        assert_eq!(fs::read(&receipt_path).unwrap(), orig_receipt);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bundled_install_rejects_version_mismatch_and_rolls_back_post_install_failure() {
+        let root = make_temp_dir("linux-ver-and-rollback");
+        let fake_home = root.join("home");
+        let local_bin = fake_home.join(".local/bin");
+        let user_managed = fake_home.join(".local/share/dev.alibai.desktop/cli");
+        let receipt_path = fake_home.join(".config/alibai/cli-install-receipt.json");
+        let target_link = local_bin.join("alibai");
+        let path_dirs = vec![local_bin.clone()];
+        fs::create_dir_all(&fake_home).unwrap();
+        let global_policy =
+            GlobalRootOwnershipPolicy::for_isolated_test(current_effective_uid(), root.clone());
+
+        // 1. Mismatched version exiting 0 cleanly -> fails without creating link or receipt.
+        let wrong_sidecar = create_fake_binary(
+            &root.join("usr/bin/wrong-alibai-sidecar"),
+            "#!/bin/sh\nprintf '9.9.9\\n'\nexit 0\n",
+        );
+        let mismatch_res = install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            Some(&wrong_sidecar),
+            &path_dirs,
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            CliInstallOptions::default(),
+            false,
+            |_| panic!("Linux install must not elevate"),
+        );
+        assert_eq!(mismatch_res.outcome, CliActionOutcomeKind::SidecarMissing);
+        assert_eq!(mismatch_res.status.status, CliStatusKind::SidecarMissing);
+        assert!(
+            mismatch_res
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("version mismatch"),
+            "expected version mismatch message, got {:?}",
+            mismatch_res.message
+        );
+        assert!(fs::symlink_metadata(&target_link).is_err());
+        assert!(fs::symlink_metadata(&receipt_path).is_err());
+
+        // 2. Fresh install where pre-checks pass with matching version, then post-install probe fails
+        //    ONLY after the symlink exists -> fails and rolls back ONLY this attempt's link & receipt,
+        //    preserving sibling user commands untouched.
+        fs::create_dir_all(&local_bin).unwrap();
+        let sibling_cmd = create_fake_binary(
+            &local_bin.join("user-sibling"),
+            "#!/bin/sh\necho keep-me\n",
+        );
+        let sibling_bytes = fs::read(&sibling_cmd).unwrap();
+        let flaky_fresh_sidecar = create_fake_binary(
+            &root.join("usr/bin/flaky-fresh-sidecar"),
+            &format!(
+                "#!/bin/sh\nif [ -L '{}' ]; then\n  exit 1\nfi\nprintf '{EXPECTED_BUNDLED_CLI_VERSION}\\n'\n",
+                target_link.display()
+            ),
+        );
+        let fresh_fail = install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            Some(&flaky_fresh_sidecar),
+            &path_dirs,
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            CliInstallOptions::default(),
+            false,
+            |_| panic!("Linux install must not elevate"),
+        );
+        assert_eq!(fresh_fail.outcome, CliActionOutcomeKind::SidecarMissing);
+        assert!(
+            fs::symlink_metadata(&target_link).is_err(),
+            "failed post-install fresh attempt must roll back newly created symlink"
+        );
+        assert!(
+            fs::symlink_metadata(&receipt_path).is_err(),
+            "failed post-install fresh attempt must roll back newly created receipt"
+        );
+        assert_eq!(
+            fs::read(&sibling_cmd).unwrap(),
+            sibling_bytes,
+            "sibling user command must be preserved untouched"
+        );
+
+        // 3. Normal fresh install with matching build version succeeds cleanly.
+        let good_sidecar = create_fake_binary(
+            &root.join("usr/bin/alibai-sidecar"),
+            &format!("#!/bin/sh\nprintf '{EXPECTED_BUNDLED_CLI_VERSION}\\n'\n"),
+        );
+        let ok_install = install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            Some(&good_sidecar),
+            &path_dirs,
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            CliInstallOptions::default(),
+            false,
+            |_| panic!("Linux install must not elevate"),
+        );
+        assert_eq!(ok_install.outcome, CliActionOutcomeKind::Installed);
+        assert_eq!(ok_install.status.status, CliStatusKind::InstalledBundled);
+        assert_eq!(
+            ok_install.status.active_version.as_deref(),
+            Some(EXPECTED_BUNDLED_CLI_VERSION)
+        );
+        assert!(receipt_path.is_file());
+        let saved_good_receipt = fs::read(&receipt_path).unwrap();
+
+        // 4. Repair/reinstall where pre-checks pass then post-install verification fails ->
+        //    fails and restores the prior symlink & prior receipt byte-for-byte!
+        let prior_broken_target = root.join("opt/old-alibai/alibai-sidecar");
+        replace_symlink_atomic(&prior_broken_target, &target_link).unwrap();
+        let flaky_repair_sidecar = create_fake_binary(
+            &root.join("usr/bin/flaky-repair-sidecar"),
+            &format!(
+                "#!/bin/sh\ncur=\"$(readlink '{}' 2>/dev/null || true)\"\nif [ \"$cur\" = '{}' ]; then\n  printf '0.9.9\\n'\n  exit 0\nfi\nprintf '{EXPECTED_BUNDLED_CLI_VERSION}\\n'\n",
+                target_link.display(),
+                fs::canonicalize(&root.join("usr/bin")).unwrap().join("flaky-repair-sidecar").display()
+            ),
+        );
+        let repair_fail = install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            Some(&flaky_repair_sidecar),
+            &path_dirs,
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            CliInstallOptions {
+                repair_only: true,
+                ..Default::default()
+            },
+            false,
+            |_| panic!("Linux repair must not elevate"),
+        );
+        assert_eq!(repair_fail.outcome, CliActionOutcomeKind::SidecarMissing);
+        assert_eq!(
+            fs::read_link(&target_link).unwrap(),
+            prior_broken_target,
+            "failed repair must restore prior symlink target"
+        );
+        assert_eq!(
+            fs::read(&receipt_path).unwrap(),
+            saved_good_receipt,
+            "failed repair must restore prior receipt byte-for-byte"
+        );
+
+        // 5. Subsequent repair with matching build version succeeds cleanly!
+        let ok_repair = install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            Some(&good_sidecar),
+            &path_dirs,
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            CliInstallOptions {
+                repair_only: true,
+                ..Default::default()
+            },
+            false,
+            |_| panic!("Linux repair must not elevate"),
+        );
+        assert_eq!(ok_repair.outcome, CliActionOutcomeKind::Repaired);
+        assert_eq!(ok_repair.status.status, CliStatusKind::InstalledBundled);
+        assert_eq!(
+            fs::canonicalize(&target_link).unwrap(),
+            fs::canonicalize(&good_sidecar).unwrap()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
