@@ -14,6 +14,7 @@ function gitCommand(cwd: string, ...args: string[]) {
     cwd,
     env,
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
     // shortcut: cap each Git read at 32 MiB, stream patches if larger snapshots are needed.
     maxBuffer: readLimit,
   });
@@ -143,6 +144,19 @@ export function committedSourceFile(root: string, sha: string, path: string): Bu
   return gitBytes(gitCommand(root, "cat-file", "blob", `${sha}:${path}`));
 }
 
+function normalizeWindowsPathPrefix(value: string): string {
+  return value.replace(/^\\\\\?\\/, "").replaceAll("/", "\\").toLowerCase();
+}
+
+function isWithinRootPrefix(resolved: Buffer, rootPrefix: Buffer): boolean {
+  if (process.platform === "win32") {
+    const resolvedNorm = normalizeWindowsPathPrefix(resolved.toString("utf8"));
+    const rootNorm = normalizeWindowsPathPrefix(rootPrefix.toString("utf8"));
+    return resolvedNorm.startsWith(rootNorm);
+  }
+  return resolved.subarray(0, rootPrefix.length).equals(rootPrefix);
+}
+
 function untrackedDigest(file: Buffer, rootPrefix: Buffer) {
   const entry = lstatSync(file);
   if (entry.isSymbolicLink()) {
@@ -151,8 +165,8 @@ function untrackedDigest(file: Buffer, rootPrefix: Buffer) {
   // Git lists paths below the root. Check that parent links haven't redirected a file outside it.
   if (!entry.isFile()) return null;
   const resolved = realpathSync.native(file, { encoding: "buffer" });
-  if (!resolved.subarray(0, rootPrefix.length).equals(rootPrefix)) return null;
-  const fd = openSync(resolved, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  if (!isWithinRootPrefix(resolved, rootPrefix)) return null;
+  const fd = openSync(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino || stat.size > readLimit) return null;
@@ -172,11 +186,12 @@ function untrackedDigest(file: Buffer, rootPrefix: Buffer) {
 }
 
 function snapshotDigest(root: string, headSha: string, untracked: Buffer[]): string | null {
+  const nullOrderFile = process.platform === "win32" ? "-ONUL" : "-O/dev/null";
   const diff = (...revisions: string[]) => gitBytes(gitCommand(root, "--no-optional-locks",
     "-c", "core.quotePath=true", "-c", "core.bigFileThreshold=512m", "-c", "diff.suppressBlankEmpty=false",
     "-c", "diff.mnemonicPrefix=false", "-c", "diff.noprefix=false",
     "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--no-relative",
-    "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", "-O/dev/null",
+    "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", nullOrderFile,
     "--diff-algorithm=myers", "--unified=3", "--inter-hunk-context=0", "--indent-heuristic", ...revisions,
     "--", ":(top,exclude,literal).alibai"));
   const staged = diff("--cached", headSha);
@@ -190,7 +205,10 @@ function snapshotDigest(root: string, headSha: string, untracked: Buffer[]): str
       const realRoot = realpathSync(root);
       const rootPrefix = Buffer.from(realRoot.endsWith(sep) ? realRoot : realRoot + sep);
       for (const path of untracked.sort(Buffer.compare)) {
-        const file = untrackedDigest(Buffer.concat([rootPrefix, path]), rootPrefix);
+        const candidatePath = process.platform === "win32"
+          ? Buffer.from(resolve(realRoot, path.toString("utf8")))
+          : Buffer.concat([rootPrefix, path]);
+        const file = untrackedDigest(candidatePath, rootPrefix);
         if (!file) return null;
         hash.update(`${file.kind}${path.length}\n`).update(path).update(file.digest);
       }

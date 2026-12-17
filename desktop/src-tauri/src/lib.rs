@@ -93,6 +93,7 @@ pub struct AccessibilityPayload {
 #[serde(rename_all = "camelCase")]
 pub struct DesktopStateSnapshot {
     pub app_version: String,
+    pub platform: String,
     pub onboarding_completed: bool,
     pub onboarding_skipped: bool,
     pub should_show_onboarding: bool,
@@ -101,6 +102,7 @@ pub struct DesktopStateSnapshot {
     pub runs_table_columns: Option<RunsTableColumns>,
     pub reduce_transparency: bool,
     pub desktop_session_token: String,
+    pub cli_link_path: String,
     pub pending_settings: Option<OpenSettingsPayload>,
 }
 
@@ -111,6 +113,7 @@ fn build_desktop_state_snapshot(
 ) -> DesktopStateSnapshot {
     DesktopStateSnapshot {
         app_version: app.package_info().version.to_string(),
+        platform: std::env::consts::OS.to_owned(),
         onboarding_completed: prefs.onboarding_completed,
         onboarding_skipped: prefs.onboarding_skipped,
         should_show_onboarding: prefs.should_show_onboarding(),
@@ -119,6 +122,9 @@ fn build_desktop_state_snapshot(
         runs_table_columns: prefs.runs_table_columns.clone(),
         reduce_transparency: macos_reduce_transparency(),
         desktop_session_token: app.state::<DesktopSessionToken>().0.clone(),
+        cli_link_path: cli_install::configured_target_link_path()
+            .display()
+            .to_string(),
         pending_settings,
     }
 }
@@ -883,8 +889,26 @@ fn configured_port() -> u16 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
+pub fn maybe_run_windows_uninstall_cli_cleanup_from_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    if !cli_install::args_request_windows_uninstall_cli_cleanup(args) {
+        return false;
+    }
+    let _ = cli_install::windows_cli::uninstall_current_windows_cli_for_app_uninstall();
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if maybe_run_windows_uninstall_cli_cleanup_from_args(std::env::args_os()) {
+        return;
+    }
+
     let mut builder = tauri::Builder::default();
 
     // Per Tauri 2 guidelines, single-instance must be registered first so secondary
@@ -1332,5 +1356,25 @@ mod origin_tests {
             "/tmp/report.html",
         )
         .is_ok());
+    }
+
+    #[test]
+    fn desktop_state_snapshot_serializes_platform() {
+        let snapshot = DesktopStateSnapshot {
+            app_version: "0.2.2".to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            onboarding_completed: false,
+            onboarding_skipped: false,
+            should_show_onboarding: true,
+            auto_check_updates: true,
+            language: Some("en".to_owned()),
+            runs_table_columns: None,
+            reduce_transparency: false,
+            desktop_session_token: "token".to_owned(),
+            cli_link_path: "/usr/local/bin/alibai".to_owned(),
+            pending_settings: None,
+        };
+        let value = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        assert_eq!(value["platform"].as_str(), Some(std::env::consts::OS));
     }
 }

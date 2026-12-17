@@ -102,23 +102,56 @@ function resolveAssetsDir(explicitAssets) {
   return dir;
 }
 
+function buildIsolatedEnv(baseEnv, { homeDir, localAppData, appData, dataDir, configDir, assetsDir, sessionToken }) {
+  const env = {
+    ...baseEnv,
+    HOME: homeDir,
+    ALIBAI_DATA_DIR: dataDir,
+    ALIBAI_CONFIG_DIR: configDir,
+  };
+  if (process.platform === "win32") {
+    env.USERPROFILE = homeDir;
+    env.LOCALAPPDATA = localAppData;
+    env.APPDATA = appData;
+  }
+  if (assetsDir) {
+    env.ALIBAI_ASSETS_DIR = resolve(assetsDir);
+  } else {
+    delete env.ALIBAI_ASSETS_DIR;
+  }
+  if (sessionToken) {
+    env.ALIBAI_DESKTOP_SESSION_TOKEN = sessionToken;
+  }
+  return env;
+}
+
 function runCli(command, args, { cwd, env }) {
-  return execFileSync(command, args, {
+  const isWindowsCmd = process.platform === "win32" && /\.cmd$/i.test(command);
+  const execBin = isWindowsCmd ? process.env.ComSpec || "cmd.exe" : command;
+  const execArgs = isWindowsCmd ? ["/d", "/s", "/c", command, ...args] : args;
+  return execFileSync(execBin, execArgs, {
     cwd,
     env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   });
 }
 
 async function verifySymlinkedCli(sidecarBin, { tempRoot, samplePath, sample, pkgVersion, explicitAssets }) {
   const binDir = join(tempRoot, "bin");
+  const cliHomeDir = join(tempRoot, "cli-home");
+  const cliLocalAppData = join(tempRoot, "cli-local-app-data");
+  const cliAppData = join(tempRoot, "cli-app-data");
   const cliRepo = join(tempRoot, "cli-repo");
   const cliDataDir = join(tempRoot, "cli-data");
   const cliConfigDir = join(tempRoot, "cli-config");
   const legacyDir = join(tempRoot, "legacy-runs");
   await Promise.all([
     mkdir(binDir, { recursive: true }),
+    mkdir(cliHomeDir, { recursive: true }),
+    mkdir(cliLocalAppData, { recursive: true }),
+    mkdir(cliAppData, { recursive: true }),
     mkdir(cliRepo, { recursive: true }),
     mkdir(cliDataDir, { recursive: true }),
     mkdir(cliConfigDir, { recursive: true }),
@@ -126,15 +159,33 @@ async function verifySymlinkedCli(sidecarBin, { tempRoot, samplePath, sample, pk
   ]);
 
   const symlinkPath = join(binDir, process.platform === "win32" ? "alibai.exe" : "alibai");
-  await symlink(sidecarBin, symlinkPath);
+  let cliEntrypoint = symlinkPath;
+  let serveEntrypoint = symlinkPath;
+  try {
+    await symlink(sidecarBin, symlinkPath);
+  } catch (error) {
+    if (process.platform === "win32" && (error?.code === "EPERM" || error?.code === "EACCES")) {
+      // Standard non-admin Windows without Developer Mode cannot create file symlinks.
+      // Verify CLI invocation via a .cmd shim and direct sidecar spawn for stdin-EOF shutdown.
+      const shimPath = join(binDir, "alibai.cmd");
+      const escapedSidecar = sidecarBin.replaceAll('"', '""');
+      await writeFile(shimPath, `@echo off\r\n"${escapedSidecar}" %*\r\n`, "utf8");
+      cliEntrypoint = shimPath;
+      serveEntrypoint = sidecarBin;
+    } else {
+      throw error;
+    }
+  }
 
   // Build an environment explicitly WITHOUT ALIBAI_ASSETS_DIR unless the caller passed --assets.
-  const cliEnv = { ...process.env, ALIBAI_DATA_DIR: cliDataDir, ALIBAI_CONFIG_DIR: cliConfigDir };
-  if (explicitAssets) {
-    cliEnv.ALIBAI_ASSETS_DIR = resolve(explicitAssets);
-  } else {
-    delete cliEnv.ALIBAI_ASSETS_DIR;
-  }
+  const cliEnv = buildIsolatedEnv(process.env, {
+    homeDir: cliHomeDir,
+    localAppData: cliLocalAppData,
+    appData: cliAppData,
+    dataDir: cliDataDir,
+    configDir: cliConfigDir,
+    assetsDir: explicitAssets,
+  });
 
   // Initialize a minimal git repo for run start / check / run end / skill install --project.
   runCli("git", ["init", "-q"], { cwd: cliRepo, env: cliEnv });
@@ -145,23 +196,23 @@ async function verifySymlinkedCli(sidecarBin, { tempRoot, samplePath, sample, pk
   runCli("git", ["commit", "-q", "-m", "initial"], { cwd: cliRepo, env: cliEnv });
 
   // 1. --version & --help
-  assert.equal(runCli(symlinkPath, ["--version"], { cwd: cliRepo, env: cliEnv }).trim(), pkgVersion);
-  const versionJson = JSON.parse(runCli(symlinkPath, ["--version", "--json"], { cwd: cliRepo, env: cliEnv }));
+  assert.equal(runCli(cliEntrypoint, ["--version"], { cwd: cliRepo, env: cliEnv }).trim(), pkgVersion);
+  const versionJson = JSON.parse(runCli(cliEntrypoint, ["--version", "--json"], { cwd: cliRepo, env: cliEnv }));
   assert.equal(versionJson.version, pkgVersion);
-  assert.match(runCli(symlinkPath, ["--help"], { cwd: cliRepo, env: cliEnv }), /^Usage/);
+  assert.match(runCli(cliEntrypoint, ["--help"], { cwd: cliRepo, env: cliEnv }), /^Usage/);
 
   // 2. skill path & skill install --agent antigravity --project
-  const skillFile = runCli(symlinkPath, ["skill", "path"], { cwd: cliRepo, env: cliEnv }).trim();
+  const skillFile = runCli(cliEntrypoint, ["skill", "path"], { cwd: cliRepo, env: cliEnv }).trim();
   assert.ok(
     skillFile.endsWith(join("skills", "alibai", "SKILL.md")) && existsSync(skillFile),
     `Expected existing bundled SKILL.md, got: ${skillFile}`,
   );
   assert.ok(
-    /[\\/](?:Resources|resources)[\\/]skills[\\/]alibai[\\/]SKILL\.md$/.test(skillFile),
+    /[\\/](?:Resources|resources|lib[\\/](?:Alibai|alibai-desktop))[\\/]skills[\\/]alibai[\\/]SKILL\.md$/.test(skillFile),
     `Expected bundled resources SKILL.md (not repo checkout), got: ${skillFile}`,
   );
   const skillInstall = JSON.parse(
-    runCli(symlinkPath, ["skill", "install", "--agent", "antigravity", "--project", "--json"], {
+    runCli(cliEntrypoint, ["skill", "install", "--agent", "antigravity", "--project", "--json"], {
       cwd: cliRepo,
       env: cliEnv,
     }),
@@ -171,12 +222,12 @@ async function verifySymlinkedCli(sidecarBin, { tempRoot, samplePath, sample, pk
   assert.ok(existsSync(join(cliRepo, ".agents", "skills", "alibai", "SKILL.md")));
 
   // 3. devices --json
-  const devices = JSON.parse(runCli(symlinkPath, ["devices", "--json"], { cwd: cliRepo, env: cliEnv }));
+  const devices = JSON.parse(runCli(cliEntrypoint, ["devices", "--json"], { cwd: cliRepo, env: cliEnv }));
   assert.ok(Array.isArray(devices.targets));
 
   // 4. run start -> check -> run end -> list --json
   const started = JSON.parse(
-    runCli(symlinkPath, ["run", "start", "--title", "Sidecar CLI check", "--platform", "web", "--json"], {
+    runCli(cliEntrypoint, ["run", "start", "--title", "Sidecar CLI check", "--platform", "web", "--json"], {
       cwd: cliRepo,
       env: cliEnv,
     }),
@@ -184,7 +235,7 @@ async function verifySymlinkedCli(sidecarBin, { tempRoot, samplePath, sample, pk
   assert.ok(started.id && existsSync(started.path));
 
   runCli(
-    symlinkPath,
+    cliEntrypoint,
     [
       "check",
       "--run",
@@ -207,12 +258,12 @@ async function verifySymlinkedCli(sidecarBin, { tempRoot, samplePath, sample, pk
   );
 
   runCli(
-    symlinkPath,
+    cliEntrypoint,
     ["run", "end", "--run", started.id, "--verdict", "pass", "--summary", "All CLI checks passed", "--json"],
     { cwd: cliRepo, env: cliEnv },
   );
 
-  const listed = JSON.parse(runCli(symlinkPath, ["list", "--json"], { cwd: cliRepo, env: cliEnv }));
+  const listed = JSON.parse(runCli(cliEntrypoint, ["list", "--json"], { cwd: cliRepo, env: cliEnv }));
   assert.equal(listed.runs.length, 1);
   assert.equal(listed.runs[0].id, started.id);
   assert.equal(listed.runs[0].verdict, "pass");
@@ -220,19 +271,20 @@ async function verifySymlinkedCli(sidecarBin, { tempRoot, samplePath, sample, pk
   // 5. runs import --from <dir> --json
   await cp(samplePath, join(legacyDir, sample.id), { recursive: true });
   const imported = JSON.parse(
-    runCli(symlinkPath, ["runs", "import", "--from", legacyDir, "--json"], { cwd: cliRepo, env: cliEnv }),
+    runCli(cliEntrypoint, ["runs", "import", "--from", legacyDir, "--json"], { cwd: cliRepo, env: cliEnv }),
   );
   assert.equal(imported.imported.length, 1);
   assert.equal(imported.imported[0].id, sample.id);
 
-  // 6. serve --port 0 --no-browser --json via symlink WITHOUT ALIBAI_ASSETS_DIR
+  // 6. serve --port 0 --no-browser --json via symlink/direct sidecar WITHOUT ALIBAI_ASSETS_DIR
   let serveChild;
   let serveStderr = "";
   try {
-    serveChild = spawn(symlinkPath, ["serve", "--port", "0", "--no-browser", "--json"], {
+    serveChild = spawn(serveEntrypoint, ["serve", "--port", "0", "--no-browser", "--json"], {
       cwd: cliRepo,
       env: cliEnv,
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
     });
     serveChild.stderr.setEncoding("utf8").on("data", (chunk) => {
       serveStderr += chunk;
@@ -325,6 +377,8 @@ async function main() {
 
   const tempRoot = await mkdtemp(join(tmpdir(), "alibai-sidecar-test-"));
   const homeDir = join(tempRoot, "home");
+  const localAppDataDir = join(tempRoot, "local-app-data");
+  const appDataDir = join(tempRoot, "app-data");
   const dataDir = join(tempRoot, "data");
   const configDir = join(tempRoot, "config");
   const runDir = join(dataDir, "runs", sample.id);
@@ -333,21 +387,25 @@ async function main() {
   let stderr = "";
   try {
     await mkdir(join(homeDir, ".claude"), { recursive: true });
+    await mkdir(localAppDataDir, { recursive: true });
+    await mkdir(appDataDir, { recursive: true });
     await mkdir(configDir, { recursive: true });
     await cp(samplePath, runDir, { recursive: true });
 
     const desktopSessionToken = randomBytes(32).toString("hex");
     child = spawn(sidecarBin, ["serve", "--port", "0", "--no-browser", "--json"], {
       cwd: tempRoot,
-      env: {
-        ...process.env,
-        HOME: homeDir,
-        ALIBAI_ASSETS_DIR: assetsDir,
-        ALIBAI_DATA_DIR: dataDir,
-        ALIBAI_CONFIG_DIR: configDir,
-        ALIBAI_DESKTOP_SESSION_TOKEN: desktopSessionToken,
-      },
+      env: buildIsolatedEnv(process.env, {
+        homeDir,
+        localAppData: localAppDataDir,
+        appData: appDataDir,
+        dataDir,
+        configDir,
+        assetsDir,
+        sessionToken: desktopSessionToken,
+      }),
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
     });
     child.stderr.setEncoding("utf8").on("data", (chunk) => {
       stderr += chunk;
