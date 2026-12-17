@@ -96,18 +96,6 @@ fn cli_menu_label(
     }
 }
 
-fn cli_uses_default_user_bin_for_tray(link_path: &str) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        crate::cli_install::is_default_linux_user_cli_link(Path::new(link_path))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = link_path;
-        false
-    }
-}
-
 #[derive(Default)]
 pub struct TrayMenuState(pub Mutex<Option<TrayMenuSnapshot>>);
 
@@ -393,7 +381,7 @@ pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         launch_at_login: autostart_is_enabled(app),
         cli_status: cli.status,
         cli_in_path: cli.in_path,
-        cli_uses_default_user_bin: cli_uses_default_user_bin_for_tray(&cli.link_path),
+        cli_uses_default_user_bin: cli.uses_default_user_bin,
     };
     let menu = build_menu(app, &snapshot)?;
 
@@ -455,7 +443,7 @@ fn refresh_tray_menu<R: Runtime>(
         launch_at_login: autostart_override.unwrap_or_else(|| autostart_is_enabled(app)),
         cli_status: cli.status,
         cli_in_path: cli.in_path,
-        cli_uses_default_user_bin: cli_uses_default_user_bin_for_tray(&cli.link_path),
+        cli_uses_default_user_bin: cli.uses_default_user_bin,
     };
 
     if let Ok(guard) = app.state::<TrayMenuState>().0.lock() {
@@ -739,6 +727,91 @@ mod tests {
                 cli_menu_label(CliStatusKind::InstalledStandalone, false, false),
                 "CLI: Installed (Add to PATH)"
             );
+
+            // Verify tray label reflects real HOME-based CliStatus.uses_default_user_bin:
+            // (1) HOME under /tmp/... with <tmp_home>/.local/bin/alibai -> Re-login needed
+            // (2) Custom link looking like another user's home (/home/bob/.local/bin/alibai,
+            //     /var/home/other/.local/bin/alibai) under a different HOME -> Add to PATH
+            let tmp_root = std::env::temp_dir().join(format!(
+                "alibai-tray-home-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let tmp_home = tmp_root.join("custom-tmp-home");
+            let tmp_local_bin = tmp_home.join(".local/bin");
+            let sidecar_dir = tmp_root.join("usr/bin");
+            let sidecar = sidecar_dir.join("alibai-sidecar");
+            fs::create_dir_all(&tmp_local_bin).unwrap();
+            fs::create_dir_all(&sidecar_dir).unwrap();
+            fs::write(&sidecar, "#!/bin/sh\nprintf '0.10.0\\n'\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let default_link = tmp_local_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar, &default_link).unwrap();
+            let default_status = crate::cli_install::inspect_cli_status_with_context(
+                &default_link,
+                Some(&sidecar),
+                &[],
+                &[],
+                Some(&tmp_home),
+                false,
+                false,
+            );
+            assert_eq!(default_status.status, CliStatusKind::InstalledBundled);
+            assert!(!default_status.in_path);
+            assert!(
+                default_status.uses_default_user_bin,
+                "HOME under /tmp/... with <home>/.local/bin/alibai must set uses_default_user_bin=true"
+            );
+            assert_eq!(
+                cli_menu_label(
+                    default_status.status,
+                    default_status.in_path,
+                    default_status.uses_default_user_bin,
+                ),
+                "CLI: Installed (Re-login needed)"
+            );
+
+            let alice_home = tmp_root.join("home/alice");
+            for other_dir in [
+                tmp_root.join("home/bob/.local/bin"),
+                tmp_root.join("var/home/other/.local/bin"),
+            ] {
+                fs::create_dir_all(&other_dir).unwrap();
+                let other_link = other_dir.join("alibai");
+                std::os::unix::fs::symlink(&sidecar, &other_link).unwrap();
+                let other_status = crate::cli_install::inspect_cli_status_with_context(
+                    &other_link,
+                    Some(&sidecar),
+                    &[],
+                    &[],
+                    Some(&alice_home),
+                    false,
+                    false,
+                );
+                assert_eq!(other_status.status, CliStatusKind::InstalledBundled);
+                assert!(!other_status.in_path);
+                assert!(
+                    !other_status.uses_default_user_bin,
+                    "custom link {} under HOME {} must set uses_default_user_bin=false",
+                    other_link.display(),
+                    alice_home.display()
+                );
+                assert_eq!(
+                    cli_menu_label(
+                        other_status.status,
+                        other_status.in_path,
+                        other_status.uses_default_user_bin,
+                    ),
+                    "CLI: Installed (Add to PATH)"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&tmp_root);
         }
         #[cfg(not(target_os = "linux"))]
         {

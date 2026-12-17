@@ -551,6 +551,7 @@ pub struct CliStatus {
     pub user_scope_available: bool,
     pub user_scope_link_path: Option<String>,
     pub in_path: bool,
+    pub uses_default_user_bin: bool,
     pub manual_install_command: String,
     pub npm_uninstall_command: String,
     pub error: Option<String>,
@@ -2955,10 +2956,16 @@ pub(crate) fn is_default_linux_user_cli_link_for_home(
     paths_refer_to_same_slot(link_path, &bin_dir.join("alibai"))
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn is_default_linux_user_cli_link(link_path: &Path) -> bool {
-    let home = current_home_dir();
-    is_default_linux_user_cli_link_for_home(link_path, home.as_deref())
+fn linux_uses_default_user_bin(link_path: &Path, home: Option<&Path>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        is_default_linux_user_cli_link_for_home(link_path, home)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (link_path, home);
+        false
+    }
 }
 
 pub fn configured_target_link_path_from(
@@ -3107,20 +3114,23 @@ fn validate_bundled_sidecar_with_timeout_and_expected_version(
     if !require_version_probe {
         return Ok((canonical, None));
     }
+    if let Some(expected) = expected_version {
+        return match run_cli_version_probe_raw_with_timeout(&canonical, probe_timeout) {
+            Some(raw) if raw == expected => Ok((canonical, Some(raw))),
+            Some(raw) => Err(format!(
+                "Bundled sidecar version mismatch at {}: got '{}', expected '{}'",
+                canonical.display(),
+                raw,
+                expected,
+            )),
+            None => Err(format!(
+                "Bundled sidecar failed executable version check: {}",
+                canonical.display()
+            )),
+        };
+    }
     match probe_cli_version_with_timeout(&canonical, probe_timeout) {
-        Some(version) => {
-            if let Some(expected) = expected_version {
-                if version != expected {
-                    return Err(format!(
-                        "Bundled sidecar version mismatch at {}: got {}, expected {}",
-                        canonical.display(),
-                        version,
-                        expected,
-                    ));
-                }
-            }
-            Ok((canonical, Some(version)))
-        }
+        Some(version) => Ok((canonical, Some(version))),
         None => Err(format!(
             "Bundled sidecar failed executable version check: {}",
             canonical.display()
@@ -3345,7 +3355,7 @@ pub fn is_legacy_outdated_version(version: Option<&str>) -> bool {
     (major, minor) < (0, 10)
 }
 
-pub(crate) fn probe_cli_version_with_timeout(binary: &Path, timeout: Duration) -> Option<String> {
+fn run_cli_version_probe_raw_with_timeout(binary: &Path, timeout: Duration) -> Option<String> {
     if !is_executable_file(binary) {
         return None;
     }
@@ -3370,9 +3380,7 @@ pub(crate) fn probe_cli_version_with_timeout(binary: &Path, timeout: Duration) -
                     return None;
                 }
                 let output = child.wait_with_output().ok()?;
-                let text = String::from_utf8_lossy(&output.stdout);
-                let (maj, min, pat) = parse_semver_tuple(&text)?;
-                return Some(format!("{maj}.{min}.{pat}"));
+                return Some(String::from_utf8_lossy(&output.stdout).trim().to_owned());
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -3385,6 +3393,12 @@ pub(crate) fn probe_cli_version_with_timeout(binary: &Path, timeout: Duration) -
             Err(_) => return None,
         }
     }
+}
+
+pub(crate) fn probe_cli_version_with_timeout(binary: &Path, timeout: Duration) -> Option<String> {
+    let text = run_cli_version_probe_raw_with_timeout(binary, timeout)?;
+    let (maj, min, pat) = parse_semver_tuple(&text)?;
+    Some(format!("{maj}.{min}.{pat}"))
 }
 
 pub(crate) fn probe_cli_version(binary: &Path) -> Option<String> {
@@ -3651,6 +3665,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
                     user_scope_available: user_scope_link.is_some(),
                     user_scope_link_path: user_scope_link.map(|p| p.display().to_string()),
                     in_path: link_parent_in_path_dirs(target_link, path_dirs),
+                    uses_default_user_bin: linux_uses_default_user_bin(target_link, home),
                     manual_install_command: format_manual_install_command(
                         target_link,
                         Path::new(default_bundled_sidecar_hint()),
@@ -3765,6 +3780,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
             user_scope_available: false,
             user_scope_link_path: None,
             in_path: link_parent_in_path_dirs(&candidate, path_dirs),
+            uses_default_user_bin: linux_uses_default_user_bin(&candidate, home),
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -3853,6 +3869,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
             user_scope_available: false,
             user_scope_link_path: None,
             in_path: link_parent_in_path_dirs(&existing_ours, path_dirs),
+            uses_default_user_bin: linux_uses_default_user_bin(&existing_ours, home),
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -3915,6 +3932,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
                 user_scope_available: false,
                 user_scope_link_path: None,
                 in_path: link_parent_in_path_dirs(target_link, path_dirs),
+                uses_default_user_bin: linux_uses_default_user_bin(target_link, home),
                 manual_install_command: format_manual_install_command_with_force(
                     target_link,
                     &sidecar_canonical,
@@ -3949,6 +3967,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
                 user_scope_available: false,
                 user_scope_link_path: None,
                 in_path: link_parent_in_path_dirs(target_link, path_dirs),
+                uses_default_user_bin: linux_uses_default_user_bin(target_link, home),
                 manual_install_command: format_manual_install_command_with_force(
                     target_link,
                     &sidecar_canonical,
@@ -4004,6 +4023,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
             user_scope_available: false,
             user_scope_link_path: None,
             in_path: link_parent_in_path_dirs(target_link, path_dirs),
+            uses_default_user_bin: linux_uses_default_user_bin(target_link, home),
             manual_install_command: format_manual_install_command_with_force(
                 target_link,
                 &sidecar_canonical,
@@ -4038,6 +4058,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
         user_scope_available,
         user_scope_link_path,
         in_path: link_parent_in_path_dirs(target_link, path_dirs),
+        uses_default_user_bin: linux_uses_default_user_bin(target_link, home),
         manual_install_command: format_manual_install_command(target_link, &sidecar_canonical),
         npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
         error: None,
@@ -5678,6 +5699,12 @@ fn linux_post_install_verified(
         && updated.active_version.as_deref() == Some(expected_version)
         && updated.bundled_version.as_deref() == Some(expected_version)
         && updated.error.is_none()
+        && run_cli_version_probe_raw_with_timeout(
+            link_path,
+            bundled_sidecar_version_probe_timeout(),
+        )
+        .as_deref()
+            == Some(expected_version)
 }
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
@@ -10506,6 +10533,7 @@ pub(crate) mod windows_cli {
                         user_scope_available: false,
                         user_scope_link_path: None,
                         in_path,
+                        uses_default_user_bin: false,
                         manual_install_command: format_windows_manual_install_command(
                             target_shim,
                             Path::new(r"alibai-sidecar.exe"),
@@ -10559,6 +10587,7 @@ pub(crate) mod windows_cli {
                 user_scope_available: false,
                 user_scope_link_path: None,
                 in_path,
+                uses_default_user_bin: false,
                 manual_install_command: manual_cmd,
                 npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                 error: Some(format!(
@@ -10611,6 +10640,7 @@ pub(crate) mod windows_cli {
                     user_scope_available: false,
                     user_scope_link_path: None,
                     in_path,
+                    uses_default_user_bin: false,
                     manual_install_command: manual_cmd,
                     npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                     error: Some(format!(
@@ -10643,6 +10673,7 @@ pub(crate) mod windows_cli {
                     user_scope_available: false,
                     user_scope_link_path: None,
                     in_path,
+                    uses_default_user_bin: false,
                     manual_install_command: manual_cmd,
                     npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                     error: Some(format!("Unable to read CLI launcher: {reason}")),
@@ -10699,6 +10730,7 @@ pub(crate) mod windows_cli {
                 user_scope_available: false,
                 user_scope_link_path: None,
                 in_path,
+                uses_default_user_bin: false,
                 manual_install_command: manual_cmd,
                 npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                 error: Some(format!(
@@ -10745,6 +10777,7 @@ pub(crate) mod windows_cli {
                         user_scope_available: false,
                         user_scope_link_path: None,
                         in_path: true,
+                        uses_default_user_bin: false,
                         manual_install_command: manual_cmd,
                         npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                         error: None,
@@ -10785,6 +10818,7 @@ pub(crate) mod windows_cli {
                     user_scope_available: false,
                     user_scope_link_path: None,
                     in_path,
+                    uses_default_user_bin: false,
                     manual_install_command: manual_cmd,
                     npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                     error: Some(reason),
@@ -10814,6 +10848,7 @@ pub(crate) mod windows_cli {
                 user_scope_available: false,
                 user_scope_link_path: None,
                 in_path,
+                uses_default_user_bin: false,
                 manual_install_command: manual_cmd,
                 npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                 error: Some(format!(
@@ -10846,6 +10881,7 @@ pub(crate) mod windows_cli {
                         user_scope_available: false,
                         user_scope_link_path: None,
                         in_path,
+                        uses_default_user_bin: false,
                         manual_install_command: manual_cmd,
                         npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                         error: Some(
@@ -10878,6 +10914,7 @@ pub(crate) mod windows_cli {
                     user_scope_available: false,
                     user_scope_link_path: None,
                     in_path,
+                    uses_default_user_bin: false,
                     manual_install_command: manual_cmd,
                     npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                     error: path_read_error,
@@ -12327,7 +12364,8 @@ mod tests {
         fs::create_dir_all(&local_bin).unwrap();
         let expected = expected_bundled_cli_version();
 
-        // 1. Default Linux user-scope bin classification helper distinguishes ~/.local/bin vs custom dir.
+        // 1. Default Linux user-scope bin classification helper distinguishes real HOME/.local/bin vs custom dir,
+        //    including non-standard HOME under /tmp/... and other-user-home lookalikes.
         assert!(is_default_linux_user_cli_link_for_home(
             &local_bin.join("alibai"),
             Some(&fake_home)
@@ -12336,24 +12374,54 @@ mod tests {
             &fake_home.join("custom-bin/alibai"),
             Some(&fake_home)
         ));
+        assert!(!is_default_linux_user_cli_link_for_home(
+            Path::new("/home/bob/.local/bin/alibai"),
+            Some(Path::new("/home/alice"))
+        ));
+        assert!(!is_default_linux_user_cli_link_for_home(
+            Path::new("/var/home/other/.local/bin/alibai"),
+            Some(Path::new("/home/alice"))
+        ));
 
-        // 2. Mismatched version exiting 0 is rejected when an expected build version is enforced.
-        let wrong_ver = create_fake_binary(
-            &root.join("wrong-ver-sidecar"),
-            "#!/bin/sh\nprintf '0.9.9\\n'\n",
+        // 2. Strict exact trimmed-stdout match rejects suffixes/prefixes/extra tokens exiting 0
+        //    while general looser probe_cli_version preserves existing semver extraction.
+        for (idx, bad_stdout) in [
+            "0.9.9",
+            &format!("{expected}-"),
+            &format!("{expected}-beta.1"),
+            &format!("v{expected}"),
+            &format!("{expected} extra"),
+            &format!("{expected}\nsecond-line"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bad_bin = create_fake_binary(
+                &root.join(format!("bad-ver-sidecar-{idx}")),
+                &format!("#!/bin/sh\nprintf '%s\\n' '{bad_stdout}'\nexit 0\n"),
+            );
+            let mismatch_err = validate_bundled_sidecar_with_timeout_and_expected_version(
+                Some(&bad_bin),
+                true,
+                Duration::from_secs(2),
+                Some(expected),
+            )
+            .expect_err("non-exact version stdout exiting 0 must fail strict bundled validation");
+            assert!(
+                mismatch_err.contains("version mismatch") && mismatch_err.contains(expected),
+                "unexpected mismatch error for '{bad_stdout}': {mismatch_err}"
+            );
+        }
+
+        // General looser probe_cli_version (macOS/Windows/external CLI) remains unchanged.
+        let loose_external = create_fake_binary(
+            &root.join("loose-external-cli"),
+            &format!("#!/bin/sh\nprintf 'alibai v{expected}-beta.1\\n'\nexit 0\n"),
         );
-        let mismatch_err = validate_bundled_sidecar_with_timeout_and_expected_version(
-            Some(&wrong_ver),
-            true,
-            Duration::from_secs(2),
+        assert_eq!(
+            probe_cli_version(&loose_external).as_deref(),
             Some(expected),
-        )
-        .expect_err("mismatched semver exiting 0 must fail validation");
-        assert!(
-            mismatch_err.contains("version mismatch")
-                && mismatch_err.contains("0.9.9")
-                && mismatch_err.contains(expected),
-            "unexpected mismatch error: {mismatch_err}"
+            "general probe_cli_version must preserve looser semver extraction for non-Linux / external CLIs"
         );
 
         let matching_ver = create_fake_binary(
@@ -12557,51 +12625,111 @@ mod tests {
         let global_policy =
             GlobalRootOwnershipPolicy::for_isolated_test(current_effective_uid(), root.clone());
 
-        // 1. Mismatched version exiting 0 cleanly -> fails without creating link or receipt.
-        let wrong_sidecar = create_fake_binary(
-            &root.join("usr/bin/wrong-alibai-sidecar"),
-            "#!/bin/sh\nprintf '9.9.9\\n'\nexit 0\n",
-        );
-        let mismatch_res = install_cli_with_roots_receipt_path_and_runner(
-            &target_link,
-            Some(&wrong_sidecar),
-            &path_dirs,
-            &[],
-            Some(&fake_home),
-            Some(&user_managed),
-            None,
-            &global_policy,
-            None,
-            None,
-            Some(&receipt_path),
-            false,
-            CliInstallOptions::default(),
-            false,
-            |_| panic!("Linux install must not elevate"),
-        );
-        assert_eq!(mismatch_res.outcome, CliActionOutcomeKind::SidecarMissing);
-        assert_eq!(mismatch_res.status.status, CliStatusKind::SidecarMissing);
-        assert!(
-            mismatch_res
-                .message
-                .as_deref()
-                .unwrap_or_default()
-                .contains("version mismatch"),
-            "expected version mismatch message, got {:?}",
-            mismatch_res.message
-        );
-        assert!(fs::symlink_metadata(&target_link).is_err());
-        assert!(fs::symlink_metadata(&receipt_path).is_err());
+        // 1. Mismatched or non-exact version stdout exiting 0 cleanly (9.9.9, 0.10.0-, 0.10.0-beta.1)
+        //    -> fails without creating link or receipt.
+        for (idx, bad_ver) in [
+            "9.9.9".to_owned(),
+            format!("{expected}-"),
+            format!("{expected}-beta.1"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let wrong_sidecar = create_fake_binary(
+                &root.join(format!("usr/bin/wrong-alibai-sidecar-{idx}")),
+                &format!("#!/bin/sh\nprintf '{bad_ver}\\n'\nexit 0\n"),
+            );
+            let mismatch_res = install_cli_with_roots_receipt_path_and_runner(
+                &target_link,
+                Some(&wrong_sidecar),
+                &path_dirs,
+                &[],
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                CliInstallOptions::default(),
+                false,
+                |_| panic!("Linux install must not elevate"),
+            );
+            assert_eq!(mismatch_res.outcome, CliActionOutcomeKind::SidecarMissing);
+            assert_eq!(mismatch_res.status.status, CliStatusKind::SidecarMissing);
+            assert!(
+                mismatch_res
+                    .message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("version mismatch"),
+                "expected version mismatch message for '{bad_ver}', got {:?}",
+                mismatch_res.message
+            );
+            assert!(fs::symlink_metadata(&target_link).is_err());
+            assert!(fs::symlink_metadata(&receipt_path).is_err());
+        }
 
-        // 2. Fresh install where pre-checks pass with matching version, then post-install probe fails
-        //    ONLY after the symlink exists -> rolls back newly created link, NEVER writes a receipt,
-        //    and preserves sibling user commands untouched.
+        // 1b. Post-install MUST execute the installed link path ITSELF (not canonical sidecar path):
+        //     fake bundled script succeeds with exact version when invoked via bundled path,
+        //     but fails (exit 1 or prints 0.10.0-beta.1) when invoked via the created `alibai` symlink!
         fs::create_dir_all(&local_bin).unwrap();
         let sibling_cmd = create_fake_binary(
             &local_bin.join("user-sibling"),
             "#!/bin/sh\necho keep-me\n",
         );
         let sibling_bytes = fs::read(&sibling_cmd).unwrap();
+        for (idx, link_behavior) in [
+            "exit 1".to_owned(),
+            format!("printf '{expected}-beta.1\\n'; exit 0"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let argv0_sidecar = create_fake_binary(
+                &root.join(format!("usr/bin/argv0-sensitive-sidecar-{idx}")),
+                &format!(
+                    "#!/bin/sh\ncase \"$0\" in\n  */alibai) {link_behavior} ;;\n  *) printf '{expected}\\n'; exit 0 ;;\nesac\n"
+                ),
+            );
+            let link_exec_fail = install_cli_with_roots_receipt_path_and_runner(
+                &target_link,
+                Some(&argv0_sidecar),
+                &path_dirs,
+                &[],
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                CliInstallOptions::default(),
+                false,
+                |_| panic!("Linux install must not elevate"),
+            );
+            assert_eq!(
+                link_exec_fail.outcome,
+                CliActionOutcomeKind::Failed,
+                "post-install link-path execution failure must fail install"
+            );
+            assert_eq!(
+                link_exec_fail.status.status,
+                CliStatusKind::NotInstalled,
+                "post-rollback status after failed link execution must be NotInstalled, never InstalledBundled"
+            );
+            assert!(
+                fs::symlink_metadata(&target_link).is_err(),
+                "failed post-install link execution must roll back newly created symlink"
+            );
+            assert!(
+                fs::symlink_metadata(&receipt_path).is_err(),
+                "failed post-install link execution must write no receipt"
+            );
+            assert_eq!(fs::read(&sibling_cmd).unwrap(), sibling_bytes);
+        }
         let flaky_fresh_sidecar = create_fake_binary(
             &root.join("usr/bin/flaky-fresh-sidecar"),
             &format!(
@@ -12763,6 +12891,51 @@ mod tests {
             "unreadable pre-existing receipt contents must remain untouched byte-for-byte"
         );
 
+        // 4c. Repair with argv0-sensitive bundled sidecar (prints exact version directly, fails when
+        //     executed via the repaired `alibai` symlink) -> rolls back prior symlink & preserves receipt!
+        let argv0_repair_sidecar = create_fake_binary(
+            &root.join("usr/bin/argv0-repair-sidecar"),
+            &format!(
+                "#!/bin/sh\ncase \"$0\" in\n  */alibai) printf '{expected}-beta.1\\n'; exit 0 ;;\n  *) printf '{expected}\\n'; exit 0 ;;\nesac\n"
+            ),
+        );
+        let argv0_repair_fail = install_cli_with_roots_receipt_path_and_runner(
+            &target_link,
+            Some(&argv0_repair_sidecar),
+            &path_dirs,
+            &[],
+            Some(&fake_home),
+            Some(&user_managed),
+            None,
+            &global_policy,
+            None,
+            None,
+            Some(&receipt_path),
+            false,
+            CliInstallOptions {
+                repair_only: true,
+                ..Default::default()
+            },
+            false,
+            |_| panic!("Linux repair must not elevate"),
+        );
+        assert_eq!(argv0_repair_fail.outcome, CliActionOutcomeKind::Failed);
+        assert_eq!(
+            argv0_repair_fail.status.status,
+            CliStatusKind::BrokenSymlink,
+            "post-rollback status after failed repair link execution must reflect restored BrokenSymlink"
+        );
+        assert_eq!(
+            fs::read_link(&target_link).unwrap(),
+            prior_broken_target,
+            "failed argv0 repair must restore prior symlink target"
+        );
+        assert_eq!(
+            fs::read(&receipt_path).unwrap(),
+            saved_good_receipt,
+            "failed argv0 repair must leave pre-existing receipt untouched byte-for-byte"
+        );
+
         // 5. Subsequent repair with matching build version succeeds cleanly!
         let ok_repair = install_cli_with_roots_receipt_path_and_runner(
             &target_link,
@@ -12786,10 +12959,52 @@ mod tests {
         );
         assert_eq!(ok_repair.outcome, CliActionOutcomeKind::Repaired);
         assert_eq!(ok_repair.status.status, CliStatusKind::InstalledBundled);
+        assert!(
+            ok_repair.status.uses_default_user_bin,
+            "default <tmp_home>/.local/bin/alibai under /tmp must report uses_default_user_bin=true"
+        );
         assert_eq!(
             fs::canonicalize(&target_link).unwrap(),
             fs::canonicalize(&good_sidecar).unwrap()
         );
+
+        // 6. Real HOME-based uses_default_user_bin distinction for other-user-home lookalikes:
+        //    HOME=/tmp/.../alice with custom links /.../home/bob/.local/bin/alibai and
+        //    /.../var/home/other/.local/bin/alibai must report uses_default_user_bin=false.
+        let alice_home = root.join("home/alice");
+        fs::create_dir_all(&alice_home).unwrap();
+        for lookalike_dir in [
+            root.join("home/bob/.local/bin"),
+            root.join("var/home/other/.local/bin"),
+        ] {
+            let lookalike_link = lookalike_dir.join("alibai");
+            let lookalike_res = install_cli_with_roots_receipt_path_and_runner(
+                &lookalike_link,
+                Some(&good_sidecar),
+                &[],
+                &[],
+                Some(&alice_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                CliInstallOptions::default(),
+                false,
+                |_| panic!("Linux install must not elevate"),
+            );
+            assert_eq!(lookalike_res.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(lookalike_res.status.status, CliStatusKind::InstalledBundled);
+            assert!(!lookalike_res.status.in_path);
+            assert!(
+                !lookalike_res.status.uses_default_user_bin,
+                "custom link {} under HOME {} must report uses_default_user_bin=false",
+                lookalike_link.display(),
+                alice_home.display()
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -607,30 +607,22 @@
       return idx === 0 ? "/" : trimmed.slice(0, idx);
     }
 
-    function isDefaultLinuxUserBinDir(parentDir) {
-      if (!parentDir || typeof parentDir !== "string") return false;
-      const normalized = parentDir.replace(/\/+$/, "");
-      if (normalized === "~/.local/bin") return true;
-      return /^\/(?:(?:var\/)?home\/[^/]+|root)\/\.local\/bin$/.test(normalized);
-    }
-
     function cliLinuxPathGuidance(cli) {
       if (!isLinuxDesktop() || !isAppManagedCliStatus(cli?.status) || cli?.inPath !== false) {
         return null;
       }
       const linkPath = cli?.linkPath || defaultCliLinkPath();
-      const parentDir = linkParentDir(linkPath);
-      if (isDefaultLinuxUserBinDir(parentDir)) {
+      const dir = linkParentDir(linkPath) || linkPath;
+      if (cli?.usesDefaultUserBin === true) {
         return {
           kind: "relogin",
           statusText: t("obCliStatusReloginNeeded"),
           badgeText: t("obCliStatusReloginBadge"),
           title: t("obCliReloginTitle"),
-          desc: t("obCliReloginDesc", { path: linkPath, dir: "~/.local/bin" }),
+          desc: t("obCliReloginDesc", { path: linkPath, dir }),
           toast: t("obCliToastInstalledRelogin", { path: linkPath }),
         };
       }
-      const dir = parentDir || linkPath;
       return {
         kind: "add_to_path",
         statusText: t("obCliStatusPathNeeded"),
