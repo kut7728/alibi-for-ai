@@ -10571,7 +10571,7 @@ test("Linux user-scope CLI onboarding and Settings install cleanly without eleva
       window.__cliInvokes = [];
       window.__linuxCliMode = "not_installed";
       window.__buildLinuxCliStatus = () => {
-        if (window.__linuxCliMode === "installed") {
+        if (window.__linuxCliMode === "installed" || window.__linuxCliMode === "installed_in_path") {
           return {
             status: "installed_bundled",
             linkPath: "/home/ubuntu/.local/bin/alibai",
@@ -10595,7 +10595,7 @@ test("Linux user-scope CLI onboarding and Settings install cleanly without eleva
             isAdminUser: false,
             userScopeAvailable: false,
             userScopeLinkPath: null,
-            inPath: false,
+            inPath: window.__linuxCliMode === "installed_in_path",
             manualInstallCommand: "mkdir -p '/home/ubuntu/.local/bin' && ln -sf '/usr/bin/alibai-sidecar' '/home/ubuntu/.local/bin/alibai'",
             npmUninstallCommand: "npm uninstall -g alibai",
             error: null,
@@ -10673,6 +10673,7 @@ test("Linux user-scope CLI onboarding and Settings install cleanly without eleva
             if (cmd === "get_desktop_state") {
               return {
                 appVersion: "0.2.3",
+                platform: "linux",
                 onboardingCompleted: false,
                 onboardingSkipped: false,
                 shouldShowOnboarding: true,
@@ -10726,6 +10727,7 @@ test("Linux user-scope CLI onboarding and Settings install cleanly without eleva
             if (cmd === "set_onboarding_state") {
               return {
                 appVersion: "0.2.3",
+                platform: "linux",
                 onboardingCompleted: Boolean(args?.completed),
                 onboardingSkipped: Boolean(args?.skipped),
                 shouldShowOnboarding: false,
@@ -10768,32 +10770,76 @@ test("Linux user-scope CLI onboarding and Settings install cleanly without eleva
   assert.doesNotMatch(step2Before.cardText, /\/usr\/local\/bin\/alibai/);
   assert.doesNotMatch(step2Before.cardText, /Install with Administrator Permission/);
 
-  // Click Install CLI -> calls install_cli_command without elevate -> transitions cleanly to Connected!
+  // Click Install CLI -> calls install_cli_command without elevate -> because inPath=false on Linux,
+  // shows Installed + re-login guidance instead of Connected and keeps Next enabled!
   await evaluate('document.querySelector(\'button[data-ob-cli-action="install"]\').click()');
-  await waitFor('document.querySelector(\'button[data-ob-cli-action="installed"]\') !== null');
+  await waitFor('document.querySelector(\'[data-cli-relogin-notice="true"]\') !== null');
 
   const step2After = await evaluate(`(() => ({
     installCalls: window.__cliInvokes.filter((c) => c.cmd === "install_cli_command"),
     cardText: document.querySelector(".ob-card")?.textContent || "",
+    hasReloginBadge: Boolean(document.querySelector('[data-ob-cli-status="relogin-needed"]')),
+    hasReloginNotice: Boolean(document.querySelector('[data-cli-relogin-notice="true"]')),
+    hasConnectedBtn: Boolean(document.querySelector('button[data-ob-cli-action="installed"]')),
+    hasPassBadge: Boolean(document.querySelector(".ob-card .al-badge--pass")),
+    hasFailBadge: Boolean(document.querySelector(".ob-card .al-badge--fail")),
+    nextDisabled: Boolean(document.querySelector('button[data-ob-nav="next"]')?.disabled),
   }))()`);
   assert.deepEqual(step2After.installCalls, [
     { cmd: "install_cli_command", args: { replaceExisting: false } },
   ]);
-  assert.match(step2After.cardText, /Connected/);
+  assert.equal(step2After.hasReloginBadge, true);
+  assert.equal(step2After.hasReloginNotice, true);
+  assert.equal(step2After.hasConnectedBtn, false, "Linux inPath=false must not render Connected button");
+  assert.equal(step2After.hasPassBadge, false, "Linux inPath=false must not render green pass badge");
+  assert.equal(step2After.hasFailBadge, false, "Linux inPath=false must not render Failed badge");
+  assert.equal(step2After.nextDisabled, false, "Onboarding Next must remain enabled");
+  assert.match(step2After.cardText, /Installed · Re-login needed/);
+  assert.match(step2After.cardText, /Sign out and back in/);
   assert.match(step2After.cardText, /\/home\/ubuntu\/\.local\/bin\/alibai/);
+  assert.doesNotMatch(step2After.cardText, /\bConnected\b/);
 
-  // Open Settings -> CLI and verify both connected user-scope view AND path conflict view
+  // Open Settings -> CLI while inPath=false -> shows Installed · Re-login needed + guidance (NOT Connected)
   await evaluate(`window.__eventHandlers["alibai://open-settings"]?.({ payload: { tab: "cli", checkUpdates: false } })`);
   await waitFor('document.querySelector(".al-settings-pane-body") !== null');
   await waitFor('document.querySelector(".al-st-row__val--mono")?.title === "/home/ubuntu/.local/bin/alibai"');
 
-  const settingsConnected = await evaluate(`(() => ({
+  const settingsRelogin = await evaluate(`(() => ({
     paneText: document.querySelector(".al-settings-pane-body")?.textContent || "",
     linkTitle: document.querySelector(".al-st-row__val--mono")?.title || "",
+    hasReloginStatus: Boolean(document.querySelector('[data-st-cli-relogin-status="true"]')),
+    hasReloginNotice: Boolean(document.querySelector('[data-cli-relogin-notice="true"]')),
+    hasOkStatus: Boolean(document.querySelector(".al-st-status--ok")),
+    hasBadStatus: Boolean(document.querySelector(".al-st-status--bad")),
   }))()`);
-  assert.equal(settingsConnected.linkTitle, "/home/ubuntu/.local/bin/alibai");
-  assert.match(settingsConnected.paneText, /User/);
-  assert.doesNotMatch(settingsConnected.paneText, /Alibai\.app\/Contents/);
+  assert.equal(settingsRelogin.linkTitle, "/home/ubuntu/.local/bin/alibai");
+  assert.equal(settingsRelogin.hasReloginStatus, true);
+  assert.equal(settingsRelogin.hasReloginNotice, true);
+  assert.equal(settingsRelogin.hasOkStatus, false, "Linux Settings inPath=false must not show green Connected dot");
+  assert.equal(settingsRelogin.hasBadStatus, false, "Linux Settings inPath=false must not show error status");
+  assert.match(settingsRelogin.paneText, /Installed · Re-login needed/);
+  assert.match(settingsRelogin.paneText, /sign out and sign back in/i);
+  assert.match(settingsRelogin.paneText, /User/);
+  assert.doesNotMatch(settingsRelogin.paneText, /\bConnected\b/);
+  assert.doesNotMatch(settingsRelogin.paneText, /Alibai\.app\/Contents/);
+
+  // After re-login (inPath=true) -> Check Status transitions Settings -> CLI cleanly to Connected with no re-login warning!
+  await evaluate(`(() => {
+    window.__linuxCliMode = "installed_in_path";
+    document.querySelector('button[data-st-cli-recheck="true"]').click();
+  })()`);
+  await waitFor('document.querySelector(".al-st-status--ok") !== null');
+
+  const settingsConnected = await evaluate(`(() => ({
+    paneText: document.querySelector(".al-settings-pane-body")?.textContent || "",
+    okStatusText: document.querySelector(".al-st-status--ok")?.textContent || "",
+    hasReloginStatus: Boolean(document.querySelector('[data-st-cli-relogin-status="true"]')),
+    hasReloginNotice: Boolean(document.querySelector('[data-cli-relogin-notice="true"]')),
+  }))()`);
+  assert.equal(settingsConnected.okStatusText, "Connected");
+  assert.equal(settingsConnected.hasReloginStatus, false);
+  assert.equal(settingsConnected.hasReloginNotice, false);
+  assert.doesNotMatch(settingsConnected.paneText, /Re-login needed/);
 
   // Path conflict with /usr/local/bin/alibai accurately mentions BOTH /usr/local/bin/alibai AND /home/ubuntu/.local/bin/alibai
   await evaluate(`(() => {
@@ -10811,4 +10857,211 @@ test("Linux user-scope CLI onboarding and Settings install cleanly without eleva
   assert.match(settingsConflict.paneText, /\/home\/ubuntu\/\.local\/bin\/alibai/);
 
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});
+
+test("Linux CLI re-login guidance covers en/ko/ja, onboarding inPath=true, and leaves macOS/Windows unchanged", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const runScenario = async ({ platform, lang, inPath, linkPath }) => {
+    const loadWaiters = [];
+    const consoleErrors = [];
+    const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+      if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+      if (method === "Runtime.exceptionThrown") {
+        consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+      }
+    });
+    await send("Page.enable");
+    await send("Runtime.enable");
+    await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 760, deviceScaleFactor: 2, mobile: false });
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__eventHandlers = {};
+        window.__mockInPath = ${JSON.stringify(inPath)};
+        window.__mockPlatform = ${JSON.stringify(platform)};
+        window.__mockLang = ${JSON.stringify(lang)};
+        window.__mockLinkPath = ${JSON.stringify(linkPath)};
+        window.__TAURI__ = {
+          event: {
+            listen: async (name, cb) => {
+              window.__eventHandlers[name] = cb;
+              return () => {};
+            },
+          },
+          core: {
+            invoke: async (cmd) => {
+              if (cmd === "get_desktop_state") {
+                return {
+                  appVersion: "0.2.3",
+                  platform: window.__mockPlatform,
+                  onboardingCompleted: false,
+                  onboardingSkipped: false,
+                  shouldShowOnboarding: true,
+                  autoCheckUpdates: true,
+                  language: window.__mockLang,
+                  runsTableColumns: null,
+                  reduceTransparency: false,
+                  desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                  cliLinkPath: window.__mockLinkPath,
+                  pendingSettings: null,
+                };
+              }
+              if (cmd === "get_autostart_enabled") return false;
+              if (cmd === "get_cli_status") {
+                return {
+                  status: "installed_bundled",
+                  linkPath: window.__mockLinkPath,
+                  targetPath: "/usr/bin/alibai-sidecar",
+                  bundledPath: "/usr/bin/alibai-sidecar",
+                  bundledVersion: "0.10.0",
+                  activeVersion: "0.10.0",
+                  cliSource: "bundled",
+                  cliScope: "user",
+                  managedCliPath: null,
+                  managedCliVersion: null,
+                  metadataNeedsRecovery: false,
+                  existingPath: null,
+                  existingVersion: null,
+                  existingKind: null,
+                  shadowedPath: null,
+                  pathConflict: false,
+                  canReplaceDirectly: true,
+                  isLegacyOutdated: false,
+                  requiresAdmin: false,
+                  isAdminUser: window.__mockPlatform !== "linux",
+                  userScopeAvailable: false,
+                  userScopeLinkPath: null,
+                  inPath: window.__mockInPath,
+                  manualInstallCommand: "",
+                  npmUninstallCommand: "npm uninstall -g alibai",
+                  error: null,
+                };
+              }
+              if (cmd === "get_cli_updater_status") {
+                return {
+                  phase: "unconfigured",
+                  currentCliVersion: "0.10.0",
+                  currentCliSource: "bundled",
+                  cliScope: "user",
+                  bundledCliVersion: "0.10.0",
+                  currentAppVersion: "0.2.3",
+                  availableVersion: null,
+                  minAppVersion: null,
+                  maxAppVersion: null,
+                  releaseNotes: null,
+                  downloadedBytes: 0,
+                  totalBytes: null,
+                  lastCheckedAt: null,
+                  configured: false,
+                  canUpdateCli: false,
+                  metadataNeedsRecovery: false,
+                  requiresAdmin: false,
+                  manualCommand: null,
+                  error: null,
+                  errorCode: "unsupported_platform",
+                };
+              }
+              if (cmd === "get_updater_status") {
+                return { phase: "unconfigured", currentVersion: "0.2.3", configured: false, autoCheck: true };
+              }
+              return null;
+            },
+          },
+        };
+      })()`,
+    });
+
+    const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+    await send("Page.navigate", { url });
+    await loaded;
+    await waitFor('document.querySelector(".ob-card[data-step=\'1\']") !== null');
+    await evaluate('document.querySelector(\'button[data-ob-nav="next"]\').click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\'2\']") !== null');
+
+    const ob = await evaluate(`(() => ({
+      cardText: document.querySelector(".ob-card")?.textContent || "",
+      hasReloginBadge: Boolean(document.querySelector('[data-ob-cli-status="relogin-needed"]')),
+      hasReloginNotice: Boolean(document.querySelector('[data-cli-relogin-notice="true"]')),
+      hasInstalledBtn: Boolean(document.querySelector('button[data-ob-cli-action="installed"]')),
+      hasFailBadge: Boolean(document.querySelector(".ob-card .al-badge--fail")),
+      nextDisabled: Boolean(document.querySelector('button[data-ob-nav="next"]')?.disabled),
+    }))()`);
+
+    // Confirm onboarding can advance cleanly to Step 3 (never deadlocked).
+    await evaluate('document.querySelector(\'button[data-ob-nav="next"]\').click()');
+    await waitFor('document.querySelector(".ob-card[data-step=\'3\']") !== null');
+
+    // Open Settings -> CLI and inspect status.
+    await evaluate(`window.__eventHandlers["alibai://open-settings"]?.({ payload: { tab: "cli", checkUpdates: false } })`);
+    await waitFor('document.querySelector(".al-settings-pane-body") !== null');
+    const st = await evaluate(`(() => ({
+      paneText: document.querySelector(".al-settings-pane-body")?.textContent || "",
+      okStatusText: document.querySelector(".al-st-status--ok")?.textContent || "",
+      reloginStatusText: document.querySelector('[data-st-cli-relogin-status="true"]')?.textContent || "",
+      hasReloginNotice: Boolean(document.querySelector('[data-cli-relogin-notice="true"]')),
+      hasBadStatus: Boolean(document.querySelector(".al-st-status--bad")),
+    }))()`);
+
+    assert.deepEqual(consoleErrors, [], `unexpected runtime errors (${platform}/${lang}): ${consoleErrors.join("; ")}`);
+    return { ob, st };
+  };
+
+  // 1. Linux installed + inPath=false across en, ko, ja
+  const linuxEn = await runScenario({ platform: "linux", lang: "en", inPath: false, linkPath: "/home/ubuntu/.local/bin/alibai" });
+  assert.equal(linuxEn.ob.hasReloginBadge, true);
+  assert.equal(linuxEn.ob.hasReloginNotice, true);
+  assert.equal(linuxEn.ob.hasInstalledBtn, false);
+  assert.equal(linuxEn.ob.hasFailBadge, false);
+  assert.equal(linuxEn.ob.nextDisabled, false);
+  assert.match(linuxEn.ob.cardText, /Installed · Re-login needed/);
+  assert.match(linuxEn.ob.cardText, /Sign out and back in/);
+  assert.doesNotMatch(linuxEn.ob.cardText, /\bConnected\b/);
+  assert.equal(linuxEn.st.okStatusText, "");
+  assert.equal(linuxEn.st.reloginStatusText, "Installed · Re-login needed");
+  assert.equal(linuxEn.st.hasReloginNotice, true);
+  assert.equal(linuxEn.st.hasBadStatus, false);
+
+  const linuxKo = await runScenario({ platform: "linux", lang: "ko", inPath: false, linkPath: "/home/ubuntu/.local/bin/alibai" });
+  assert.equal(linuxKo.ob.hasReloginBadge, true);
+  assert.equal(linuxKo.ob.hasReloginNotice, true);
+  assert.match(linuxKo.ob.cardText, /설치됨 · 재로그인 필요/);
+  assert.match(linuxKo.ob.cardText, /로그아웃 후 다시 로그인/);
+  assert.doesNotMatch(linuxKo.ob.cardText, /연결됨|연결 완료/);
+  assert.equal(linuxKo.st.reloginStatusText, "설치됨 · 재로그인 필요");
+  assert.equal(linuxKo.st.okStatusText, "");
+
+  const linuxJa = await runScenario({ platform: "linux", lang: "ja", inPath: false, linkPath: "/home/ubuntu/.local/bin/alibai" });
+  assert.equal(linuxJa.ob.hasReloginBadge, true);
+  assert.equal(linuxJa.ob.hasReloginNotice, true);
+  assert.match(linuxJa.ob.cardText, /インストール済み・再ログインが必要/);
+  assert.match(linuxJa.ob.cardText, /サインアウトして再ログイン/);
+  assert.doesNotMatch(linuxJa.ob.cardText, /接続済み|接続完了/);
+  assert.equal(linuxJa.st.reloginStatusText, "インストール済み・再ログインが必要");
+  assert.equal(linuxJa.st.okStatusText, "");
+
+  // 2. Linux installed + inPath=true -> normal Connected state in BOTH Onboarding & Settings
+  const linuxReady = await runScenario({ platform: "linux", lang: "en", inPath: true, linkPath: "/home/ubuntu/.local/bin/alibai" });
+  assert.equal(linuxReady.ob.hasInstalledBtn, true);
+  assert.equal(linuxReady.ob.hasReloginBadge, false);
+  assert.equal(linuxReady.ob.hasReloginNotice, false);
+  assert.match(linuxReady.ob.cardText, /\bConnected\b/);
+  assert.equal(linuxReady.st.okStatusText, "Connected");
+  assert.equal(linuxReady.st.reloginStatusText, "");
+  assert.equal(linuxReady.st.hasReloginNotice, false);
+
+  // 3. macOS & Windows non-regression -> even if inPath=false, Linux re-login warning MUST NOT appear
+  for (const [platform, linkPath] of [
+    ["macos", "/usr/local/bin/alibai"],
+    ["windows", "C:\\Users\\tester\\AppData\\Local\\Alibai\\bin\\alibai.cmd"],
+  ]) {
+    const res = await runScenario({ platform, lang: "en", inPath: false, linkPath });
+    assert.equal(res.ob.hasInstalledBtn, true, `${platform} must keep normal Connected button`);
+    assert.equal(res.ob.hasReloginBadge, false, `${platform} must not show Linux re-login badge`);
+    assert.equal(res.ob.hasReloginNotice, false, `${platform} must not show Linux re-login notice`);
+    assert.equal(res.st.okStatusText, "Connected", `${platform} Settings must keep green Connected`);
+    assert.equal(res.st.hasReloginNotice, false, `${platform} Settings must not show Linux re-login notice`);
+  }
 });

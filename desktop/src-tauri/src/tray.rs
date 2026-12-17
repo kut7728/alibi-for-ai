@@ -65,11 +65,19 @@ pub struct TrayMenuSnapshot {
     pub cases: Vec<RecentCase>,
     pub launch_at_login: bool,
     pub cli_status: CliStatusKind,
+    pub cli_in_path: bool,
 }
 
-fn cli_menu_label(status: CliStatusKind) -> &'static str {
+fn cli_menu_label(status: CliStatusKind, in_path: bool) -> &'static str {
     match status {
-        CliStatusKind::InstalledBundled | CliStatusKind::InstalledStandalone => "CLI: Connected",
+        CliStatusKind::InstalledBundled | CliStatusKind::InstalledStandalone => {
+            #[cfg(target_os = "linux")]
+            if !in_path {
+                return "CLI: Installed (Re-login needed)";
+            }
+            let _ = in_path;
+            "CLI: Connected"
+        }
         CliStatusKind::BrokenSymlink => "Repair 'alibai' Command...",
         CliStatusKind::ExistingNpm => "CLI: Using npm (Switch in Settings...)",
         CliStatusKind::ExistingOther => "CLI: Custom Binary (Settings...)",
@@ -332,8 +340,10 @@ fn build_menu<R: Runtime>(
     let autostart_item = CheckMenuItemBuilder::with_id(MENU_LAUNCH_AT_LOGIN, "Launch at Login")
         .checked(snapshot.launch_at_login)
         .build(app)?;
-    let install_cli_item =
-        MenuItemBuilder::with_id(MENU_INSTALL_CLI, cli_menu_label(snapshot.cli_status))
+    let install_cli_item = MenuItemBuilder::with_id(
+        MENU_INSTALL_CLI,
+        cli_menu_label(snapshot.cli_status, snapshot.cli_in_path),
+    )
             .build(app)?;
     let check_updates_item =
         MenuItemBuilder::with_id(MENU_CHECK_FOR_UPDATES, "Check for Updates...").build(app)?;
@@ -352,10 +362,12 @@ fn build_menu<R: Runtime>(
 }
 
 pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let cli = inspect_current_cli_status(false);
     let snapshot = TrayMenuSnapshot {
         cases: load_recent_cases(),
         launch_at_login: autostart_is_enabled(app),
-        cli_status: inspect_current_cli_status(false).status,
+        cli_status: cli.status,
+        cli_in_path: cli.in_path,
     };
     let menu = build_menu(app, &snapshot)?;
 
@@ -411,10 +423,12 @@ fn refresh_tray_menu<R: Runtime>(
     app: &AppHandle<R>,
     autostart_override: Option<bool>,
 ) -> tauri::Result<()> {
+    let cli = inspect_current_cli_status(false);
     let snapshot = TrayMenuSnapshot {
         cases: load_recent_cases(),
         launch_at_login: autostart_override.unwrap_or_else(|| autostart_is_enabled(app)),
-        cli_status: inspect_current_cli_status(false).status,
+        cli_status: cli.status,
+        cli_in_path: cli.in_path,
     };
 
     if let Ok(guard) = app.state::<TrayMenuState>().0.lock() {
@@ -668,6 +682,36 @@ mod tests {
         assert_eq!(parse_recent_case_menu_id(&menu_id), Some(id));
         assert_eq!(parse_recent_case_menu_id("recent-case:not-a-uuid"), None);
         assert_eq!(parse_recent_case_menu_id(MENU_OPEN_ALIBAI), None);
+    }
+
+    #[test]
+    fn cli_menu_label_distinguishes_linux_relogin_when_not_in_path() {
+        assert_eq!(
+            cli_menu_label(CliStatusKind::InstalledBundled, true),
+            "CLI: Connected"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledBundled, false),
+                "CLI: Installed (Re-login needed)"
+            );
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledStandalone, false),
+                "CLI: Installed (Re-login needed)"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledBundled, false),
+                "CLI: Connected"
+            );
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledStandalone, false),
+                "CLI: Connected"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

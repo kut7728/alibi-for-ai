@@ -93,6 +93,7 @@ pub struct AccessibilityPayload {
 #[serde(rename_all = "camelCase")]
 pub struct DesktopStateSnapshot {
     pub app_version: String,
+    pub platform: String,
     pub onboarding_completed: bool,
     pub onboarding_skipped: bool,
     pub should_show_onboarding: bool,
@@ -112,6 +113,7 @@ fn build_desktop_state_snapshot(
 ) -> DesktopStateSnapshot {
     DesktopStateSnapshot {
         app_version: app.package_info().version.to_string(),
+        platform: std::env::consts::OS.to_owned(),
         onboarding_completed: prefs.onboarding_completed,
         onboarding_skipped: prefs.onboarding_skipped,
         should_show_onboarding: prefs.should_show_onboarding(),
@@ -1336,5 +1338,25 @@ mod origin_tests {
             "/tmp/report.html",
         )
         .is_ok());
+    }
+
+    #[test]
+    fn desktop_state_snapshot_serializes_platform() {
+        let snapshot = DesktopStateSnapshot {
+            app_version: "0.2.2".to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            onboarding_completed: false,
+            onboarding_skipped: false,
+            should_show_onboarding: true,
+            auto_check_updates: true,
+            language: Some("en".to_owned()),
+            runs_table_columns: None,
+            reduce_transparency: false,
+            desktop_session_token: "token".to_owned(),
+            cli_link_path: "/usr/local/bin/alibai".to_owned(),
+            pending_settings: None,
+        };
+        let value = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        assert_eq!(value["platform"].as_str(), Some(std::env::consts::OS));
     }
 }
