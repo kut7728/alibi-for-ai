@@ -83,6 +83,7 @@ else
         Darwin-x86_64) TARGET_TRIPLE="x86_64-apple-darwin" ;;
         Linux-x86_64) TARGET_TRIPLE="x86_64-unknown-linux-gnu" ;;
         Linux-aarch64) TARGET_TRIPLE="aarch64-unknown-linux-gnu" ;;
+        MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) TARGET_TRIPLE="x86_64-pc-windows-msvc" ;;
         *)
           echo "Could not determine target triple; pass --target <triple>." >&2
           exit 1
@@ -165,6 +166,7 @@ for target in "${TARGETS[@]}"; do
         x86_64-apple-darwin) BUN_TARGET_ARGS=(--target=bun-darwin-x64) ;;
         x86_64-unknown-linux-gnu) BUN_TARGET_ARGS=(--target=bun-linux-x64) ;;
         aarch64-unknown-linux-gnu) BUN_TARGET_ARGS=(--target=bun-linux-arm64) ;;
+        x86_64-pc-windows-msvc) BUN_TARGET_ARGS=(--target=bun-windows-x64) ;;
       esac
       echo "==> Compiling sidecar with bun build --compile (${target})"
       bun build --compile --minify ${BUN_TARGET_ARGS[@]+"${BUN_TARGET_ARGS[@]}"} \

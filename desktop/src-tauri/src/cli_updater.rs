@@ -4798,7 +4798,15 @@ where
     Ok((version_dir_name, refreshed_status))
 }
 
+pub fn standalone_cli_updater_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
 fn resolve_runtime_feed_config<R: Runtime>(app: &AppHandle<R>) -> Option<CliFeedConfig> {
+    if !standalone_cli_updater_supported() {
+        let _ = app;
+        return None;
+    }
     let allow_override = allow_cli_updater_test_override();
     #[cfg(any(test, feature = "qa-cli-updater-override"))]
     let env_manifest = std::env::var(CLI_UPDATER_MANIFEST_URL_ENV)
@@ -4862,48 +4870,79 @@ fn emit_cli_updater_status<R: Runtime>(app: &AppHandle<R>, snapshot: &CliUpdater
 }
 
 fn inspect_runtime_cli_status() -> CliStatus {
-    let target_link = configured_target_link_path();
-    let path_dirs = current_path_dirs();
-    let extra_dirs = configured_extra_search_dirs();
-    let sidecar = resolve_sidecar_path().ok();
-    let home = current_home_dir();
-    let user_managed_root = managed_cli_root_dir();
-    let global_managed_root = global_managed_cli_root_dir();
-    let global_policy = GlobalRootOwnershipPolicy::strict_root();
-    let receipt_path = cli_install_receipt_path();
-    let receipt = receipt_path
-        .as_deref()
-        .and_then(load_cli_install_receipt_from_path);
-    let global_receipt = load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
-        .ok()
-        .flatten();
-    inspect_cli_status_with_roots_and_receipt_path(
-        &target_link,
-        sidecar.as_deref(),
-        &path_dirs,
-        &extra_dirs,
-        home.as_deref(),
-        user_managed_root.as_deref(),
-        Some(global_managed_root.as_path()),
-        &global_policy,
-        receipt.as_ref(),
-        global_receipt.as_ref(),
-        receipt_path.as_deref(),
-        current_user_is_admin(),
-        true,
-    )
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        return crate::cli_install::inspect_current_cli_status(true);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let target_link = configured_target_link_path();
+        let path_dirs = current_path_dirs();
+        let extra_dirs = configured_extra_search_dirs();
+        let sidecar = resolve_sidecar_path().ok();
+        let home = current_home_dir();
+        let user_managed_root = managed_cli_root_dir();
+        let global_managed_root = global_managed_cli_root_dir();
+        let global_policy = GlobalRootOwnershipPolicy::strict_root();
+        let receipt_path = cli_install_receipt_path();
+        let receipt = receipt_path
+            .as_deref()
+            .and_then(load_cli_install_receipt_from_path);
+        let global_receipt = load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
+            .ok()
+            .flatten();
+        inspect_cli_status_with_roots_and_receipt_path(
+            &target_link,
+            sidecar.as_deref(),
+            &path_dirs,
+            &extra_dirs,
+            home.as_deref(),
+            user_managed_root.as_deref(),
+            Some(global_managed_root.as_path()),
+            &global_policy,
+            receipt.as_ref(),
+            global_receipt.as_ref(),
+            receipt_path.as_deref(),
+            current_user_is_admin(),
+            true,
+        )
+    }
 }
 
 pub fn current_cli_updater_snapshot<R: Runtime>(app: &AppHandle<R>) -> CliUpdaterStatusSnapshot {
     let cli = inspect_runtime_cli_status();
     let current_app_version = app.package_info().version.to_string();
-    let configured = resolve_runtime_feed_config(app).is_some();
-    app.state::<CliUpdaterState>()
-        .snapshot_or_init(&cli, current_app_version, configured)
+    let configured = standalone_cli_updater_supported() && resolve_runtime_feed_config(app).is_some();
+    let mut snapshot = app
+        .state::<CliUpdaterState>()
+        .snapshot_or_init(&cli, current_app_version, configured);
+    if !standalone_cli_updater_supported() {
+        snapshot.configured = false;
+        snapshot.can_update_cli = false;
+        snapshot.phase = CliUpdaterPhase::Unconfigured;
+        snapshot.error_code = Some("unsupported_platform".to_owned());
+    }
+    snapshot
 }
 
 pub fn check_for_cli_updates_via_ipc<R: Runtime>(app: &AppHandle<R>) -> CliUpdaterStatusSnapshot {
     let fallback = current_cli_updater_snapshot(app);
+    if !standalone_cli_updater_supported() {
+        let snap = app
+            .state::<CliUpdaterState>()
+            .update_snapshot(fallback, |s| {
+                s.configured = false;
+                s.can_update_cli = false;
+                s.phase = CliUpdaterPhase::Unconfigured;
+                s.error = Some(
+                    "Standalone CLI updates are only supported on macOS; update Alibai Desktop instead."
+                        .to_owned(),
+                );
+                s.error_code = Some("unsupported_platform".to_owned());
+            });
+        emit_cli_updater_status(app, &snap);
+        return snap;
+    }
     let Some(feed) = resolve_runtime_feed_config(app) else {
         let snap = app
             .state::<CliUpdaterState>()
@@ -5156,6 +5195,12 @@ pub fn install_available_cli_update_via_ipc<R: Runtime>(
     app: &AppHandle<R>,
     elevate: bool,
 ) -> Result<CliUpdaterStatusSnapshot, String> {
+    if !standalone_cli_updater_supported() {
+        return Err(
+            "Standalone CLI updates are only supported on macOS; update Alibai Desktop instead."
+                .to_owned(),
+        );
+    }
     let Some(feed) = resolve_runtime_feed_config(app) else {
         return Err(
             "CLI updates are not configured in this build (missing signing public key).".to_owned(),
@@ -5317,6 +5362,7 @@ pub fn install_available_cli_update_via_ipc<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use crate::cli_install::{
         install_cli_with_roots_and_runner, managed_cli_lock_path, managed_cli_receipt_path,
         probe_cli_version, uninstall_cli_with_managed_root, uninstall_cli_with_roots_and_runner,
@@ -5325,14 +5371,20 @@ mod tests {
     };
     use flate2::write::GzEncoder;
     use flate2::Compression;
+    #[cfg(unix)]
     use ring::rand::SystemRandom;
+    #[cfg(unix)]
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    #[cfg(target_os = "macos")]
     use std::io::{BufRead, BufReader};
+    #[cfg(target_os = "macos")]
     use std::net::TcpListener;
+    #[cfg(target_os = "macos")]
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[cfg(target_os = "macos")]
     use std::thread;
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     fn current_test_uid() -> u32 {
         use std::os::unix::fs::MetadataExt;
         let dir = make_temp_dir("uid-probe");
@@ -5341,7 +5393,7 @@ mod tests {
         uid
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     fn make_private_tmp_sandbox(prefix: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let nanos = SystemTime::now()
@@ -5362,6 +5414,7 @@ mod tests {
         dir
     }
 
+    #[cfg(target_os = "macos")]
     fn start_dynamic_mock_server<F>(make_routes: F) -> MockHttpServer
     where
         F: FnOnce(&str) -> BTreeMap<String, (u16, Vec<u8>)>,
@@ -5422,6 +5475,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn start_version_mock_server(kp: &TestMinisignKeypair, version: &str) -> MockHttpServer {
         let ver = version.to_owned();
         start_dynamic_mock_server(|base| {
@@ -5444,6 +5498,7 @@ mod tests {
         })
     }
 
+    #[cfg(target_os = "macos")]
     fn make_test_feed(server: &MockHttpServer, kp: &TestMinisignKeypair) -> CliFeedConfig {
         CliFeedConfig {
             manifest_url: format!("{}/cli-latest.json", server.base_url),
@@ -5454,12 +5509,14 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct TestMinisignKeypair {
         key_id: [u8; 8],
         pair: Ed25519KeyPair,
         tauri_pubkey_b64: String,
     }
 
+    #[cfg(unix)]
     impl TestMinisignKeypair {
         fn generate() -> Self {
             let rng = SystemRandom::new();
@@ -5518,6 +5575,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn create_fake_binary(path: &Path, version: &str) -> PathBuf {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
@@ -5531,6 +5589,7 @@ mod tests {
         path.to_path_buf()
     }
 
+    #[cfg(unix)]
     fn build_test_cli_tar_gz(version_output: &str) -> Vec<u8> {
         let mut tar_buf = Vec::new();
         {
@@ -5573,12 +5632,14 @@ mod tests {
         tar_buf
     }
 
+    #[cfg(target_os = "macos")]
     struct MockHttpServer {
         base_url: String,
         stop: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
+    #[cfg(target_os = "macos")]
     impl Drop for MockHttpServer {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
@@ -5588,6 +5649,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn build_signed_feed_routes(
         kp: &TestMinisignKeypair,
         base_url: &str,
@@ -5622,6 +5684,11 @@ mod tests {
         let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
         let manifest_sig = kp.sign_tauri_base64(&manifest_bytes);
         (manifest_bytes, manifest_sig, archive)
+    }
+
+    #[test]
+    fn standalone_cli_updater_support_matches_target_os() {
+        assert_eq!(standalone_cli_updater_supported(), cfg!(target_os = "macos"));
     }
 
     #[test]
@@ -5705,7 +5772,7 @@ mod tests {
     // Suite 1: User-Scope Standalone CLI Tests (zero admin elevation)
     // =========================================================================
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn user_scope_bundled_to_standalone_to_newer_standalone_needs_no_elevation_and_cleans_up() {
         use std::os::unix::fs::PermissionsExt;
@@ -5854,7 +5921,7 @@ mod tests {
     // Suite 2: Global-Scope Tests (mocked root/elevation runner + isolated sandbox)
     // =========================================================================
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn global_scope_targets_root_owned_managed_dir_verifies_in_root_digest_and_requires_elevation_each_update() {
         use std::os::unix::fs::PermissionsExt;
@@ -6150,7 +6217,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn global_scope_elevation_denied_canceled_toctou_and_unsafe_paths_preserve_existing_cli() {
         use std::os::unix::fs::PermissionsExt;
@@ -6379,7 +6446,7 @@ mod tests {
     // Suite 3: Slot Race & Atomic Failure / Metadata Safety Tests
     // =========================================================================
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn slot_race_mid_download_and_during_auth_aborts_and_preserves_third_party_link() {
         use std::os::unix::fs::PermissionsExt;
@@ -6593,7 +6660,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn metadata_and_receipt_write_errors_preserve_working_cli_without_dangling_links() {
         use std::os::unix::fs::PermissionsExt;
@@ -6817,7 +6884,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn failure_modes_preserve_previous_working_cli_and_refuse_third_party_overwrite() {
         tauri::async_runtime::block_on(async {
@@ -7132,7 +7199,7 @@ mod tests {
         .is_ok());
 
         // End-to-end mocked codesign check inside perform_standalone_cli_install:
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         tauri::async_runtime::block_on(async {
             let root = make_temp_dir("teamid-e2e");
             let sidecar = create_fake_binary(
@@ -7196,6 +7263,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn fail_closed_min_macos_version_rejects_unknown_unparseable_and_below_minimum_os() {
         let kp = TestMinisignKeypair::generate();
@@ -7347,7 +7415,7 @@ mod tests {
     // and Mach-O Per-Slice MinOS / Strict u64 Semver Parity
     // =========================================================================
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn global_ancestor_and_managed_tree_posix_and_macos_acl_rejected_before_any_mutation() {
         use std::os::unix::fs::PermissionsExt;
@@ -7583,7 +7651,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn elevation_boundary_rejects_symlink_fifo_identity_swap_and_oversized_archive() {
         use std::os::unix::fs::PermissionsExt;
@@ -7787,7 +7855,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn mid_download_and_pre_publish_receipt_or_inode_mutations_abort_cleanly() {
         use std::os::unix::fs::PermissionsExt;
@@ -8019,7 +8087,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn shared_scope_flock_serialization_referenced_version_protection_and_interrupted_recovery() {
         let root = make_temp_dir("flock-recovery-ref");
@@ -8547,7 +8615,7 @@ mod tests {
     // Uninstall + Exact Lock Inode Preservation (User & Global Scopes)
     // =========================================================================
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn shared_scope_lock_serializes_update_repair_and_uninstall_preserving_lock_inode() {
         use crate::cli_install::{
@@ -8992,7 +9060,7 @@ mod tests {
     // Per-Version Hashes (Zero Fake/Mixed Hashes), & Retention Safety (User & Global)
     // =========================================================================
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn interrupted_mid_publish_recovers_cleanly_across_all_entries_with_genuine_immutable_hashes() {
         use std::os::unix::fs::PermissionsExt;
@@ -9373,7 +9441,7 @@ mod tests {
     // & Install Entry + Hardened Elevated Extraction Tree Verification
     // =========================================================================
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn pre_read_receipt_validation_and_elevated_extraction_tree_hardening() {
         use crate::cli_install::{
@@ -9753,7 +9821,7 @@ mod tests {
     // Third-Party Race + Monotonic Version Enforcement Under Lock (User & Global)
     // =========================================================================
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn first_user_transition_lossless_third_party_race_and_monotonic_version_enforcement() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -10106,7 +10174,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_fail_closed_scope_locks_and_post_lock_slot_recheck_across_production_entry_points() {
         use crate::cli_install::{
@@ -10541,7 +10609,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_interrupted_first_transition_reports_bundled_and_retries_exact_same_release() {
         use crate::cli_install::{
@@ -10774,7 +10842,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_post_flip_crash_before_state_and_receipt_recovery_user_and_global() {
         use crate::cli_install::{
@@ -11109,7 +11177,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_uninstall_protects_referenced_versions_and_broken_current_no_bulk_pruning() {
         use crate::cli_install::{
@@ -11375,7 +11443,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_first_user_transition_no_plain_rename_fallback_and_post_swap_crash_recovery() {
         use crate::cli_install::{
@@ -11658,7 +11726,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn unlocked_writes_eliminated_for_skipped_uninstall_lock_and_pre_lock_staging() {
         use crate::cli_install::{
@@ -11837,7 +11905,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn global_mirror_missing_status_flag_and_offline_local_repair_only_recovery() {
         use crate::cli_install::{
@@ -12016,7 +12084,7 @@ mod tests {
         let _ = fs::remove_dir_all(&sandbox);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn elevated_global_perl_uninstall_preserves_versions_behind_broken_current() {
         use crate::cli_install::{
@@ -12243,7 +12311,7 @@ mod tests {
         let _ = fs::remove_dir_all(&sandbox);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn unresolved_pending_swap_journal_preserved_and_post_verify_rollback_requires_proven_identity() {
         use crate::cli_install::{
@@ -12507,7 +12575,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn explicit_metadata_recovery_ipc_is_idempotent_and_never_reverts_to_bundled() {
         use crate::cli_install::{
@@ -12695,7 +12763,7 @@ mod tests {
         let _ = fs::remove_dir_all(&sandbox);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn first_user_transition_post_verify_resolution_failure_rolls_back_with_deferred_mirrors() {
         use crate::cli_install::{
@@ -12974,7 +13042,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn rust_and_perl_global_uninstall_parity_rejects_prefix_and_exec_tricks() {
         use crate::cli_install::{

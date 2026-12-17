@@ -14,14 +14,20 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 pub const DESKTOP_SESSION_TOKEN_ENV: &str = "ALIBAI_DESKTOP_SESSION_TOKEN";
 
 /// Generates a 256-bit (64 lowercase hex char) per-launch desktop session token
-/// using OS CSPRNG (`/dev/urandom` on Unix).
+/// using the OS CSPRNG via `ring::rand::SystemRandom`.
 pub fn generate_desktop_session_token() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+
     let mut bytes = [0u8; 32];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-            let _ = file.read_exact(&mut bytes);
+    let rng = SystemRandom::new();
+    let filled = rng.fill(&mut bytes).is_ok() && !bytes.iter().all(|&b| b == 0);
+    if !filled {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+                let _ = file.read_exact(&mut bytes);
+            }
         }
     }
     if bytes.iter().all(|&b| b == 0) {
@@ -235,6 +241,12 @@ impl SidecarProcess {
         }
 
         let mut command = Command::new(sidecar_bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         command
             .args([
                 "serve",
@@ -393,6 +405,17 @@ impl Drop for SidecarProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generates_distinct_256_bit_hex_session_tokens() {
+        let first = generate_desktop_session_token();
+        let second = generate_desktop_session_token();
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert!(first.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(second.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(first, second);
+    }
 
     #[test]
     fn parses_valid_loopback_ready_payload() {
