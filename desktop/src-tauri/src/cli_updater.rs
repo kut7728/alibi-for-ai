@@ -4870,11 +4870,11 @@ fn emit_cli_updater_status<R: Runtime>(app: &AppHandle<R>, snapshot: &CliUpdater
 }
 
 fn inspect_runtime_cli_status() -> CliStatus {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         return crate::cli_install::inspect_current_cli_status(true);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let target_link = configured_target_link_path();
         let path_dirs = current_path_dirs();

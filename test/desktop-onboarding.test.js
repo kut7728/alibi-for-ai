@@ -10546,3 +10546,269 @@ test("Settings CLI tab exposes global mirror-missing admin recovery wired to rep
 
   assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
 });
+
+test("Linux user-scope CLI onboarding and Settings install cleanly without elevation and display ~/.local/bin/alibai", { skip: !chromium, timeout: 60000 }, async (t) => {
+  const { root, url, desktopSessionToken } = await isolatedFixture(t, {
+    agents: ["claude"],
+    seedRun: true,
+  });
+
+  const loadWaiters = [];
+  const consoleErrors = [];
+  const { send, evaluate, waitFor } = await connectChromium(t, root, (method, params) => {
+    if (method === "Page.loadEventFired") while (loadWaiters.length) loadWaiters.shift()();
+    if (method === "Runtime.exceptionThrown") {
+      consoleErrors.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || "exception");
+    }
+  });
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1080, height: 760, deviceScaleFactor: 2, mobile: false });
+
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      window.__eventHandlers = {};
+      window.__cliInvokes = [];
+      window.__linuxCliMode = "not_installed";
+      window.__buildLinuxCliStatus = () => {
+        if (window.__linuxCliMode === "installed") {
+          return {
+            status: "installed_bundled",
+            linkPath: "/home/ubuntu/.local/bin/alibai",
+            targetPath: "/usr/bin/alibai-sidecar",
+            bundledPath: "/usr/bin/alibai-sidecar",
+            bundledVersion: "0.10.0",
+            activeVersion: "0.10.0",
+            cliSource: "bundled",
+            cliScope: "user",
+            managedCliPath: null,
+            managedCliVersion: null,
+            metadataNeedsRecovery: false,
+            existingPath: null,
+            existingVersion: null,
+            existingKind: null,
+            shadowedPath: null,
+            pathConflict: false,
+            canReplaceDirectly: true,
+            isLegacyOutdated: false,
+            requiresAdmin: false,
+            isAdminUser: false,
+            userScopeAvailable: false,
+            userScopeLinkPath: null,
+            inPath: false,
+            manualInstallCommand: "mkdir -p '/home/ubuntu/.local/bin' && ln -sf '/usr/bin/alibai-sidecar' '/home/ubuntu/.local/bin/alibai'",
+            npmUninstallCommand: "npm uninstall -g alibai",
+            error: null,
+          };
+        }
+        if (window.__linuxCliMode === "path_conflict") {
+          return {
+            status: "existing_other",
+            linkPath: "/usr/local/bin/alibai",
+            targetPath: null,
+            bundledPath: "/usr/bin/alibai-sidecar",
+            bundledVersion: "0.10.0",
+            activeVersion: null,
+            cliSource: null,
+            cliScope: "global",
+            managedCliPath: null,
+            managedCliVersion: null,
+            metadataNeedsRecovery: false,
+            existingPath: "/usr/local/bin/alibai",
+            existingVersion: null,
+            existingKind: "other",
+            shadowedPath: null,
+            pathConflict: true,
+            canReplaceDirectly: false,
+            isLegacyOutdated: false,
+            requiresAdmin: true,
+            isAdminUser: false,
+            userScopeAvailable: false,
+            userScopeLinkPath: null,
+            inPath: true,
+            manualInstallCommand: "mkdir -p '/home/ubuntu/.local/bin' && ln -sf '/usr/bin/alibai-sidecar' '/home/ubuntu/.local/bin/alibai'",
+            npmUninstallCommand: "npm uninstall -g alibai",
+            error: null,
+          };
+        }
+        return {
+          status: "not_installed",
+          linkPath: "/home/ubuntu/.local/bin/alibai",
+          targetPath: null,
+          bundledPath: "/usr/bin/alibai-sidecar",
+          bundledVersion: "0.10.0",
+          activeVersion: null,
+          cliSource: null,
+          cliScope: null,
+          managedCliPath: null,
+          managedCliVersion: null,
+          metadataNeedsRecovery: false,
+          existingPath: null,
+          existingVersion: null,
+          existingKind: null,
+          shadowedPath: null,
+          pathConflict: false,
+          canReplaceDirectly: true,
+          isLegacyOutdated: false,
+          requiresAdmin: false,
+          isAdminUser: false,
+          userScopeAvailable: false,
+          userScopeLinkPath: null,
+          inPath: false,
+          manualInstallCommand: "mkdir -p '/home/ubuntu/.local/bin' && ln -s '/usr/bin/alibai-sidecar' '/home/ubuntu/.local/bin/alibai'",
+          npmUninstallCommand: "npm uninstall -g alibai",
+          error: null,
+        };
+      };
+      window.__TAURI__ = {
+        event: {
+          listen: async (name, cb) => {
+            window.__eventHandlers[name] = cb;
+            return () => {};
+          },
+        },
+        core: {
+          invoke: async (cmd, args) => {
+            window.__cliInvokes.push({ cmd, args: args ?? null });
+            if (cmd === "get_desktop_state") {
+              return {
+                appVersion: "0.2.3",
+                onboardingCompleted: false,
+                onboardingSkipped: false,
+                shouldShowOnboarding: true,
+                autoCheckUpdates: true,
+                language: "en",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                cliLinkPath: "/home/ubuntu/.local/bin/alibai",
+                pendingSettings: null,
+              };
+            }
+            if (cmd === "get_autostart_enabled") return false;
+            if (cmd === "get_cli_status") return window.__buildLinuxCliStatus();
+            if (cmd === "install_cli_command") {
+              window.__linuxCliMode = "installed";
+              return {
+                outcome: "installed",
+                status: window.__buildLinuxCliStatus(),
+                manualCommand: null,
+                message: null,
+              };
+            }
+            if (cmd === "get_cli_updater_status") {
+              return {
+                phase: "unconfigured",
+                currentCliVersion: window.__linuxCliMode === "installed" ? "0.10.0" : null,
+                currentCliSource: window.__linuxCliMode === "installed" ? "bundled" : null,
+                cliScope: window.__linuxCliMode === "installed" ? "user" : null,
+                bundledCliVersion: "0.10.0",
+                currentAppVersion: "0.2.3",
+                availableVersion: null,
+                minAppVersion: null,
+                maxAppVersion: null,
+                releaseNotes: null,
+                downloadedBytes: 0,
+                totalBytes: null,
+                lastCheckedAt: null,
+                configured: false,
+                canUpdateCli: false,
+                metadataNeedsRecovery: false,
+                requiresAdmin: false,
+                manualCommand: null,
+                error: null,
+                errorCode: "unsupported_platform",
+              };
+            }
+            if (cmd === "get_updater_status") {
+              return { phase: "unconfigured", currentVersion: "0.2.3", configured: false, autoCheck: true };
+            }
+            if (cmd === "set_onboarding_state") {
+              return {
+                appVersion: "0.2.3",
+                onboardingCompleted: Boolean(args?.completed),
+                onboardingSkipped: Boolean(args?.skipped),
+                shouldShowOnboarding: false,
+                autoCheckUpdates: true,
+                language: "en",
+                runsTableColumns: null,
+                reduceTransparency: false,
+                desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                cliLinkPath: "/home/ubuntu/.local/bin/alibai",
+                pendingSettings: null,
+              };
+            }
+            return null;
+          },
+        },
+      };
+    })()`,
+  });
+
+  const loaded = new Promise((resolve) => loadWaiters.push(resolve));
+  await send("Page.navigate", { url });
+  await loaded;
+  await waitFor('document.querySelector(".ob-card[data-step=\'1\']") !== null');
+
+  // Advance to Step 2 (CLI setup)
+  await evaluate('document.querySelector(\'button[data-ob-nav="next"]\').click()');
+  await waitFor('document.querySelector(".ob-card[data-step=\'2\']") !== null');
+  await waitFor('document.querySelector(\'button[data-ob-cli-action="install"]\') !== null');
+
+  const step2Before = await evaluate(`(() => ({
+    cardText: document.querySelector(".ob-card")?.textContent || "",
+    hasAdminBtn: Boolean(document.querySelector('button[data-ob-cli-action="elevate-install"]')),
+    hasInstallBtn: Boolean(document.querySelector('button[data-ob-cli-action="install"]')),
+    hasPrivNotice: Boolean(document.querySelector('[data-cli-privilege-notice="true"]')),
+  }))()`);
+  assert.equal(step2Before.hasInstallBtn, true, "Linux user-scope CLI must render normal Install CLI CTA");
+  assert.equal(step2Before.hasAdminBtn, false, "Linux user-scope CLI must NEVER render Install with Administrator Permission");
+  assert.equal(step2Before.hasPrivNotice, false);
+  assert.match(step2Before.cardText, /\/home\/ubuntu\/\.local\/bin\/alibai/);
+  assert.doesNotMatch(step2Before.cardText, /\/usr\/local\/bin\/alibai/);
+  assert.doesNotMatch(step2Before.cardText, /Install with Administrator Permission/);
+
+  // Click Install CLI -> calls install_cli_command without elevate -> transitions cleanly to Connected!
+  await evaluate('document.querySelector(\'button[data-ob-cli-action="install"]\').click()');
+  await waitFor('document.querySelector(\'button[data-ob-cli-action="installed"]\') !== null');
+
+  const step2After = await evaluate(`(() => ({
+    installCalls: window.__cliInvokes.filter((c) => c.cmd === "install_cli_command"),
+    cardText: document.querySelector(".ob-card")?.textContent || "",
+  }))()`);
+  assert.deepEqual(step2After.installCalls, [
+    { cmd: "install_cli_command", args: { replaceExisting: false } },
+  ]);
+  assert.match(step2After.cardText, /Connected/);
+  assert.match(step2After.cardText, /\/home\/ubuntu\/\.local\/bin\/alibai/);
+
+  // Open Settings -> CLI and verify both connected user-scope view AND path conflict view
+  await evaluate(`window.__eventHandlers["alibai://open-settings"]?.({ payload: { tab: "cli", checkUpdates: false } })`);
+  await waitFor('document.querySelector(".al-settings-pane-body") !== null');
+  await waitFor('document.querySelector(".al-st-row__val--mono")?.title === "/home/ubuntu/.local/bin/alibai"');
+
+  const settingsConnected = await evaluate(`(() => ({
+    paneText: document.querySelector(".al-settings-pane-body")?.textContent || "",
+    linkTitle: document.querySelector(".al-st-row__val--mono")?.title || "",
+  }))()`);
+  assert.equal(settingsConnected.linkTitle, "/home/ubuntu/.local/bin/alibai");
+  assert.match(settingsConnected.paneText, /User/);
+  assert.doesNotMatch(settingsConnected.paneText, /Alibai\.app\/Contents/);
+
+  // Path conflict with /usr/local/bin/alibai accurately mentions BOTH /usr/local/bin/alibai AND /home/ubuntu/.local/bin/alibai
+  await evaluate(`(() => {
+    window.__linuxCliMode = "path_conflict";
+    document.querySelector('button[data-st-cli-recheck="true"]').click();
+  })()`);
+  await waitFor('document.querySelector(".al-settings-pane-body")?.textContent?.includes("earlier on your PATH")');
+
+  const settingsConflict = await evaluate(`(() => ({
+    paneText: document.querySelector(".al-settings-pane-body")?.textContent || "",
+    hasAdminBtn: Boolean(document.querySelector('button[data-ob-cli-action="elevate-install"]')),
+  }))()`);
+  assert.equal(settingsConflict.hasAdminBtn, false);
+  assert.match(settingsConflict.paneText, /\/usr\/local\/bin\/alibai/);
+  assert.match(settingsConflict.paneText, /\/home\/ubuntu\/\.local\/bin\/alibai/);
+
+  assert.deepEqual(consoleErrors, [], `unexpected runtime errors: ${consoleErrors.join("; ")}`);
+});

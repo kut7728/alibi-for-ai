@@ -282,6 +282,7 @@
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
+      desktopState: null,
       appVersion: "0.1.0",
       desktopSessionToken: "",
       obStep: 1, // 1..5
@@ -596,6 +597,13 @@
 
     function defaultCliLinkPath() {
       return state.desktopState?.cliLinkPath || "/usr/local/bin/alibai";
+    }
+
+    function cliPathConflictTarget(cli) {
+      if (cli?.linkPath && cli.linkPath !== cli.existingPath) {
+        return cli.linkPath;
+      }
+      return defaultCliLinkPath();
     }
 
     function cliManualCommand(cli) {
@@ -3012,7 +3020,7 @@
             "info",
             "info",
             t("obCliNpmTitle"),
-            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cli.linkPath || defaultCliLinkPath() }),
+            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cliPathConflictTarget(cli) }),
             actions,
           ));
           parts.push(buildCodeCard(npmCmd));
@@ -3223,7 +3231,7 @@
             "info",
             "info",
             t("obCliNpmTitle"),
-            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cli.linkPath || defaultCliLinkPath() }),
+            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cliPathConflictTarget(cli) }),
             [copyBtn, recheckBtn, keepBtn],
           ));
           parts.push(buildCodeCard(npmCmd));
@@ -5702,7 +5710,7 @@
             recheckBtn.disabled = state.cliBusy;
             recheckBtn.addEventListener("click", () => void loadCliStatus());
             extraChildren.push(
-              node("div", "al-st-row__sub", t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cli.linkPath || defaultCliLinkPath() })),
+              node("div", "al-st-row__sub", t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cliPathConflictTarget(cli) })),
               buildCodeCard(npmCmd),
               node("div", "al-inline-actions", copyBtn, recheckBtn),
             );
@@ -7333,6 +7341,7 @@
 
       active = true;
       initPending = false;
+      state.desktopState = desktopState;
       state.appVersion = desktopState.appVersion || "0.1.0";
       state.desktopSessionToken = typeof desktopState.desktopSessionToken === "string" ? desktopState.desktopSessionToken : "";
       applyReduceTransparency(Boolean(desktopState.reduceTransparency));

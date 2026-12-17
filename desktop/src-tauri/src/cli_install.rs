@@ -624,6 +624,15 @@ pub fn format_manual_install_command_with_force(
         .parent()
         .unwrap_or_else(|| Path::new("/usr/local/bin"));
     let ln_flag = if force { "-sf" } else { "-s" };
+    #[cfg(target_os = "linux")]
+    if !target_link_requires_admin(link_path) {
+        return format!(
+            "mkdir -p {} && ln {ln_flag} {} {}",
+            shell_quote(parent),
+            shell_quote(target),
+            shell_quote(link_path),
+        );
+    }
     format!(
         "sudo mkdir -p {} && sudo ln {ln_flag} {} {}",
         shell_quote(parent),
@@ -685,7 +694,15 @@ pub fn current_user_is_admin() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn current_user_is_admin() -> bool {
+    // GUI administrator elevation (`osascript`) is macOS-only; Linux installs to
+    // user-scope `~/.local/bin/alibai` without elevation and falls back to manual
+    // terminal commands if a non-writable path is explicitly configured.
+    false
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
 pub fn current_user_is_admin() -> bool {
     true
 }
@@ -1202,6 +1219,28 @@ pub fn global_managed_cli_root_dir() -> PathBuf {
         }
     }
     PathBuf::from(DEFAULT_GLOBAL_MANAGED_CLI_DIR)
+}
+
+fn runtime_global_managed_cli_root_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(global_managed_cli_root_dir())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn default_bundled_sidecar_hint() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "/usr/bin/alibai-sidecar"
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "/Applications/Alibai.app/Contents/MacOS/alibai-sidecar"
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2870,8 +2909,18 @@ pub(crate) fn configured_extra_search_dirs() -> Vec<PathBuf> {
     default_extra_search_dirs(home.as_deref())
 }
 
-pub fn configured_target_link_path() -> PathBuf {
-    if let Ok(raw) = std::env::var(CLI_LINK_PATH_ENV) {
+#[cfg(any(test, target_os = "linux"))]
+pub fn default_linux_cli_link_path_for_home(home: Option<&Path>) -> PathBuf {
+    user_scope_bin_dir(home)
+        .map(|bin_dir| bin_dir.join("alibai"))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CLI_LINK_PATH))
+}
+
+pub fn configured_target_link_path_from(
+    env_override: Option<&str>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if let Some(raw) = env_override {
         let trimmed = raw.trim();
         let candidate = Path::new(trimmed);
         if !trimmed.is_empty() && candidate.is_absolute() {
@@ -2880,12 +2929,24 @@ pub fn configured_target_link_path() -> PathBuf {
     }
     #[cfg(windows)]
     {
+        let _ = home;
         windows_cli::default_windows_cli_shim_path()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
+        default_linux_cli_link_path_for_home(home)
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = home;
         PathBuf::from(DEFAULT_CLI_LINK_PATH)
     }
+}
+
+pub fn configured_target_link_path() -> PathBuf {
+    let env_override = std::env::var(CLI_LINK_PATH_ENV).ok();
+    let home = current_home_dir();
+    configured_target_link_path_from(env_override.as_deref(), home.as_deref())
 }
 
 fn collect_search_dirs_with_extra(
@@ -3285,15 +3346,17 @@ pub fn inspect_cli_status_with_context(
     probe_versions: bool,
 ) -> CliStatus {
     let user_managed_root = managed_cli_root_dir_for_home(home);
-    let global_managed_root = global_managed_cli_root_dir();
+    let global_managed_root = runtime_global_managed_cli_root_dir();
     let global_policy = GlobalRootOwnershipPolicy::strict_root();
     let receipt_path = cli_install_receipt_path();
     let receipt = receipt_path
         .as_deref()
         .and_then(load_cli_install_receipt_from_path);
-    let global_receipt = load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
-        .ok()
-        .flatten();
+    let global_receipt = global_managed_root.as_deref().and_then(|gmr| {
+        load_global_cli_install_receipt_with_policy(gmr, &global_policy)
+            .ok()
+            .flatten()
+    });
     inspect_cli_status_with_roots_and_receipt_path(
         target_link,
         sidecar_bin,
@@ -3301,7 +3364,7 @@ pub fn inspect_cli_status_with_context(
         extra_dirs,
         home,
         user_managed_root.as_deref(),
-        Some(global_managed_root.as_path()),
+        global_managed_root.as_deref(),
         &global_policy,
         receipt.as_ref(),
         global_receipt.as_ref(),
@@ -3487,7 +3550,7 @@ pub(crate) fn inspect_cli_status_with_roots_receipt_and_reconcile(
                     in_path: link_parent_in_path_dirs(target_link, path_dirs),
                     manual_install_command: format_manual_install_command(
                         target_link,
-                        Path::new("/Applications/Alibai.app/Contents/MacOS/alibai-sidecar"),
+                        Path::new(default_bundled_sidecar_hint()),
                     ),
                     npm_uninstall_command: NPM_UNINSTALL_COMMAND.to_owned(),
                     error: Some(reason),
@@ -5127,11 +5190,29 @@ pub fn install_or_switch_cli(
     )
 }
 
+fn ensure_parent_dir_exists(parent: &Path) -> std::io::Result<()> {
+    if parent.exists() {
+        return Ok(());
+    }
+    let missing_ancestors: Vec<PathBuf> = parent
+        .ancestors()
+        .take_while(|ancestor| !ancestor.exists())
+        .map(Path::to_path_buf)
+        .collect();
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in missing_ancestors.into_iter().rev() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(())
+}
+
 fn ensure_parent_and_create_symlink(target: &Path, link_path: &Path) -> std::io::Result<()> {
     if let Some(parent) = link_path.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent)?;
-        }
+        ensure_parent_dir_exists(parent)?;
     }
     create_symlink(target, link_path)
 }
@@ -5143,9 +5224,7 @@ pub(crate) fn replace_symlink_atomic(target: &Path, link_path: &Path) -> std::io
     let parent = link_path
         .parent()
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Link path has no parent"))?;
-    if !parent.exists() {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir_exists(parent)?;
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5330,16 +5409,17 @@ pub fn install_current_cli_with_options(options: CliInstallOptions) -> CliAction
         let sidecar = resolve_sidecar_path().ok();
         let home = current_home_dir();
         let user_managed_root = managed_cli_root_dir_for_home(home.as_deref());
-        let global_managed_root = global_managed_cli_root_dir();
+        let global_managed_root = runtime_global_managed_cli_root_dir();
         let global_policy = GlobalRootOwnershipPolicy::strict_root();
         let receipt_path = cli_install_receipt_path();
         let receipt = receipt_path
             .as_deref()
             .and_then(load_cli_install_receipt_from_path);
-        let global_receipt =
-            load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
+        let global_receipt = global_managed_root.as_deref().and_then(|gmr| {
+            load_global_cli_install_receipt_with_policy(gmr, &global_policy)
                 .ok()
-                .flatten();
+                .flatten()
+        });
         let is_admin_user = current_user_is_admin();
         install_cli_with_roots_receipt_path_and_runner(
             &target_link,
@@ -5348,7 +5428,7 @@ pub fn install_current_cli_with_options(options: CliInstallOptions) -> CliAction
             &extra_dirs,
             home.as_deref(),
             user_managed_root.as_deref(),
-            Some(global_managed_root.as_path()),
+            global_managed_root.as_deref(),
             &global_policy,
             receipt.as_ref(),
             global_receipt.as_ref(),
@@ -8304,7 +8384,13 @@ where
         if candidate_scope == CliInstallScope::User && !user_mutations_allowed {
             continue;
         }
-        if candidate_scope == CliInstallScope::Global && !global_mutations_allowed {
+        let global_read_only_inspect = candidate_scope == CliInstallScope::Global
+            && !global_mutations_allowed
+            && global_managed_root.is_none();
+        if candidate_scope == CliInstallScope::Global
+            && !global_mutations_allowed
+            && !global_read_only_inspect
+        {
             continue;
         }
 
@@ -8443,6 +8529,18 @@ where
                         });
 
                     // NEVER remove a global link unprivileged when we do not hold the global lock!
+                    if candidate_scope == CliInstallScope::Global && global_read_only_inspect {
+                        failed.push(CliCleanupFailedItem {
+                            path: candidate.display().to_string(),
+                            code: "permission_denied".to_owned(),
+                            error: format!(
+                                "Administrator permission is required to remove {}.",
+                                candidate.display()
+                            ),
+                            manual_command: Some(format_manual_uninstall_command(candidate)),
+                        });
+                        continue;
+                    }
                     if candidate_scope == CliInstallScope::Global && global_elevated_only {
                         if elevate
                             && is_admin_user
@@ -9046,16 +9144,17 @@ pub fn uninstall_current_cli_with_elevation(elevate: bool) -> CliUninstallResult
         let sidecar = resolve_sidecar_path().ok();
         let home = current_home_dir();
         let user_managed_root = managed_cli_root_dir();
-        let global_managed_root = global_managed_cli_root_dir();
+        let global_managed_root = runtime_global_managed_cli_root_dir();
         let global_policy = GlobalRootOwnershipPolicy::strict_root();
         let receipt_path = cli_install_receipt_path();
         let receipt = receipt_path
             .as_deref()
             .and_then(load_cli_install_receipt_from_path);
-        let global_receipt =
-            load_global_cli_install_receipt_with_policy(&global_managed_root, &global_policy)
+        let global_receipt = global_managed_root.as_deref().and_then(|gmr| {
+            load_global_cli_install_receipt_with_policy(gmr, &global_policy)
                 .ok()
-                .flatten();
+                .flatten()
+        });
         let is_admin_user = current_user_is_admin();
 
         uninstall_cli_with_roots_receipt_path_and_runner(
@@ -9065,7 +9164,7 @@ pub fn uninstall_current_cli_with_elevation(elevate: bool) -> CliUninstallResult
             &extra_dirs,
             home.as_deref(),
             user_managed_root.as_deref(),
-            Some(global_managed_root.as_path()),
+            global_managed_root.as_deref(),
             &global_policy,
             receipt.as_ref(),
             global_receipt.as_ref(),
@@ -14464,6 +14563,595 @@ mod tests {
             );
 
             let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    mod linux_cli_tests {
+        use super::*;
+
+        #[test]
+        fn linux_default_cli_link_path_resolves_to_home_local_bin_without_elevation() {
+            let root = make_temp_dir("linux-default-path");
+            let fake_home = root.join("home").join("ubuntu");
+            fs::create_dir_all(&fake_home).unwrap();
+
+            let resolved = default_linux_cli_link_path_for_home(Some(&fake_home));
+            assert_eq!(resolved, fake_home.join(".local").join("bin").join("alibai"));
+            assert!(
+                !target_link_requires_admin(&resolved),
+                "writable $HOME/.local/bin/alibai must not require elevation even before .local/bin exists"
+            );
+
+            // Relative or missing HOME falls back safely to DEFAULT_CLI_LINK_PATH.
+            assert_eq!(
+                default_linux_cli_link_path_for_home(None),
+                PathBuf::from(DEFAULT_CLI_LINK_PATH)
+            );
+            assert_eq!(
+                default_linux_cli_link_path_for_home(Some(Path::new("relative/home"))),
+                PathBuf::from(DEFAULT_CLI_LINK_PATH)
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn linux_user_scope_fresh_install_reinstall_repair_conflict_and_uninstall() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = make_temp_dir("linux-user-scope-lifecycle");
+            let fake_home = root.join("home").join("ubuntu");
+            fs::create_dir_all(&fake_home).unwrap();
+            let local_bin = fake_home.join(".local").join("bin");
+            let target_link = default_linux_cli_link_path_for_home(Some(&fake_home));
+            assert_eq!(target_link, local_bin.join("alibai"));
+            assert!(!local_bin.exists(), "$HOME/.local/bin must start absent");
+
+            let sidecar_v1 = create_fake_binary(
+                &root.join("usr/bin/alibai-sidecar"),
+                "#!/bin/sh\necho 0.10.0\n",
+            );
+            let user_managed = fake_home.join(".local/share/dev.alibai.desktop/cli");
+            let receipt_path = fake_home.join(".config/alibai/cli-install-receipt.json");
+            let sys_bin = root.join("usr-local-bin");
+            fs::create_dir_all(&sys_bin).unwrap();
+            let extra_dirs = vec![sys_bin.clone(), local_bin.clone()];
+            let path_without_local_bin = vec![sys_bin.clone()];
+            let path_with_local_bin = vec![local_bin.clone(), sys_bin.clone()];
+            let global_policy = GlobalRootOwnershipPolicy::strict_root();
+
+            // 1. Fresh state when ~/.local/bin does NOT exist yet -> NotInstalled, requires_admin=false, in_path=false.
+            let initial = inspect_cli_status_with_roots_and_receipt_path(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_without_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                true,
+            );
+            assert_eq!(initial.status, CliStatusKind::NotInstalled);
+            assert_eq!(initial.link_path, target_link.display().to_string());
+            assert!(!initial.requires_admin);
+            assert!(!initial.in_path);
+            assert!(!initial.user_scope_available);
+
+            // 2. Fresh user install creates ~/.local/bin (0o755) + symlink -> InstalledBundled without elevation.
+            let installed = install_cli_with_roots_receipt_path_and_runner(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_without_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                CliInstallOptions::default(),
+                false,
+                |_| panic!("Linux user-scope install must never invoke elevated runner"),
+            );
+            assert_eq!(installed.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(installed.status.status, CliStatusKind::InstalledBundled);
+            assert_eq!(installed.status.cli_scope, Some(CliInstallScope::User));
+            assert_eq!(installed.status.link_path, target_link.display().to_string());
+            assert_eq!(installed.status.active_version.as_deref(), Some("0.10.0"));
+            assert!(!installed.status.requires_admin);
+            assert!(!installed.status.in_path);
+            assert!(local_bin.is_dir());
+            assert_eq!(fs::metadata(&local_bin).unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(
+                fs::canonicalize(&target_link).unwrap(),
+                fs::canonicalize(&sidecar_v1).unwrap()
+            );
+
+            // In a new login shell where ~/.local/bin is on PATH, in_path reports true.
+            let login_shell_status = inspect_cli_status_with_roots_and_receipt_path(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_with_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                true,
+            );
+            assert_eq!(login_shell_status.status, CliStatusKind::InstalledBundled);
+            assert!(login_shell_status.in_path);
+
+            // 3. Reinstall idempotence: default install -> AlreadyInstalled; repair_only -> Repaired.
+            let idempotent = install_cli_with_roots_receipt_path_and_runner(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_with_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                CliInstallOptions::default(),
+                false,
+                |_| panic!("idempotent reinstall must not elevate"),
+            );
+            assert_eq!(idempotent.outcome, CliActionOutcomeKind::AlreadyInstalled);
+            assert_eq!(idempotent.status.status, CliStatusKind::InstalledBundled);
+
+            // 4. Stale symlink pointing to an old removed sidecar path -> BrokenSymlink -> repair updates cleanly.
+            let old_sidecar = root.join("opt/old-alibai/alibai-sidecar");
+            fs::remove_file(&target_link).unwrap();
+            std::os::unix::fs::symlink(&old_sidecar, &target_link).unwrap();
+            let stale_status = inspect_cli_status_with_roots_and_receipt_path(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_with_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                true,
+            );
+            assert_eq!(stale_status.status, CliStatusKind::BrokenSymlink);
+            assert!(!stale_status.requires_admin);
+
+            let repaired = install_cli_with_roots_receipt_path_and_runner(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_with_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                CliInstallOptions {
+                    repair_only: true,
+                    ..Default::default()
+                },
+                false,
+                |_| panic!("repair of user-scope symlink must not elevate"),
+            );
+            assert_eq!(repaired.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(repaired.status.status, CliStatusKind::InstalledBundled);
+            assert_eq!(
+                fs::canonicalize(&target_link).unwrap(),
+                fs::canonicalize(&sidecar_v1).unwrap()
+            );
+
+            // 5. Uninstall removes ONLY Alibai's ~/.local/bin/alibai symlink and preserves sibling user commands
+            //    and external /usr/local/bin/alibai untouched!
+            let sibling_cmd = create_fake_binary(
+                &local_bin.join("my-user-tool"),
+                "#!/bin/sh\necho sibling\n",
+            );
+            let external_sys_cmd = create_fake_binary(
+                &sys_bin.join("alibai"),
+                "#!/bin/sh\necho external-system-alibai\n",
+            );
+            let uninstalled = uninstall_cli_with_roots_receipt_path_and_runner(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_with_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                false,
+                false,
+                true,
+                |_| panic!("user-scope uninstall must not elevate"),
+            );
+            assert!(uninstalled.failed.is_empty(), "unexpected failures: {:?}", uninstalled.failed);
+            assert_eq!(uninstalled.removed.len(), 1);
+            assert_eq!(uninstalled.removed[0].path, target_link.display().to_string());
+            assert!(fs::symlink_metadata(&target_link).is_err());
+            assert!(sibling_cmd.is_file(), "sibling command in ~/.local/bin must be preserved");
+            assert!(
+                external_sys_cmd.is_file(),
+                "external alibai outside ~/.local/bin must be preserved"
+            );
+            assert!(uninstalled.skipped.iter().any(|item| {
+                item.path == external_sys_cmd.display().to_string()
+                    && item.reason == CliCleanupItemReason::SeparateOtherCli
+            }));
+
+            // 6. Higher-precedence external alibai on PATH blocks install non-destructively (PathConflict).
+            let conflict_status = inspect_cli_status_with_roots_and_receipt_path(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_without_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                true,
+            );
+            assert_eq!(conflict_status.status, CliStatusKind::ExistingOther);
+            assert!(conflict_status.path_conflict);
+            assert!(!conflict_status.can_replace_directly);
+            assert_eq!(
+                conflict_status.existing_path.as_deref(),
+                Some(external_sys_cmd.to_string_lossy().as_ref())
+            );
+
+            let blocked_replace = install_cli_with_roots_receipt_path_and_runner(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_without_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                CliInstallOptions {
+                    replace_existing: true,
+                    ..Default::default()
+                },
+                false,
+                |_| panic!("path conflict must not elevate"),
+            );
+            assert_eq!(blocked_replace.outcome, CliActionOutcomeKind::PathConflict);
+            assert!(fs::symlink_metadata(&target_link).is_err());
+            assert_eq!(
+                fs::read_to_string(&external_sys_cmd).unwrap(),
+                "#!/bin/sh\necho external-system-alibai\n"
+            );
+
+            // 7. Pre-existing non-Alibai command at ~/.local/bin/alibai itself is never overwritten on
+            //    normal install/repair and never deleted on uninstall.
+            fs::remove_file(&external_sys_cmd).unwrap();
+            let custom_user_alibai = create_fake_binary(
+                &target_link,
+                "#!/bin/sh\necho user-custom-alibai\n",
+            );
+            let custom_install = install_cli_with_roots_receipt_path_and_runner(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_with_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                CliInstallOptions::default(),
+                false,
+                |_| panic!("must not elevate"),
+            );
+            assert_eq!(custom_install.outcome, CliActionOutcomeKind::ExistingCommandFound);
+            assert_eq!(custom_install.status.status, CliStatusKind::ExistingOther);
+            assert_eq!(
+                fs::read_to_string(&custom_user_alibai).unwrap(),
+                "#!/bin/sh\necho user-custom-alibai\n"
+            );
+
+            let custom_uninstall = uninstall_cli_with_roots_receipt_path_and_runner(
+                &target_link,
+                Some(&sidecar_v1),
+                &path_with_local_bin,
+                &extra_dirs,
+                Some(&fake_home),
+                Some(&user_managed),
+                None,
+                &global_policy,
+                None,
+                None,
+                Some(&receipt_path),
+                false,
+                false,
+                false,
+                true,
+                |_| panic!("must not elevate"),
+            );
+            assert!(custom_uninstall.removed.is_empty());
+            assert!(custom_uninstall.failed.is_empty());
+            assert_eq!(custom_uninstall.skipped.len(), 1);
+            assert_eq!(custom_uninstall.skipped[0].reason, CliCleanupItemReason::SeparateOtherCli);
+            assert_eq!(
+                fs::read_to_string(&custom_user_alibai).unwrap(),
+                "#!/bin/sh\necho user-custom-alibai\n"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_runtime_defaults_and_env_override_without_macos_artifacts() {
+            let root = make_temp_dir("linux-runtime-defaults");
+            let fake_home = root.join("home").join("ubuntu");
+            fs::create_dir_all(&fake_home).unwrap();
+
+            assert!(!current_user_is_admin());
+            assert_eq!(runtime_global_managed_cli_root_dir(), None);
+            assert_eq!(default_bundled_sidecar_hint(), "/usr/bin/alibai-sidecar");
+
+            let user_link = fake_home.join(".local/bin/alibai");
+            let manual_cmd = format_manual_install_command(
+                &user_link,
+                Path::new("/usr/bin/alibai-sidecar"),
+            );
+            assert!(!manual_cmd.contains("sudo "), "writable user-scope manual cmd should not require sudo: {manual_cmd}");
+            assert!(!manual_cmd.contains("Alibai.app"), "Linux manual cmd must not mention Alibai.app: {manual_cmd}");
+            assert!(manual_cmd.contains(".local/bin/alibai"));
+
+            let missing_status = inspect_cli_status_with_context(
+                &user_link,
+                None,
+                &[],
+                &[],
+                Some(&fake_home),
+                current_user_is_admin(),
+                false,
+            );
+            assert_eq!(missing_status.status, CliStatusKind::SidecarMissing);
+            assert!(!missing_status.manual_install_command.contains("Alibai.app"));
+            assert!(missing_status.manual_install_command.contains("/usr/bin/alibai-sidecar"));
+
+            assert_eq!(
+                configured_target_link_path_from(None, Some(&fake_home)),
+                user_link
+            );
+            let custom_override = root.join("custom-bin/alibai");
+            assert_eq!(
+                configured_target_link_path_from(
+                    Some(custom_override.to_string_lossy().as_ref()),
+                    Some(&fake_home),
+                ),
+                custom_override
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// Real product-path Linux E2E test (invoked explicitly with `--ignored --test-threads=1`
+        /// inside an isolated Ubuntu 24.04 container as a clean stock normal user):
+        /// Exercises the real `configured_target_link_path`, `inspect_current_cli_status`,
+        /// `install_current_cli_with_options`, and `uninstall_current_cli_with_elevation`
+        /// against `$HOME/.local/bin/alibai` and the real built `alibai-sidecar` binary.
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore]
+        fn linux_e2e_product_cli_install_reinstall_conflict_and_uninstall() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let home = current_home_dir().expect("HOME must be set for Linux E2E test");
+            let expected_link = home.join(".local").join("bin").join("alibai");
+            let local_bin = home.join(".local").join("bin");
+
+            assert_eq!(configured_target_link_path(), expected_link);
+            assert!(!current_user_is_admin());
+
+            let sidecar_path = resolve_sidecar_path()
+                .expect("ALIBAI_SIDECAR_BIN or bundled sidecar must exist for Linux E2E test");
+            let expected_version =
+                probe_cli_version(&sidecar_path).expect("built alibai-sidecar must print semver");
+
+            // 1. Fresh state (no ~/.local/bin yet) -> NotInstalled, requires_admin=false.
+            let initial = inspect_current_cli_status(true);
+            assert_eq!(initial.status, CliStatusKind::NotInstalled);
+            assert_eq!(initial.link_path, expected_link.display().to_string());
+            assert!(!initial.requires_admin);
+            assert!(!initial.in_path);
+
+            // 2. Real product install -> creates ~/.local/bin (0o755) + symlink -> InstalledBundled.
+            let installed = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(installed.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(installed.status.status, CliStatusKind::InstalledBundled);
+            assert_eq!(installed.status.cli_scope, Some(CliInstallScope::User));
+            assert_eq!(installed.status.link_path, expected_link.display().to_string());
+            assert_eq!(
+                installed.status.active_version.as_deref(),
+                Some(expected_version.as_str())
+            );
+            assert!(!installed.status.requires_admin);
+            assert!(local_bin.is_dir());
+            assert_eq!(
+                fs::metadata(&local_bin).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::canonicalize(&expected_link).unwrap(),
+                fs::canonicalize(&sidecar_path).unwrap()
+            );
+            assert!(
+                fs::symlink_metadata("/usr/local/bin/alibai").is_err(),
+                "/usr/local/bin/alibai must NOT be touched"
+            );
+
+            // 3. Reinstall idempotence -> AlreadyInstalled, repair -> Repaired.
+            let again = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(again.outcome, CliActionOutcomeKind::AlreadyInstalled);
+            assert_eq!(again.status.status, CliStatusKind::InstalledBundled);
+
+            let repaired = install_current_cli_with_options(CliInstallOptions {
+                repair_only: true,
+                ..Default::default()
+            });
+            assert_eq!(repaired.outcome, CliActionOutcomeKind::Repaired);
+            assert_eq!(repaired.status.status, CliStatusKind::InstalledBundled);
+
+            // 4. Sibling user command in ~/.local/bin survives uninstall.
+            let sibling_tool = create_fake_binary(
+                &local_bin.join("user-sibling-tool"),
+                "#!/bin/sh\necho sibling-ok\n",
+            );
+            let uninstalled = uninstall_current_cli_with_elevation(true);
+            assert!(
+                uninstalled.failed.is_empty(),
+                "uninstall failed unexpectedly: {:?}",
+                uninstalled.failed
+            );
+            assert_eq!(uninstalled.removed.len(), 1);
+            assert_eq!(uninstalled.removed[0].path, expected_link.display().to_string());
+            assert_eq!(uninstalled.status.status, CliStatusKind::NotInstalled);
+            assert!(fs::symlink_metadata(&expected_link).is_err());
+            assert!(sibling_tool.is_file());
+
+            // 5. Pre-existing non-Alibai command at ~/.local/bin/alibai is never overwritten or deleted.
+            let foreign = create_fake_binary(
+                &expected_link,
+                "#!/bin/sh\necho third-party-alibai\n",
+            );
+            let foreign_install = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(
+                foreign_install.outcome,
+                CliActionOutcomeKind::ExistingCommandFound
+            );
+            assert_eq!(foreign_install.status.status, CliStatusKind::ExistingOther);
+            assert_eq!(
+                fs::read_to_string(&foreign).unwrap(),
+                "#!/bin/sh\necho third-party-alibai\n"
+            );
+
+            let foreign_uninstall = uninstall_current_cli_with_elevation(true);
+            assert!(foreign_uninstall.removed.is_empty());
+            assert!(foreign_uninstall.failed.is_empty());
+            assert!(foreign_uninstall.skipped.iter().any(|s| {
+                s.path == expected_link.display().to_string()
+                    && s.reason == CliCleanupItemReason::SeparateOtherCli
+            }));
+            assert_eq!(
+                fs::read_to_string(&foreign).unwrap(),
+                "#!/bin/sh\necho third-party-alibai\n"
+            );
+
+            // Clean up test fixtures and re-install so caller can verify fresh login shell!
+            fs::remove_file(&foreign).unwrap();
+            let final_install = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(final_install.outcome, CliActionOutcomeKind::Installed);
+            assert_eq!(final_install.status.status, CliStatusKind::InstalledBundled);
+        }
+
+        /// Verifies real Linux product-path handling when an external `/usr/local/bin/alibai`
+        /// exists alongside Alibai's user-scope `~/.local/bin/alibai`:
+        /// - Uninstall removes ONLY `~/.local/bin/alibai`, leaves `/usr/local/bin/alibai` untouched
+        ///   and reported as `SeparateOtherCli` with zero failures.
+        /// - Subsequent install reports `ExistingCommandFound` / `PathConflict` and never clobbers
+        ///   `/usr/local/bin/alibai` or creates a shadowed `~/.local/bin/alibai`.
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore]
+        fn linux_e2e_external_usr_local_bin_conflict_and_uninstall_preserved() {
+            let home = current_home_dir().expect("HOME must be set");
+            let user_link = home.join(".local").join("bin").join("alibai");
+            let external = Path::new("/usr/local/bin/alibai");
+            assert!(
+                external.is_file(),
+                "precondition: test harness must seed external /usr/local/bin/alibai"
+            );
+            let before_bytes = fs::read(external).unwrap();
+
+            // 1. Uninstall removes ONLY Alibai's managed ~/.local/bin/alibai and leaves /usr/local/bin/alibai intact.
+            let uninst = uninstall_current_cli_with_elevation(true);
+            assert!(
+                uninst.failed.is_empty(),
+                "uninstall must not fail on Linux when external /usr/local/bin/alibai exists: {:?}",
+                uninst.failed
+            );
+            assert!(
+                uninst
+                    .removed
+                    .iter()
+                    .any(|r| r.path == user_link.display().to_string()),
+                "managed ~/.local/bin/alibai must be removed"
+            );
+            assert!(
+                uninst.skipped.iter().any(|s| {
+                    s.path == external.display().to_string()
+                        && s.reason == CliCleanupItemReason::SeparateOtherCli
+                }),
+                "external /usr/local/bin/alibai must be skipped as SeparateOtherCli: {:?}",
+                uninst.skipped
+            );
+            assert!(fs::symlink_metadata(&user_link).is_err());
+            assert_eq!(fs::read(external).unwrap(), before_bytes);
+
+            // 2. Inspect & install detect external /usr/local/bin/alibai conflict without clobbering it.
+            let st = inspect_current_cli_status(true);
+            assert_eq!(st.status, CliStatusKind::ExistingOther);
+            assert!(st.path_conflict);
+            assert!(!st.can_replace_directly);
+            assert_eq!(st.existing_path.as_deref(), Some("/usr/local/bin/alibai"));
+
+            let inst_default = install_current_cli_with_options(CliInstallOptions::default());
+            assert_eq!(
+                inst_default.outcome,
+                CliActionOutcomeKind::ExistingCommandFound
+            );
+            assert!(fs::symlink_metadata(&user_link).is_err());
+            assert_eq!(fs::read(external).unwrap(), before_bytes);
+
+            let inst_replace = install_current_cli_with_options(CliInstallOptions {
+                replace_existing: true,
+                ..Default::default()
+            });
+            assert_eq!(inst_replace.outcome, CliActionOutcomeKind::PathConflict);
+            assert!(fs::symlink_metadata(&user_link).is_err());
+            assert_eq!(fs::read(external).unwrap(), before_bytes);
         }
     }
 }
