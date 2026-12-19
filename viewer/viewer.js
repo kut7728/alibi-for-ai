@@ -2608,8 +2608,40 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
       if (event.target?.matches?.("input, textarea, select, [contenteditable]")) return;
       event.preventDefault();
       location.hash = "#";
+      return;
+    }
+    const shortcut = menuOpen || editMode || document.querySelector(":popover-open") ? null : navigationShortcut(event);
+    if (shortcut === "previousCase" || shortcut === "nextCase") {
+      const neighbor = shortcut === "previousCase" ? neighbors?.[2] : neighbors?.[3];
+      if (!neighbor) return;
+      event.preventDefault();
+      location.hash = `#case/${neighbor}`;
+    } else if (shortcut && moveToExhibit(shortcut === "nextExhibit" ? 1 : -1)) {
+      event.preventDefault();
     }
   }, { signal });
+
+  // j / k: focus the next or previous exhibit in the timeline. With none focused yet,
+  // start from the first exhibit that begins below the sticky header.
+  function moveToExhibit(step) {
+    const cards = [...caseDetail.querySelectorAll(".timeline > .exhibit")].filter((card) => !card.hidden);
+    if (!cards.length) return false;
+    let index = cards.findIndex((card) => card.contains(document.activeElement));
+    if (index >= 0) {
+      index += step;
+    } else {
+      const top = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
+      const below = cards.findIndex((card) => card.getBoundingClientRect().top >= top - 1);
+      const start = below < 0 ? cards.length : below;
+      index = step > 0 ? Math.min(start, cards.length - 1) : start - 1;
+    }
+    const card = cards[index];
+    if (!card) return false;
+    if (!card.hasAttribute("tabindex")) card.tabIndex = -1;
+    card.focus({ preventScroll: true });
+    card.scrollIntoView({ block: "start", behavior: reducedMotionQuery.matches ? "auto" : "smooth" });
+    return true;
+  }
 
   // Scroll-linked smooth header collapse (respecting prefers-reduced-motion, preserving DOM & focus).
   let measuredFullH = 196;

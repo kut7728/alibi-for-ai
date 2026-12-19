@@ -1773,6 +1773,76 @@ test("viewer settings and target controls support keyboard use and preserve pref
   assert.deepEqual(recovered.presets, { recovered: { targets: [], web: { widths: [375, 768, 1024, 1440] } } });
 });
 
+test("navigation shortcuts map keys and ignore text fields, menus, dialogs and modifiers", async () => {
+  const source = await readFile(join(viewer, "evidence.js"), "utf8");
+  const shortcut = runInNewContext(source + "\nnavigationShortcut");
+  const element = (selector = null) => ({ closest: (query) => (selector && query.split(/,\s*/).includes(selector) ? {} : null) });
+  const page = (open = false) => ({ querySelector: (query) => (open && query === "dialog[open]" ? {} : null) });
+  const press = (key, extra = {}) => shortcut({ key, target: element(), ...extra }, page());
+  assert.equal(press("ArrowLeft"), "previousCase");
+  assert.equal(press("ArrowRight"), "nextCase");
+  assert.equal(press("j"), "nextExhibit");
+  assert.equal(press("k"), "previousExhibit");
+  assert.equal(press("x"), null);
+  for (const modifier of ["altKey", "ctrlKey", "metaKey", "shiftKey", "isComposing", "defaultPrevented"]) {
+    assert.equal(press("j", { [modifier]: true }), null, modifier);
+  }
+  for (const field of ["input", "textarea", "select", "dialog", '[role="menu"]', '[role="slider"]']) {
+    assert.equal(press("ArrowRight", { target: element(field) }), null, field);
+  }
+  assert.equal(press("k", { target: { ...element(), isContentEditable: true } }), null);
+  assert.equal(shortcut({ key: "j", target: element() }, page(true)), null);
+});
+
+test("keyboard shortcuts move between cases and exhibits but not while typing a comment", {
+  skip: !chromium, timeout: 20000,
+}, async (t) => {
+  const { url, root, runs, run } = await fixture(t);
+  const other = { ...run, id: otherId, title: "Basket alternate", createdAt: "2026-11-25T04:05:00.000Z" };
+  await mkdir(join(runs, other.id));
+  await saveJson(join(runs, other.id), "run.json", other);
+  const { send, evaluate, waitFor } = await connectChromium(t, root);
+  const press = async (key, code, windowsVirtualKeyCode, text) => {
+    await send("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", key, code, windowsVirtualKeyCode, ...(text ? { text } : {}) });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
+  };
+  const arrow = (direction) => press(`Arrow${direction}`, `Arrow${direction}`, direction === "Left" ? 37 : 39);
+  const letter = (key) => press(key, `Key${key.toUpperCase()}`, key.toUpperCase().charCodeAt(0), key);
+  await send("Page.navigate", { url: `${url}?lang=en#case/${run.id}` });
+  await waitFor('document.querySelectorAll(".timeline .exhibit").length === 10 && document.querySelector(".case-position")?.textContent === "1 / 2"');
+
+  await arrow("Left");
+  assert.equal(await evaluate("location.hash"), `#case/${run.id}`);
+  await arrow("Right");
+  await waitFor(`location.hash === "#case/${other.id}" && document.querySelector(".case-position")?.textContent === "2 / 2"`);
+  await arrow("Right");
+  assert.equal(await evaluate("location.hash"), `#case/${other.id}`);
+  await arrow("Left");
+  await waitFor(`location.hash === "#case/${run.id}" && document.querySelector(".case-position")?.textContent === "1 / 2"`);
+  await waitFor('document.querySelectorAll(".timeline .exhibit").length === 10');
+
+  const focused = 'Array.prototype.indexOf.call(document.querySelectorAll(".timeline > .exhibit"), document.activeElement)';
+  await evaluate("scrollTo(0, 0); document.activeElement?.blur()");
+  await letter("j");
+  assert.equal(await evaluate(focused), 0);
+  await letter("j");
+  await letter("j");
+  assert.equal(await evaluate(focused), 2);
+  await letter("k");
+  assert.equal(await evaluate(focused), 1);
+
+  await evaluate(`window.card = document.querySelectorAll(".timeline > .exhibit")[1];
+    card.querySelector(".comment-trigger").click();`);
+  await waitFor("card.querySelector('textarea')");
+  await evaluate("window.draft = card.querySelector('textarea'); draft.focus();");
+  for (const key of ["j", "k"]) await letter(key);
+  await arrow("Right");
+  await arrow("Left");
+  assert.equal(await evaluate("draft.value"), "jk");
+  assert.equal(await evaluate("document.activeElement === draft"), true);
+  assert.equal(await evaluate("location.hash"), `#case/${run.id}`);
+});
+
 test("Pages resolves edited presets and filters tagged evidence in Chromium", { skip: !chromium, timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-static-devices-"));
   t.after(() => rm(root, { recursive: true, force: true }));
