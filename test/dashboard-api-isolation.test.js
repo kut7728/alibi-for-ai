@@ -158,38 +158,223 @@ test("dashboard API enforces desktop token/origin guards and physically isolates
   const jsResp = await fetch(`${url}dashboard.js`);
   assert.equal(jsResp.status, 200);
 
-  // 6. P1-2: Hooks toggle endpoint returns 409 on stale expectedVersion and 422 on incompatible JSON
+  // 6. Read-only hooks endpoint returns 200 GET and rejects write paths (404/405)
   const hooksInit = await fetch(`${url}api/dashboard/hooks`, {
     headers: { "X-Alibai-Desktop-Token": desktopSessionToken },
   });
   assert.equal(hooksInit.status, 200);
-  const hooksConflict = await fetch(`${url}api/dashboard/hooks/toggle`, {
-    method: "POST",
-    headers: {
-      "X-Alibai-Desktop-Token": desktopSessionToken,
-      Origin: origin,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ app: "codex", enabled: true, expectedVersion: "stale-hash-0000" }),
-  });
-  assert.equal(hooksConflict.status, 409);
-  const conflictJson = await hooksConflict.json();
-  assert.equal(conflictJson.code, "conflict");
-  assert.ok(Array.isArray(conflictJson.hooks));
+  const hooksJson = await hooksInit.json();
+  assert.equal(hooksJson.readOnly, true);
+  assert.ok(Array.isArray(hooksJson.providers));
 
-  const { writeFile: writeFs } = require("node:fs/promises");
-  await mkdir(join(fakeHome, ".claude"), { recursive: true });
-  await writeFs(join(fakeHome, ".claude", "settings.json"), JSON.stringify({ hooks: "broken-string" }));
-  const hooksIncompat = await fetch(`${url}api/dashboard/hooks/toggle`, {
+  const hooksToggle = await fetch(`${url}api/dashboard/hooks/toggle`, {
     method: "POST",
     headers: {
       "X-Alibai-Desktop-Token": desktopSessionToken,
       Origin: origin,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ app: "claude", enabled: true }),
+    body: JSON.stringify({ app: "codex", enabled: true }),
   });
-  assert.equal(hooksIncompat.status, 422);
-  const incompatJson = await hooksIncompat.json();
-  assert.equal(incompatJson.code, "incompatible");
+  assert.ok(hooksToggle.status === 404 || hooksToggle.status === 405);
+});
+
+test("alias-consistent override writes (detach -> wrapper arrival -> merge -> reset & reverse) clean stale keys while preserving other sessions", async (t) => {
+  const { loadOverrides, saveOverrides } = require("../dist/dashboard/storage");
+  const root = await mkdtemp(join(tmpdir(), "alibai-alias-ov-"));
+  const dataDir = join(root, "data");
+  await mkdir(dataDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const env = { ...process.env, ALIBAI_DATA_DIR: dataDir };
+  const nowIso = "2026-12-26T05:00:00.000Z";
+
+  // Pre-seed another unrelated session's overrides that MUST stay 100% intact across all mutations!
+  await saveOverrides(
+    {
+      version: 1,
+      merges: { "other:merged_1": "req-other-target" },
+      detaches: ["other:detached_1"],
+      customSubtasks: {},
+    },
+    env,
+  );
+
+  let wrapperArrived = false;
+  const service = new DashboardService({
+    env,
+    cacheTtlMs: 0,
+    collectors: [
+      async () => ({
+        app: "orca",
+        detected: true,
+        readMode: "ro",
+        durationMs: 1,
+        orcaItems: [
+          {
+            uid: "item-target-1",
+            id: "701",
+            title: "Target Item Request",
+            status: "working",
+            ownerBotName: "헤드봇",
+            repo: "demo-repo",
+            branch: "feat/alias",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            dispatchIds: ["disp_target"],
+            linkedSessions: [],
+          },
+        ],
+        orcaDispatches: [
+          {
+            dispatchId: "disp_target",
+            assigneeOrcaSessionId: "o_target_worker",
+            status: "working",
+            depth: 1,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+        ],
+        sessions: [
+          {
+            id: "orca:o_target_worker",
+            app: "claude",
+            surface: "orca",
+            nativeId: "cc_target",
+            orcaSessionId: "o_target_worker",
+            orcaDispatchId: "disp_target",
+            orcaItemUid: "item-target-1",
+            title: "Target Worker",
+            role: "개발봇",
+            nowWork: "Working on target",
+            detailSummary: "Working on target",
+            status: "running",
+            repo: "demo-repo",
+            repoKey: "org/demo-repo",
+            branch: "feat/alias",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            evidence: "dispatch:disp_target",
+          },
+          ...(wrapperArrived
+            ? [
+                {
+                  id: "orca:o_alias_1",
+                  app: "codex",
+                  surface: "orca",
+                  nativeId: "thr_alias_1",
+                  orcaSessionId: "o_alias_1",
+                  providerHandles: [{ provider: "codex", nativeId: "thr_alias_1" }],
+                  title: "Wrapped Codex Worker",
+                  role: "검증봇",
+                  nowWork: "Running checks",
+                  detailSummary: "Running checks",
+                  status: "running",
+                  repo: "demo-repo",
+                  repoKey: "org/demo-repo",
+                  branch: "feat/alias",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                  evidence: "orca:o_alias_1",
+                },
+              ]
+            : []),
+        ],
+      }),
+      async () => ({
+        app: "codex",
+        detected: true,
+        readMode: "ro",
+        durationMs: 1,
+        sessions: [
+          {
+            id: "codex:thr_alias_1",
+            app: "codex",
+            surface: "cli",
+            nativeId: "thr_alias_1",
+            title: "Standalone Codex Session",
+            role: "단독 세션",
+            nowWork: "Running checks",
+            detailSummary: "Running checks",
+            status: "running",
+            repo: "demo-repo",
+            repoKey: "org/demo-repo",
+            branch: "feat/alias",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            evidence: "codex:thr_alias_1",
+          },
+        ],
+      }),
+    ],
+  });
+
+  // Step 1: Standalone session (`oldId`) detached
+  await service.applyOverride({ action: "detach", sessionKey: "codex:thr_alias_1" });
+  const snapDetached = (await service.getSnapshot({ force: true })).snapshot;
+  assert.equal(snapDetached.requests.length, 2);
+
+  // Step 2: Orca wrapper (`newId`, aliases: ["codex:thr_alias_1"]) arrives -> still detached!
+  wrapperArrived = true;
+  const snapWrapped = (await service.getSnapshot({ force: true })).snapshot;
+  assert.equal(snapWrapped.requests.length, 2);
+  const targetReqId = snapWrapped.requests.find((r) => r.title === "Target Item Request").id;
+  const detachedReq = snapWrapped.requests.find((r) => r.id !== targetReqId);
+  assert.equal(detachedReq.activeSessions[0].id, "orca:o_alias_1");
+  assert.equal(detachedReq.activeSessions[0].linkConfidence, "manual");
+
+  // Step 3: Re-merge using CURRENT `newId` into `targetReqId` -> stale `detaches["codex:thr_alias_1"]` MUST be cleaned,
+  // collapsing cleanly into 1 single request card while preserving `otherSession` overrides!
+  const snapMerged = (
+    await service.applyOverride({
+      action: "merge",
+      sessionKey: "orca:o_alias_1",
+      targetRequestId: targetReqId,
+    })
+  ).snapshot;
+  assert.equal(snapMerged.requests.length, 1, "Re-merging via newId must collapse into 1 single request card");
+  assert.equal(snapMerged.requests[0].id, targetReqId);
+  assert.equal(snapMerged.requests[0].activeSessions.length, 2);
+
+  const ovAfterMerge = await loadOverrides(env);
+  assert.equal(ovAfterMerge.detaches.includes("codex:thr_alias_1"), false);
+  assert.equal(ovAfterMerge.detaches.includes("orca:o_alias_1"), false);
+  assert.equal(ovAfterMerge.merges["orca:o_alias_1"], targetReqId);
+  assert.equal(ovAfterMerge.merges["codex:thr_alias_1"], undefined);
+  // Other session's overrides 100% preserved!
+  assert.equal(ovAfterMerge.merges["other:merged_1"], "req-other-target");
+  assert.ok(ovAfterMerge.detaches.includes("other:detached_1"));
+
+  // Step 4: Reset via `newId` cleans ALL keys for this session and preserves `otherSession` overrides!
+  await service.applyOverride({ action: "reset", sessionKey: "orca:o_alias_1" });
+  const ovAfterReset = await loadOverrides(env);
+  assert.equal(ovAfterReset.merges["orca:o_alias_1"], undefined);
+  assert.equal(ovAfterReset.merges["codex:thr_alias_1"], undefined);
+  assert.equal(ovAfterReset.detaches.includes("orca:o_alias_1"), false);
+  assert.equal(ovAfterReset.detaches.includes("codex:thr_alias_1"), false);
+  assert.equal(ovAfterReset.merges["other:merged_1"], "req-other-target");
+  assert.ok(ovAfterReset.detaches.includes("other:detached_1"));
+
+  // Step 5: Reverse flow — merge under `oldId`, then wrapper arrives (`newId`), then detach under `newId`
+  wrapperArrived = false;
+  await service.getSnapshot({ force: true });
+  await service.applyOverride({
+    action: "merge",
+    sessionKey: "codex:thr_alias_1",
+    targetRequestId: targetReqId,
+  });
+  wrapperArrived = true;
+  const snapRevMerged = (await service.getSnapshot({ force: true })).snapshot;
+  assert.equal(snapRevMerged.requests.length, 1);
+
+  const snapRevDetached = (
+    await service.applyOverride({ action: "detach", sessionKey: "orca:o_alias_1" })
+  ).snapshot;
+  assert.equal(snapRevDetached.requests.length, 2);
+  const ovAfterRevDetach = await loadOverrides(env);
+  assert.equal(ovAfterRevDetach.merges["codex:thr_alias_1"], undefined, "Stale merge under oldId must be cleaned on detach");
+  assert.equal(ovAfterRevDetach.merges["orca:o_alias_1"], undefined);
+  assert.ok(ovAfterRevDetach.detaches.includes("orca:o_alias_1"));
+  assert.equal(ovAfterRevDetach.merges["other:merged_1"], "req-other-target");
+  assert.ok(ovAfterRevDetach.detaches.includes("other:detached_1"));
 });

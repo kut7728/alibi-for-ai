@@ -131,6 +131,7 @@ test(
     const nowIso = new Date().toISOString();
     const desktopSessionToken = randomBytes(32).toString("hex");
     let workerAStatus = "running";
+    let aliasWrapperArrived = false;
     const dashboardService = new DashboardService({
       env: { ...process.env, ALIBAI_DATA_DIR: dataDir },
       homeDir: fakeHome,
@@ -212,6 +213,30 @@ test(
               evidence: "dispatch:disp_2",
               openTarget: { kind: "terminal", cli: "codex", sessionId: "codex_ui_2", resumeCmd: "codex resume codex_ui_2", openScope: "direct", label: "Codex 터미널에서 이어 열기 ↗" },
             },
+            ...(aliasWrapperArrived
+              ? [
+                  {
+                    id: "orca:os_alias_cur",
+                    app: "cursor",
+                    surface: "orca",
+                    nativeId: "cur_ui_1",
+                    orcaSessionId: "os_alias_cur",
+                    providerHandles: [{ provider: "cursor", nativeId: "cur_ui_1" }],
+                    title: "print.css margin adjustment",
+                    role: "Cursor 워커",
+                    nowWork: "print.css margin adjustment",
+                    detailSummary: "Cursor는 결정 대기를 확인할 수 없음",
+                    status: "wait_unverifiable",
+                    repo: "ui-test-repo",
+                    repoKey: "ui-test-repo",
+                    branch: "perf/pdf",
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                    evidence: "orca:os_alias_cur",
+                    limitationNote: "Cursor는 결정 대기를 확인할 수 없음",
+                  },
+                ]
+              : []),
           ],
         }),
         async () => ({
@@ -547,38 +572,81 @@ test(
     assert.match(aliasResolved.inspTitle, /Compression decision/);
     assert.match(aliasResolved.inspSummary, /JPEG 85%/);
 
-    // P1-2 UI: Opening Settings -> Agents and toggling hook on 409 conflict displays inline error + Retry button
-    await evaluate(`
-      window.__origFetch = window.fetch;
-      window.fetch = async (input, init) => {
-        if (String(input).includes("/api/dashboard/hooks/toggle")) {
-          return new Response(
-            JSON.stringify({ code: "conflict", error: "설정 파일 외부 변경 감지 테스트", hooks: [] }),
-            { status: 409, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        return window.__origFetch(input, init);
-      };
-      window.AlibaiDesktopUI.openSettings("agents");
-    `);
+    // Fix 2 UI: Detach `cursor:cur_ui_1` -> Orca wrapper arrives (`orca:os_alias_cur`) ->
+    // re-merge via UI using newId -> collapses into 1 card -> reset via UI!
+    await evaluate(`location.hash = "#dashboard"`);
+    await new Promise((r) => setTimeout(r, 100));
+    await evaluate(`document.querySelector('[data-session-id="cursor:cur_ui_1"]').click()`);
+    await evaluate(`document.querySelector("#btn-detach-session").click()`);
     await evaluate(`
       new Promise((resolve, reject) => {
         const deadline = Date.now() + 5000;
         const tick = () => {
-          if (document.querySelector('[data-st-hook-toggle="codex"]')) return resolve(true);
-          if (Date.now() > deadline) return reject(new Error("Timed out waiting for hook toggle button"));
+          if (document.querySelectorAll("#workbench article.req-block").length === 2) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for 2 cards after detach"));
           setTimeout(tick, 50);
         };
         tick();
       })
     `);
-    await evaluate(`document.querySelector('[data-st-hook-toggle="codex"]').click()`);
-    await new Promise((r) => setTimeout(r, 150));
-    const hookErrUi = await evaluate(`({
-      errBox: document.querySelector('[data-st-hooks-error]')?.textContent || "",
-      hasRetry: Boolean(document.querySelector('[data-st-hooks-retry]')),
+    aliasWrapperArrived = true;
+    await evaluate(`window.AlibaiDashboard.refresh()`);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.querySelector('[data-session-id="orca:os_alias_cur"]')) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for Orca wrapper session"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    assert.equal(await evaluate(`document.querySelectorAll("#workbench article.req-block").length`), 2);
+    await evaluate(`document.querySelector('[data-session-id="orca:os_alias_cur"]').click()`);
+    await evaluate(`document.querySelector("#btn-merge-other").click()`);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.querySelectorAll("#workbench article.req-block").length === 1) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for 1 merged card after alias re-merge"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    // Reset manual override via UI button
+    await evaluate(`document.querySelector('[data-session-id="orca:os_alias_cur"]').click()`);
+    assert.equal(await evaluate(`Boolean(document.querySelector("#btn-reset-override"))`), true);
+    await evaluate(`document.querySelector("#btn-reset-override").click()`);
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Fix 1 UI: Settings -> Agents shows strictly Read-Only integration & limits section with ZERO hook write toggles
+    await evaluate(`window.AlibaiDesktopUI.openSettings("agents")`);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.querySelector('[data-st-dashboard-readonly]')) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for read-only integration section"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    const roUi = await evaluate(`({
+      toggleCount: document.querySelectorAll('[data-st-hook-toggle]').length,
+      providerCount: document.querySelectorAll('[data-st-dashboard-provider]').length,
+      text: document.querySelector('[data-st-dashboard-readonly]')?.textContent || "",
+      hasSkillsApply: Boolean(document.querySelector('[data-st-agents-apply]')),
     })`);
-    assert.match(hookErrUi.errBox, /설정 파일 외부 변경 감지 테스트/);
-    assert.equal(hookErrUi.hasRetry, true);
+    assert.equal(roUi.toggleCount, 0, "Hook write toggles must be completely removed");
+    assert.equal(roUi.providerCount, 5);
+    assert.match(roUi.text, /waitingOnApproval/);
+    assert.match(roUi.text, /run_command/);
+    assert.match(roUi.text, /결정 대기를 확인할 수 없음/);
+    assert.match(roUi.text, /Cowork VM/);
+    assert.equal(roUi.hasSkillsApply, true, "Existing agent skills UI must remain intact");
   },
 );
