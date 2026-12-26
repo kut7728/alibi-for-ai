@@ -88,7 +88,10 @@ export class DashboardService {
     return this.inFlight;
   }
 
-  private async collectAndBuild(): Promise<{ snapshot: DashboardSnapshot; etag: string }> {
+  private async collectAndBuild(options: { skipBackfill?: boolean } = {}): Promise<{
+    snapshot: DashboardSnapshot;
+    etag: string;
+  }> {
     const started = Date.now();
     const [overrides, hookEvents] = await Promise.all([
       loadOverrides(this.env),
@@ -135,31 +138,38 @@ export class DashboardService {
       nowMs,
     });
 
-    // Backfill confirmed session/request alias groups ONLY for existing legacy overrides (e.g. v1 files
-    // without aliasGroups) into Alibai's own <dataDir>/dashboard/overrides.json when both IDs are observed together.
-    const sessionGroups: string[][] = [];
-    const requestGroups: string[][] = [];
-    for (const req of requests) {
-      if (
-        !req.id.startsWith("req-item-") &&
-        !req.id.startsWith("req-del-") &&
-        req.aliases &&
-        req.aliases.length > 0
-      ) {
-        requestGroups.push([req.id, ...req.aliases]);
-      }
-      for (const sess of req.activeSessions) {
-        if (sess.aliases && sess.aliases.length > 0) {
-          sessionGroups.push([sess.sessionKey, ...sess.aliases]);
+    if (!options.skipBackfill) {
+      // Backfill confirmed session/request alias groups ONLY for existing legacy overrides (e.g. v1 files
+      // without aliasGroups) into Alibai's own <dataDir>/dashboard/overrides.json when both IDs are observed together.
+      const sessionGroups: string[][] = [];
+      const requestGroups: string[][] = [];
+      for (const req of requests) {
+        if (
+          !req.id.startsWith("req-item-") &&
+          !req.id.startsWith("req-del-") &&
+          req.aliases &&
+          req.aliases.length > 0
+        ) {
+          requestGroups.push([req.id, ...req.aliases]);
+        }
+        for (const sess of req.activeSessions) {
+          if (sess.aliases && sess.aliases.length > 0) {
+            sessionGroups.push([sess.sessionKey, ...sess.aliases]);
+          }
         }
       }
-    }
-    if (sessionGroups.length > 0 || requestGroups.length > 0) {
-      await backfillConfirmedAliases({ sessionGroups, requestGroups }, this.env).catch(() => {});
+      if (sessionGroups.length > 0 || requestGroups.length > 0) {
+        await backfillConfirmedAliases({ sessionGroups, requestGroups }, this.env).catch(() => {});
+      }
     }
 
-    const { alerts, nextState } = diffDashboardAlerts(this.transitionState, requests, nowIso);
-    this.transitionState = nextState;
+    const alerts = options.skipBackfill
+      ? []
+      : (() => {
+          const diff = diffDashboardAlerts(this.transitionState, requests, nowIso);
+          this.transitionState = diff.nextState;
+          return diff.alerts;
+        })();
 
     const connectedApps: ConnectedAppSummary[] = bundles.map((b) => ({
       app: b.app,
@@ -255,7 +265,9 @@ export class DashboardService {
         );
       }
       if (!snap || !resolved || resolved.aliasKeys.length <= 1) {
-        snap = (await this.getSnapshot({ force: true })).snapshot;
+        // Pure read-only lookup (skipBackfill: true) so an unmatched 404 reset on a clean viewer
+        // process NEVER rewrites overrides.json on disk!
+        snap = (await this.collectAndBuild({ skipBackfill: true })).snapshot;
         resolved = this.resolveSessionFromSnapshot(
           snap,
           action.sessionKey,

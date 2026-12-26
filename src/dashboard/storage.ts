@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { sharedDataDir } from "../store";
 import type { CustomSubtask, DashboardOverrideAction, HookEventRecord, ManualOverrides } from "./types";
 
@@ -8,6 +8,33 @@ const OVERRIDES_FILE = "overrides.json";
 const HOOK_EVENTS_FILE = "hook-events.jsonl";
 const MAX_HOOK_EVENTS_BYTES = 2 * 1024 * 1024;
 const MAX_HOOK_EVENTS_READ = 400;
+
+const overridesLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serializes all read-modify-write operations on a given `overrides.json` path
+ * so background alias backfills can never race with or overwrite user override changes.
+ */
+async function withOverridesLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(filePath);
+  const prev = overridesLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((r) => {
+    release = r;
+  });
+  const tail = prev.then(() => current);
+  overridesLocks.set(key, tail);
+
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (overridesLocks.get(key) === tail) {
+      overridesLocks.delete(key);
+    }
+  }
+}
 
 /**
  * Physically isolated local-only directory for agent dashboard state.
@@ -175,9 +202,8 @@ export async function loadOverrides(env: NodeJS.ProcessEnv = process.env): Promi
   }
 }
 
-export async function saveOverrides(overrides: ManualOverrides, env: NodeJS.ProcessEnv = process.env): Promise<ManualOverrides> {
+async function writeOverridesUnlocked(overrides: ManualOverrides, filePath: string): Promise<ManualOverrides> {
   const clean = sanitizeOverrides(overrides);
-  const filePath = dashboardOverridesPath(env);
   const dir = dirname(filePath);
   await ensurePrivateDir(dir);
   const tmp = join(dir, `.overrides.json.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`);
@@ -189,6 +215,11 @@ export async function saveOverrides(overrides: ManualOverrides, env: NodeJS.Proc
   }
   await rename(tmp, filePath);
   return clean;
+}
+
+export async function saveOverrides(overrides: ManualOverrides, env: NodeJS.ProcessEnv = process.env): Promise<ManualOverrides> {
+  const filePath = dashboardOverridesPath(env);
+  return withOverridesLock(filePath, () => writeOverridesUnlocked(overrides, filePath));
 }
 
 export function parseOverrideAction(value: unknown): DashboardOverrideAction | undefined {
@@ -267,54 +298,57 @@ export async function backfillConfirmedAliases(
   observations: { sessionGroups: string[][]; requestGroups: string[][] },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<boolean> {
-  const current = await loadOverrides(env);
-  const overriddenSessionKeys = new Set<string>([
-    ...Object.keys(current.merges),
-    ...current.detaches,
-  ]);
-  const overriddenTargetReqIds = new Set<string>(Object.values(current.merges));
+  const filePath = dashboardOverridesPath(env);
+  return withOverridesLock(filePath, async () => {
+    const current = await loadOverrides(env);
+    const overriddenSessionKeys = new Set<string>([
+      ...Object.keys(current.merges),
+      ...current.detaches,
+    ]);
+    const overriddenTargetReqIds = new Set<string>(Object.values(current.merges));
 
-  if (overriddenSessionKeys.size === 0 && overriddenTargetReqIds.size === 0) {
-    return false;
-  }
-
-  let dirty = false;
-
-  for (const rawGroup of observations.sessionGroups) {
-    const clean = [...new Set(rawGroup.filter(isValidKey).map((k) => k.trim()))];
-    if (clean.length < 2) continue;
-    const expandedExisting = expandSessionAliasKeys(current, clean);
-    const touchesExistingOverride = [...expandedExisting].some((k) => overriddenSessionKeys.has(k));
-    if (!touchesExistingOverride) continue;
-
-    const alreadyCovered = (current.aliasGroups ?? []).some(
-      (g) => clean.every((k) => g.includes(k)),
-    );
-    if (!alreadyCovered) {
-      current.aliasGroups = upsertAliasGroup(current.aliasGroups, expandedExisting);
-      dirty = true;
+    if (overriddenSessionKeys.size === 0 && overriddenTargetReqIds.size === 0) {
+      return false;
     }
-  }
 
-  for (const rawReqGroup of observations.requestGroups) {
-    const clean = [...new Set(rawReqGroup.filter(isValidKey).map((k) => k.trim()))];
-    if (clean.length < 2) continue;
-    const expandedExisting = expandRequestAliasKeys(current, clean);
-    const touchesExistingTarget = [...expandedExisting].some((k) => overriddenTargetReqIds.has(k));
-    if (!touchesExistingTarget) continue;
+    let dirty = false;
 
-    const alreadyCovered = (current.requestAliasGroups ?? []).some(
-      (g) => clean.every((k) => g.includes(k)),
-    );
-    if (!alreadyCovered) {
-      current.requestAliasGroups = upsertAliasGroup(current.requestAliasGroups, expandedExisting);
-      dirty = true;
+    for (const rawGroup of observations.sessionGroups) {
+      const clean = [...new Set(rawGroup.filter(isValidKey).map((k) => k.trim()))];
+      if (clean.length < 2) continue;
+      const expandedExisting = expandSessionAliasKeys(current, clean);
+      const touchesExistingOverride = [...expandedExisting].some((k) => overriddenSessionKeys.has(k));
+      if (!touchesExistingOverride) continue;
+
+      const alreadyCovered = (current.aliasGroups ?? []).some(
+        (g) => clean.every((k) => g.includes(k)),
+      );
+      if (!alreadyCovered) {
+        current.aliasGroups = upsertAliasGroup(current.aliasGroups, expandedExisting);
+        dirty = true;
+      }
     }
-  }
 
-  if (!dirty) return false;
-  await saveOverrides(current, env);
-  return true;
+    for (const rawReqGroup of observations.requestGroups) {
+      const clean = [...new Set(rawReqGroup.filter(isValidKey).map((k) => k.trim()))];
+      if (clean.length < 2) continue;
+      const expandedExisting = expandRequestAliasKeys(current, clean);
+      const touchesExistingTarget = [...expandedExisting].some((k) => overriddenTargetReqIds.has(k));
+      if (!touchesExistingTarget) continue;
+
+      const alreadyCovered = (current.requestAliasGroups ?? []).some(
+        (g) => clean.every((k) => g.includes(k)),
+      );
+      if (!alreadyCovered) {
+        current.requestAliasGroups = upsertAliasGroup(current.requestAliasGroups, expandedExisting);
+        dirty = true;
+      }
+    }
+
+    if (!dirty) return false;
+    await writeOverridesUnlocked(current, filePath);
+    return true;
+  });
 }
 
 export async function applyOverrideActionWithStatus(
@@ -322,76 +356,89 @@ export async function applyOverrideActionWithStatus(
   env: NodeJS.ProcessEnv = process.env,
   resolved?: ResolvedSessionOverrideTarget,
 ): Promise<OverrideApplyResult> {
-  const current = await loadOverrides(env);
-  if (action.action === "merge" || action.action === "detach" || action.action === "reset") {
-    const canonicalKey = resolved?.canonicalKey ?? action.sessionKey;
-    const seedKeys = [action.sessionKey, canonicalKey, ...(resolved?.aliasKeys ?? [])];
-    // Union of input key + server snapshot confirmed aliases + persisted aliasGroups for THIS session only
-    const keySet = expandSessionAliasKeys(current, seedKeys);
-    const remainingGroups = (current.aliasGroups ?? []).filter((g) => !g.some((k) => keySet.has(k)));
+  const filePath = dashboardOverridesPath(env);
+  return withOverridesLock(filePath, async () => {
+    const current = await loadOverrides(env);
+    if (action.action === "merge" || action.action === "detach" || action.action === "reset") {
+      const canonicalKey = resolved?.canonicalKey ?? action.sessionKey;
+      const seedKeys = [action.sessionKey, canonicalKey, ...(resolved?.aliasKeys ?? [])];
+      // Union of input key + server snapshot confirmed aliases + persisted aliasGroups for THIS session only
+      const keySet = expandSessionAliasKeys(current, seedKeys);
+      const remainingGroups = (current.aliasGroups ?? []).filter((g) => !g.some((k) => keySet.has(k)));
 
-    if (action.action === "merge") {
-      const targetReqId = resolved?.targetRequestId ?? action.targetRequestId;
-      current.detaches = current.detaches.filter((k) => !keySet.has(k));
-      for (const k of keySet) delete current.merges[k];
-      current.merges[canonicalKey] = targetReqId;
-      current.aliasGroups = upsertAliasGroup(remainingGroups, keySet);
-      if (!current.aliasGroups) delete current.aliasGroups;
+      if (action.action === "merge") {
+        const targetReqId = resolved?.targetRequestId ?? action.targetRequestId;
+        current.detaches = current.detaches.filter((k) => !keySet.has(k));
+        for (const k of keySet) delete current.merges[k];
+        current.merges[canonicalKey] = targetReqId;
+        current.aliasGroups = upsertAliasGroup(remainingGroups, keySet);
+        if (!current.aliasGroups) delete current.aliasGroups;
 
-      const targetSeed = [targetReqId, ...(resolved?.targetRequestAliasKeys ?? [])];
-      const targetReqAliasSet = expandRequestAliasKeys(current, targetSeed);
-      if (targetReqAliasSet.size >= 2) {
-        current.requestAliasGroups = upsertAliasGroup(current.requestAliasGroups, targetReqAliasSet);
+        const targetSeed = [targetReqId, ...(resolved?.targetRequestAliasKeys ?? [])];
+        const targetReqAliasSet = expandRequestAliasKeys(current, targetSeed);
+        if (targetReqAliasSet.size >= 2) {
+          current.requestAliasGroups = upsertAliasGroup(current.requestAliasGroups, targetReqAliasSet);
+        }
+        pruneUnreferencedRequestAliasGroups(current);
+      } else if (action.action === "detach") {
+        for (const k of keySet) delete current.merges[k];
+        current.detaches = current.detaches.filter((k) => !keySet.has(k));
+        current.detaches.push(canonicalKey);
+        current.aliasGroups = upsertAliasGroup(remainingGroups, keySet);
+        if (!current.aliasGroups) delete current.aliasGroups;
+        // Strip detached session's own request IDs from any pre-existing requestAliasGroups
+        // so a detached child/member can never alias another request.
+        const detachedReqIds = new Set([...keySet].map((k) => `req-${k.replace(/[^a-zA-Z0-9_-]/g, "-")}`));
+        if (current.requestAliasGroups) {
+          const cleaned = current.requestAliasGroups
+            .map((g) => g.filter((id) => !detachedReqIds.has(id)))
+            .filter((g) => g.length >= 2);
+          if (cleaned.length > 0) current.requestAliasGroups = cleaned;
+          else delete current.requestAliasGroups;
+        }
+        pruneUnreferencedRequestAliasGroups(current);
+      } else if (action.action === "reset") {
+        const hadMerge = [...keySet].some((k) => Object.prototype.hasOwnProperty.call(current.merges, k));
+        const hadDetach = current.detaches.some((k) => keySet.has(k));
+        if (!hadMerge && !hadDetach) {
+          // Never pretend an unmatched reset succeeded and never mutate disk!
+          return { overrides: current, changed: false };
+        }
+        for (const k of keySet) delete current.merges[k];
+        current.detaches = current.detaches.filter((k) => !keySet.has(k));
+        if (remainingGroups.length > 0) {
+          current.aliasGroups = remainingGroups;
+        } else {
+          delete current.aliasGroups;
+        }
+        pruneUnreferencedRequestAliasGroups(current);
       }
-      pruneUnreferencedRequestAliasGroups(current);
-    } else if (action.action === "detach") {
-      for (const k of keySet) delete current.merges[k];
-      current.detaches = current.detaches.filter((k) => !keySet.has(k));
-      current.detaches.push(canonicalKey);
-      current.aliasGroups = upsertAliasGroup(remainingGroups, keySet);
-      if (!current.aliasGroups) delete current.aliasGroups;
-      pruneUnreferencedRequestAliasGroups(current);
-    } else if (action.action === "reset") {
-      const hadMerge = [...keySet].some((k) => Object.prototype.hasOwnProperty.call(current.merges, k));
-      const hadDetach = current.detaches.some((k) => keySet.has(k));
-      if (!hadMerge && !hadDetach) {
-        // Never pretend an unmatched reset succeeded and never mutate disk!
-        return { overrides: current, changed: false };
+    } else if (action.action === "add_subtask") {
+      const list = current.customSubtasks[action.requestId] ?? [];
+      list.push({
+        id: `sub_${randomUUID().slice(0, 12)}`,
+        title: action.title,
+        ...(action.status ? { status: action.status } : {}),
+        source: "user",
+        evidence: "사용자 지정",
+        createdAt: new Date().toISOString(),
+      });
+      current.customSubtasks[action.requestId] = list.slice(-50);
+    } else if (action.action === "update_subtask") {
+      const list = current.customSubtasks[action.requestId] ?? [];
+      const target = list.find((s) => s.id === action.subtaskId);
+      if (target) {
+        if (action.status) target.status = action.status;
+        if (action.title) target.title = action.title;
       }
-      for (const k of keySet) delete current.merges[k];
-      current.detaches = current.detaches.filter((k) => !keySet.has(k));
-      if (remainingGroups.length > 0) {
-        current.aliasGroups = remainingGroups;
-      } else {
-        delete current.aliasGroups;
-      }
-      pruneUnreferencedRequestAliasGroups(current);
+    } else if (action.action === "remove_subtask") {
+      const list = (current.customSubtasks[action.requestId] ?? []).filter((s) => s.id !== action.subtaskId);
+      if (list.length > 0) current.customSubtasks[action.requestId] = list;
+      else delete current.customSubtasks[action.requestId];
     }
-  } else if (action.action === "add_subtask") {
-    const list = current.customSubtasks[action.requestId] ?? [];
-    list.push({
-      id: `sub_${randomUUID().slice(0, 12)}`,
-      title: action.title,
-      ...(action.status ? { status: action.status } : {}),
-      source: "user",
-      evidence: "사용자 지정",
-      createdAt: new Date().toISOString(),
-    });
-    current.customSubtasks[action.requestId] = list.slice(-50);
-  } else if (action.action === "update_subtask") {
-    const list = current.customSubtasks[action.requestId] ?? [];
-    const target = list.find((s) => s.id === action.subtaskId);
-    if (target) {
-      if (action.status) target.status = action.status;
-      if (action.title) target.title = action.title;
-    }
-  } else if (action.action === "remove_subtask") {
-    const list = (current.customSubtasks[action.requestId] ?? []).filter((s) => s.id !== action.subtaskId);
-    if (list.length > 0) current.customSubtasks[action.requestId] = list;
-    else delete current.customSubtasks[action.requestId];
-  }
-  const saved = await saveOverrides(current, env);
-  return { overrides: saved, changed: true };
+    const saved = await writeOverridesUnlocked(current, filePath);
+    return { overrides: saved, changed: true };
+  });
 }
 
 export async function applyOverrideAction(

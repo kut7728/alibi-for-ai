@@ -112,6 +112,10 @@ type RequestDraft = {
   pr?: string;
   prRef?: PrReference;
   orcaItem?: OrcaItemRecord;
+  /** The single root session defining this standalone/detached card's identity (never child/member sessions). */
+  rootSession?: RawSession;
+  /** True when created because a session was explicitly detached by the user. */
+  isDetachedCard?: boolean;
   entries: GroupEntry[];
 };
 
@@ -553,6 +557,8 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
           branch: s.branch ?? "main",
           pr: s.pr,
           prRef: s.prRef,
+          rootSession: s,
+          isDetachedCard: true,
           entries: [],
         };
         draftsById.set(reqId, draft);
@@ -749,6 +755,8 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
     const sTs = Date.parse(s.updatedAt);
 
     for (const draft of draftsById.values()) {
+      // Never pull another session via indirect/suspected evidence onto an explicitly detached card!
+      if (draft.isDetachedCard) continue;
       const latestDraftTs = draft.entries.reduce((max, e) => Math.max(max, Date.parse(e.session.updatedAt) || 0), 0);
       // P2-7: PR suspected matching requires normalized repo (+ host) + PR number, NEVER bare #42!
       if (prRefsMatch(s.prRef, draft.prRef)) {
@@ -789,6 +797,8 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
           branch: s.branch ?? "main",
           pr: s.pr,
           prRef: s.prRef,
+          rootSession: s,
+          isDetachedCard: false,
           entries: [],
         };
         draftsById.set(reqId, draft);
@@ -799,21 +809,26 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
   }
 
   // Apply deferred manual merges now that all natural request cards (Orca items, delegations, standalone cards) exist.
-  // Expand targetReqId strictly via confirmed `requestAliasGroups` + current session aliases so target wrapper loss
-  // + restart keeps source and target in ONE card without ever matching unrelated requests.
+  // Expand targetReqId strictly via confirmed root `requestAliasGroups` + current root session aliases so target wrapper
+  // loss + restart keeps source and target in ONE card, NEVER routing an alias match onto an explicitly detached card.
   const findTargetDraftByIdOrAlias = (targetReqId: string): RequestDraft | undefined => {
+    // 1. Exact target ID always takes precedence (including intentional merge into a detached card ID).
+    const exact = draftsById.get(targetReqId);
+    if (exact) return exact;
+
+    // 2. Alias expansion skips explicitly detached cards so a detached child/member can never hijack the target.
     const targetCandidates = expandRequestAliasKeys(options.overrides, [targetReqId]);
     for (const cand of targetCandidates) {
       const direct = draftsById.get(cand);
-      if (direct) return direct;
+      if (direct && !direct.isDetachedCard) return direct;
     }
+
+    // 3. Match only against non-detached drafts' ROOT session aliases (never child/member entries).
     for (const draft of draftsById.values()) {
-      for (const entry of draft.entries) {
-        if (entry.confidence !== "confirmed") continue;
-        for (const key of sessionLookupKeys(entry.session)) {
-          if (targetCandidates.has(`req-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`)) {
-            return draft;
-          }
+      if (draft.isDetachedCard || !draft.rootSession) continue;
+      for (const key of sessionLookupKeys(draft.rootSession)) {
+        if (targetCandidates.has(`req-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`)) {
+          return draft;
         }
       }
     }
@@ -1168,13 +1183,24 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
     events.sort((a, b) => (Date.parse(a.timeIso) || 0) - (Date.parse(b.timeIso) || 0));
 
     const reqAliasSet = new Set<string>();
-    for (const entry of draft.entries) {
-      // Only confirmed (non-manual, non-suspected) entries define the request's own identity aliases
-      if (entry.confidence !== "confirmed") continue;
-      const ids = [entry.session.id, ...(entry.session.aliases ?? [])];
+    if (draft.rootSession && !draft.id.startsWith("req-item-") && !draft.id.startsWith("req-del-")) {
+      // Strictly derive standalone/detached request identity aliases from the single root session only —
+      // never include confirmed child/subagent or other member session IDs as aliases of the request!
+      const ids = [draft.rootSession.id, ...(draft.rootSession.aliases ?? [])];
       for (const sid of ids) {
         const candidateReqId = `req-${sid.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
         if (candidateReqId !== draft.id) reqAliasSet.add(candidateReqId);
+      }
+    } else {
+      // For Orca Item / delegation container requests (never stored in requestAliasGroups),
+      // keep confirmed member session aliases for deep-link URL resolution (e.g. B-1).
+      for (const entry of draft.entries) {
+        if (entry.confidence !== "confirmed") continue;
+        const ids = [entry.session.id, ...(entry.session.aliases ?? [])];
+        for (const sid of ids) {
+          const candidateReqId = `req-${sid.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+          if (candidateReqId !== draft.id) reqAliasSet.add(candidateReqId);
+        }
       }
     }
     const reqAliases = [...reqAliasSet];
