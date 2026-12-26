@@ -130,9 +130,11 @@ test(
 
     const nowIso = new Date().toISOString();
     const desktopSessionToken = randomBytes(32).toString("hex");
+    let workerAStatus = "running";
     const dashboardService = new DashboardService({
       env: { ...process.env, ALIBAI_DATA_DIR: dataDir },
       homeDir: fakeHome,
+      cacheTtlMs: 0,
       collectors: [
         async () => ({
           app: "orca",
@@ -174,7 +176,7 @@ test(
               role: "개발봇 / 워커 A",
               nowWork: "Implementing chunk worker",
               detailSummary: "Async chunk encoding pipeline.",
-              status: "running",
+              status: workerAStatus,
               repo: "ui-test-repo",
               repoKey: "ui-test-repo",
               branch: "perf/pdf",
@@ -182,7 +184,7 @@ test(
               createdAt: nowIso,
               updatedAt: nowIso,
               evidence: "dispatch:disp_1",
-              openTarget: { kind: "orca", chatId: "chat_ui_1", botName: "헤드봇", label: "Orca 워커 세션 열기 ↗" },
+              openTarget: { kind: "orca", orcaSessionId: "os_1", openScope: "app_only", label: "Orca 앱 열기 (워커 선택) ↗" },
             },
             {
               id: "orca:os_2",
@@ -207,7 +209,7 @@ test(
               createdAt: nowIso,
               updatedAt: nowIso,
               evidence: "dispatch:disp_2",
-              openTarget: { kind: "orca", chatId: "chat_ui_1", botName: "헤드봇", label: "Orca 질문 스레드 열기 ↗" },
+              openTarget: { kind: "terminal", cli: "codex", sessionId: "codex_ui_2", resumeCmd: "codex resume codex_ui_2", openScope: "direct", label: "Codex 터미널에서 이어 열기 ↗" },
             },
           ],
         }),
@@ -234,9 +236,17 @@ test(
               updatedAt: nowIso,
               evidence: "cursor:cur_ui_1",
               limitationNote: "Cursor는 결정 대기를 확인할 수 없음",
-              openTarget: { kind: "desktop", app: "Cursor", title: "print.css margin adjustment", label: "Cursor 열고 대화 제목 복사" },
+              openTarget: { kind: "desktop", app: "Cursor", title: "print.css margin adjustment", openScope: "app_only", label: "Cursor 열고 대화 제목 복사" },
             },
           ],
+        }),
+        async () => ({
+          app: "codex",
+          detected: true,
+          readMode: "ro",
+          durationMs: 1,
+          sessions: [],
+          error: "Codex DB schema mismatch test diagnostic",
         }),
       ],
     });
@@ -262,6 +272,17 @@ test(
       {
         source: `
           window.__openedSources = [];
+          window.__dispatchedAlerts = [];
+          window.__clipboardWrites = [];
+          window.__failNextOpen = false;
+          try {
+            Object.defineProperty(navigator, "clipboard", {
+              configurable: true,
+              value: {
+                writeText: async (text) => { window.__clipboardWrites.push(text); },
+              },
+            });
+          } catch {}
           window.__TAURI__ = {
             core: {
               invoke: async (cmd, args) => {
@@ -282,9 +303,16 @@ test(
                 if (cmd === "get_autostart_enabled") return false;
                 if (cmd === "open_dashboard_source") {
                   window.__openedSources.push(args.request);
-                  return { ok: true, mode: "mock", message: "원본 열기 확인됨" };
+                  if (window.__failNextOpen) {
+                    window.__failNextOpen = false;
+                    return { ok: false, opened: false, copied: false, scope: "none", mode: "terminal-failed", message: "원본 세션을 열지 못했습니다.", error: "osascript exit 1" };
+                  }
+                  return { ok: true, opened: true, copied: false, scope: args.request?.openScope || "direct", mode: "mock", message: "원본 열기 확인됨" };
                 }
-                if (cmd === "dispatch_dashboard_notification") return true;
+                if (cmd === "dispatch_dashboard_notification") {
+                  window.__dispatchedAlerts.push(args.alert);
+                  return true;
+                }
                 return {};
               },
             },
@@ -328,6 +356,10 @@ test(
     assert.equal(sidebarChecks.cardRadius, "8px");
     assert.equal(sidebarChecks.sidebarText.includes("사건 기록"), false);
 
+    // P2-8: Provider error diagnostic banner distinguishes collector errors from empty lists
+    const diagText = await evaluate(`document.querySelector("#dashboard-provider-diagnostics")?.textContent || ""`);
+    assert.match(diagText, /Codex DB schema mismatch test diagnostic/);
+
     // 2. Verify independent sidebar group toggle
     await evaluate(`document.querySelector("#sidebar-toggle-active").click()`);
     const collapsed = await evaluate(`document.querySelector("#sidebar-toggle-active").getAttribute("aria-expanded")`);
@@ -370,8 +402,32 @@ test(
     const openedLen = await evaluate(`window.__openedSources.length`);
     assert.equal(openedLen, 1);
 
-    // Back button returns to dashboard
-    await evaluate(`document.querySelector("#btn-back-dashboard").click()`);
+    // P1-5: When open_dashboard_source fails, UI shows honest error toast and does NOT copy unverified resumeCmd!
+    await evaluate(`window.__failNextOpen = true; document.querySelector("#inspector-link-open-source").click()`);
+    await new Promise((r) => setTimeout(r, 80));
+    const failOpenState = await evaluate(`({
+      toast: document.querySelector("#dashToast")?.textContent || "",
+      clipCount: window.__clipboardWrites.length,
+    })`);
+    assert.match(failOpenState.toast, /osascript exit 1/);
+    assert.equal(failOpenState.clipCount, 0);
+
+    // P2-9: Expired/missing request ID shows explicit not-found state with back button (no substitution!)
+    await evaluate(`location.hash = "#dashboard/req/req-expired-999"`);
+    await new Promise((r) => setTimeout(r, 80));
+    const expiredChecks = await evaluate(`({
+      hash: location.hash,
+      hasNotFound: Boolean(document.querySelector("#detail-not-found")),
+      hasBackBtn: Boolean(document.querySelector("#btn-not-found-back")),
+      body: document.querySelector("#wsScroll")?.textContent || "",
+    })`);
+    assert.equal(expiredChecks.hash, "#dashboard/req/req-expired-999");
+    assert.equal(expiredChecks.hasNotFound, true);
+    assert.equal(expiredChecks.hasBackBtn, true);
+    assert.equal(expiredChecks.body.includes("Multi-bot PDF streaming improvement"), false);
+
+    // Back button from not-found returns to dashboard
+    await evaluate(`document.querySelector("#btn-not-found-back").click()`);
     assert.equal(await evaluate(`location.hash`), "#dashboard");
 
     // 4. Narrow window (700px) drawer behavior + dark/light theme toggle
@@ -423,5 +479,75 @@ test(
     // Return to dashboard via appbar tab
     await evaluate(`document.querySelector("#dashboard-tab").click()`);
     assert.equal(await evaluate(`location.hash`), "#dashboard");
+
+    // P2-9: Leaving dashboard for #cases keeps background alert polling active!
+    await evaluate(`document.querySelector("#btn-open-cases").click()`);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(await evaluate(`location.hash`), "#cases");
+    const alertsBeforeBg = await evaluate(`window.__dispatchedAlerts.length`);
+    // Transition worker A to failed while user is on #cases; trigger background refresh/poll
+    workerAStatus = "failed";
+    await evaluate(`window.AlibaiDashboard.refresh()`);
+    await new Promise((r) => setTimeout(r, 150));
+    const alertsAfterBg = await evaluate(`window.__dispatchedAlerts`);
+    assert.equal(alertsAfterBg.length, alertsBeforeBg + 1, "Alert must dispatch while viewing Case History");
+    assert.equal(alertsAfterBg[alertsAfterBg.length - 1].category, "failure_or_stalled");
+    assert.equal(alertsAfterBg[alertsAfterBg.length - 1].title, "Alibai");
+
+    // P2-9: Fresh navigation directly to #dashboard/req/<id>?sel=<sid> BEFORE first snapshot preserves detail URL!
+    await send("Page.navigate", { url: `${url}#dashboard/req/req-item-ui-item-0001?sel=orca%3Aos_2` }, sessionId);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 8000;
+        const tick = () => {
+          if (document.querySelector("#detail-title")?.textContent?.includes("Multi-bot PDF streaming improvement")) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for preserved detail view"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    const preservedDetail = await evaluate(`({
+      hash: location.hash,
+      inspTitle: document.querySelector("#inspector-session-title")?.textContent || "",
+      inspSummary: document.querySelector("#inspector-session-summary")?.textContent || "",
+    })`);
+    assert.match(preservedDetail.hash, /^#dashboard\/req\/req-item-ui-item-0001/);
+    assert.match(preservedDetail.inspTitle, /Compression decision/);
+    assert.match(preservedDetail.inspSummary, /JPEG 85%/);
+
+    // P1-2 UI: Opening Settings -> Agents and toggling hook on 409 conflict displays inline error + Retry button
+    await evaluate(`
+      window.__origFetch = window.fetch;
+      window.fetch = async (input, init) => {
+        if (String(input).includes("/api/dashboard/hooks/toggle")) {
+          return new Response(
+            JSON.stringify({ code: "conflict", error: "설정 파일 외부 변경 감지 테스트", hooks: [] }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return window.__origFetch(input, init);
+      };
+      window.AlibaiDesktopUI.openSettings("agents");
+    `);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.querySelector('[data-st-hook-toggle="codex"]')) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for hook toggle button"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    await evaluate(`document.querySelector('[data-st-hook-toggle="codex"]').click()`);
+    await new Promise((r) => setTimeout(r, 150));
+    const hookErrUi = await evaluate(`({
+      errBox: document.querySelector('[data-st-hooks-error]')?.textContent || "",
+      hasRetry: Boolean(document.querySelector('[data-st-hooks-retry]')),
+    })`);
+    assert.match(hookErrUi.errBox, /설정 파일 외부 변경 감지 테스트/);
+    assert.equal(hookErrUi.hasRetry, true);
   },
 );

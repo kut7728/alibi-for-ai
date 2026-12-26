@@ -1,46 +1,66 @@
 const assert = require("node:assert/strict");
-const { mkdir, mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
+const { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
 
 const {
   ALIBAI_HOOK_MARKER,
+  HookConfigError,
   inspectOptInHooks,
   installOptInHook,
   resolveHookConfigPath,
   uninstallOptInHook,
 } = require("../dist/dashboard/hooks");
 
-test("opt-in hook merge preserves pre-existing Orca hooks and uninstalls cleanly in isolated tmpdir", async (t) => {
+test("opt-in hook merge preserves sibling items in mixed groups, 0600 POSIX permissions, rejects incompatible JSON & concurrent conflicts (P1-2)", async (t) => {
   const fakeHome = await mkdtemp(join(tmpdir(), "alibai-hooks-test-"));
   t.after(() => rm(fakeHome, { recursive: true, force: true }));
 
-  // Seed existing Orca-managed hooks in all 4 app configs inside tmpdir
+  // Seed existing Orca-managed hooks in all 4 app configs inside tmpdir, including MIXED matcher group!
   await mkdir(join(fakeHome, ".claude"), { recursive: true });
   await mkdir(join(fakeHome, ".codex"), { recursive: true });
   await mkdir(join(fakeHome, ".cursor"), { recursive: true });
   await mkdir(join(fakeHome, ".gemini", "config"), { recursive: true });
 
+  const claudePath = resolveHookConfigPath("claude", { homeDir: fakeHome });
+  const codexPath = resolveHookConfigPath("codex", { homeDir: fakeHome });
+  const cursorPath = resolveHookConfigPath("cursor", { homeDir: fakeHome });
+  const agyPath = resolveHookConfigPath("antigravity", { homeDir: fakeHome });
+
+  // Mixed matcher group: Orca command AND an existing Alibai command inside the SAME group!
   await writeFile(
-    resolveHookConfigPath("claude", { homeDir: fakeHome }),
+    claudePath,
     JSON.stringify({
       hooks: {
-        PermissionRequest: [{ matcher: "", hooks: [{ type: "command", command: "orca-hook claude" }] }],
+        PermissionRequest: [
+          {
+            matcher: "*",
+            hooks: [
+              { type: "command", command: "orca-hook claude" },
+              { type: "command", command: `${ALIBAI_HOOK_MARKER} claude` },
+            ],
+          },
+        ],
       },
       customSetting: true,
     }, null, 2),
   );
+  // Restrictive 0600 permissions must survive install/uninstall even under default umask 022
+  await chmod(claudePath, 0o600);
+
   await writeFile(
-    resolveHookConfigPath("codex", { homeDir: fakeHome }),
+    codexPath,
     JSON.stringify({
       hooks: {
         PermissionRequest: [{ matcher: "", hooks: [{ type: "command", command: "orca-hook codex" }] }],
       },
     }, null, 2),
   );
+  await chmod(codexPath, 0o600);
+
   await writeFile(
-    resolveHookConfigPath("cursor", { homeDir: fakeHome }),
+    cursorPath,
     JSON.stringify({
       version: 1,
       hooks: {
@@ -49,7 +69,7 @@ test("opt-in hook merge preserves pre-existing Orca hooks and uninstalls cleanly
     }, null, 2),
   );
   await writeFile(
-    resolveHookConfigPath("antigravity", { homeDir: fakeHome }),
+    agyPath,
     JSON.stringify({
       hooks: {
         PreToolUse: { "orca-managed": { command: "orca-hook agy" } },
@@ -57,49 +77,76 @@ test("opt-in hook merge preserves pre-existing Orca hooks and uninstalls cleanly
     }, null, 2),
   );
 
-  // Initial inspect: read-only, none installed, existing third-party hooks detected
+  // 1. Inspect detects mixed group (both installed AND existing third-party) and configVersion
   const initial = await inspectOptInHooks({ homeDir: fakeHome });
   assert.equal(initial.length, 4);
-  for (const item of initial) {
-    assert.equal(item.installed, false);
-    assert.equal(item.hasExistingThirdPartyHooks, true);
-  }
+  const claudeInit = initial.find((i) => i.app === "claude");
+  assert.equal(claudeInit.installed, true);
+  assert.equal(claudeInit.hasExistingThirdPartyHooks, true);
+  assert.equal(claudeInit.compatible, true);
+  assert.ok(claudeInit.configVersion && claudeInit.configVersion !== "ABSENT");
 
-  // Install twice (idempotency) and verify Orca entries preserved
+  // 2. Uninstalling Claude from a MIXED group removes ONLY Alibai item and preserves sibling Orca hook!
+  const claudeUninstalled = await uninstallOptInHook("claude", {
+    homeDir: fakeHome,
+    expectedVersion: claudeInit.configVersion,
+  });
+  assert.equal(claudeUninstalled.installed, false);
+  assert.equal(claudeUninstalled.hasExistingThirdPartyHooks, true);
+  const claudeAfterUninstall = JSON.parse(await readFile(claudePath, "utf8"));
+  assert.equal(claudeAfterUninstall.customSetting, true);
+  assert.equal(claudeAfterUninstall.hooks.PermissionRequest.length, 1);
+  assert.equal(claudeAfterUninstall.hooks.PermissionRequest[0].hooks.length, 1);
+  assert.equal(claudeAfterUninstall.hooks.PermissionRequest[0].hooks[0].command, "orca-hook claude");
+  // Mode 0600 preserved!
+  assert.equal((await stat(claudePath)).mode & 0o777, 0o600);
+
+  // 3. Install twice (idempotency) across all 4 apps and verify 0600 mode preserved
   for (const app of ["claude", "codex", "cursor", "antigravity"]) {
     const res1 = await installOptInHook(app, { homeDir: fakeHome });
     assert.equal(res1.installed, true);
-    const res2 = await installOptInHook(app, { homeDir: fakeHome });
+    const res2 = await installOptInHook(app, { homeDir: fakeHome, expectedVersion: res1.configVersion });
     assert.equal(res2.installed, true);
   }
+  assert.equal((await stat(claudePath)).mode & 0o777, 0o600);
+  assert.equal((await stat(codexPath)).mode & 0o777, 0o600);
 
-  const claudeAfter = JSON.parse(await readFile(resolveHookConfigPath("claude", { homeDir: fakeHome }), "utf8"));
-  assert.equal(claudeAfter.customSetting, true);
-  assert.equal(claudeAfter.hooks.PermissionRequest.length, 2);
-  assert.ok(JSON.stringify(claudeAfter.hooks.PermissionRequest).includes("orca-hook claude"));
-  assert.ok(JSON.stringify(claudeAfter.hooks.PermissionRequest).includes(ALIBAI_HOOK_MARKER));
+  // 4. Concurrent external modification conflict -> throws HookConfigError 409 without overwriting!
+  const beforeConflict = (await inspectOptInHooks({ homeDir: fakeHome })).find((i) => i.app === "codex");
+  const externalContent = JSON.stringify({
+    hooks: { PermissionRequest: [{ matcher: "", hooks: [{ type: "command", command: "external-tool-hook" }] }] },
+  }, null, 2);
+  await writeFile(codexPath, externalContent);
 
-  const codexAfter = JSON.parse(await readFile(resolveHookConfigPath("codex", { homeDir: fakeHome }), "utf8"));
-  assert.equal(codexAfter.hooks.PermissionRequest.length, 2);
-  assert.ok(JSON.stringify(codexAfter.hooks.PermissionRequest).includes("orca-hook codex"));
+  await assert.rejects(
+    () => uninstallOptInHook("codex", { homeDir: fakeHome, expectedVersion: beforeConflict.configVersion }),
+    (err) => err instanceof HookConfigError && err.status === 409 && err.code === "conflict",
+  );
+  // External content must remain untouched!
+  assert.equal(await readFile(codexPath, "utf8"), externalContent);
 
-  const cursorAfter = JSON.parse(await readFile(resolveHookConfigPath("cursor", { homeDir: fakeHome }), "utf8"));
-  assert.equal(cursorAfter.version, 1);
-  assert.equal(cursorAfter.hooks.stop.length, 2);
-  assert.ok(JSON.stringify(cursorAfter.hooks.stop).includes("orca-hook cursor"));
+  // 5. Incompatible JSON structure -> rejected with HookConfigError 422 without modifying file!
+  const brokenHome = await mkdtemp(join(tmpdir(), "alibai-hooks-broken-"));
+  t.after(() => rm(brokenHome, { recursive: true, force: true }));
+  await mkdir(join(brokenHome, ".claude"), { recursive: true });
+  const brokenPath = resolveHookConfigPath("claude", { homeDir: brokenHome });
+  const incompatibleBody = JSON.stringify({ hooks: "not-an-object" });
+  await writeFile(brokenPath, incompatibleBody);
 
-  const agyAfter = JSON.parse(await readFile(resolveHookConfigPath("antigravity", { homeDir: fakeHome }), "utf8"));
-  assert.equal(agyAfter.hooks.PreToolUse["orca-managed"].command, "orca-hook agy");
-  assert.ok(agyAfter.hooks.PreToolUse["alibai-dashboard"].command.includes(ALIBAI_HOOK_MARKER));
+  const brokenInspect = (await inspectOptInHooks({ homeDir: brokenHome })).find((i) => i.app === "claude");
+  assert.equal(brokenInspect.compatible, false);
+  assert.ok(brokenInspect.compatibilityError);
 
-  // Uninstall removes ONLY Alibai entries and preserves Orca entries 100%
-  for (const app of ["claude", "codex", "cursor", "antigravity"]) {
-    const res = await uninstallOptInHook(app, { homeDir: fakeHome });
-    assert.equal(res.installed, false);
-    assert.equal(res.hasExistingThirdPartyHooks, true);
-  }
+  await assert.rejects(
+    () => installOptInHook("claude", { homeDir: brokenHome }),
+    (err) => err instanceof HookConfigError && err.status === 422 && err.code === "incompatible",
+  );
+  assert.equal(await readFile(brokenPath, "utf8"), incompatibleBody);
 
-  const agyFinal = JSON.parse(await readFile(resolveHookConfigPath("antigravity", { homeDir: fakeHome }), "utf8"));
-  assert.equal(agyFinal.hooks.PreToolUse["orca-managed"].command, "orca-hook agy");
-  assert.equal(agyFinal.hooks.PreToolUse["alibai-dashboard"], undefined);
+  // 6. Newly created config file gets restrictive 0600 permissions
+  const freshHome = await mkdtemp(join(tmpdir(), "alibai-hooks-fresh-"));
+  t.after(() => rm(freshHome, { recursive: true, force: true }));
+  await installOptInHook("codex", { homeDir: freshHome });
+  const freshCodexPath = resolveHookConfigPath("codex", { homeDir: freshHome });
+  assert.equal((await stat(freshCodexPath)).mode & 0o777, 0o600);
 });

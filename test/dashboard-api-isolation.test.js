@@ -157,4 +157,39 @@ test("dashboard API enforces desktop token/origin guards and physically isolates
   assert.equal(cssResp.status, 200);
   const jsResp = await fetch(`${url}dashboard.js`);
   assert.equal(jsResp.status, 200);
+
+  // 6. P1-2: Hooks toggle endpoint returns 409 on stale expectedVersion and 422 on incompatible JSON
+  const hooksInit = await fetch(`${url}api/dashboard/hooks`, {
+    headers: { "X-Alibai-Desktop-Token": desktopSessionToken },
+  });
+  assert.equal(hooksInit.status, 200);
+  const hooksConflict = await fetch(`${url}api/dashboard/hooks/toggle`, {
+    method: "POST",
+    headers: {
+      "X-Alibai-Desktop-Token": desktopSessionToken,
+      Origin: origin,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ app: "codex", enabled: true, expectedVersion: "stale-hash-0000" }),
+  });
+  assert.equal(hooksConflict.status, 409);
+  const conflictJson = await hooksConflict.json();
+  assert.equal(conflictJson.code, "conflict");
+  assert.ok(Array.isArray(conflictJson.hooks));
+
+  const { writeFile: writeFs } = require("node:fs/promises");
+  await mkdir(join(fakeHome, ".claude"), { recursive: true });
+  await writeFs(join(fakeHome, ".claude", "settings.json"), JSON.stringify({ hooks: "broken-string" }));
+  const hooksIncompat = await fetch(`${url}api/dashboard/hooks/toggle`, {
+    method: "POST",
+    headers: {
+      "X-Alibai-Desktop-Token": desktopSessionToken,
+      Origin: origin,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ app: "claude", enabled: true }),
+  });
+  assert.equal(hooksIncompat.status, 422);
+  const incompatJson = await hooksIncompat.json();
+  assert.equal(incompatJson.code, "incompatible");
 });

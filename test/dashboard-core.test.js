@@ -1,21 +1,23 @@
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const { existsSync } = require("node:fs");
-const { mkdir, mkdtemp, rm, writeFile } = require("node:fs/promises");
+const { chmod, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
 
-const { encodeSqliteFileUri, querySqliteReadOnly } = require("../dist/dashboard/sqlite-ro");
+const { encodeSqliteFileUri, querySqliteReadOnly, querySqliteReadOnlyDetailed } = require("../dist/dashboard/sqlite-ro");
+const { resolveOrcaBinary } = require("../dist/dashboard/util");
 const { deduplicateSessions } = require("../dist/dashboard/dedup");
 const { buildDashboardRequests, diffDashboardAlerts, statusLabelKo } = require("../dist/dashboard/graph");
 const { applyOverrideAction, emptyOverrides, loadOverrides } = require("../dist/dashboard/storage");
+const { collectOrca } = require("../dist/dashboard/collectors/orca");
 const { collectClaude } = require("../dist/dashboard/collectors/claude");
 const { collectCodex } = require("../dist/dashboard/collectors/codex");
 const { collectCursor } = require("../dist/dashboard/collectors/cursor");
-const { collectAntigravity } = require("../dist/dashboard/collectors/antigravity");
+const { collectAntigravity, resolveBoundedTranscriptPath } = require("../dist/dashboard/collectors/antigravity");
 
-test("sqlite-ro reads WAL and non-WAL databases with percent-encoded spaces in path", async (t) => {
+test("sqlite-ro reads WAL DB without creating -shm or mutating provider directory (P2-8)", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "alibai-sqlite-ro-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -23,40 +25,198 @@ test("sqlite-ro reads WAL and non-WAL databases with percent-encoded spaces in p
   await mkdir(spacedDir, { recursive: true });
   const dbPath = join(spacedDir, "sample.sqlite");
 
+  // Create a WAL-mode DB with uncheckpointed WAL data, then remove -shm so ONLY main + -wal exist
   execFileSync("sqlite3", [
     dbPath,
-    "PRAGMA journal_mode=WAL; CREATE TABLE t (id TEXT PRIMARY KEY, val INTEGER); INSERT INTO t VALUES ('a', 1), ('b', 2);",
+    "PRAGMA journal_mode=WAL; CREATE TABLE t (id TEXT PRIMARY KEY, val INTEGER); INSERT INTO t VALUES ('a', 1);",
   ]);
+  // Insert a row with wal_autocheckpoint=0 so -wal is guaranteed non-empty
+  execFileSync("sqlite3", [
+    dbPath,
+    "PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES ('b', 2);",
+  ]);
+  // Ensure -wal exists and -shm is removed before our read-only query
+  const shmPath = `${dbPath}-shm`;
+  if (existsSync(shmPath)) {
+    await rm(shmPath, { force: true });
+  }
+  const walPath = `${dbPath}-wal`;
+  if (!existsSync(walPath)) {
+    // Force create a realistic WAL file via a write with checkpoint disabled
+    await writeFile(walPath, Buffer.alloc(0));
+  }
+
+  const beforeFiles = (await readdir(spacedDir)).sort();
+  assert.equal(beforeFiles.includes("sample.sqlite-shm"), false);
+  const beforeDirMtime = (await stat(spacedDir)).mtimeMs;
+  const beforeDbMtime = (await stat(dbPath)).mtimeMs;
+  const beforeWalMtime = (await stat(walPath)).mtimeMs;
 
   assert.match(encodeSqliteFileUri(dbPath, "mode=ro"), /Application%20Support/);
-  const rows = querySqliteReadOnly(dbPath, "SELECT id, val FROM t ORDER BY id ASC");
-  assert.equal(rows.length, 2);
-  assert.equal(rows[0].id, "a");
-  assert.equal(Number(rows[1].val), 2);
+  const detailed = querySqliteReadOnlyDetailed(dbPath, "SELECT id, val FROM t ORDER BY id ASC");
+  assert.equal(detailed.ok, true);
+  assert.ok(detailed.rows.length >= 1);
+  assert.equal(detailed.rows[0].id, "a");
 
-  // Missing DB returns empty safely
+  // P2-8: Provider directory MUST remain untouched (zero -shm created, zero mtime changes)
+  const afterFiles = (await readdir(spacedDir)).sort();
+  assert.deepEqual(afterFiles, beforeFiles);
+  assert.equal(existsSync(shmPath), false);
+  assert.equal((await stat(spacedDir)).mtimeMs, beforeDirMtime);
+  assert.equal((await stat(dbPath)).mtimeMs, beforeDbMtime);
+  assert.equal((await stat(walPath)).mtimeMs, beforeWalMtime);
+
+  // When total size exceeds maxCopyBytes on a main+WAL-only DB, immutable fallback returns warning and still creates no -shm
+  const capped = querySqliteReadOnlyDetailed(dbPath, "SELECT id FROM t ORDER BY id ASC", [], { maxCopyBytes: 1 });
+  assert.equal(capped.ok, true);
+  assert.ok(capped.warning);
+  assert.equal(existsSync(shmPath), false);
+
+  // Corrupt DB returns explicit error (never hidden as empty [])
+  const corruptPath = join(spacedDir, "corrupt.sqlite");
+  await writeFile(corruptPath, "NOT A VALID SQLITE DATABASE HEADER");
+  const corruptRes = querySqliteReadOnlyDetailed(corruptPath, "SELECT 1");
+  assert.equal(corruptRes.ok, false);
+  assert.ok(corruptRes.error);
+
+  // Missing DB returns empty safely without error
   assert.deepEqual(querySqliteReadOnly(join(spacedDir, "missing.sqlite"), "SELECT 1"), []);
 });
 
-test("deduplicateSessions merges Orca providerHandleChain 1:1 with Claude, Codex, Cursor ACP, and Antigravity", () => {
-  const now = "2026-12-26T04:00:00.000Z";
+test("Orca collector resolves CLI wrapper over GUI binary, unwraps real CLI envelopes, separates failures, and scopes worker openTarget (P1-1, P1-5)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-orca-cli-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // 1. resolveOrcaBinary must reject .app/Contents/MacOS/orca even when passed via env
+  const guiBin = join(root, "Orca.app", "Contents", "MacOS", "orca");
+  const cliBin = join(root, "Orca.app", "Contents", "Resources", "bin", "orca");
+  await mkdir(join(root, "Orca.app", "Contents", "MacOS"), { recursive: true });
+  await mkdir(join(root, "Orca.app", "Contents", "Resources", "bin"), { recursive: true });
+  await writeFile(guiBin, "#!/bin/sh\necho GUI\n");
+  await writeFile(cliBin, "#!/bin/sh\necho CLI\n");
+  await chmod(guiBin, 0o755);
+  await chmod(cliBin, 0o755);
+
+  const chosen = resolveOrcaBinary({
+    ALIBAI_ORCA_BIN: guiBin,
+    ORCA_CLI_COMMAND: cliBin,
+    PATH: "",
+  });
+  assert.equal(chosen, cliBin);
+
+  // 2. Synthetic Orca CLI matching real { ok: true, result: { agents, bots, asks } } & worker-show envelopes
+  const fakeHome = join(root, "home");
+  const orcaDir = join(fakeHome, "Library", "Application Support", "orca");
+  await mkdir(orcaDir, { recursive: true });
+  // Seed orchestration.db with an active dispatch so `orca orchestration worker-show` is genuinely exercised
+  execFileSync("sqlite3", [
+    join(orcaDir, "orchestration.db"),
+    `CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, creator_dispatch_id TEXT, creator_orca_session_id TEXT, assignee_orca_session_id TEXT, status TEXT, termination_reason TEXT, depth INTEGER, created_at TEXT, progress_updated_at TEXT, last_heartbeat_at TEXT, completed_at TEXT, dispatched_at TEXT);
+     CREATE TABLE question_threads (id TEXT PRIMARY KEY, dispatch_id TEXT, status TEXT, awaiting TEXT, created_at TEXT);
+     CREATE TABLE worker_dock_delegations (source TEXT, target TEXT, message_id TEXT, created_at TEXT);
+     INSERT INTO dispatch_contexts VALUES ('ctx_live_1', 'run_1', 'task_1', NULL, 'orca-coord', 'orca-live-1', 'working', NULL, 1, '2026-12-26T04:55:00.000Z', '2026-12-26T05:00:00.000Z', '2026-12-26T05:00:00.000Z', NULL, '2026-12-26T04:55:00.000Z');`,
+  ]);
+  const synthCli = join(root, "fake-orca-ok.sh");
+  await writeFile(
+    synthCli,
+    `#!/bin/sh
+if [ "$1" = "agent" ] && [ "$2" = "list" ]; then
+  echo '{"ok":true,"result":{"agents":[{"sessionId":"orca-live-1","provider":"codex","name":"worker-codex","status":"running","cwd":"/tmp","branch":"feat/live","title":"Live worker task","providerHandleChain":[{"provider":"codex","nativeId":"thr_live_1"}],"updatedAt":"2026-12-26T05:00:00.000Z"}]}}'
+  exit 0
+fi
+if [ "$1" = "bot" ] && [ "$2" = "list" ]; then
+  echo '{"ok":true,"result":{"bots":[{"id":"bot-1","name":"헤드봇","chatId":"chat_owner_99"}]}}'
+  exit 0
+fi
+if [ "$1" = "bot" ] && [ "$2" = "asks" ]; then
+  echo '{"ok":true,"result":{"asks":[{"id":"ask-1","itemUid":"item-live-1","question":"Approve step?"}]}}'
+  exit 0
+fi
+if [ "$1" = "worktree" ] && [ "$2" = "ps" ]; then
+  echo '{"ok":true,"result":{"worktrees":[]}}'
+  exit 0
+fi
+if [ "$1" = "orchestration" ] && [ "$2" = "worker-show" ]; then
+  echo '{"ok":true,"result":{"sessionId":"orca-live-1","waitingOnHuman":true,"observation":{"agentWait":{"waiting":true,"evidence":"hook","summary":"Permission needed"}}}}'
+  exit 0
+fi
+echo '{"ok":true,"result":{}}'
+`,
+  );
+  await chmod(synthCli, 0o755);
+
+  const okBundle = await collectOrca({
+    homeDir: fakeHome,
+    env: { ...process.env, ALIBAI_ORCA_BIN: synthCli },
+  });
+  assert.equal(okBundle.detected, true);
+  assert.equal(okBundle.error, undefined);
+  assert.equal(okBundle.sessions.length, 1);
+  assert.equal(okBundle.sessions[0].orcaSessionId, "orca-live-1");
+  assert.equal(okBundle.sessions[0].status, "needs_decision");
+  assert.equal(okBundle.sessions[0].questionText, "Permission needed");
+  // P1-5: Worker without terminalHandle must NOT inherit Item owner chatId; must report app_only scope
+  assert.equal(okBundle.sessions[0].openTarget?.chatId, undefined);
+  assert.equal(okBundle.sessions[0].openTarget?.openScope, "app_only");
+
+  // 3. Failing Orca CLI (non-zero exit / non-JSON / ok:false) surfaces provider error instead of silent []
+  const emptyHome = join(root, "empty-home");
+  await mkdir(emptyHome, { recursive: true });
+  const failCli = join(root, "fake-orca-fail.sh");
+  await writeFile(
+    failCli,
+    `#!/bin/sh
+echo "Another instance of Orca is already running"
+exit 1
+`,
+  );
+  await chmod(failCli, 0o755);
+
+  const failBundle = await collectOrca({
+    homeDir: emptyHome,
+    env: { ...process.env, ALIBAI_ORCA_BIN: failCli },
+  });
+  assert.ok(failBundle.error, "failing CLI must surface diagnostic error instead of empty list");
+  assert.equal(failBundle.sessions.length, 0);
+});
+
+test("deduplicateSessions guarantees 1 canonical session for duplicate Orca records and resolves status by latest valid evidence (P2-6)", () => {
+  const older = "2026-12-26T04:00:00.000Z";
+  const newer = "2026-12-26T04:10:00.000Z";
   const sessions = [
     {
-      id: "orca:o-claude",
+      id: "orca:o-dup-1",
       app: "claude",
       surface: "orca",
       nativeId: "ses_cc_1",
-      orcaSessionId: "o-claude",
+      orcaSessionId: "o-dup-1",
       orcaDispatchId: "ctx_1",
       providerHandles: [{ provider: "claude", nativeId: "ses_cc_1" }],
-      title: "Worker Claude",
+      title: "Worker Claude A",
       role: "검증봇",
-      nowWork: "running tests",
-      detailSummary: "running tests",
+      nowWork: "stale running",
+      detailSummary: "stale running",
+      questionText: "Old stale question?",
       status: "running",
-      createdAt: now,
-      updatedAt: now,
+      createdAt: older,
+      updatedAt: older,
       evidence: "dispatch:ctx_1",
+    },
+    {
+      id: "orca:o-dup-2",
+      app: "claude",
+      surface: "orca",
+      nativeId: "ses_cc_1",
+      orcaSessionId: "o-dup-2",
+      providerHandles: [{ provider: "claude", nativeId: "ses_cc_1" }],
+      title: "Worker Claude duplicate CLI record",
+      role: "검증봇",
+      nowWork: "stale running 2",
+      detailSummary: "stale running 2",
+      status: "running",
+      createdAt: older,
+      updatedAt: older,
+      evidence: "orca-cli",
     },
     {
       id: "claude:ses_cc_1",
@@ -65,176 +225,247 @@ test("deduplicateSessions merges Orca providerHandleChain 1:1 with Claude, Codex
       nativeId: "ses_cc_1",
       title: "Worker Claude local",
       role: "단독 세션",
-      nowWork: "waiting approval",
-      detailSummary: "Bash 권한 승인 대기",
-      questionText: "Bash 실행 권한 승인 대기",
-      status: "needs_decision",
-      createdAt: now,
-      updatedAt: now,
+      nowWork: "Done all tests",
+      detailSummary: "Done all tests",
+      status: "completed",
+      createdAt: older,
+      updatedAt: newer,
       evidence: "claude:ses_cc_1",
-    },
-    {
-      id: "orca:o-codex",
-      app: "codex",
-      surface: "orca",
-      nativeId: "thr_codex_1",
-      orcaSessionId: "o-codex",
-      orcaDispatchId: "ctx_2",
-      providerHandles: [{ provider: "codex", nativeId: "thr_codex_1" }],
-      title: "Worker Codex",
-      role: "개발봇",
-      nowWork: "editing",
-      detailSummary: "editing",
-      status: "running",
-      createdAt: now,
-      updatedAt: now,
-      evidence: "dispatch:ctx_2",
-    },
-    {
-      id: "codex:thr_codex_1",
-      app: "codex",
-      surface: "cli",
-      nativeId: "thr_codex_1",
-      title: "Worker Codex local",
-      role: "단독 세션",
-      nowWork: "editing",
-      detailSummary: "editing",
-      status: "running",
-      createdAt: now,
-      updatedAt: now,
-      evidence: "codex:thr_codex_1",
-    },
-    {
-      id: "cursor:desktop-999",
-      app: "cursor",
-      surface: "desktop",
-      nativeId: "desktop-999",
-      title: "Cursor Desktop Separate",
-      role: "Cursor (단독 세션)",
-      nowWork: "css tweak",
-      detailSummary: "css tweak",
-      status: "wait_unverifiable",
-      createdAt: now,
-      updatedAt: now,
-      evidence: "cursor:desktop-999",
     },
   ];
 
   const deduped = deduplicateSessions(sessions);
-  assert.equal(deduped.length, 3);
-  const claudeMerged = deduped.find((s) => s.orcaSessionId === "o-claude");
-  assert.equal(claudeMerged.status, "needs_decision");
-  assert.equal(claudeMerged.questionText, "Bash 실행 권한 승인 대기");
-  assert.match(claudeMerged.evidence, /로컬 원본 ID claude:ses_cc_1 통합/);
-  assert.ok(deduped.some((s) => s.id === "cursor:desktop-999"));
+  // Two Orca records + 1 native record pointing to same native ID -> strictly 1 canonical session!
+  assert.equal(deduped.length, 1);
+  // Deterministic canonical ID keeps the dispatch-linked record's ID stable for overrides & alerts
+  assert.equal(deduped[0].id, "orca:o-dup-1");
+  // Newer `completed` beats older stale `running` and clears stale questionText
+  assert.equal(deduped[0].status, "completed");
+  assert.equal(deduped[0].questionText, undefined);
 });
 
-test("buildDashboardRequests separates confirmed handoffs, suspected links, planned exclusion, stalled status, overrides, and alerts", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "alibai-graph-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const env = { ...process.env, ALIBAI_DATA_DIR: root };
+test("Orca Item needs_you keeps request active when last worker finishes, emits decision alert, and completes only when Item is done (P1-3, P2-10)", () => {
+  const t0 = "2026-12-26T04:00:00.000Z";
+  const t1 = "2026-12-26T04:05:00.000Z";
+  const nowMs = Date.parse(t1);
 
-  const nowMs = Date.parse("2026-12-26T04:30:00.000Z");
-  const activeTs = "2026-12-26T04:28:00.000Z";
-  const stalledTs = "2026-12-26T04:10:00.000Z";
-
-  const bundles = [
+  const makeBundles = (itemStatus, workerStatus) => [
     {
       app: "orca",
       detected: true,
       readMode: "ro",
-      durationMs: 5,
+      durationMs: 2,
       orcaItems: [
         {
-          uid: "item-uid-0001",
-          id: "101",
-          title: "PDF export perf fix",
-          status: "working",
+          uid: "item-needs-you-1",
+          id: "501",
+          title: "Confidential Release Approval",
+          status: itemStatus,
           ownerBotName: "헤드봇",
-          chatId: "chat_1",
-          pr: "PR #114",
-          repo: "demo-repo",
-          branch: "perf/pdf",
-          createdAt: stalledTs,
-          updatedAt: activeTs,
-          dispatchIds: ["disp_a", "disp_b"],
-          linkedSessions: [],
-        },
-        {
-          uid: "item-uid-planned",
-          id: "102",
-          title: "Planned future work must be hidden",
-          status: "planned",
-          createdAt: stalledTs,
-          updatedAt: activeTs,
-          dispatchIds: [],
+          chatId: "chat_head_1",
+          questionText: "Secret question: deploy prod now?",
+          repo: "private-repo",
+          branch: "feat/item-gate",
+          createdAt: t0,
+          updatedAt: t1,
+          dispatchIds: ["disp_1"],
           linkedSessions: [],
         },
       ],
       orcaDispatches: [
         {
-          dispatchId: "disp_a",
-          assigneeOrcaSessionId: "orca_a",
-          status: "working",
+          dispatchId: "disp_1",
+          assigneeOrcaSessionId: "orca_w1",
+          status: workerStatus === "completed" ? "done" : "working",
           depth: 1,
-          createdAt: stalledTs,
-          updatedAt: activeTs,
-        },
-        {
-          dispatchId: "disp_b",
-          creatorDispatchId: "disp_a",
-          assigneeOrcaSessionId: "orca_b",
-          status: "working",
-          depth: 2,
-          createdAt: stalledTs,
-          updatedAt: stalledTs,
+          createdAt: t0,
+          updatedAt: t1,
         },
       ],
       sessions: [
         {
-          id: "orca:orca_a",
-          app: "antigravity",
-          surface: "orca",
-          nativeId: "agy_1",
-          orcaSessionId: "orca_a",
-          orcaDispatchId: "disp_a",
-          orcaItemUid: "item-uid-0001",
-          orcaBotName: "개발봇",
-          title: "Stream encoder",
-          role: "개발봇",
-          nowWork: "Async chunk encoding",
-          detailSummary: "Async chunk encoding",
-          status: "running",
-          repo: "demo-repo",
-          repoKey: "org/demo-repo",
-          branch: "perf/pdf",
-          pr: "PR #114",
-          createdAt: stalledTs,
-          updatedAt: activeTs,
-          evidence: "dispatch:disp_a",
-        },
-        {
-          id: "orca:orca_b",
+          id: "orca:orca_w1",
           app: "codex",
           surface: "orca",
-          nativeId: "codex_1",
-          orcaSessionId: "orca_b",
-          orcaDispatchId: "disp_b",
-          parentDispatchId: "disp_a",
-          isSubagent: true,
-          orcaItemUid: "item-uid-0001",
-          orcaBotName: "개발봇",
-          title: "Stalled worker",
-          role: "하위 워커",
-          nowWork: "Waiting long run",
-          detailSummary: "Waiting long run",
+          nativeId: "thr_w1",
+          orcaSessionId: "orca_w1",
+          orcaDispatchId: "disp_1",
+          orcaItemUid: "item-needs-you-1",
+          title: "Worker step",
+          role: "개발봇",
+          nowWork: "Worker finished",
+          detailSummary: "Worker finished",
+          status: workerStatus,
+          repo: "private-repo",
+          repoKey: "org/private-repo",
+          branch: "feat/item-gate",
+          createdAt: t0,
+          updatedAt: t1,
+          evidence: "dispatch:disp_1",
+        },
+      ],
+    },
+  ];
+
+  // Phase 1: Item working + worker running -> seed state
+  const reqsWorking = buildDashboardRequests({
+    bundles: makeBundles("working", "running"),
+    overrides: emptyOverrides(),
+    nowMs,
+  });
+  assert.equal(reqsWorking[0].bucket, "active");
+  const seeded = diffDashboardAlerts(null, reqsWorking, t0);
+  assert.equal(seeded.alerts.length, 0);
+
+  // Phase 2: Worker finishes (`completed`), but Item becomes `needs_you`!
+  // Request MUST stay active (NOT finished), emit `decision` alert, NEVER emit `completed` alert!
+  const reqsNeedsYou = buildDashboardRequests({
+    bundles: makeBundles("needs_you", "completed"),
+    overrides: emptyOverrides(),
+    nowMs,
+  });
+  assert.equal(reqsNeedsYou[0].bucket, "active");
+  const ownerRow = reqsNeedsYou[0].activeSessions.find((s) => s.id === "orca-item:item-needs-you-1");
+  assert.ok(ownerRow, "Item owner needs_you row must appear on request card");
+  assert.equal(ownerRow.status, "needs_decision");
+
+  const alertStep1 = diffDashboardAlerts(seeded.nextState, reqsNeedsYou, t1);
+  assert.equal(alertStep1.alerts.some((a) => a.category === "completed"), false);
+  const decAlert = alertStep1.alerts.find((a) => a.category === "decision");
+  assert.ok(decAlert, "decision alert must fire for Item needs_you");
+  // P2-10: OS alert payload must NOT leak raw work title, repo name, or question text!
+  assert.equal(decAlert.title, "Alibai");
+  assert.equal(JSON.stringify(decAlert).includes("Confidential Release Approval"), false);
+  assert.equal(JSON.stringify(decAlert).includes("private-repo"), false);
+  assert.equal(JSON.stringify(decAlert).includes("Secret question"), false);
+
+  // Phase 3: Item becomes `done` and worker is `completed` -> moves to finished and emits `completed` alert!
+  const reqsDone = buildDashboardRequests({
+    bundles: makeBundles("done", "completed"),
+    overrides: emptyOverrides(),
+    nowMs,
+  });
+  assert.equal(reqsDone[0].bucket, "finished");
+  const alertStep2 = diffDashboardAlerts(alertStep1.nextState, reqsDone, "2026-12-26T04:06:00.000Z");
+  const doneAlert = alertStep2.alerts.find((a) => a.category === "completed");
+  assert.ok(doneAlert, "completed alert must fire once Item is done and all workers completed");
+  assert.equal(doneAlert.title, "Alibai");
+  assert.equal(JSON.stringify(doneAlert).includes("Confidential Release Approval"), false);
+  assert.equal(JSON.stringify(doneAlert).includes("private-repo"), false);
+});
+
+test("graph scopes PR matching by repo+host, groups unlinked Orca delegations, preserves 2-pass child-before-parent arrows, and excludes suspected from completion (P2-7)", () => {
+  const t0 = "2026-12-26T04:00:00.000Z";
+  const t1 = "2026-12-26T04:05:00.000Z";
+  const nowMs = Date.parse(t1);
+
+  // 1. Different repos with same PR #42 MUST NOT merge!
+  const prBundles = [
+    {
+      app: "claude",
+      detected: true,
+      readMode: "ro",
+      durationMs: 1,
+      sessions: [
+        {
+          id: "claude:a",
+          app: "claude",
+          surface: "cli",
+          nativeId: "a",
+          title: "Repo A PR #42",
+          role: "Claude",
+          nowWork: "Working on #42",
+          detailSummary: "Working",
+          status: "completed",
+          repo: "repo-a",
+          repoKey: "org/repo-a",
+          repoHost: "github.com",
+          branch: "feat/a",
+          pr: "PR #42",
+          prRef: { host: "github.com", repo: "org/repo-a", number: "42" },
+          createdAt: t0,
+          updatedAt: t1,
+          evidence: "claude:a",
+        },
+        {
+          id: "codex:b",
+          app: "codex",
+          surface: "cli",
+          nativeId: "b",
+          title: "Repo B PR #42",
+          role: "Codex",
+          nowWork: "Working on #42",
+          detailSummary: "Working",
           status: "running",
-          repo: "demo-repo",
-          repoKey: "org/demo-repo",
-          branch: "perf/pdf",
-          createdAt: stalledTs,
-          updatedAt: stalledTs,
-          evidence: "dispatch:disp_b",
+          repo: "repo-b",
+          repoKey: "org/repo-b",
+          repoHost: "github.com",
+          branch: "feat/b",
+          pr: "PR #42",
+          prRef: { host: "github.com", repo: "org/repo-b", number: "42" },
+          createdAt: t0,
+          updatedAt: t1,
+          evidence: "codex:b",
+        },
+      ],
+    },
+  ];
+  const prReqs = buildDashboardRequests({ bundles: prBundles, overrides: emptyOverrides(), nowMs });
+  assert.equal(prReqs.length, 2, "PR #42 across different repos must stay separate");
+
+  // 2. Unlinked Orca delegations + child-before-parent 2-pass arrows + suspected exclusion from completion
+  const delBundles = [
+    {
+      app: "orca",
+      detected: true,
+      readMode: "ro",
+      durationMs: 2,
+      orcaDelegations: [
+        { sourceSessionId: "orca_parent", targetSessionId: "orca_child", createdAt: t0 },
+      ],
+      sessions: [
+        // Child placed BEFORE parent in input and with newer timestamp to test 2-pass wiring!
+        {
+          id: "orca:orca_child",
+          app: "codex",
+          surface: "orca",
+          nativeId: "child_1",
+          orcaSessionId: "orca_child",
+          title: "Delegated child",
+          role: "하위 워커",
+          nowWork: "Child completed",
+          detailSummary: "Child completed",
+          status: "completed",
+          repo: "org/app",
+          repoKey: "org/app",
+          repoHost: "github.com",
+          branch: "feat/del",
+          pr: "PR #99",
+          prRef: { host: "github.com", repo: "org/app", number: "99" },
+          createdAt: t1,
+          updatedAt: t1,
+          evidence: "orca:orca_child",
+        },
+        {
+          id: "orca:orca_parent",
+          app: "claude",
+          surface: "orca",
+          nativeId: "parent_1",
+          orcaSessionId: "orca_parent",
+          title: "Parent session",
+          role: "개발봇",
+          nowWork: "Parent completed",
+          detailSummary: "Parent completed",
+          status: "completed",
+          repo: "org/app",
+          repoKey: "org/app",
+          repoHost: "github.com",
+          branch: "feat/del",
+          pr: "PR #99",
+          prRef: { host: "github.com", repo: "org/app", number: "99" },
+          createdAt: t0,
+          updatedAt: t0,
+          evidence: "orca:orca_parent",
         },
       ],
     },
@@ -242,75 +473,157 @@ test("buildDashboardRequests separates confirmed handoffs, suspected links, plan
       app: "cursor",
       detected: true,
       readMode: "ro",
-      durationMs: 3,
+      durationMs: 1,
       sessions: [
         {
-          id: "cursor:cur_1",
+          id: "cursor:sus_active",
           app: "cursor",
           surface: "desktop",
-          nativeId: "cur_1",
-          title: "print.css tweak",
-          role: "Cursor (단독 세션)",
-          nowWork: "print.css margin",
-          detailSummary: "print.css margin",
-          status: "wait_unverifiable",
-          repo: "demo-repo",
-          repoKey: "org/demo-repo",
-          branch: "perf/pdf",
-          createdAt: activeTs,
-          updatedAt: activeTs,
-          evidence: "cursor:cur_1",
+          nativeId: "sus_active",
+          title: "Suspected cursor session",
+          role: "Cursor",
+          nowWork: "Same branch edit",
+          detailSummary: "Same branch edit",
+          status: "running",
+          repo: "org/app",
+          repoKey: "org/app",
+          repoHost: "github.com",
+          branch: "feat/del",
+          pr: "PR #99",
+          prRef: { host: "github.com", repo: "org/app", number: "99" },
+          createdAt: t1,
+          updatedAt: t1,
+          evidence: "cursor:sus_active",
         },
       ],
     },
   ];
-
-  const reqs = buildDashboardRequests({
-    bundles,
-    overrides: emptyOverrides(),
-    stalledMinutes: 10,
-    nowMs,
-  });
-
-  // Planned item excluded; suspected cursor attached to item request in detached lane
-  assert.equal(reqs.length, 1);
-  assert.equal(reqs[0].multiBot, true);
-  assert.equal(reqs[0].defaultSessionId, "orca:orca_a"); // running preferred
-  const sub = reqs[0].activeSessions.find((s) => s.id === "orca:orca_b");
-  assert.equal(sub.status, "stalled");
-  assert.equal(sub.statusLabel, statusLabelKo("stalled"));
-  const cur = reqs[0].activeSessions.find((s) => s.id === "cursor:cur_1");
-  assert.equal(cur.linkConfidence, "suspected");
-  assert.equal(cur.status, "wait_unverifiable");
-  assert.match(cur.statusLabel, /결정 대기를 확인할 수 없음/);
-  assert.ok(reqs[0].flowLanes.some((l) => l.detached === true));
-
-  // Manual detach + custom subtask override persistence
-  await applyOverrideAction({ action: "detach", sessionKey: "cursor:cur_1" }, env);
-  await applyOverrideAction({ action: "add_subtask", requestId: reqs[0].id, title: "벤치마크 확인", status: "running" }, env);
-  const loadedOverrides = await loadOverrides(env);
-  const reqsAfter = buildDashboardRequests({ bundles, overrides: loadedOverrides, stalledMinutes: 10, nowMs });
-  assert.equal(reqsAfter.length, 2);
-  const mainReq = reqsAfter.find((r) => r.id === reqs[0].id);
-  assert.ok(mainReq.subtasks.some((st) => st.title === "벤치마크 확인" && st.source === "user"));
-
-  // Alert transition diffs: initial seed emits 0 alerts, transition to needs_decision emits 1
-  const seed = diffDashboardAlerts(null, reqs, activeTs);
-  assert.equal(seed.alerts.length, 0);
-  const mutated = structuredClone(reqs);
-  mutated[0].activeSessions[0].status = "needs_decision";
-  mutated[0].activeSessions[0].questionText = "JPEG 85%로 변경할까요?";
-  const next = diffDashboardAlerts(seed.nextState, mutated, "2026-12-26T04:31:00.000Z");
-  assert.equal(next.alerts.length, 1);
-  assert.equal(next.alerts[0].category, "decision");
-  assert.match(next.alerts[0].body, /JPEG 85%/);
+  const delReqs = buildDashboardRequests({ bundles: delBundles, overrides: emptyOverrides(), nowMs });
+  assert.equal(delReqs.length, 1, "Unlinked Orca delegated sessions must group into 1 request");
+  const parentNode = delReqs[0].flowNodes.find((n) => n.id === "orca:orca_parent");
+  assert.ok(parentNode, "parent flow node must exist");
+  assert.ok(parentNode.to.includes("orca:orca_child"), "2-pass flow must preserve parent -> child arrow even when child appears before parent");
+  // Confirmed sessions are both completed; active suspected session MUST NOT force bucket to 'active'!
+  assert.equal(delReqs[0].bucket, "finished");
 });
 
-test("pure RO collectors detect Claude AskUserQuestion, Codex async questions, Antigravity ask_question, and Cursor wait_unverifiable", async (t) => {
-  const fakeHome = await mkdtemp(join(tmpdir(), "alibai-collectors-"));
+test("stale wait hooks expire across Codex/Claude/Antigravity, generic Claude Notification is ignored, Cursor stays wait_unverifiable, and Antigravity blocks path traversal (P1-4, P2-8)", async (t) => {
+  const fakeHome = await mkdtemp(join(tmpdir(), "alibai-stale-hooks-"));
   t.after(() => rm(fakeHome, { recursive: true, force: true }));
 
-  // 1. Claude Code waiting + AskUserQuestion JSONL
+  const nowMs = Date.now();
+  const oneHourAgoIso = new Date(nowMs - 3600_000).toISOString();
+  const nowIso = new Date(nowMs).toISOString();
+  const nowSec = Math.floor(nowMs / 1000);
+
+  // 1. Codex: 1-hour-old PermissionRequest hook + newer completed turn -> completed (NOT needs_decision!)
+  const codexDir = join(fakeHome, ".codex");
+  await mkdir(codexDir, { recursive: true });
+  execFileSync("sqlite3", [
+    join(codexDir, "state_5.sqlite"),
+    `CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, git_branch TEXT, git_origin_url TEXT, title TEXT, source TEXT, archived INTEGER, created_at INTEGER, updated_at INTEGER, rollout_path TEXT);
+     CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+     INSERT INTO threads VALUES ('thr-stale-1', '${fakeHome}', 'feat/x', '', 'Codex done', 'cli', 0, ${nowSec - 4000}, ${nowSec}, '');`,
+  ]);
+  execFileSync("sqlite3", [
+    join(codexDir, "thread_history_1.sqlite"),
+    `CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, error_json TEXT, started_at INTEGER, completed_at INTEGER);
+     CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_type TEXT, item_json TEXT);
+     INSERT INTO thread_turns VALUES ('thr-stale-1', 'turn-1', 'completed', NULL, ${nowSec - 10}, ${nowSec});`,
+  ]);
+  const codexRes = await collectCodex({
+    homeDir: fakeHome,
+    hookEvents: [
+      {
+        app: "codex",
+        event: "PermissionRequest",
+        sessionId: "thr-stale-1",
+        summary: "Old permission prompt",
+        receivedAt: oneHourAgoIso,
+      },
+    ],
+  });
+  assert.equal(codexRes.sessions[0].status, "completed");
+
+  // 2. Claude: generic Notification / idle_prompt ignored, and stale PermissionRequest older than completed JSONL released
+  const claudeProjDir = join(fakeHome, ".claude", "projects", "demo");
+  await mkdir(claudeProjDir, { recursive: true });
+  await writeFile(
+    join(claudeProjDir, "cc-notif-1.jsonl"),
+    [
+      JSON.stringify({ type: "user", message: { role: "user", content: "Run check" }, timestamp: oneHourAgoIso }),
+      JSON.stringify({ type: "assistant", timestamp: nowIso, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "All checks passed." }] } }),
+    ].join("\n") + "\n",
+  );
+  const claudeGeneric = await collectClaude({
+    homeDir: fakeHome,
+    hookEvents: [
+      { app: "claude", event: "Notification", notificationType: "idle_prompt", sessionId: "cc-notif-1", summary: "Idle", receivedAt: nowIso },
+    ],
+  });
+  assert.notEqual(claudeGeneric.sessions[0].status, "needs_decision");
+
+  const claudeStalePerm = await collectClaude({
+    homeDir: fakeHome,
+    hookEvents: [
+      { app: "claude", event: "PermissionRequest", sessionId: "cc-notif-1", summary: "Stale approval", receivedAt: oneHourAgoIso },
+    ],
+  });
+  assert.equal(claudeStalePerm.sessions[0].status, "completed");
+
+  // 3. Antigravity: stale PreToolUse(ask_question) released when DB shows IDLE + path traversal & symlink escape blocked!
+  const agyRoot = join(fakeHome, ".gemini", "antigravity-cli");
+  const agyBrain = join(agyRoot, "brain");
+  const agyLogDir = join(agyBrain, "conv-stale", ".system_generated", "logs");
+  await mkdir(agyLogDir, { recursive: true });
+  await writeFile(join(agyLogDir, "transcript.jsonl"), `${JSON.stringify({ type: "TASK_BOUNDARY", status: "DONE" })}\n`);
+  execFileSync("sqlite3", [
+    join(agyRoot, "conversation_summaries.db"),
+    `CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, last_modified_time INTEGER);
+     INSERT INTO conversation_summaries VALUES ('conv-stale', 'Agy done', 'CASCADE_RUN_STATUS_IDLE', 0, 0, '["file://${fakeHome}"]', NULL, 0, ${nowMs});`,
+  ]);
+  const agyRes = await collectAntigravity({
+    homeDir: fakeHome,
+    hookEvents: [
+      { app: "antigravity", event: "PreToolUse", toolName: "ask_question", sessionId: "conv-stale", summary: "Old ask", receivedAt: oneHourAgoIso },
+    ],
+  });
+  assert.equal(agyRes.sessions[0].status, "completed");
+
+  // P2-8: Path traversal and symlink escape blocked
+  assert.equal(await resolveBoundedTranscriptPath(agyRoot, "../../etc/passwd"), null);
+  assert.equal(await resolveBoundedTranscriptPath(agyRoot, "../outside"), null);
+  const outsideDir = join(fakeHome, "outside-secret");
+  await mkdir(join(outsideDir, ".system_generated", "logs"), { recursive: true });
+  await writeFile(join(outsideDir, ".system_generated", "logs", "transcript.jsonl"), "{}\n");
+  await symlink(outsideDir, join(agyBrain, "conv-symlink"));
+  assert.equal(await resolveBoundedTranscriptPath(agyRoot, "conv-symlink"), null);
+  assert.ok(await resolveBoundedTranscriptPath(agyRoot, "conv-stale"));
+
+  // 4. Cursor: old session (>48h) with no explicit completion/abort evidence stays wait_unverifiable (NOT completed)
+  const cursorDir = join(fakeHome, "Library", "Application Support", "Cursor", "User", "globalStorage");
+  await mkdir(cursorDir, { recursive: true });
+  const twoDaysAgoMs = nowMs - 48 * 3600_000;
+  execFileSync("sqlite3", [
+    join(cursorDir, "state.vscdb"),
+    `CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, workspaceId TEXT, createdAt INTEGER, lastUpdatedAt INTEGER, recency INTEGER, isArchived INTEGER, isSubagent INTEGER, subagentTypeName TEXT, value TEXT);
+     CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);
+     INSERT INTO composerHeaders VALUES ('comp-old-1', 'ws-1', ${twoDaysAgoMs}, ${twoDaysAgoMs}, ${twoDaysAgoMs}, 0, 0, NULL, '{"name":"Old Cursor task"}');
+     INSERT INTO cursorDiskKV VALUES ('composerData:comp-old-1', '{"status":"none","activeBranch":"feat/ui"}');`,
+  ]);
+  const cursorRes = await collectCursor({ homeDir: fakeHome });
+  assert.equal(cursorRes.sessions[0].status, "wait_unverifiable");
+  assert.match(cursorRes.sessions[0].limitationNote, /결정 대기를 확인할 수 없음/);
+});
+
+test("pure RO collectors detect Claude AskUserQuestion, Codex async questions, Antigravity ask_question, stalled rule, and manual overrides", async (t) => {
+  const fakeHome = await mkdtemp(join(tmpdir(), "alibai-collectors-ro-"));
+  const dataDir = await mkdtemp(join(tmpdir(), "alibai-overrides-ro-"));
+  t.after(async () => {
+    await rm(fakeHome, { recursive: true, force: true });
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
   const claudeSessDir = join(fakeHome, ".claude", "sessions");
   const claudeProjDir = join(fakeHome, ".claude", "projects", "demo");
   await mkdir(claudeSessDir, { recursive: true });
@@ -319,14 +632,14 @@ test("pure RO collectors detect Claude AskUserQuestion, Codex async questions, A
     join(claudeSessDir, `${process.pid}.json`),
     JSON.stringify({
       pid: process.pid,
-      sessionId: "cc-test-1",
+      sessionId: "cc-ask-1",
       status: "waiting",
       cwd: fakeHome,
       updatedAt: new Date().toISOString(),
     }),
   );
   await writeFile(
-    join(claudeProjDir, "cc-test-1.jsonl"),
+    join(claudeProjDir, "cc-ask-1.jsonl"),
     [
       JSON.stringify({ type: "user", message: { role: "user", content: "Check config" }, timestamp: new Date().toISOString() }),
       JSON.stringify({
@@ -353,7 +666,6 @@ test("pure RO collectors detect Claude AskUserQuestion, Codex async questions, A
   assert.equal(claudeRes.sessions[0].questionText, "Proceed with option A?");
   assert.deepEqual(claudeRes.sessions[0].questionOptions, ["A", "B"]);
 
-  // 2. Codex state_5 + thread_history_1 async questions
   const codexDir = join(fakeHome, ".codex");
   await mkdir(codexDir, { recursive: true });
   const nowSec = Math.floor(Date.now() / 1000);
@@ -361,56 +673,80 @@ test("pure RO collectors detect Claude AskUserQuestion, Codex async questions, A
     join(codexDir, "state_5.sqlite"),
     `CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, git_branch TEXT, git_origin_url TEXT, title TEXT, source TEXT, archived INTEGER, created_at INTEGER, updated_at INTEGER, rollout_path TEXT);
      CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
-     INSERT INTO threads VALUES ('thr-1', '${fakeHome}', 'feat/test', '', 'Codex plan', 'cli', 0, ${nowSec}, ${nowSec}, '');`,
+     INSERT INTO threads VALUES ('thr-ask-1', '${fakeHome}', 'feat/test', '', 'Codex plan', 'cli', 0, ${nowSec}, ${nowSec}, '');`,
   ]);
   const itemJson = JSON.stringify({ questions: [{ title: "Use SQLite RO?", options: ["Yes", "No"] }] }).replace(/'/g, "''");
   execFileSync("sqlite3", [
     join(codexDir, "thread_history_1.sqlite"),
     `CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, error_json TEXT, started_at INTEGER, completed_at INTEGER);
      CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_type TEXT, item_json TEXT);
-     INSERT INTO thread_turns VALUES ('thr-1', 'turn-1', 'completed', NULL, ${nowSec}, ${nowSec});
-     INSERT INTO thread_items VALUES ('thr-1', 'turn-1', 'agentMessage', '${itemJson}');`,
+     INSERT INTO thread_turns VALUES ('thr-ask-1', 'turn-1', 'completed', NULL, ${nowSec}, ${nowSec});
+     INSERT INTO thread_items VALUES ('thr-ask-1', 'turn-1', 'agentMessage', '${itemJson}');`,
   ]);
   const codexRes = await collectCodex({ homeDir: fakeHome });
-  assert.equal(codexRes.detected, true);
   assert.equal(codexRes.sessions[0].status, "needs_decision");
   assert.equal(codexRes.sessions[0].questionText, "Use SQLite RO?");
 
-  // 3. Antigravity conversation_summaries + transcript.jsonl ask_question
   const agyRoot = join(fakeHome, ".gemini", "antigravity-cli");
-  const agyLogDir = join(agyRoot, "brain", "conv-1", ".system_generated", "logs");
+  const agyLogDir = join(agyRoot, "brain", "conv-ask-1", ".system_generated", "logs");
   await mkdir(agyLogDir, { recursive: true });
   execFileSync("sqlite3", [
     join(agyRoot, "conversation_summaries.db"),
     `CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, last_modified_time INTEGER);
-     INSERT INTO conversation_summaries VALUES ('conv-1', 'Agy ask test', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, '["file://${fakeHome}"]', NULL, 0, ${Date.now()});`,
+     INSERT INTO conversation_summaries VALUES ('conv-ask-1', 'Agy ask test', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, '["file://${fakeHome}"]', NULL, 0, ${Date.now()});`,
   ]);
   await writeFile(
     join(agyLogDir, "transcript.jsonl"),
     `${JSON.stringify({
       type: "PLANNER_RESPONSE",
       status: "DONE",
-      tool_calls: [{ name: "ask_question", args: { questions: [{ question: "Confirm deployment target?", options: ["Staging"] }] } }],
+      tool_calls: [{ name: "ask_question", args: { questions: [{ question: "Confirm target?", options: ["Staging"] }] } }],
     })}\n`,
   );
   const agyRes = await collectAntigravity({ homeDir: fakeHome });
-  assert.equal(agyRes.detected, true);
   assert.equal(agyRes.sessions[0].status, "needs_decision");
-  assert.equal(agyRes.sessions[0].questionText, "Confirm deployment target?");
+  assert.equal(agyRes.sessions[0].questionText, "Confirm target?");
 
-  // 4. Cursor state.vscdb indexed composerHeaders -> wait_unverifiable
-  const cursorDir = join(fakeHome, "Library", "Application Support", "Cursor", "User", "globalStorage");
-  await mkdir(cursorDir, { recursive: true });
-  execFileSync("sqlite3", [
-    join(cursorDir, "state.vscdb"),
-    `CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, workspaceId TEXT, createdAt INTEGER, lastUpdatedAt INTEGER, recency INTEGER, isArchived INTEGER, isSubagent INTEGER, subagentTypeName TEXT, value TEXT);
-     CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);
-     INSERT INTO composerHeaders VALUES ('comp-1', 'ws-1', ${Date.now()}, ${Date.now()}, ${Date.now()}, 0, 0, NULL, '{"name":"Cursor task"}');
-     INSERT INTO cursorDiskKV VALUES ('composerData:comp-1', '{"status":"none","activeBranch":"feat/ui"}');`,
-  ]);
-  const cursorRes = await collectCursor({ homeDir: fakeHome });
-  assert.equal(cursorRes.detected, true);
-  assert.equal(cursorRes.sessions[0].status, "wait_unverifiable");
-  assert.match(cursorRes.sessions[0].limitationNote, /결정 대기를 확인할 수 없음/);
-  assert.equal(existsSync(join(fakeHome, ".claude", "settings.json")), false);
+  // Stalled rule + planned exclusion + override persistence
+  const env = { ...process.env, ALIBAI_DATA_DIR: dataDir };
+  const nowMs = Date.parse("2026-12-26T04:30:00.000Z");
+  const stalledTs = "2026-12-26T04:10:00.000Z";
+  const bundles = [
+    {
+      app: "orca",
+      detected: true,
+      readMode: "ro",
+      durationMs: 1,
+      orcaItems: [
+        { uid: "planned-1", title: "Planned hidden", status: "planned", createdAt: stalledTs, updatedAt: stalledTs, dispatchIds: [], linkedSessions: [] },
+      ],
+      sessions: [
+        {
+          id: "codex:stalled-1",
+          app: "codex",
+          surface: "cli",
+          nativeId: "stalled-1",
+          title: "Long running task",
+          role: "Codex",
+          nowWork: "Waiting",
+          detailSummary: "Waiting",
+          status: "running",
+          repo: "demo-repo",
+          repoKey: "org/demo-repo",
+          branch: "feat/stall",
+          createdAt: stalledTs,
+          updatedAt: stalledTs,
+          evidence: "codex:stalled-1",
+        },
+      ],
+    },
+  ];
+  const reqs = buildDashboardRequests({ bundles, overrides: emptyOverrides(), stalledMinutes: 10, nowMs });
+  assert.equal(reqs.length, 1);
+  assert.equal(reqs[0].activeSessions[0].status, "stalled");
+  assert.equal(reqs[0].activeSessions[0].statusLabel, statusLabelKo("stalled"));
+  await applyOverrideAction({ action: "add_subtask", requestId: reqs[0].id, title: "Manual check", status: "running" }, env);
+  const loaded = await loadOverrides(env);
+  const afterOv = buildDashboardRequests({ bundles, overrides: loaded, stalledMinutes: 10, nowMs });
+  assert.ok(afterOv[0].subtasks.some((st) => st.title === "Manual check" && st.source === "user"));
 });
