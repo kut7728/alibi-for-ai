@@ -13,6 +13,7 @@ import {
 import { inspectOptInHooks, installOptInHook, uninstallOptInHook, type HookAppId, type HookAppStatus } from "./hooks";
 import { applyOverrideAction, loadOverrides, readRecentHookEvents } from "./storage";
 import type {
+  AppId,
   CollectorBundle,
   ConnectedAppSummary,
   DashboardOverrideAction,
@@ -88,18 +89,35 @@ export class DashboardService {
       readRecentHookEvents(this.env),
     ]);
 
-    const collectorFns = this.customCollectors ?? [
-      () => collectOrca({ homeDir: this.homeDir, env: this.env }),
-      () => collectClaude({ homeDir: this.homeDir, hookEvents }),
-      () => collectCodex({ homeDir: this.homeDir, hookEvents }),
-      () => collectAntigravity({ homeDir: this.homeDir, hookEvents }),
-      () => collectCursor({ homeDir: this.homeDir, hookEvents }),
+    const defaultCollectorDefs: Array<{ app: AppId; fn: () => Promise<CollectorBundle> }> = [
+      { app: "orca", fn: () => collectOrca({ homeDir: this.homeDir, env: this.env }) },
+      { app: "claude", fn: () => collectClaude({ homeDir: this.homeDir, hookEvents }) },
+      { app: "codex", fn: () => collectCodex({ homeDir: this.homeDir, hookEvents }) },
+      { app: "antigravity", fn: () => collectAntigravity({ homeDir: this.homeDir, hookEvents }) },
+      { app: "cursor", fn: () => collectCursor({ homeDir: this.homeDir, hookEvents }) },
     ];
 
-    const settled = await Promise.allSettled(collectorFns.map((fn) => fn()));
+    const collectorDefs = this.customCollectors
+      ? this.customCollectors.map((fn, idx) => ({ app: defaultCollectorDefs[idx]?.app ?? ("orca" as AppId), fn }))
+      : defaultCollectorDefs;
+
+    const settled = await Promise.allSettled(collectorDefs.map((d) => d.fn()));
     const bundles: CollectorBundle[] = [];
-    for (const item of settled) {
-      if (item.status === "fulfilled") bundles.push(item.value);
+    for (let i = 0; i < settled.length; i++) {
+      const item = settled[i];
+      if (item.status === "fulfilled") {
+        bundles.push(item.value);
+      } else {
+        const app = collectorDefs[i]?.app ?? "orca";
+        bundles.push({
+          app,
+          detected: false,
+          readMode: "ro",
+          sessions: [],
+          durationMs: 0,
+          error: item.reason instanceof Error ? item.reason.message : String(item.reason ?? "Collector failed"),
+        });
+      }
     }
 
     const nowMs = Date.now();
@@ -121,6 +139,8 @@ export class DashboardService {
       sessionCount: b.sessions.length,
       readMode: b.readMode,
       ...(b.limitationNote ? { limitationNote: b.limitationNote } : {}),
+      ...(b.error ? { error: b.error } : {}),
+      ...(b.warning ? { warning: b.warning } : {}),
     }));
 
     const snapshot: DashboardSnapshot = {
@@ -151,10 +171,10 @@ export class DashboardService {
     return inspectOptInHooks({ homeDir: this.homeDir });
   }
 
-  async setOptInHook(app: HookAppId, enabled: boolean): Promise<HookAppStatus> {
+  async setOptInHook(app: HookAppId, enabled: boolean, expectedVersion?: string): Promise<HookAppStatus> {
     const status = enabled
-      ? await installOptInHook(app, { homeDir: this.homeDir })
-      : await uninstallOptInHook(app, { homeDir: this.homeDir });
+      ? await installOptInHook(app, { homeDir: this.homeDir, expectedVersion })
+      : await uninstallOptInHook(app, { homeDir: this.homeDir, expectedVersion });
     this.invalidateCache();
     return status;
   }

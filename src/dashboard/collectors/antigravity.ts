@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { querySqliteReadOnly } from "../sqlite-ro";
+import { join, resolve, sep } from "node:path";
+import { querySqliteReadOnlyDetailed } from "../sqlite-ro";
 import type { CollectorBundle, HookEventRecord, RawSession, SessionStatus, SessionSurface } from "../types";
 import {
   extractPrFromText,
+  extractPrRef,
   looksLikePlainTextQuestion,
   normalizeTimestamp,
   parseJsonLines,
@@ -133,6 +134,27 @@ async function discoverAntigravityStores(home: string, maxOrcaFolders: number): 
   return stores;
 }
 
+export async function resolveBoundedTranscriptPath(
+  rootDir: string,
+  convId: string,
+): Promise<string | null> {
+  if (!convId || /[\/\\]/.test(convId) || convId === "." || convId === ".." || convId.includes("..")) {
+    return null;
+  }
+  const brainDir = join(rootDir, "brain");
+  if (!existsSync(brainDir)) return null;
+  const candidate = resolve(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
+  if (!existsSync(candidate)) return null;
+  try {
+    const [realBrain, realTarget] = await Promise.all([realpath(brainDir), realpath(candidate)]);
+    const prefix = realBrain.endsWith(sep) ? realBrain : `${realBrain}${sep}`;
+    if (!realTarget.startsWith(prefix)) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
 export async function collectAntigravity(options: AntigravityCollectorOptions = {}): Promise<CollectorBundle> {
   const started = Date.now();
   const home = options.homeDir ?? homedir();
@@ -149,19 +171,24 @@ export async function collectAntigravity(options: AntigravityCollectorOptions = 
     };
   }
 
-  const hookByConv = new Map<string, HookEventRecord>();
+  const latestHookByConv = new Map<string, HookEventRecord>();
   for (const ev of options.hookEvents ?? []) {
-    if (ev.app === "antigravity") {
-      const id = ev.conversationId ?? ev.sessionId;
-      if (id) hookByConv.set(id, ev);
+    if (ev.app !== "antigravity") continue;
+    const id = ev.conversationId ?? ev.sessionId;
+    if (!id) continue;
+    const prev = latestHookByConv.get(id);
+    if (!prev || (Date.parse(ev.receivedAt) || 0) >= (Date.parse(prev.receivedAt) || 0)) {
+      latestHookByConv.set(id, ev);
     }
   }
 
+  const errors: string[] = [];
+  const warnings: string[] = [];
   const sessions: RawSession[] = [];
   const seenIds = new Set<string>();
 
   for (const store of stores) {
-    const rows = querySqliteReadOnly(
+    const res = querySqliteReadOnlyDetailed(
       store.dbPath,
       `SELECT conversation_id, title, status, not_fully_idle, killed,
               workspace_uris, parent_conversation_id, nesting_depth, last_modified_time
@@ -169,8 +196,13 @@ export async function collectAntigravity(options: AntigravityCollectorOptions = 
        ORDER BY last_modified_time DESC
        LIMIT 30`,
     );
+    if (!res.ok) {
+      errors.push(`conversation_summaries.db 조회 실패(${res.code})`);
+      continue;
+    }
+    if (res.warning) warnings.push(res.warning);
 
-    for (const row of rows) {
+    for (const row of res.rows) {
       const convId = String(row.conversation_id ?? "");
       if (!convId || seenIds.has(convId)) continue;
       seenIds.add(convId);
@@ -182,17 +214,25 @@ export async function collectAntigravity(options: AntigravityCollectorOptions = 
         ? row.parent_conversation_id
         : undefined;
       const depth = typeof row.nesting_depth === "number" ? row.nesting_depth : parentId ? 1 : 0;
+      const updatedAt = normalizeTimestamp(row.last_modified_time);
+      const dbUpdatedTs = Date.parse(updatedAt) || 0;
 
       let status: SessionStatus = killed ? "failed" : isRunningDb ? "running" : "completed";
       let questionText: string | undefined;
       let questionOptions: string[] | undefined;
       let waitEvidence: RawSession["waitEvidence"] = "none";
       let lastText: string | undefined;
+      let transcriptMtimeTs = 0;
 
-      // Only read transcript.jsonl tail for running/active sessions (per wait-probe-report.md Section 2-2)
+      // Bounded realpath transcript lookup (blocks `..` and symlink escape outside `<root>/brain`)
       if (isRunningDb && !killed) {
-        const transcriptPath = join(store.rootDir, "brain", convId, ".system_generated", "logs", "transcript.jsonl");
-        if (existsSync(transcriptPath)) {
+        const transcriptPath = await resolveBoundedTranscriptPath(store.rootDir, convId);
+        if (transcriptPath) {
+          try {
+            transcriptMtimeTs = (await stat(transcriptPath)).mtimeMs;
+          } catch {
+            // Ignore stat race.
+          }
           const tail = inspectAgyTranscriptTail(parseJsonLines(await readFileTail(transcriptPath, 49_152)));
           lastText = tail.lastText;
           if (tail.pendingAskQuestion) {
@@ -206,8 +246,18 @@ export async function collectAntigravity(options: AntigravityCollectorOptions = 
         }
       }
 
-      const hook = hookByConv.get(convId);
-      if (hook && hook.event === "PreToolUse" && hook.toolName === "ask_question") {
+      // Only apply ask_question hook when conversation is still running AND hook is fresh vs DB/transcript activity
+      const hook = latestHookByConv.get(convId);
+      const hookTs = hook ? Date.parse(hook.receivedAt) || 0 : 0;
+      const latestActivityTs = Math.max(dbUpdatedTs, transcriptMtimeTs);
+      const hookFresh =
+        Boolean(hook && hook.event === "PreToolUse" && hook.toolName === "ask_question") &&
+        isRunningDb &&
+        !killed &&
+        status !== "failed" &&
+        hookTs >= latestActivityTs - 2000;
+
+      if (hookFresh && hook) {
         status = "needs_decision";
         waitEvidence = "hook";
         questionText = hook.message ? truncateText(hook.message, 240) : "Antigravity 질문 응답 대기 중";
@@ -220,8 +270,9 @@ export async function collectAntigravity(options: AntigravityCollectorOptions = 
       const cwd = parseFirstWorkspaceCwd(row.workspace_uris);
       const repoInfo = await resolveRepoInfo(cwd);
       const title = truncateText(String(row.title ?? `Antigravity 대화 ${convId.slice(0, 8)}`), 140);
-      const updatedAt = normalizeTimestamp(row.last_modified_time);
       const resumeCmd = `agy -r ${convId}`;
+      const pr = extractPrFromText(title);
+      const prRef = extractPrRef(title, repoInfo.repoKey, repoInfo.repoHost);
       const limitationNote =
         store.surface !== "orca-embedded" && status === "running"
           ? "단독 Antigravity에서는 일반 명령 승인 대기와 실행 중 상태를 디스크에서 구분할 수 없습니다."
@@ -235,19 +286,22 @@ export async function collectAntigravity(options: AntigravityCollectorOptions = 
               sessionId: convId,
               cwd,
               resumeCmd,
+              openScope: "direct",
               label: `새 터미널에서 이어 열기 (${resumeCmd})`,
             }
           : store.surface === "orca-embedded"
             ? {
                 kind: "orca",
                 worktreePath: cwd,
-                label: "Orca 세션 열기 ↗",
+                openScope: "app_only",
+                label: "Orca 앱 열기 (워커는 앱에서 직접 선택)",
               }
             : {
                 kind: "desktop",
                 app: "Antigravity",
                 cwd,
                 title,
+                openScope: "app_only",
                 label: "Antigravity 열고 대화 제목 복사",
               };
 
@@ -269,8 +323,10 @@ export async function collectAntigravity(options: AntigravityCollectorOptions = 
         cwd,
         repo: repoInfo.repo,
         repoKey: repoInfo.repoKey,
+        repoHost: repoInfo.repoHost,
         branch: repoInfo.branch,
-        pr: extractPrFromText(title),
+        pr,
+        ...(prRef ? { prRef } : {}),
         createdAt: updatedAt,
         updatedAt,
         evidence: `원본 ID antigravity:${convId.slice(0, 12)} (${store.surface})${waitEvidence !== "none" ? ` · 근거:${waitEvidence}` : ""}`,
@@ -283,7 +339,9 @@ export async function collectAntigravity(options: AntigravityCollectorOptions = 
   return {
     app: "antigravity",
     detected: true,
-    readMode: hookByConv.size > 0 ? "ro+hooks" : "ro",
+    readMode: latestHookByConv.size > 0 ? "ro+hooks" : "ro",
+    ...(errors.length > 0 ? { error: errors.join(" / ") } : {}),
+    ...(warnings.length > 0 ? { warning: warnings.join(" / ") } : {}),
     limitationNote: "단독 Antigravity의 일반 명령(run_command) 승인 대기는 디스크상 실행 중과 구분할 수 없습니다(ask_question 질문 대기만 RO 판별).",
     sessions,
     durationMs: Date.now() - started,

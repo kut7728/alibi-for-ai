@@ -7,7 +7,7 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
 import { resolveAssetsDir } from "./assets";
 import { parseCleanupRequest, runDesktopCleanup } from "./cleanup";
-import { isHookAppId } from "./dashboard/hooks";
+import { HookConfigError, isHookAppId } from "./dashboard/hooks";
 import { DashboardService } from "./dashboard/service";
 import { parseOverrideAction } from "./dashboard/storage";
 import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } from "./desktop-app";
@@ -425,11 +425,28 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
           return text(body.status, "Invalid hook toggle request.");
         }
         const rec = body.value as Record<string, unknown> | null;
-        if (!rec || typeof rec !== "object" || Array.isArray(rec) || !isHookAppId(rec.app) || typeof rec.enabled !== "boolean") {
+        if (
+          !rec ||
+          typeof rec !== "object" ||
+          Array.isArray(rec) ||
+          !isHookAppId(rec.app) ||
+          typeof rec.enabled !== "boolean" ||
+          (rec.expectedVersion !== undefined && typeof rec.expectedVersion !== "string")
+        ) {
           return text(400, "Invalid hook toggle request.");
         }
-        const updated = await dashboardService.setOptInHook(rec.app, rec.enabled);
-        return json({ hook: updated, hooks: await dashboardService.inspectHooks() });
+        try {
+          const updated = await dashboardService.setOptInHook(rec.app, rec.enabled, rec.expectedVersion);
+          return json({ hook: updated, hooks: await dashboardService.inspectHooks() });
+        } catch (err) {
+          if (err instanceof HookConfigError) {
+            return json(
+              { error: err.message, code: err.code, hooks: await dashboardService.inspectHooks() },
+              err.status,
+            );
+          }
+          return json({ error: err instanceof Error ? err.message : "Failed to update hook config.", code: "failed" }, 500);
+        }
       }
       if (path === "/api/devices") {
         if (request.method === "GET") return json(await loadDeviceState(root));

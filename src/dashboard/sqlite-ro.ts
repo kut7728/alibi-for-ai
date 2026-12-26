@@ -4,18 +4,31 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
 /**
- * Adaptive WAL-aware Read-Only SQLite adapter (wait-probe-report.md Section 2-1):
- * 1. Percent-encodes SQLite file: URI paths (spaces like `Application Support`, `?`, `#`, `%`).
- * 2. When `-wal` exists: opens `file:<encoded>?mode=ro` + `PRAGMA query_only=ON; PRAGMA busy_timeout=500;`.
- * 3. When `-wal` is absent or `SQLITE_CANTOPEN` occurs: opens `file:<encoded>?mode=ro&immutable=1`.
- * 4. On `SQLITE_BUSY`/`SQLITE_CORRUPT`/`malformed`: ONLY copies DB + `-wal` + `-shm` into a
- *    temporary snapshot folder if DB size <= 100 MiB. Large DBs (`agent-session-domain.db`,
- *    `thread_history_1.sqlite`, `state.vscdb`) are NEVER copied or full-scanned.
+ * Zero-Write Adaptive WAL-aware Read-Only SQLite adapter (wait-probe-report.md + P2-8):
+ * 1. Percent-encodes SQLite `file:` URI paths (handles spaces like `Application Support`).
+ * 2. NEVER creates `-shm` or mutates mtime inside any provider directory:
+ *    - When `-wal` is absent: opens `file:<encoded>?mode=ro&immutable=1` directly (zero writes).
+ *    - When `-wal` exists:
+ *      a) Computes TOTAL size = size(db) + size(wal) + (exists(shm) ? size(shm) : 0).
+ *      b) If `-shm` is absent AND totalSize <= MAX_SNAPSHOT_COPY_BYTES (100 MiB):
+ *         copies db + -wal into an isolated temp directory with before/after consistency check
+ *         so SQLite creates `-shm` ONLY in temp, never in the provider directory.
+ *      c) If `-shm` ALREADY exists (provider holds active WAL/SHM): opens `file:<encoded>?mode=ro`
+ *         with `PRAGMA query_only=ON; PRAGMA busy_timeout=500;`, falling back to temp snapshot
+ *         only on transient WAL contention AND strictly when totalSize <= 100 MiB.
+ *      d) If `-shm` is absent AND totalSize > 100 MiB (large DB): NEVER copies and NEVER creates
+ *         `-shm`; uses `?mode=ro&immutable=1` with an explicit diagnostic warning.
+ * 3. Returns structured error diagnostics (`querySqliteReadOnlyDetailed`) so DB corruption or
+ *    SQLite version incompatibilities are never silently masked as empty lists.
  */
 
-export const MAX_SNAPSHOT_COPY_BYTES = 100 * 1024 * 1024; // 100 MiB
+export const MAX_SNAPSHOT_COPY_BYTES = 100 * 1024 * 1024; // 100 MiB total (db + wal + shm)
 
 export type SqlRow = Record<string, unknown>;
+
+export type SqliteReadOnlyResult =
+  | { ok: true; rows: SqlRow[]; warning?: string }
+  | { ok: false; rows: SqlRow[]; error: string; code: string };
 
 export function encodeSqliteFileUri(dbPath: string, query: string): string {
   const encoded = dbPath
@@ -39,6 +52,16 @@ function isTransientOrWalRaceError(err: unknown): boolean {
     msg.includes("malformed") ||
     msg.includes("disk i/o")
   );
+}
+
+function classifyErrorCode(err: unknown): string {
+  const msg = String(err ?? "").toLowerCase();
+  if (msg.includes("syntax error") || msg.includes("no such function") || msg.includes("->")) return "sqlite_version";
+  if (msg.includes("corrupt") || msg.includes("malformed")) return "corrupt";
+  if (msg.includes("busy") || msg.includes("locked")) return "busy";
+  if (msg.includes("cantopen") || msg.includes("unable to open")) return "cantopen";
+  if (msg.includes("no such table") || msg.includes("no such column")) return "schema_mismatch";
+  return "query_failed";
 }
 
 type DriverKind = "bun" | "node" | "cli";
@@ -154,93 +177,177 @@ function resolveDriver(): Driver {
   return cachedDriver;
 }
 
+type FileStamp = { size: number; mtimeMs: number };
+
+function safeStatStamp(filePath: string): FileStamp | null {
+  try {
+    const info = statSync(filePath);
+    return { size: info.size, mtimeMs: info.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function stampsEqual(a: FileStamp | null, b: FileStamp | null): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
+export function totalSqliteSetBytes(dbPath: string): number {
+  const main = safeStatStamp(dbPath)?.size ?? 0;
+  const wal = safeStatStamp(`${dbPath}-wal`)?.size ?? 0;
+  const shm = safeStatStamp(`${dbPath}-shm`)?.size ?? 0;
+  return main + wal + shm;
+}
+
 function querySmallDbSnapshotCopy(
   driver: Driver,
   dbPath: string,
   sql: string,
   params: Array<string | number | null>,
+  maxCopyBytes: number,
 ): SqlRow[] {
-  const dir = mkdtempSync(join(tmpdir(), "alibai-ro-snap-"));
-  try {
-    const base = basename(dbPath);
-    const snapPath = join(dir, base);
-    copyFileSync(dbPath, snapPath);
-    const walSrc = `${dbPath}-wal`;
-    const shmSrc = `${dbPath}-shm`;
-    const hasWal = existsSync(walSrc);
-    if (hasWal) {
-      try {
-        copyFileSync(walSrc, `${snapPath}-wal`);
-      } catch {
-        // Ignore if WAL disappeared concurrently.
-      }
+  const walSrc = `${dbPath}-wal`;
+  const shmSrc = `${dbPath}-shm`;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const beforeMain = safeStatStamp(dbPath);
+    const beforeWal = safeStatStamp(walSrc);
+    const beforeShm = safeStatStamp(shmSrc);
+    const total = (beforeMain?.size ?? 0) + (beforeWal?.size ?? 0) + (beforeShm?.size ?? 0);
+    if (!beforeMain || total > maxCopyBytes) {
+      throw new Error(`Snapshot copy cap exceeded (${total} > ${maxCopyBytes} bytes)`);
     }
-    if (existsSync(shmSrc)) {
-      try {
-        copyFileSync(shmSrc, `${snapPath}-shm`);
-      } catch {
-        // Ignore if SHM disappeared concurrently.
-      }
-    }
-    const uri = encodeSqliteFileUri(snapPath, hasWal ? "mode=ro" : "mode=ro&immutable=1");
-    return driver.query(uri, sql, params, hasWal);
-  } finally {
+
+    const dir = mkdtempSync(join(tmpdir(), "alibai-ro-snap-"));
     try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup.
+      const snapPath = join(dir, basename(dbPath));
+      copyFileSync(dbPath, snapPath);
+      const copiedWal = Boolean(beforeWal && existsSync(walSrc));
+      if (copiedWal) {
+        copyFileSync(walSrc, `${snapPath}-wal`);
+      }
+      if (beforeShm && existsSync(shmSrc)) {
+        try {
+          copyFileSync(shmSrc, `${snapPath}-shm`);
+        } catch {
+          // SHM is regenerable by SQLite inside the isolated temp dir.
+        }
+      }
+
+      // Consistency check: ensure main DB and WAL did not change mid-copy
+      const afterMain = safeStatStamp(dbPath);
+      const afterWal = safeStatStamp(walSrc);
+      if (!stampsEqual(beforeMain, afterMain) || !stampsEqual(beforeWal, afterWal)) {
+        if (attempt === 0) continue;
+        throw new Error("Database mutated during snapshot copy");
+      }
+
+      const uri = encodeSqliteFileUri(snapPath, copiedWal ? "mode=ro" : "mode=ro&immutable=1");
+      return driver.query(uri, sql, params, copiedWal);
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
     }
   }
+  throw new Error("Snapshot copy consistency retries exhausted");
 }
 
 export type QueryReadOnlyOptions = {
-  /** Overrides 100 MiB cap for testing only. Large production DBs must never be copied. */
+  /** Overrides 100 MiB total (db+wal+shm) cap for testing only. Large production DBs must never be copied. */
   maxCopyBytes?: number;
 };
 
 /**
- * Executes a single read-only SQLite query following the adaptive WAL-aware RO contract.
- * Returns `[]` if the database file does not exist or cannot be safely read.
+ * Executes a single read-only SQLite query following the zero-write WAL-aware RO contract.
+ * Never creates `-shm` or mutates files in the provider directory.
  */
+export function querySqliteReadOnlyDetailed(
+  dbPath: string,
+  sql: string,
+  params: Array<string | number | null> = [],
+  options: QueryReadOnlyOptions = {},
+): SqliteReadOnlyResult {
+  if (!existsSync(dbPath)) return { ok: true, rows: [] };
+  const driver = resolveDriver();
+  const hasWal = existsSync(`${dbPath}-wal`);
+  const hasShm = existsSync(`${dbPath}-shm`);
+  const maxCopy = options.maxCopyBytes ?? MAX_SNAPSHOT_COPY_BYTES;
+
+  // Case A: No WAL -> immutable read directly on main DB (zero provider-dir writes)
+  if (!hasWal) {
+    try {
+      const rows = driver.query(encodeSqliteFileUri(dbPath, "mode=ro&immutable=1"), sql, params, false);
+      return { ok: true, rows };
+    } catch (err) {
+      return { ok: false, rows: [], error: String(err), code: classifyErrorCode(err) };
+    }
+  }
+
+  // Case B: WAL exists WITHOUT `-shm` -> opening `?mode=ro` directly would create `-shm` in provider dir!
+  if (!hasShm) {
+    const totalBytes = totalSqliteSetBytes(dbPath);
+    if (totalBytes <= maxCopy) {
+      try {
+        const rows = querySmallDbSnapshotCopy(driver, dbPath, sql, params, maxCopy);
+        return { ok: true, rows };
+      } catch (err) {
+        return { ok: false, rows: [], error: String(err), code: classifyErrorCode(err) };
+      }
+    }
+    // Large DB (> 100 MiB total) without `-shm`: never copy and never create `-shm` in provider dir.
+    try {
+      const rows = driver.query(encodeSqliteFileUri(dbPath, "mode=ro&immutable=1"), sql, params, false);
+      return {
+        ok: true,
+        rows,
+        warning: "대용량 DB에 미체크포인트 WAL이 있으나 공급자 디렉터리 무쓰기 보호를 위해 본체 기준으로 읽었습니다.",
+      };
+    } catch (err) {
+      return { ok: false, rows: [], error: String(err), code: classifyErrorCode(err) };
+    }
+  }
+
+  // Case C: Both WAL and `-shm` already exist -> direct RO query will NOT create new files.
+  try {
+    const rows = driver.query(encodeSqliteFileUri(dbPath, "mode=ro"), sql, params, true);
+    return { ok: true, rows };
+  } catch (err1) {
+    if (isCantOpenError(err1)) {
+      try {
+        const rows = driver.query(encodeSqliteFileUri(dbPath, "mode=ro&immutable=1"), sql, params, false);
+        return { ok: true, rows };
+      } catch (err2) {
+        return { ok: false, rows: [], error: String(err2), code: classifyErrorCode(err2) };
+      }
+    }
+    if (isTransientOrWalRaceError(err1)) {
+      const totalBytes = totalSqliteSetBytes(dbPath);
+      if (totalBytes <= maxCopy) {
+        try {
+          const rows = querySmallDbSnapshotCopy(driver, dbPath, sql, params, maxCopy);
+          return { ok: true, rows };
+        } catch (err2) {
+          return { ok: false, rows: [], error: String(err2), code: classifyErrorCode(err2) };
+        }
+      }
+    }
+    return { ok: false, rows: [], error: String(err1), code: classifyErrorCode(err1) };
+  }
+}
+
 export function querySqliteReadOnly(
   dbPath: string,
   sql: string,
   params: Array<string | number | null> = [],
   options: QueryReadOnlyOptions = {},
 ): SqlRow[] {
-  if (!existsSync(dbPath)) return [];
-  const driver = resolveDriver();
-  const hasWal = existsSync(`${dbPath}-wal`);
-  const maxCopy = options.maxCopyBytes ?? MAX_SNAPSHOT_COPY_BYTES;
-
-  // Attempt 1: WAL present -> mode=ro + pragmas; WAL absent -> mode=ro&immutable=1
-  const primaryQuery = hasWal ? "mode=ro" : "mode=ro&immutable=1";
-  try {
-    return driver.query(encodeSqliteFileUri(dbPath, primaryQuery), sql, params, hasWal);
-  } catch (err1) {
-    // Attempt 2: If mode=ro hit SQLITE_CANTOPEN (e.g., WAL vanished), fall back to immutable=1
-    if (hasWal && isCantOpenError(err1)) {
-      try {
-        return driver.query(encodeSqliteFileUri(dbPath, "mode=ro&immutable=1"), sql, params, false);
-      } catch {
-        return [];
-      }
-    }
-
-    // Attempt 3: Small DB (<= 100 MiB) WAL contention fallback -> temporary snapshot copy
-    if (isTransientOrWalRaceError(err1)) {
-      try {
-        const size = statSync(dbPath).size;
-        if (size <= maxCopy) {
-          return querySmallDbSnapshotCopy(driver, dbPath, sql, params);
-        }
-      } catch {
-        return [];
-      }
-    }
-
-    return [];
-  }
+  const res = querySqliteReadOnlyDetailed(dbPath, sql, params, options);
+  return res.ok ? res.rows : [];
 }
 
 export function getActiveSqliteDriverKind(): DriverKind {

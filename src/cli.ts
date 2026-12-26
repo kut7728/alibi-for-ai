@@ -186,13 +186,18 @@ async function handleHookEventCommand(rawApp: string | undefined): Promise<void>
     (typeof payload.tool_name === "string" && payload.tool_name) ||
     (typeof toolObj?.name === "string" && toolObj.name) ||
     undefined;
+  const notificationType =
+    typeof payload.notification_type === "string" && payload.notification_type.trim()
+      ? payload.notification_type.trim()
+      : undefined;
   const message =
     (typeof payload.message === "string" && payload.message.slice(0, 240)) ||
-    (typeof payload.notification_type === "string" && payload.notification_type) ||
+    notificationType ||
     undefined;
   await appendHookEvent({
     app: rawApp,
     event: eventName,
+    ...(notificationType ? { notificationType } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(conversationId ? { conversationId } : {}),
     ...(typeof payload.cwd === "string" ? { cwd: payload.cwd } : {}),

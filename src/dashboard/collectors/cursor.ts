@@ -2,9 +2,9 @@ import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { querySqliteReadOnly } from "../sqlite-ro";
+import { querySqliteReadOnlyDetailed } from "../sqlite-ro";
 import type { CollectorBundle, HookEventRecord, RawSession, SessionStatus } from "../types";
-import { extractPrFromText, normalizeTimestamp, resolveRepoInfo, truncateText } from "../util";
+import { extractPrFromText, extractPrRef, normalizeTimestamp, resolveRepoInfo, truncateText } from "../util";
 
 export type CursorCollectorOptions = {
   homeDir?: string;
@@ -38,14 +38,15 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
     if (ev.app === "cursor" && ev.sessionId) hookBySession.set(ev.sessionId, ev);
   }
 
+  const errors: string[] = [];
+  const warnings: string[] = [];
   const sessions: RawSession[] = [];
   const seenIds = new Set<string>();
-  const nowMs = Date.now();
 
   // 1. Cursor Desktop state.vscdb — STRICTLY indexed query (NEVER full-scan or copy 6.95GB DB!)
   if (existsSync(cursorUserDb)) {
     const limit = options.limit ?? 50;
-    const headers = querySqliteReadOnly(
+    const headersRes = querySqliteReadOnlyDetailed(
       cursorUserDb,
       `SELECT composerId, workspaceId, createdAt, lastUpdatedAt, recency, isArchived, isSubagent, subagentTypeName, value
        FROM composerHeaders
@@ -53,6 +54,9 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
        LIMIT ?`,
       [limit],
     );
+    if (!headersRes.ok) errors.push(`Cursor state.vscdb 조회 실패(${headersRes.code})`);
+    else if (headersRes.warning) warnings.push(headersRes.warning);
+    const headers = headersRes.rows;
 
     const activeKvLimit = options.activeKvLimit ?? 12;
     const kvTargets = headers
@@ -64,12 +68,12 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
     const composerDataById = new Map<string, Record<string, unknown>>();
     if (kvTargets.length > 0) {
       const placeholders = kvTargets.map(() => "?").join(",");
-      const kvRows = querySqliteReadOnly(
+      const kvRes = querySqliteReadOnlyDetailed(
         cursorUserDb,
         `SELECT key, value FROM cursorDiskKV WHERE key IN (${placeholders})`,
         kvTargets,
       );
-      for (const row of kvRows) {
+      for (const row of kvRes.rows) {
         const key = String(row.key ?? "");
         const id = key.startsWith("composerData:") ? key.slice("composerData:".length) : "";
         if (!id || typeof row.value !== "string") continue;
@@ -108,17 +112,16 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
       const rawStatus = String(data.status ?? headerVal.status ?? "").toLowerCase();
       const updatedAt = normalizeTimestamp(row.lastUpdatedAt ?? row.recency ?? row.createdAt);
       const createdAt = normalizeTimestamp(row.createdAt ?? row.lastUpdatedAt);
-      const ageMs = nowMs - Date.parse(updatedAt);
       const isArchived = Boolean(row.isArchived);
 
-      // Owner spec: Cursor NEVER guesses waiting for decision; show '결정 대기를 확인할 수 없음'
+      // P1-4: NEVER fabricate 'completed' merely from elapsed time when no completion evidence exists!
       let status: SessionStatus;
       if (rawStatus === "aborted" || rawStatus === "error") {
         status = "failed";
-      } else if (!isArchived && ageMs < 2 * 60 * 60 * 1000) {
-        status = "wait_unverifiable";
-      } else {
+      } else if (rawStatus === "completed" || isArchived) {
         status = "completed";
+      } else {
+        status = "wait_unverifiable";
       }
 
       const branch =
@@ -131,6 +134,10 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
         String(headerVal.name ?? data.name ?? data.subtitle ?? `Cursor 세션 ${composerId.slice(0, 8)}`),
         140,
       );
+      const pr = extractPrFromText(title) ?? extractPrFromText(branch);
+      const prRef =
+        extractPrRef(title, repoInfo.repoKey, repoInfo.repoHost) ??
+        extractPrRef(branch, repoInfo.repoKey, repoInfo.repoHost);
 
       sessions.push({
         id: `cursor:${composerId}`,
@@ -149,8 +156,10 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
         cwd,
         repo: repoInfo.repo,
         repoKey: repoInfo.repoKey,
+        repoHost: repoInfo.repoHost,
         branch: branch ?? repoInfo.branch,
-        pr: extractPrFromText(title) ?? extractPrFromText(branch),
+        pr,
+        ...(prRef ? { prRef } : {}),
         createdAt,
         updatedAt,
         evidence: `Cursor state.vscdb composer:${composerId.slice(0, 10)}${branch ? ` · 브랜치 ${branch}` : ""}`,
@@ -160,6 +169,7 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
           app: "Cursor",
           cwd,
           title,
+          openScope: "app_only",
           label: "Cursor 열고 대화 제목 복사",
         },
       });
@@ -192,7 +202,13 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
           const repoInfo = await resolveRepoInfo(cwd);
           const title = truncateText(String(meta.title ?? meta.name ?? `Cursor ACP ${entry.id.slice(0, 8)}`), 140);
           const updatedAt = normalizeTimestamp(meta.updatedAt ?? entry.mtimeMs);
-          const ageMs = nowMs - Date.parse(updatedAt);
+          const metaStatus = String(meta.status ?? "").toLowerCase();
+          const acpStatus: SessionStatus =
+            metaStatus === "aborted" || metaStatus === "error" || metaStatus === "failed"
+              ? "failed"
+              : metaStatus === "completed" || metaStatus === "done"
+                ? "completed"
+                : "wait_unverifiable";
           sessions.push({
             id: `cursor-acp:${entry.id}`,
             app: "cursor",
@@ -202,11 +218,12 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
             role: "Cursor ACP",
             nowWork: title,
             detailSummary: `${title} · ${CURSOR_LIMITATION_NOTE}`,
-            status: ageMs < 2 * 60 * 60 * 1000 ? "wait_unverifiable" : "completed",
+            status: acpStatus,
             waitEvidence: "none",
             cwd,
             repo: repoInfo.repo,
             repoKey: repoInfo.repoKey,
+            repoHost: repoInfo.repoHost,
             branch: repoInfo.branch,
             createdAt: normalizeTimestamp(meta.createdAt ?? entry.mtimeMs),
             updatedAt,
@@ -217,6 +234,7 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
               app: "Cursor",
               cwd,
               title,
+              openScope: "app_only",
               label: "Cursor 열고 대화 제목 복사",
             },
           });
@@ -233,6 +251,8 @@ export async function collectCursor(options: CursorCollectorOptions = {}): Promi
     app: "cursor",
     detected: true,
     readMode: hookBySession.size > 0 ? "ro+hooks" : "ro",
+    ...(errors.length > 0 ? { error: errors.join(" / ") } : {}),
+    ...(warnings.length > 0 ? { warning: warnings.join(" / ") } : {}),
     limitationNote: CURSOR_LIMITATION_NOTE,
     sessions,
     durationMs: Date.now() - started,

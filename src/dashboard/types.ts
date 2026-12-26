@@ -27,7 +27,9 @@ export type OpenTarget =
       chatId?: string;
       botName?: string;
       terminalHandle?: string;
+      orcaSessionId?: string;
       worktreePath?: string;
+      openScope?: "direct" | "app_only";
       label: string;
     }
   | {
@@ -35,6 +37,7 @@ export type OpenTarget =
       app: "Claude" | "ChatGPT" | "Cursor" | "Antigravity";
       cwd?: string;
       title: string;
+      openScope?: "app_only";
       label: string;
     }
   | {
@@ -43,6 +46,7 @@ export type OpenTarget =
       sessionId: string;
       cwd?: string;
       resumeCmd: string;
+      openScope?: "direct";
       label: string;
     };
 
@@ -61,6 +65,12 @@ export type ProviderHandle = {
   provider: AppId;
   nativeId: string;
   transport?: string;
+};
+
+export type PrReference = {
+  host?: string;
+  repo?: string;
+  number: string;
 };
 
 export type RawSession = {
@@ -93,8 +103,10 @@ export type RawSession = {
   cwd?: string;
   repo?: string;
   repoKey?: string;
+  repoHost?: string;
   branch?: string;
   pr?: string;
+  prRef?: PrReference;
   createdAt: string;
   updatedAt: string;
   endedAt?: string;
@@ -116,6 +128,7 @@ export type OrcaItemRecord = {
   ownerBotName?: string;
   chatId?: string;
   pr?: string;
+  prRef?: PrReference;
   repo?: string;
   branch?: string;
   updatedAt: string;
@@ -151,6 +164,8 @@ export type CollectorBundle = {
   detected: boolean;
   readMode: "ro" | "ro+hooks";
   limitationNote?: string;
+  error?: string;
+  warning?: string;
   sessions: RawSession[];
   orcaItems?: OrcaItemRecord[];
   orcaDispatches?: OrcaDispatchEdge[];
@@ -180,6 +195,7 @@ export type ManualOverrides = {
 export type HookEventRecord = {
   app: Exclude<AppId, "orca">;
   event: string;
+  notificationType?: string;
   sessionId?: string;
   conversationId?: string;
   cwd?: string;
@@ -291,6 +307,7 @@ export type DashboardRequest = {
   id: string;
   bucket: "active" | "finished";
   multiBot: boolean;
+  orcaItemStatus?: string;
   title: string;
   repo: string;
   branch: string;
@@ -315,6 +332,7 @@ export type DashboardAlertCategory = "decision" | "completed" | "failure_or_stal
 export type DashboardAlertEvent = {
   id: string;
   category: DashboardAlertCategory;
+  isStalled?: boolean;
   requestId: string;
   sessionId: string;
   title: string;
@@ -330,6 +348,8 @@ export type ConnectedAppSummary = {
   sessionCount: number;
   readMode: "ro" | "ro+hooks";
   limitationNote?: string;
+  error?: string;
+  warning?: string;
 };
 
 export type DashboardSnapshot = {

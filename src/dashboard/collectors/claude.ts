@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import type { CollectorBundle, HookEventRecord, RawSession, SessionStatus, SessionTurn } from "../types";
 import {
   extractPrFromText,
+  extractPrRef,
   isProcessAlive,
   looksLikePlainTextQuestion,
   normalizeTimestamp,
@@ -272,10 +273,24 @@ export async function collectClaude(options: ClaudeCollectorOptions = {}): Promi
     return { app: "claude", detected: false, readMode: "ro", sessions: [], durationMs: Date.now() - started };
   }
 
-  const hookBySession = new Map<string, HookEventRecord>();
+  const latestHookBySession = new Map<string, HookEventRecord>();
   for (const ev of options.hookEvents ?? []) {
-    if (ev.app === "claude" && ev.sessionId) hookBySession.set(ev.sessionId, ev);
+    if (ev.app !== "claude" || !ev.sessionId) continue;
+    const prev = latestHookBySession.get(ev.sessionId);
+    if (!prev || (Date.parse(ev.receivedAt) || 0) >= (Date.parse(prev.receivedAt) || 0)) {
+      latestHookBySession.set(ev.sessionId, ev);
+    }
   }
+
+  const isStructuredClaudeWaitHook = (ev: HookEventRecord | undefined): boolean => {
+    if (!ev) return false;
+    if (ev.event === "PermissionRequest") return true;
+    if (ev.event === "Notification") {
+      // Only structured permission/elicitation notifications qualify; never generic Notification/idle_prompt
+      return ev.notificationType === "permission_prompt" || ev.notificationType === "elicitation_dialog";
+    }
+    return false;
+  };
 
   const liveMap = await readLiveClaudeSessions(claudeDir);
   const recentFiles = await listRecentJsonlFiles(projectsDir, options.maxRecentFiles ?? 25);
@@ -285,7 +300,7 @@ export async function collectClaude(options: ClaudeCollectorOptions = {}): Promi
   for (const file of recentFiles) {
     seenIds.add(file.sessionId);
     const live = liveMap.get(file.sessionId);
-    const hook = hookBySession.get(file.sessionId);
+    const hook = latestHookBySession.get(file.sessionId);
     const tailText = await readFileTail(file.path, 65_536);
     const records = parseJsonLines(tailText);
     const parsed = analyzeClaudeTail(records);
@@ -299,7 +314,18 @@ export async function collectClaude(options: ClaudeCollectorOptions = {}): Promi
     let questionOptions: string[] | undefined;
     let waitEvidence: RawSession["waitEvidence"] = "none";
 
-    // Pure RO waiting rules (wait-probe-report.md Section 1 & 2-2)
+    // Check whether a structured wait hook is still fresh against live session & JSONL timestamps
+    const hookTs = hook ? Date.parse(hook.receivedAt) || 0 : 0;
+    const liveTs = live?.updatedAt ? Date.parse(live.updatedAt) || 0 : 0;
+    const jsonlTs = parsed.updatedAt ? Date.parse(parsed.updatedAt) || 0 : 0;
+    const latestActivityTs = Math.max(liveTs, jsonlTs);
+    const hookFresh =
+      isStructuredClaudeWaitHook(hook) &&
+      (!live || live.status === "waiting") &&
+      hookTs >= latestActivityTs - 2000 &&
+      !(parsed.lastStopReason === "end_turn" && jsonlTs > hookTs + 2000);
+
+    // Pure RO waiting rules (wait-probe-report.md Section 1 & 2-2) + fresh structured hooks
     if (live?.status === "waiting" && parsed.pendingToolUse) {
       status = "needs_decision";
       waitEvidence = "file";
@@ -310,7 +336,7 @@ export async function collectClaude(options: ClaudeCollectorOptions = {}): Promi
       } else {
         questionText = formatToolApprovalPrompt(parsed.pendingToolUse.name, parsed.pendingToolUse.input);
       }
-    } else if (hook && (hook.event === "PermissionRequest" || hook.event === "Notification")) {
+    } else if (hookFresh && hook) {
       status = "needs_decision";
       waitEvidence = "hook";
       questionText = hook.message ? truncateText(hook.message, 240) : formatToolApprovalPrompt(hook.toolName ?? "Tool", undefined);
@@ -332,6 +358,10 @@ export async function collectClaude(options: ClaudeCollectorOptions = {}): Promi
     const createdAt = normalizeTimestamp(live?.startedAt ?? parsed.createdAt ?? file.mtimeMs);
     const isOrca = live?.entrypoint === "orca";
     const resumeCmd = `claude --resume ${file.sessionId}`;
+    const pr = extractPrFromText(title) ?? extractPrFromText(parsed.gitBranch);
+    const prRef =
+      extractPrRef(title, repoInfo.repoKey, repoInfo.repoHost) ??
+      extractPrRef(parsed.gitBranch, repoInfo.repoKey, repoInfo.repoHost);
 
     sessions.push({
       id: `claude:${file.sessionId}`,
@@ -350,8 +380,10 @@ export async function collectClaude(options: ClaudeCollectorOptions = {}): Promi
       cwd,
       repo: repoInfo.repo,
       repoKey: repoInfo.repoKey,
+      repoHost: repoInfo.repoHost,
       branch: parsed.gitBranch ?? repoInfo.branch,
-      pr: extractPrFromText(title) ?? extractPrFromText(parsed.gitBranch),
+      pr,
+      ...(prRef ? { prRef } : {}),
       createdAt,
       updatedAt,
       evidence: `원본 세션 ID claude:${file.sessionId.slice(0, 12)}${live ? ` · PID ${live.pid}(${live.status ?? "live"})` : ""}${waitEvidence !== "none" ? ` · 근거:${waitEvidence}` : ""}`,
@@ -362,6 +394,7 @@ export async function collectClaude(options: ClaudeCollectorOptions = {}): Promi
         sessionId: file.sessionId,
         cwd,
         resumeCmd,
+        openScope: "direct",
         label: `새 터미널에서 이어 열기 (${resumeCmd})`,
       },
     });
@@ -529,7 +562,7 @@ export async function collectClaude(options: ClaudeCollectorOptions = {}): Promi
   return {
     app: "claude",
     detected: true,
-    readMode: hookBySession.size > 0 ? "ro+hooks" : "ro",
+    readMode: latestHookBySession.size > 0 ? "ro+hooks" : "ro",
     sessions,
     durationMs: Date.now() - started,
   };

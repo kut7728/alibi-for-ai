@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { querySqliteReadOnly } from "../sqlite-ro";
+import { querySqliteReadOnlyDetailed } from "../sqlite-ro";
 import type { CollectorBundle, HookEventRecord, RawSession, SessionStatus, SessionTurn } from "../types";
 import {
   extractPrFromText,
+  extractPrRef,
   looksLikePlainTextQuestion,
   normalizeTimestamp,
   resolveRepoInfo,
@@ -113,13 +114,19 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
     };
   }
 
-  const hookBySession = new Map<string, HookEventRecord>();
+  const latestHookBySession = new Map<string, HookEventRecord>();
   for (const ev of options.hookEvents ?? []) {
-    if (ev.app === "codex" && ev.sessionId) hookBySession.set(ev.sessionId, ev);
+    if (ev.app !== "codex" || !ev.sessionId) continue;
+    const prev = latestHookBySession.get(ev.sessionId);
+    if (!prev || (Date.parse(ev.receivedAt) || 0) >= (Date.parse(prev.receivedAt) || 0)) {
+      latestHookBySession.set(ev.sessionId, ev);
+    }
   }
 
+  const errors: string[] = [];
+  const warnings: string[] = [];
   const limit = options.limit ?? 50;
-  const threadRows = querySqliteReadOnly(
+  const threadsRes = querySqliteReadOnlyDetailed(
     stateDb,
     `SELECT id, cwd, git_branch, git_origin_url, title, source, created_at, updated_at, rollout_path
      FROM threads
@@ -128,14 +135,17 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
      LIMIT ?`,
     [limit],
   );
+  if (!threadsRes.ok) errors.push(`state_5.sqlite 조회 실패(${threadsRes.code}): ${threadsRes.error}`);
+  else if (threadsRes.warning) warnings.push(threadsRes.warning);
+  const threadRows = threadsRes.rows;
 
   // Subagent spawn edges from state_5.sqlite
   const parentByChild = new Map<string, string>();
-  const edgeRows = querySqliteReadOnly(
+  const edgeRes = querySqliteReadOnlyDetailed(
     stateDb,
     `SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges ORDER BY rowid DESC LIMIT 200`,
   );
-  for (const row of edgeRows) {
+  for (const row of edgeRes.rows) {
     const parent = String(row.parent_thread_id ?? "");
     const child = String(row.child_thread_id ?? "");
     if (parent && child) parentByChild.set(child, parent);
@@ -150,7 +160,7 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
 
   if (existsSync(historyDb) && threadIds.length > 0) {
     const placeholders = threadIds.map(() => "?").join(",");
-    const turnRows = querySqliteReadOnly(
+    const turnRes = querySqliteReadOnlyDetailed(
       historyDb,
       `SELECT thread_id, turn_id, status, error_json, started_at, completed_at
        FROM thread_turns
@@ -159,8 +169,11 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
        LIMIT 300`,
       threadIds,
     );
+    if (!turnRes.ok) errors.push(`thread_history_1.sqlite 조회 실패(${turnRes.code})`);
+    else if (turnRes.warning) warnings.push(turnRes.warning);
+
     const latestTurnIds: string[] = [];
-    for (const row of turnRows) {
+    for (const row of turnRes.rows) {
       const tid = String(row.thread_id ?? "");
       const turnId = String(row.turn_id ?? "");
       if (!tid || !turnId) continue;
@@ -191,7 +204,7 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
 
     if (latestTurnIds.length > 0) {
       const tPlaceholders = latestTurnIds.map(() => "?").join(",");
-      const msgRows = querySqliteReadOnly(
+      const msgRes = querySqliteReadOnlyDetailed(
         historyDb,
         `SELECT thread_id, turn_id, item_json
          FROM thread_items
@@ -199,7 +212,7 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
            AND item_type = 'agentMessage'`,
         latestTurnIds,
       );
-      for (const row of msgRows) {
+      for (const row of msgRes.rows) {
         const tid = String(row.thread_id ?? "");
         const turnId = String(row.turn_id ?? "");
         const latest = latestTurnByThread.get(tid);
@@ -227,7 +240,25 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
     const latestTurn = latestTurnByThread.get(threadId);
     const question = unansweredQuestionByThread.get(threadId);
     const lastText = lastAgentTextByThread.get(threadId);
-    const hook = hookBySession.get(threadId);
+    const hook = latestHookBySession.get(threadId);
+
+    const createdAt = normalizeTimestamp(row.created_at);
+    const updatedAt = normalizeTimestamp(row.updated_at);
+    const hookTs = hook ? Date.parse(hook.receivedAt) || 0 : 0;
+    const turnActivityTs = Math.max(
+      Date.parse(updatedAt) || 0,
+      latestTurn?.completedAt ? Date.parse(latestTurn.completedAt) || 0 : 0,
+      latestTurn?.createdAt ? Date.parse(latestTurn.createdAt) || 0 : 0,
+    );
+    const turnFinished =
+      latestTurn?.status === "completed" ||
+      latestTurn?.status === "failed" ||
+      latestTurn?.status === "interrupted";
+    // Expire stale PermissionRequest hooks when latest turn is finished or newer activity occurred
+    const hookFresh =
+      Boolean(hook && hook.event === "PermissionRequest") &&
+      !turnFinished &&
+      hookTs >= turnActivityTs - 2000;
 
     let status: SessionStatus = "completed";
     let questionText: string | undefined;
@@ -235,7 +266,7 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
     let waitEvidence: RawSession["waitEvidence"] = "none";
     let limitationNote: string | undefined;
 
-    if (hook && hook.event === "PermissionRequest") {
+    if (hookFresh && hook) {
       status = "needs_decision";
       waitEvidence = "hook";
       questionText = hook.message ? truncateText(hook.message, 240) : "Codex 권한 승인을 기다리고 있습니다.";
@@ -257,9 +288,11 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
 
     const title = truncateText(String(row.title ?? `Codex 세션 ${threadId.slice(0, 8)}`), 140);
     const branch = typeof row.git_branch === "string" && row.git_branch ? row.git_branch : repoInfo.branch;
-    const createdAt = normalizeTimestamp(row.created_at);
-    const updatedAt = normalizeTimestamp(row.updated_at);
     const resumeCmd = `codex resume ${threadId}`;
+    const pr = extractPrFromText(title) ?? extractPrFromText(branch);
+    const prRef =
+      extractPrRef(title, repoInfo.repoKey, repoInfo.repoHost) ??
+      extractPrRef(branch, repoInfo.repoKey, repoInfo.repoHost);
 
     const openTarget: RawSession["openTarget"] =
       srcInfo.surface === "desktop"
@@ -307,8 +340,10 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
       cwd,
       repo: repoInfo.repo,
       repoKey: repoInfo.repoKey,
+      repoHost: repoInfo.repoHost,
       branch,
-      pr: extractPrFromText(title) ?? extractPrFromText(branch),
+      pr,
+      ...(prRef ? { prRef } : {}),
       createdAt,
       updatedAt,
       evidence: `원본 세션 ID codex:${threadId.slice(0, 12)} (${srcInfo.surface})${waitEvidence !== "none" ? ` · 근거:${waitEvidence}` : ""}`,
@@ -321,7 +356,9 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
   return {
     app: "codex",
     detected: true,
-    readMode: hookBySession.size > 0 ? "ro+hooks" : "ro",
+    readMode: latestHookBySession.size > 0 ? "ro+hooks" : "ro",
+    ...(errors.length > 0 ? { error: errors.join(" / ") } : {}),
+    ...(warnings.length > 0 ? { warning: warnings.join(" / ") } : {}),
     limitationNote: "실시간 권한 승인 대기(waitingOnApproval)는 설정의 옵트인 훅(~/.codex/hooks.json) 연결 시 감지됩니다.",
     sessions,
     durationMs: Date.now() - started,
