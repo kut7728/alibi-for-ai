@@ -150,3 +150,101 @@ test("opt-in hook merge preserves sibling items in mixed groups, 0600 POSIX perm
   const freshCodexPath = resolveHookConfigPath("codex", { homeDir: freshHome });
   assert.equal((await stat(freshCodexPath)).mode & 0o777, 0o600);
 });
+
+test("RECHECK Blocker 2: Antigravity preserves same-name third-party hook and detects/recovers late external edits injected right before rename", async (t) => {
+  const fakeHome = await mkdtemp(join(tmpdir(), "alibai-hooks-b2-"));
+  t.after(() => rm(fakeHome, { recursive: true, force: true }));
+
+  // 1. Antigravity has a third-party hook literally named 'alibai-dashboard' with a NON-Alibai command
+  await mkdir(join(fakeHome, ".gemini", "config"), { recursive: true });
+  const agyPath = resolveHookConfigPath("antigravity", { homeDir: fakeHome });
+  const thirdPartyAgy = JSON.stringify(
+    {
+      hooks: {
+        PreToolUse: {
+          "alibai-dashboard": { command: "third-party-tool --check" },
+        },
+        Stop: [{ name: "alibai-dashboard", command: "another-third-party-cmd" }],
+      },
+    },
+    null,
+    2,
+  );
+  await writeFile(agyPath, thirdPartyAgy);
+  await chmod(agyPath, 0o600);
+
+  const inspected = (await inspectOptInHooks({ homeDir: fakeHome })).find((h) => h.app === "antigravity");
+  assert.equal(inspected.installed, false, "Same-name third-party command must NOT count as Alibai-installed");
+  assert.equal(inspected.hasExistingThirdPartyHooks, true);
+
+  // Uninstalling must preserve the same-name third-party commands untouched
+  await uninstallOptInHook("antigravity", { homeDir: fakeHome, expectedVersion: inspected.configVersion });
+  const afterUninstall = JSON.parse(await readFile(agyPath, "utf8"));
+  assert.equal(afterUninstall.hooks.PreToolUse["alibai-dashboard"].command, "third-party-tool --check");
+  assert.equal(afterUninstall.hooks.Stop[0].command, "another-third-party-cmd");
+
+  // Installing when 'alibai-dashboard' slot is occupied by a third-party command MUST reject with 409 without overwriting!
+  const beforeInstallRaw = await readFile(agyPath, "utf8");
+  await assert.rejects(
+    () => installOptInHook("antigravity", { homeDir: fakeHome }),
+    (err) => err instanceof HookConfigError && err.status === 409 && err.code === "conflict",
+  );
+  assert.equal(await readFile(agyPath, "utf8"), beforeInstallRaw);
+
+  // 2. Late external edit injected AFTER last pre-rename version check and RIGHT BEFORE rename:
+  //    (a) In-place edit injected AFTER pre-rename stat check (micro-window right before rename)
+  //        must be caught by post-rename origHandle verification, restored verbatim with 0600, and return 409!
+  await mkdir(join(fakeHome, ".codex"), { recursive: true });
+  const codexPath = resolveHookConfigPath("codex", { homeDir: fakeHome });
+  const initialCodex = JSON.stringify(
+    { hooks: { PermissionRequest: [{ matcher: "", hooks: [{ type: "command", command: "orca-codex" }] }] } },
+    null,
+    2,
+  );
+  await writeFile(codexPath, initialCodex);
+  await chmod(codexPath, 0o600);
+  const codexVer = (await inspectOptInHooks({ homeDir: fakeHome })).find((h) => h.app === "codex").configVersion;
+
+  const lateInPlaceEdit = JSON.stringify(
+    { hooks: { PermissionRequest: [{ matcher: "", hooks: [{ type: "command", command: "late-inplace-user-edit" }] }] } },
+    null,
+    2,
+  );
+  await assert.rejects(
+    () =>
+      installOptInHook("codex", {
+        homeDir: fakeHome,
+        expectedVersion: codexVer,
+        __afterStatBeforeRenameForTest: async () => {
+          await writeFile(codexPath, lateInPlaceEdit);
+        },
+      }),
+    (err) => err instanceof HookConfigError && err.status === 409 && err.code === "conflict",
+  );
+  assert.equal(await readFile(codexPath, "utf8"), lateInPlaceEdit, "Late in-place external edit MUST NOT be lost");
+  assert.equal((await stat(codexPath)).mode & 0o777, 0o600);
+
+  //    (b) External atomic replacement (rename of new inode) right before rename must also preserve external edit & return 409!
+  const { rename: fsRename } = require("node:fs/promises");
+  const codexVer2 = (await inspectOptInHooks({ homeDir: fakeHome })).find((h) => h.app === "codex").configVersion;
+  const lateReplaceEdit = JSON.stringify(
+    { hooks: { PermissionRequest: [{ matcher: "", hooks: [{ type: "command", command: "late-atomic-replace-edit" }] }] } },
+    null,
+    2,
+  );
+  await assert.rejects(
+    () =>
+      installOptInHook("codex", {
+        homeDir: fakeHome,
+        expectedVersion: codexVer2,
+        __beforeRenameForTest: async () => {
+          const extTmp = join(fakeHome, ".codex", "ext-replace.tmp");
+          await writeFile(extTmp, lateReplaceEdit);
+          await chmod(extTmp, 0o600);
+          await fsRename(extTmp, codexPath);
+        },
+      }),
+    (err) => err instanceof HookConfigError && err.status === 409 && err.code === "conflict",
+  );
+  assert.equal(await readFile(codexPath, "utf8"), lateReplaceEdit, "Late external atomic replace MUST NOT be lost");
+});

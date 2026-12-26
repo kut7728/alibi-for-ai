@@ -750,3 +750,373 @@ test("pure RO collectors detect Claude AskUserQuestion, Codex async questions, A
   const afterOv = buildDashboardRequests({ bundles, overrides: loaded, stalledMinutes: 10, nowMs });
   assert.ok(afterOv[0].subtasks.some((st) => st.title === "Manual check" && st.source === "user"));
 });
+
+test("RECHECK Blocker 1: Orca agent list with only paneKey + worker-show result.terminal and textless waitingOnHuman maps to direct handle and needs_decision", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-orca-blocker1-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const fakeHome = join(root, "home");
+  const orcaDir = join(fakeHome, "Library", "Application Support", "orca");
+  await mkdir(orcaDir, { recursive: true });
+  execFileSync("sqlite3", [
+    join(orcaDir, "bot-items.sqlite"),
+    `CREATE TABLE items (uid TEXT PRIMARY KEY, number INTEGER, title TEXT, status TEXT, owner_bot_id TEXT, chat_id TEXT, created_at TEXT, updated_at TEXT, last_activity_at TEXT);
+     CREATE TABLE item_links (item_uid TEXT, kind TEXT, ref TEXT);
+     CREATE TABLE item_waiting_asks (item_uid TEXT, ask TEXT);
+     INSERT INTO items VALUES ('item-b1', 901, 'Real CLI worker check', 'working', 'bot-1', 'chat_owner_secret', '2026-12-26T04:50:00.000Z', '2026-12-26T05:00:00.000Z', '2026-12-26T05:00:00.000Z');
+     INSERT INTO item_links VALUES ('item-b1', 'dispatch', 'ctx_b1');`,
+  ]);
+  execFileSync("sqlite3", [
+    join(orcaDir, "orchestration.db"),
+    `CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, creator_dispatch_id TEXT, creator_orca_session_id TEXT, assignee_orca_session_id TEXT, status TEXT, termination_reason TEXT, depth INTEGER, created_at TEXT, progress_updated_at TEXT, last_heartbeat_at TEXT, completed_at TEXT, dispatched_at TEXT);
+     CREATE TABLE question_threads (id TEXT PRIMARY KEY, dispatch_id TEXT, status TEXT, awaiting TEXT, created_at TEXT);
+     CREATE TABLE worker_dock_delegations (source TEXT, target TEXT, message_id TEXT, created_at TEXT);
+     INSERT INTO dispatch_contexts VALUES ('ctx_b1', 'run_1', 'task_1', NULL, 'orca-coord', 'orca-worker-b1', 'working', NULL, 1, '2026-12-26T04:55:00.000Z', '2026-12-26T05:00:00.000Z', '2026-12-26T05:00:00.000Z', NULL, '2026-12-26T04:55:00.000Z');`,
+  ]);
+
+  // Real CLI shape: agent list has ONLY paneKey (no terminalHandle/terminal); worker-show returns result.terminal string and textless waitingOnHuman:true
+  const synthCli = join(root, "fake-orca-b1.sh");
+  await writeFile(
+    synthCli,
+    `#!/bin/sh
+if [ "$1" = "agent" ] && [ "$2" = "list" ]; then
+  echo '{"ok":true,"result":{"agents":[{"sessionId":"orca-worker-b1","provider":"codex","paneKey":"pane:abc","status":"running","cwd":"/tmp","title":"Worker B1","updatedAt":"2026-12-26T05:00:00.000Z"}]}}'
+  exit 0
+fi
+if [ "$1" = "bot" ] && [ "$2" = "list" ]; then
+  echo '{"ok":true,"result":{"bots":[{"id":"bot-1","name":"헤드봇","chatId":"chat_owner_secret"}]}}'
+  exit 0
+fi
+if [ "$1" = "bot" ] && [ "$2" = "asks" ]; then
+  printf '%s\n' '{"ok":false,"error":{"code":"invalid_argument","message":"Run this from the bot chat; a bot lists only its own asks."}}'
+  exit 1
+fi
+if [ "$1" = "orchestration" ] && [ "$2" = "worker-show" ]; then
+  echo '{"ok":true,"result":{"sessionId":"orca-worker-b1","terminal":"term_handle_real_42","waitingOnHuman":true}}'
+  exit 0
+fi
+echo '{"ok":true,"result":{}}'
+`,
+  );
+  await chmod(synthCli, 0o755);
+
+  const bundle = await collectOrca({
+    homeDir: fakeHome,
+    env: { ...process.env, ALIBAI_ORCA_BIN: synthCli },
+  });
+  assert.equal(bundle.error, undefined);
+  assert.equal(bundle.sessions.length, 1);
+  const w = bundle.sessions[0];
+  assert.equal(w.openTarget?.openScope, "direct");
+  assert.equal(w.openTarget?.terminalHandle, "term_handle_real_42");
+  assert.equal(w.openTarget?.chatId, undefined);
+  assert.equal(w.status, "needs_decision");
+});
+
+test("RECHECK Blocker 3: Codex newer PermissionRequest after prior completed turn stays needs_decision and clears on subsequent Stop or newer turn", async (t) => {
+  const fakeHome = await mkdtemp(join(tmpdir(), "alibai-codex-b3-"));
+  t.after(() => rm(fakeHome, { recursive: true, force: true }));
+
+  const codexDir = join(fakeHome, ".codex");
+  await mkdir(codexDir, { recursive: true });
+  const t1Sec = Math.floor(Date.now() / 1000) - 60;
+  const t2Iso = new Date((t1Sec + 30) * 1000).toISOString();
+  const t3Iso = new Date((t1Sec + 45) * 1000).toISOString();
+  const staleIso = new Date((t1Sec - 3600) * 1000).toISOString();
+
+  execFileSync("sqlite3", [
+    join(codexDir, "state_5.sqlite"),
+    `CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, git_branch TEXT, git_origin_url TEXT, title TEXT, source TEXT, archived INTEGER, created_at INTEGER, updated_at INTEGER, rollout_path TEXT);
+     CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+     INSERT INTO threads VALUES ('thr-b3', '${fakeHome}', 'feat/b3', '', 'Codex multi-turn', 'cli', 0, ${t1Sec - 120}, ${t1Sec}, '');`,
+  ]);
+  execFileSync("sqlite3", [
+    join(codexDir, "thread_history_1.sqlite"),
+    `CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, error_json TEXT, started_at INTEGER, completed_at INTEGER);
+     CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_type TEXT, item_json TEXT);
+     INSERT INTO thread_turns VALUES ('thr-b3', 'turn-1', 'completed', NULL, ${t1Sec - 20}, ${t1Sec});`,
+  ]);
+
+  // 1. Old PermissionRequest (T1 - 1h) vs completed turn (T1) -> completed
+  const staleRes = await collectCodex({
+    homeDir: fakeHome,
+    hookEvents: [{ app: "codex", event: "PermissionRequest", sessionId: "thr-b3", message: "Old", receivedAt: staleIso }],
+  });
+  assert.equal(staleRes.sessions[0].status, "completed");
+
+  // 2. Newer PermissionRequest (T2 > T1) after completed turn (T1) with no subsequent Stop -> needs_decision!
+  const freshRes = await collectCodex({
+    homeDir: fakeHome,
+    hookEvents: [{ app: "codex", event: "PermissionRequest", sessionId: "thr-b3", message: "Approve shell command?", receivedAt: t2Iso }],
+  });
+  assert.equal(freshRes.sessions[0].status, "needs_decision");
+  assert.match(freshRes.sessions[0].questionText, /Approve shell command/);
+
+  // 3. Subsequent Stop hook at T3 > T2 clears needs_decision!
+  const clearedByStop = await collectCodex({
+    homeDir: fakeHome,
+    hookEvents: [
+      { app: "codex", event: "PermissionRequest", sessionId: "thr-b3", message: "Approve shell command?", receivedAt: t2Iso },
+      { app: "codex", event: "Stop", sessionId: "thr-b3", receivedAt: t3Iso },
+    ],
+  });
+  assert.equal(clearedByStop.sessions[0].status, "completed");
+
+  // 4. Subsequent newer completed turn at T3 > T2 clears needs_decision!
+  execFileSync("sqlite3", [
+    join(codexDir, "thread_history_1.sqlite"),
+    `INSERT INTO thread_turns VALUES ('thr-b3', 'turn-2', 'completed', NULL, ${t1Sec + 35}, ${t1Sec + 45});`,
+  ]);
+  const clearedByTurn = await collectCodex({
+    homeDir: fakeHome,
+    hookEvents: [{ app: "codex", event: "PermissionRequest", sessionId: "thr-b3", message: "Approve shell command?", receivedAt: t2Iso }],
+  });
+  assert.equal(clearedByTurn.sessions[0].status, "completed");
+});
+
+test("RECHECK Blocker 4: WAL+SHM provider DB leaves .db, -wal, and -shm bytes 100% identical (SHA-256) in both normal and oversized modes", async (t) => {
+  const { createHash } = require("node:crypto");
+  const { readFile } = require("node:fs/promises");
+  const root = await mkdtemp(join(tmpdir(), "alibai-wal-shm-b4-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const dbPath = join(root, "provider.sqlite");
+  const walPath = `${dbPath}-wal`;
+  const shmPath = `${dbPath}-shm`;
+
+  // Create WAL + SHM DB with uncheckpointed WAL row and keep a realistic -shm file alongside
+  execFileSync("sqlite3", [
+    dbPath,
+    "PRAGMA journal_mode=WAL; CREATE TABLE items (id TEXT PRIMARY KEY, v INTEGER); INSERT INTO items VALUES ('base', 1);",
+  ]);
+  execFileSync("sqlite3", [
+    dbPath,
+    "PRAGMA wal_autocheckpoint=0; INSERT INTO items VALUES ('wal_latest', 2);",
+  ]);
+  // Ensure BOTH -wal and -shm exist (mimicking an actively open provider DB)
+  if (!existsSync(walPath)) await writeFile(walPath, Buffer.alloc(4096, 1));
+  if (!existsSync(shmPath)) await writeFile(shmPath, Buffer.alloc(32768, 0));
+
+  const sha = async (p) => createHash("sha256").update(await readFile(p)).digest("hex");
+  const beforeFiles = (await readdir(root)).sort();
+  const beforeMainSha = await sha(dbPath);
+  const beforeWalSha = await sha(walPath);
+  const beforeShmSha = await sha(shmPath);
+
+  // 1. Normal size (<= 100 MiB): reads latest WAL row with ZERO byte changes to provider .db, -wal, -shm
+  const res = querySqliteReadOnlyDetailed(dbPath, "SELECT id, v FROM items ORDER BY v ASC");
+  assert.equal(res.ok, true);
+  assert.ok(res.rows.some((r) => r.id === "wal_latest"), "must read uncheckpointed WAL row");
+  assert.deepEqual((await readdir(root)).sort(), beforeFiles);
+  assert.equal(await sha(dbPath), beforeMainSha);
+  assert.equal(await sha(walPath), beforeWalSha);
+  assert.equal(await sha(shmPath), beforeShmSha, "provider -shm bytes MUST NOT change");
+
+  // 2. Oversized (> maxCopyBytes) WAL+SHM DB: immutable fallback, returns warning, ZERO byte changes to all 3 files
+  const capped = querySqliteReadOnlyDetailed(dbPath, "SELECT id FROM items ORDER BY id ASC", [], { maxCopyBytes: 1 });
+  assert.equal(capped.ok, true);
+  assert.ok(capped.warning, "oversized WAL+SHM DB must report immutable fallback warning");
+  assert.equal(await sha(dbPath), beforeMainSha);
+  assert.equal(await sha(walPath), beforeWalSha);
+  assert.equal(await sha(shmPath), beforeShmSha, "oversized provider -shm bytes MUST NOT change");
+});
+
+test("RECHECK B-1 & B-2: alias stability when Orca wrapper arrives later, multi-native chain collapse, and reverse-order grandchild assignment", () => {
+  const t0 = "2026-12-26T04:00:00.000Z";
+  const t1 = "2026-12-26T04:05:00.000Z";
+  const nowMs = Date.parse(t1);
+
+  // B-1a: One providerHandleChain pointing to TWO native sessions collapses into 1 canonical session (no duplicate row)
+  const chainDup = deduplicateSessions([
+    {
+      id: "orca:o-chain",
+      app: "codex",
+      surface: "orca",
+      nativeId: "thr_v2",
+      orcaSessionId: "o-chain",
+      providerHandles: [
+        { provider: "codex", nativeId: "thr_v1" },
+        { provider: "codex", nativeId: "thr_v2" },
+      ],
+      title: "Chained worker",
+      role: "개발봇",
+      nowWork: "running",
+      detailSummary: "running",
+      status: "running",
+      createdAt: t0,
+      updatedAt: t0,
+      evidence: "orca:o-chain",
+    },
+    {
+      id: "codex:thr_v1",
+      app: "codex",
+      surface: "cli",
+      nativeId: "thr_v1",
+      title: "Old turn",
+      role: "단독 세션",
+      nowWork: "old",
+      detailSummary: "old",
+      status: "completed",
+      createdAt: t0,
+      updatedAt: t0,
+      evidence: "codex:thr_v1",
+    },
+    {
+      id: "codex:thr_v2",
+      app: "codex",
+      surface: "cli",
+      nativeId: "thr_v2",
+      title: "Current turn",
+      role: "단독 세션",
+      nowWork: "current",
+      detailSummary: "current",
+      status: "completed",
+      createdAt: t0,
+      updatedAt: t1,
+      evidence: "codex:thr_v2",
+    },
+  ]);
+  assert.equal(chainDup.length, 1, "All native records in one providerHandleChain must collapse into 1 canonical session");
+  assert.equal(chainDup[0].status, "completed");
+  assert.ok(chainDup[0].aliases?.includes("codex:thr_v1"));
+  assert.ok(chainDup[0].aliases?.includes("codex:thr_v2"));
+
+  // B-1b: Standalone session manually merged under `claude:ses_late` keeps override & alias when Orca wrapper arrives later
+  const overridesWithStandaloneKey = {
+    version: 1,
+    merges: { "claude:ses_late": "req-target-manual" },
+    detaches: [],
+    customSubtasks: {},
+  };
+  const lateReqs = buildDashboardRequests({
+    bundles: [
+      {
+        app: "orca",
+        detected: true,
+        readMode: "ro",
+        durationMs: 1,
+        sessions: [
+          {
+            id: "orca:o-late",
+            app: "claude",
+            surface: "orca",
+            nativeId: "ses_late",
+            orcaSessionId: "o-late",
+            providerHandles: [{ provider: "claude", nativeId: "ses_late" }],
+            title: "Wrapped later",
+            role: "개발봇",
+            nowWork: "running",
+            detailSummary: "running",
+            status: "running",
+            createdAt: t0,
+            updatedAt: t1,
+            evidence: "orca:o-late",
+          },
+        ],
+      },
+      {
+        app: "claude",
+        detected: true,
+        readMode: "ro",
+        durationMs: 1,
+        sessions: [
+          {
+            id: "claude:ses_late",
+            app: "claude",
+            surface: "cli",
+            nativeId: "ses_late",
+            title: "Standalone first",
+            role: "단독 세션",
+            nowWork: "running",
+            detailSummary: "running",
+            status: "running",
+            createdAt: t0,
+            updatedAt: t1,
+            evidence: "claude:ses_late",
+          },
+        ],
+      },
+    ],
+    overrides: overridesWithStandaloneKey,
+    nowMs,
+  });
+  assert.equal(lateReqs.length, 1);
+  assert.equal(lateReqs[0].id, "req-target-manual", "Manual merge keyed by prior standalone ID must still apply after Orca wrapper appears");
+  assert.ok(lateReqs[0].activeSessions[0].aliases?.includes("claude:ses_late"));
+
+  // B-2: Reverse input order [grandchild, middle_parent, root] must assign all 3 to root's single request with confirmed edges
+  const nestedReqs = buildDashboardRequests({
+    bundles: [
+      {
+        app: "claude",
+        detected: true,
+        readMode: "ro",
+        durationMs: 1,
+        sessions: [
+          {
+            id: "claude:grandchild",
+            app: "claude",
+            surface: "cli",
+            nativeId: "grandchild",
+            parentNativeId: "middle",
+            isSubagent: true,
+            title: "Grandchild task",
+            role: "손자 에이전트",
+            nowWork: "leaf check",
+            detailSummary: "leaf check",
+            status: "running",
+            repo: "demo",
+            repoKey: "org/demo",
+            branch: "feat/nested",
+            createdAt: t1,
+            updatedAt: t1,
+            evidence: "claude:grandchild",
+          },
+          {
+            id: "claude:middle",
+            app: "claude",
+            surface: "cli",
+            nativeId: "middle",
+            parentNativeId: "root",
+            isSubagent: true,
+            title: "Middle parent task",
+            role: "중간 에이전트",
+            nowWork: "delegating",
+            detailSummary: "delegating",
+            status: "running",
+            repo: "demo",
+            repoKey: "org/demo",
+            branch: "feat/nested",
+            createdAt: t0,
+            updatedAt: t1,
+            evidence: "claude:middle",
+          },
+          {
+            id: "claude:root",
+            app: "claude",
+            surface: "cli",
+            nativeId: "root",
+            title: "Root task",
+            role: "단독 세션",
+            nowWork: "orchestrating",
+            detailSummary: "orchestrating",
+            status: "running",
+            repo: "demo",
+            repoKey: "org/demo",
+            branch: "feat/nested",
+            createdAt: t0,
+            updatedAt: t1,
+            evidence: "claude:root",
+          },
+        ],
+      },
+    ],
+    overrides: emptyOverrides(),
+    nowMs,
+  });
+  assert.equal(nestedReqs.length, 1, "Reverse-ordered [grandchild, middle, root] must stay in 1 request card");
+  const rootNode = nestedReqs[0].flowNodes.find((n) => n.id === "claude:root");
+  const midNode = nestedReqs[0].flowNodes.find((n) => n.id === "claude:middle");
+  assert.ok(rootNode?.to.includes("claude:middle"), "root -> middle confirmed edge must exist");
+  assert.ok(midNode?.to.includes("claude:grandchild"), "middle -> grandchild confirmed edge must exist");
+});

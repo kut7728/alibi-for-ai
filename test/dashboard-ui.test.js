@@ -195,6 +195,7 @@ test(
               orcaDispatchId: "disp_2",
               orcaItemUid: "ui-item-0001",
               orcaBotName: "개발봇 / 워커 B",
+              providerHandles: [{ provider: "codex", nativeId: "codex_ui_2" }],
               title: "Compression decision",
               role: "개발봇 / 워커 B",
               nowWork: "JPEG 85% vs PNG 확인 대기",
@@ -307,6 +308,9 @@ test(
                     window.__failNextOpen = false;
                     return { ok: false, opened: false, copied: false, scope: "none", mode: "terminal-failed", message: "원본 세션을 열지 못했습니다.", error: "osascript exit 1" };
                   }
+                  if (args.request?.kind === "terminal") {
+                    return { ok: true, opened: true, copied: false, scope: "direct", mode: "terminal-window", verifiedResumeCmd: "codex resume codex_ui_2", message: "새 터미널에 재개 명령을 전달했습니다 (codex resume codex_ui_2)" };
+                  }
                   return { ok: true, opened: true, copied: false, scope: args.request?.openScope || "direct", mode: "mock", message: "원본 열기 확인됨" };
                 }
                 if (cmd === "dispatch_dashboard_notification") {
@@ -397,10 +401,16 @@ test(
     assert.equal(detailChecks.hasDetached, true);
     assert.equal(detailChecks.cursorBadge, true);
 
-    // Open original source link triggers Tauri command
+    // Open original source link triggers Tauri command and shows honest localized wording for terminal dispatch (B-3)
+    await evaluate(`document.querySelector('[data-pick-ev="orca:os_2"]').click()`);
     await evaluate(`document.querySelector("#inspector-link-open-source").click()`);
-    const openedLen = await evaluate(`window.__openedSources.length`);
-    assert.equal(openedLen, 1);
+    await new Promise((r) => setTimeout(r, 80));
+    const openedState = await evaluate(`({
+      len: window.__openedSources.length,
+      toast: document.querySelector("#dashToast")?.textContent || "",
+    })`);
+    assert.equal(openedState.len, 1);
+    assert.match(openedState.toast, /Sent resume command|재개 명령을 전달했습니다|再開コマンドを送信しました/);
 
     // P1-5: When open_dashboard_source fails, UI shows honest error toast and does NOT copy unverified resumeCmd!
     await evaluate(`window.__failNextOpen = true; document.querySelector("#inspector-link-open-source").click()`);
@@ -515,6 +525,27 @@ test(
     assert.match(preservedDetail.hash, /^#dashboard\/req\/req-item-ui-item-0001/);
     assert.match(preservedDetail.inspTitle, /Compression decision/);
     assert.match(preservedDetail.inspSummary, /JPEG 85%/);
+
+    // B-1 UI: Navigating via standalone alias URL (#dashboard/req/req-codex-codex_ui_2?sel=codex:codex_ui_2)
+    // still resolves to the Orca-wrapped request and session seamlessly!
+    await send("Page.navigate", { url: `${url}#dashboard/req/req-codex-codex_ui_2?sel=codex%3Acodex_ui_2` }, sessionId);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 8000;
+        const tick = () => {
+          if (document.querySelector("#detail-title")?.textContent?.includes("Multi-bot PDF streaming improvement")) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for alias-resolved detail view"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    const aliasResolved = await evaluate(`({
+      inspTitle: document.querySelector("#inspector-session-title")?.textContent || "",
+      inspSummary: document.querySelector("#inspector-session-summary")?.textContent || "",
+    })`);
+    assert.match(aliasResolved.inspTitle, /Compression decision/);
+    assert.match(aliasResolved.inspSummary, /JPEG 85%/);
 
     // P1-2 UI: Opening Settings -> Agents and toggling hook on 409 conflict displays inline error + Retry button
     await evaluate(`
