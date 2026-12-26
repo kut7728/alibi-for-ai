@@ -92,7 +92,7 @@ export class DashboardService {
       generation: gen,
       promise: Promise.resolve({} as { snapshot: DashboardSnapshot; etag: string }),
     };
-    run.promise = this.collectAndBuild()
+    run.promise = this.collectAndBuild({ generation: gen })
       .then((res) => {
         // Never let an older in-flight snapshot started before an override write overwrite a newer cache!
         if (this.overrideGeneration === gen) {
@@ -109,11 +109,12 @@ export class DashboardService {
     return run.promise;
   }
 
-  private async collectAndBuild(options: { skipBackfill?: boolean } = {}): Promise<{
+  private async collectAndBuild(options: { skipBackfill?: boolean; generation?: number } = {}): Promise<{
     snapshot: DashboardSnapshot;
     etag: string;
   }> {
     const started = Date.now();
+    const snapshotGeneration = options.generation ?? this.overrideGeneration;
     const [overrides, hookEvents] = await Promise.all([
       loadOverrides(this.env),
       readRecentHookEvents(this.env),
@@ -210,6 +211,7 @@ export class DashboardService {
 
     const snapshot: DashboardSnapshot = {
       generatedAt: nowIso,
+      overrideGeneration: snapshotGeneration,
       connectedApps,
       requests,
       alerts,
@@ -218,6 +220,7 @@ export class DashboardService {
 
     // Stable ETag excluding volatile generatedAt/pollMs so 304 works when nothing changed
     const stableBody = JSON.stringify({
+      overrideGeneration: snapshot.overrideGeneration,
       connectedApps: snapshot.connectedApps,
       requests: snapshot.requests,
       alerts: snapshot.alerts,

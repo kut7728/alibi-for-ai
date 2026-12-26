@@ -369,6 +369,8 @@ export type ConnectedAppSummary = {
 
 export type DashboardSnapshot = {
   generatedAt: string;
+  /** Monotonic server override write generation active when this snapshot was built. */
+  overrideGeneration?: number;
   connectedApps: ConnectedAppSummary[];
   requests: DashboardRequest[];
   alerts: DashboardAlertEvent[];

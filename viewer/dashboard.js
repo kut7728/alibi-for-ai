@@ -16,6 +16,7 @@
   let fetchInFlight = false;
   let snapshotSeq = 0;
   let appliedSeq = 0;
+  let appliedOverrideGeneration = -1;
   let deliveredAlertIds = new Set();
 
   const state = {
@@ -128,6 +129,38 @@
     return prefs.enabled !== false;
   }
 
+  function readSnapshotGeneration(data) {
+    return typeof data?.overrideGeneration === "number" && Number.isFinite(data.overrideGeneration)
+      ? data.overrideGeneration
+      : null;
+  }
+
+  function shouldApplySnapshot(data, mySeq, isOverridePost) {
+    const gen = readSnapshotGeneration(data);
+    if (gen !== null) {
+      if (gen > appliedOverrideGeneration) return true;
+      if (gen < appliedOverrideGeneration) return false;
+      return mySeq >= appliedSeq;
+    }
+    // Fallback if a mock response omits overrideGeneration: override POST always applies.
+    if (isOverridePost) return true;
+    return mySeq >= appliedSeq;
+  }
+
+  function applySnapshotState(data, mySeq, etag, isOverridePost) {
+    const gen = readSnapshotGeneration(data);
+    if (gen !== null && gen > appliedOverrideGeneration) {
+      appliedOverrideGeneration = gen;
+      appliedSeq = Math.max(appliedSeq, mySeq);
+    } else if (isOverridePost) {
+      appliedSeq = Math.max(appliedSeq, snapshotSeq);
+    } else {
+      appliedSeq = Math.max(appliedSeq, mySeq);
+    }
+    lastEtag = isOverridePost ? "" : etag;
+    state.snapshot = data;
+  }
+
   async function fetchSnapshot({ force = false } = {}) {
     if (fetchInFlight) return;
     if (!mounted && !notificationsEnabled()) return;
@@ -146,23 +179,17 @@
       params.set("stalledMinutes", String(stalledMinutes));
       const headers = desktopHeaders(!force && lastEtag ? { "If-None-Match": lastEtag } : {});
       const resp = await fetch(`./api/dashboard/snapshot?${params.toString()}`, { headers });
-      if (mySeq < appliedSeq) {
-        state.loading = false;
-        return;
-      }
       if (resp.status === 304) {
         state.loading = false;
         return;
       }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
-      if (mySeq < appliedSeq) {
+      if (!shouldApplySnapshot(data, mySeq, false)) {
         state.loading = false;
         return;
       }
-      appliedSeq = mySeq;
-      lastEtag = resp.headers.get("ETag");
-      state.snapshot = data;
+      applySnapshotState(data, mySeq, resp.headers.get("ETag"), false);
       state.loading = false;
       state.loadError = null;
       dispatchAlerts(data.alerts);
@@ -209,10 +236,8 @@
         );
         return false;
       }
-      if (mySeq >= appliedSeq) {
-        appliedSeq = mySeq;
-        lastEtag = resp.headers.get("ETag");
-        state.snapshot = data;
+      if (shouldApplySnapshot(data, mySeq, true)) {
+        applySnapshotState(data, mySeq, resp.headers.get("ETag"), true);
       }
       if (successToast) showToast(successToast);
       renderAll();
