@@ -66,14 +66,12 @@ function resolveStatusByEvidence(a: RawSession, b: RawSession): {
     if (newer.status !== "wait_unverifiable") {
       return { status: newer.status, winner: newer };
     }
-    // Newer is wait_unverifiable; keep older explicit terminal/decision evidence if present
     if (older.status === "needs_decision" || isTerminalStatus(older.status)) {
       return { status: older.status, winner: older };
     }
     return { status: newer.status, winner: newer };
   }
 
-  // Within tolerance: prefer higher-priority active/terminal evidence
   if (STATUS_PRIORITY[a.status] >= STATUS_PRIORITY[b.status]) {
     return { status: a.status, winner: a };
   }
@@ -82,6 +80,24 @@ function resolveStatusByEvidence(a: RawSession, b: RawSession): {
 
 function dedupKey(provider: AppId, nativeId: string): string {
   return `${provider}:${nativeId}`;
+}
+
+function collectAliases(base: RawSession, incoming: RawSession): string[] {
+  const set = new Set<string>();
+  const add = (id?: string) => {
+    if (id && id !== base.id) set.add(id);
+  };
+  for (const a of base.aliases ?? []) add(a);
+  for (const a of incoming.aliases ?? []) add(a);
+  add(incoming.id);
+  if (incoming.orcaSessionId) add(`orca:${incoming.orcaSessionId}`);
+  if (base.orcaSessionId) add(`orca:${base.orcaSessionId}`);
+  if (incoming.nativeId) add(`${incoming.app}:${incoming.nativeId}`);
+  if (base.nativeId) add(`${base.app}:${base.nativeId}`);
+  for (const h of [...(base.providerHandles ?? []), ...(incoming.providerHandles ?? [])]) {
+    add(`${h.provider}:${h.nativeId}`);
+  }
+  return [...set];
 }
 
 function mergeTwoSessions(base: RawSession, incoming: RawSession, reasonTag: string): RawSession {
@@ -137,10 +153,20 @@ function mergeTwoSessions(base: RawSession, incoming: RawSession, reasonTag: str
     ? base.evidence
     : `${base.evidence} · ${reasonTag}`;
 
+  const aliases = collectAliases(base, incoming);
+
+  // When merging a newer native session in a providerHandleChain, adopt the latest nativeId as active handle
+  const activeNativeId =
+    base.surface === "orca" && incoming.surface !== "orca"
+      ? (parseTs(incoming.updatedAt) >= parseTs(base.updatedAt) ? incoming.nativeId : base.nativeId || incoming.nativeId)
+      : base.nativeId;
+
   return {
     ...base,
-    // Keep canonical base.id stable so overrides and alert IDs never churn across refreshes
-    nativeId: base.surface === "orca" && incoming.surface !== "orca" ? incoming.nativeId : base.nativeId,
+    // Keep canonical base.id stable; preserve all absorbed IDs in `aliases` so prior
+    // overrides and open detail URLs (`?sel=<alias>`) continue to resolve seamlessly.
+    ...(aliases.length > 0 ? { aliases } : {}),
+    nativeId: activeNativeId,
     orcaSessionId: base.orcaSessionId ?? incoming.orcaSessionId,
     orcaItemUid: base.orcaItemUid ?? incoming.orcaItemUid,
     orcaItemId: base.orcaItemId ?? incoming.orcaItemId,
@@ -192,15 +218,17 @@ function candidateNativeKeys(os: RawSession): string[] {
 }
 
 /**
- * Check #7 + P2-6: 1:1 canonical deduplication across Orca records (`providerHandleChain`)
+ * Check #7 + P2-6 + B-1: Canonical deduplication across Orca records (`providerHandleChain`)
  * and native app sessions (Claude `sessionId`, Codex `threadId`, Cursor ACP `nativeId`,
  * Antigravity `conversation_id`).
  *
  * Guarantees:
- * 1. Multiple Orca records pointing to the same native ID collapse into ONE canonical session
- *    with a stable ID (preserving manual overrides and alert IDs across refreshes).
- * 2. Status and questionText are resolved by latest valid evidence so stale `running` or
- *    expired `needs_decision` never overrides a newer `completed`/`failed` record.
+ * 1. Multiple Orca records pointing to the same native ID collapse into ONE canonical session.
+ * 2. When a single `providerHandleChain` references multiple native handles (e.g. rotated/resumed
+ *    handles) and multiple native records exist on disk, ALL of them are consumed and merged into
+ *    the single canonical session (ordered chronologically so the latest handle is active).
+ * 3. Every absorbed ID (standalone native ID, duplicate Orca ID, handle key) is recorded in
+ *    `aliases[]` so manual overrides, alerts, and open `?sel=<id>` URLs survive wrapper arrival.
  */
 export function deduplicateSessions(allSessions: RawSession[]): RawSession[] {
   const orcaSessions: RawSession[] = [];
@@ -242,6 +270,29 @@ export function deduplicateSessions(allSessions: RawSession[]): RawSession[] {
   const canonicalByOrcaId = new Map<string, number>();
   const merged: RawSession[] = [];
 
+  const absorbMatchingNatives = (targetIdx: number, keys: string[]) => {
+    const matched: Array<{ key: string; session: RawSession }> = [];
+    for (const k of keys) {
+      if (consumedNativeKeys.has(k)) continue;
+      const candidate = nativeByKey.get(k);
+      if (candidate) {
+        consumedNativeKeys.add(k);
+        matched.push({ key: k, session: candidate });
+      }
+    }
+    // Merge older historical handles first, then the newest active handle last so
+    // active status/summary/nativeId reflect the latest valid handle in the chain.
+    matched.sort((a, b) => parseTs(a.session.updatedAt) - parseTs(b.session.updatedAt));
+    for (const { key, session: ns } of matched) {
+      merged[targetIdx] = mergeTwoSessions(
+        merged[targetIdx],
+        ns,
+        `로컬 원본 ID ${ns.app}:${ns.nativeId.slice(0, 10)} 통합`,
+      );
+      canonicalByNativeKey.set(key, targetIdx);
+    }
+  };
+
   for (const os of orcaSessions) {
     const keys = candidateNativeKeys(os);
 
@@ -260,42 +311,20 @@ export function deduplicateSessions(allSessions: RawSession[]): RawSession[] {
     }
 
     if (existingIdx !== undefined) {
-      merged[existingIdx] = mergeTwoSessions(
-        merged[existingIdx],
-        os,
-        `Orca 중복 레코드 통합`,
-      );
+      merged[existingIdx] = mergeTwoSessions(merged[existingIdx], os, "Orca 중복 레코드 통합");
+      absorbMatchingNatives(existingIdx, keys);
       if (os.orcaSessionId) canonicalByOrcaId.set(os.orcaSessionId, existingIdx);
       for (const k of keys) canonicalByNativeKey.set(k, existingIdx);
       continue;
     }
 
-    let matchedNative: RawSession | undefined;
-    let matchedKey: string | undefined;
-    for (const k of keys) {
-      if (consumedNativeKeys.has(k)) continue;
-      const candidate = nativeByKey.get(k);
-      if (candidate) {
-        matchedNative = candidate;
-        matchedKey = k;
-        break;
-      }
-    }
-
     const idx = merged.length;
-    if (matchedNative && matchedKey) {
-      consumedNativeKeys.add(matchedKey);
-      const combined = mergeTwoSessions(
-        os,
-        matchedNative,
-        `로컬 원본 ID ${matchedNative.app}:${matchedNative.nativeId.slice(0, 10)} 통합`,
-      );
-      merged.push(combined);
-      canonicalByNativeKey.set(matchedKey, idx);
-    } else {
-      merged.push(os);
+    const baseAliases = new Set<string>(os.aliases ?? []);
+    for (const k of keys) {
+      if (k !== os.id) baseAliases.add(k);
     }
-
+    merged.push(baseAliases.size > 0 ? { ...os, aliases: [...baseAliases] } : os);
+    absorbMatchingNatives(idx, keys);
     if (os.orcaSessionId) canonicalByOrcaId.set(os.orcaSessionId, idx);
     for (const k of keys) canonicalByNativeKey.set(k, idx);
   }

@@ -75,6 +75,7 @@ export type PrReference = {
 
 export type RawSession = {
   id: string;
+  aliases?: string[];
   app: AppId;
   surface: SessionSurface;
   nativeId: string;
@@ -208,6 +209,7 @@ export type HookEventRecord = {
 export type DashboardSessionView = {
   id: string;
   sessionKey: string;
+  aliases?: string[];
   app: AppId;
   appLabel: string;
   surface: SessionSurface;
@@ -281,6 +283,7 @@ export type SeqStep = {
 export type DashboardTimelineEvent = {
   id: string;
   sessionKey?: string;
+  aliases?: string[];
   time: string;
   timeIso: string;
   kind: string;
@@ -305,6 +308,7 @@ export type DashboardTimelineEvent = {
 
 export type DashboardRequest = {
   id: string;
+  aliases?: string[];
   bucket: "active" | "finished";
   multiBot: boolean;
   orcaItemStatus?: string;

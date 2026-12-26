@@ -496,6 +496,18 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
     if (s.orcaSessionId) requestIdByOrcaSessionId.set(s.orcaSessionId, reqId);
   };
 
+  const sessionLookupKeys = (s: RawSession): string[] => [s.id, ...(s.aliases ?? [])];
+
+  const isDetachedSession = (s: RawSession): boolean =>
+    sessionLookupKeys(s).some((k) => detachSet.has(k));
+
+  const findManualMergeTarget = (s: RawSession): string | undefined => {
+    for (const k of sessionLookupKeys(s)) {
+      if (options.overrides.merges[k]) return options.overrides.merges[k];
+    }
+    return undefined;
+  };
+
   const ensureOrcaItemDraft = (item: OrcaItemRecord, fallbackSession?: RawSession): RequestDraft => {
     const reqId = `req-item-${item.uid.slice(0, 12)}`;
     let draft = draftsById.get(reqId);
@@ -522,7 +534,7 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
   const unassignedStandalone: RawSession[] = [];
 
   for (const s of deduped) {
-    if (detachSet.has(s.id)) {
+    if (isDetachedSession(s)) {
       const reqId = `req-${s.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
       const draft: RequestDraft = {
         id: reqId,
@@ -540,7 +552,7 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
       continue;
     }
 
-    const manualTarget = options.overrides.merges[s.id];
+    const manualTarget = findManualMergeTarget(s);
     if (manualTarget) {
       let target = draftsById.get(manualTarget);
       if (!target) {
@@ -788,16 +800,83 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
     }
   }
 
-  // Third pass: attach subagents to their parent request (always expanded per owner spec)
-  for (const sub of subagents) {
-    const parentReqId =
-      (sub.parentDispatchId && requestIdByDispatchId.get(sub.parentDispatchId)) ||
-      (sub.parentNativeId && requestIdByNativeId.get(sub.parentNativeId)) ||
-      undefined;
-    if (parentReqId && draftsById.has(parentReqId)) {
-      draftsById.get(parentReqId)!.entries.push({ session: sub, confidence: "confirmed" });
-      registerSessionRequest(sub, parentReqId);
-    } else {
+  // Third pass (B-2): Order-independent fixed-point attachment of multi-level subagents
+  // (grandchildren, great-grandchildren, etc.) so `[grandchild, child, root]` attaches cleanly to root!
+  let pendingSubs = [...subagents];
+  const resolveParentReqId = (sub: RawSession): string | undefined => {
+    const byDispatch = sub.parentDispatchId ? requestIdByDispatchId.get(sub.parentDispatchId) : undefined;
+    if (byDispatch && draftsById.has(byDispatch)) return byDispatch;
+    const byNative = sub.parentNativeId ? requestIdByNativeId.get(sub.parentNativeId) : undefined;
+    if (byNative && draftsById.has(byNative)) return byNative;
+    const dispEdge = sub.parentDispatchId ? dispatchMap.get(sub.parentDispatchId) : undefined;
+    const byCreator = dispEdge?.assigneeOrcaSessionId ? requestIdByOrcaSessionId.get(dispEdge.assigneeOrcaSessionId) : undefined;
+    if (byCreator && draftsById.has(byCreator)) return byCreator;
+    return undefined;
+  };
+
+  // Fixed-point loop with cycle guard (at most `subagents.length` iterations)
+  for (let round = 0; round < subagents.length && pendingSubs.length > 0; round++) {
+    const nextPending: RawSession[] = [];
+    let progressed = false;
+    for (const sub of pendingSubs) {
+      const parentReqId = resolveParentReqId(sub);
+      if (parentReqId) {
+        draftsById.get(parentReqId)!.entries.push({ session: sub, confidence: "confirmed" });
+        registerSessionRequest(sub, parentReqId);
+        progressed = true;
+      } else {
+        nextPending.push(sub);
+      }
+    }
+    pendingSubs = nextPending;
+    if (!progressed) break;
+  }
+
+  // Remaining truly orphaned or cyclic subagents: seed the highest ancestors first, then attach their descendants
+  if (pendingSubs.length > 0) {
+    const pendingNativeIds = new Set(pendingSubs.map((s) => s.nativeId));
+    const pendingDispatchIds = new Set(pendingSubs.map((s) => s.orcaDispatchId).filter(Boolean));
+    // Promote orphan roots (whose parent is not in pendingSubs) first
+    const orphanRoots = pendingSubs.filter(
+      (s) =>
+        !(s.parentNativeId && pendingNativeIds.has(s.parentNativeId)) &&
+        !(s.parentDispatchId && pendingDispatchIds.has(s.parentDispatchId)),
+    );
+    const toSeed = orphanRoots.length > 0 ? orphanRoots : [pendingSubs[0]];
+    const seededSet = new Set(toSeed);
+    for (const rootSub of toSeed) {
+      const reqId = `req-${rootSub.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+      draftsById.set(reqId, {
+        id: reqId,
+        title: rootSub.title,
+        repo: rootSub.repo ?? "local",
+        repoKey: rootSub.repoKey ?? "local",
+        repoHost: rootSub.repoHost,
+        branch: rootSub.branch ?? "main",
+        pr: rootSub.pr,
+        prRef: rootSub.prRef,
+        entries: [{ session: rootSub, confidence: "confirmed" }],
+      });
+      registerSessionRequest(rootSub, reqId);
+    }
+    let orphanRest = pendingSubs.filter((s) => !seededSet.has(s));
+    for (let round = 0; round < orphanRest.length + 1 && orphanRest.length > 0; round++) {
+      const next: RawSession[] = [];
+      let progressed = false;
+      for (const sub of orphanRest) {
+        const parentReqId = resolveParentReqId(sub);
+        if (parentReqId) {
+          draftsById.get(parentReqId)!.entries.push({ session: sub, confidence: "confirmed" });
+          registerSessionRequest(sub, parentReqId);
+          progressed = true;
+        } else {
+          next.push(sub);
+        }
+      }
+      orphanRest = next;
+      if (!progressed) break;
+    }
+    for (const sub of orphanRest) {
       const reqId = `req-${sub.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
       draftsById.set(reqId, {
         id: reqId,
@@ -859,6 +938,7 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
       return {
         id: s.id,
         sessionKey: s.id,
+        ...(s.aliases?.length ? { aliases: s.aliases } : {}),
         app: s.app,
         appLabel: appLabel(s.app),
         surface: s.surface,
@@ -936,6 +1016,7 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
         events.push({
           id: s.id,
           sessionKey: s.id,
+          ...(s.aliases?.length ? { aliases: s.aliases } : {}),
           time: formatClockHHMM(s.updatedAt),
           timeIso: s.updatedAt,
           kind: isSuspected ? "suspected" : s.status,
@@ -1000,6 +1081,7 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
         events.push({
           id: only.id,
           sessionKey: only.id,
+          ...(only.aliases?.length ? { aliases: only.aliases } : {}),
           time: formatClockHHMM(only.updatedAt),
           timeIso: only.updatedAt,
           kind: only.status,
@@ -1045,8 +1127,19 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
 
     events.sort((a, b) => (Date.parse(a.timeIso) || 0) - (Date.parse(b.timeIso) || 0));
 
+    const reqAliasSet = new Set<string>();
+    for (const entry of draft.entries) {
+      const ids = [entry.session.id, ...(entry.session.aliases ?? [])];
+      for (const sid of ids) {
+        const candidateReqId = `req-${sid.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+        if (candidateReqId !== draft.id) reqAliasSet.add(candidateReqId);
+      }
+    }
+    const reqAliases = [...reqAliasSet];
+
     requests.push({
       id: draft.id,
+      ...(reqAliases.length > 0 ? { aliases: reqAliases } : {}),
       bucket,
       multiBot,
       title: draft.title,
@@ -1110,6 +1203,13 @@ export function diffDashboardAlerts(
 
   for (const req of requests) {
     nextState.requestBuckets.set(req.id, req.bucket);
+    for (const aliasReqId of req.aliases ?? []) {
+      nextState.requestBuckets.set(aliasReqId, req.bucket);
+    }
+
+    const prevBucket =
+      previous?.requestBuckets.get(req.id) ??
+      (req.aliases ?? []).map((a) => previous?.requestBuckets.get(a)).find((b) => b !== undefined);
 
     const confirmedSessions = req.activeSessions.filter((s) => s.linkConfidence !== "suspected");
     const allConfirmedCompleted =
@@ -1121,7 +1221,7 @@ export function diffDashboardAlerts(
     // Request-wide completion alert (active -> finished, confirmed completion only)
     if (
       previous &&
-      previous.requestBuckets.get(req.id) === "active" &&
+      prevBucket === "active" &&
       req.bucket === "finished" &&
       allConfirmedCompleted &&
       itemConfirmedDone
@@ -1141,8 +1241,13 @@ export function diffDashboardAlerts(
     for (const sess of req.activeSessions) {
       if (sess.linkConfidence === "suspected") continue;
       nextState.sessionStatuses.set(sess.sessionKey, sess.status);
+      for (const alias of sess.aliases ?? []) {
+        nextState.sessionStatuses.set(alias, sess.status);
+      }
       if (!previous) continue;
-      const prevStatus = previous.sessionStatuses.get(sess.sessionKey);
+      const prevStatus =
+        previous.sessionStatuses.get(sess.sessionKey) ??
+        (sess.aliases ?? []).map((a) => previous.sessionStatuses.get(a)).find((st) => st !== undefined);
       if (prevStatus === sess.status) continue;
 
       if (sess.status === "needs_decision") {
