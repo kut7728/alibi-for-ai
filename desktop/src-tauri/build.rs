@@ -30,6 +30,8 @@ fn main() {
             "mark_startup_shell_ready",
             "retry_sidecar_startup",
             "quit_desktop_app",
+            "start_window_dragging",
+            "toggle_window_maximize",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

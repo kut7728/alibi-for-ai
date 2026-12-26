@@ -257,6 +257,37 @@ pub(crate) fn require_local_viewer_origin<R: Runtime>(
     validate_local_viewer_origin(window.label(), current.as_ref(), expected.as_ref())
 }
 
+pub(crate) fn validate_window_chrome_origin(
+    window_label: &str,
+    current: Option<&Url>,
+    sidecar_url: Option<&Url>,
+) -> Result<(), String> {
+    if window_label != MAIN_WINDOW_LABEL {
+        return Err("Window chrome commands are only allowed from the main window".to_owned());
+    }
+    if is_bundled_shell_url(current) || is_local_viewer_url(current, sidecar_url) {
+        return Ok(());
+    }
+    Err(
+        "Window chrome commands are restricted to the bundled startup shell or active local viewer origin"
+            .to_owned(),
+    )
+}
+
+pub(crate) fn require_window_chrome_origin<R: Runtime>(
+    window: &WebviewWindow<R>,
+    app: &AppHandle<R>,
+) -> Result<(), String> {
+    let current = window.url().ok();
+    let expected = app
+        .state::<SidecarUrlState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    validate_window_chrome_origin(window.label(), current.as_ref(), expected.as_ref())
+}
+
 #[cfg(test)]
 fn run_guarded_viewer_action<T, F>(
     window_label: &str,
@@ -788,6 +819,31 @@ fn quit_desktop_app(window: WebviewWindow, app: AppHandle) -> Result<(), String>
     Ok(())
 }
 
+#[tauri::command]
+fn start_window_dragging(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_window_chrome_origin(&window, &app)?;
+    window
+        .start_dragging()
+        .map_err(|err| format!("Failed to start window drag: {err}"))
+}
+
+#[tauri::command]
+fn toggle_window_maximize(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_window_chrome_origin(&window, &app)?;
+    let maximized = window
+        .is_maximized()
+        .map_err(|err| format!("Failed to read window maximize state: {err}"))?;
+    if maximized {
+        window
+            .unmaximize()
+            .map_err(|err| format!("Failed to unmaximize window: {err}"))
+    } else {
+        window
+            .maximize()
+            .map_err(|err| format!("Failed to maximize window: {err}"))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn setup_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -1106,6 +1162,8 @@ pub fn run() {
             mark_startup_shell_ready,
             retry_sidecar_startup,
             quit_desktop_app,
+            start_window_dragging,
+            toggle_window_maximize,
             export::print_report_html,
             export::register_html_export,
             export::reveal_in_finder
@@ -1154,7 +1212,8 @@ pub fn run() {
                 if chrome.macos_overlay_titlebar {
                     window_builder = window_builder
                         .title_bar_style(tauri::TitleBarStyle::Overlay)
-                        .hidden_title(chrome.hidden_title);
+                        .hidden_title(chrome.hidden_title)
+                        .initialization_script(lifecycle::MACOS_OVERLAY_INIT_SCRIPT);
                     if let Some((x, y)) = chrome.traffic_light_position {
                         window_builder = window_builder
                             .traffic_light_position(tauri::LogicalPosition::new(x, y));
@@ -1422,10 +1481,23 @@ mod origin_tests {
                 .find(&fn_sig)
                 .unwrap_or_else(|| panic!("Missing command definition for {cmd}"));
             let body_slice = &combined_sources[start..(start + 450).min(combined_sources.len())];
-            assert!(
-                body_slice.contains("require_local_viewer_origin(&window, &app)?"),
-                "Command `{cmd}` in capabilities/default.json MUST call require_local_viewer_origin(&window, &app)?"
-            );
+            if cmd == "start_window_dragging" || cmd == "toggle_window_maximize" {
+                assert!(
+                    body_slice.starts_with(&format!(
+                        "fn {cmd}(window: WebviewWindow, app: AppHandle)"
+                    )),
+                    "Window chrome command `{cmd}` must operate strictly on caller window with no target label parameter"
+                );
+                assert!(
+                    body_slice.contains("require_window_chrome_origin(&window, &app)?"),
+                    "Window chrome command `{cmd}` MUST call require_window_chrome_origin(&window, &app)?"
+                );
+            } else {
+                assert!(
+                    body_slice.contains("require_local_viewer_origin(&window, &app)?"),
+                    "Command `{cmd}` in capabilities/default.json MUST call require_local_viewer_origin(&window, &app)?"
+                );
+            }
         }
     }
 
@@ -1537,12 +1609,23 @@ mod origin_tests {
     }
 
     #[test]
-    fn capabilities_allow_titlebar_drag_and_double_click_zoom_for_main_and_shell() {
+    fn capabilities_grant_only_origin_guarded_window_chrome_commands_for_main_and_shell() {
         for (name, raw) in [
             ("default.json", include_str!("../capabilities/default.json")),
             ("shell.json", include_str!("../capabilities/shell.json")),
         ] {
             let cap: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let windows: Vec<&str> = cap["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|w| w.as_str())
+                .collect();
+            assert_eq!(
+                windows,
+                vec![MAIN_WINDOW_LABEL],
+                "{name} must stay scoped strictly to main window"
+            );
             let perms: Vec<&str> = cap["permissions"]
                 .as_array()
                 .unwrap()
@@ -1550,13 +1633,101 @@ mod origin_tests {
                 .filter_map(|p| p.as_str())
                 .collect();
             assert!(
-                perms.contains(&"core:window:allow-start-dragging"),
-                "{name} must allow core:window:allow-start-dragging"
+                perms.contains(&"allow-start-window-dragging"),
+                "{name} must allow custom origin-guarded allow-start-window-dragging"
             );
             assert!(
-                perms.contains(&"core:window:allow-internal-toggle-maximize"),
-                "{name} must allow core:window:allow-internal-toggle-maximize"
+                perms.contains(&"allow-toggle-window-maximize"),
+                "{name} must allow custom origin-guarded allow-toggle-window-maximize"
+            );
+            assert!(
+                !perms.contains(&"core:window:allow-start-dragging"),
+                "{name} must not grant unguarded builtin core:window:allow-start-dragging"
+            );
+            assert!(
+                !perms.contains(&"core:window:allow-internal-toggle-maximize"),
+                "{name} must not grant unguarded builtin core:window:allow-internal-toggle-maximize"
             );
         }
+    }
+
+    #[test]
+    fn window_chrome_origin_guard_allows_only_main_on_bundled_shell_or_active_sidecar() {
+        let active_sidecar = Url::parse("http://127.0.0.1:43123/").unwrap();
+        let active_viewer = Url::parse("http://127.0.0.1:43123/?lang=ko#dashboard").unwrap();
+        let other_loopback = Url::parse("http://127.0.0.1:49999/").unwrap();
+        let external_origin = Url::parse("https://example.com/").unwrap();
+        let https_loopback = Url::parse("https://127.0.0.1:43123/").unwrap();
+        let bundled_tauri = Url::parse("tauri://localhost/").unwrap();
+        let bundled_http = Url::parse("http://tauri.localhost/index.html").unwrap();
+
+        // 1. Bundled startup shell on main window: allowed (even before sidecar is registered)
+        assert!(validate_window_chrome_origin(MAIN_WINDOW_LABEL, Some(&bundled_tauri), None).is_ok());
+        assert!(validate_window_chrome_origin(MAIN_WINDOW_LABEL, Some(&bundled_http), None).is_ok());
+        assert!(
+            validate_window_chrome_origin(
+                MAIN_WINDOW_LABEL,
+                Some(&bundled_tauri),
+                Some(&active_sidecar)
+            )
+            .is_ok()
+        );
+
+        // 2. Active sidecar exact loopback port on main window: allowed
+        assert!(
+            validate_window_chrome_origin(
+                MAIN_WINDOW_LABEL,
+                Some(&active_viewer),
+                Some(&active_sidecar)
+            )
+            .is_ok()
+        );
+
+        // 3. Different loopback port or unregistered sidecar: rejected
+        assert!(
+            validate_window_chrome_origin(
+                MAIN_WINDOW_LABEL,
+                Some(&other_loopback),
+                Some(&active_sidecar)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_window_chrome_origin(MAIN_WINDOW_LABEL, Some(&active_viewer), None).is_err()
+        );
+
+        // 4. External origin or non-http loopback: rejected
+        assert!(
+            validate_window_chrome_origin(
+                MAIN_WINDOW_LABEL,
+                Some(&external_origin),
+                Some(&active_sidecar)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_window_chrome_origin(
+                MAIN_WINDOW_LABEL,
+                Some(&https_loopback),
+                Some(&active_sidecar)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_window_chrome_origin(MAIN_WINDOW_LABEL, None, Some(&active_sidecar)).is_err()
+        );
+
+        // 5. Non-main window (e.g. hidden print window): rejected even on bundled shell or active sidecar
+        assert!(
+            validate_window_chrome_origin("print-report-1", Some(&bundled_tauri), None).is_err()
+        );
+        assert!(
+            validate_window_chrome_origin(
+                "print-report-1",
+                Some(&active_viewer),
+                Some(&active_sidecar)
+            )
+            .is_err()
+        );
     }
 }

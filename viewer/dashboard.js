@@ -320,8 +320,8 @@
   function buildShellHtml() {
     return `
       <div class="al-dash-root" id="workbench" data-wire-id="app.shell">
-        <header class="titlebar" id="app-titlebar" data-wire-id="topbar" data-tauri-drag-region>
-          <div class="tb-left" data-tauri-drag-region>
+        <header class="titlebar" id="app-titlebar" data-wire-id="topbar" data-alibai-drag-region>
+          <div class="tb-left" data-alibai-drag-region>
             <button type="button" class="brand-btn" id="btn-brand-home" data-wire-id="topbar.brand-home" aria-label="Alibai 대시보드로 이동">
               <span translate="no">alibai</span>
             </button>
@@ -329,8 +329,8 @@
               <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><rect x="1.8" y="2.3" width="12.4" height="11.4" rx="2"/><path d="M5.6 2.5v11"/></svg>
             </button>
           </div>
-          <div class="tb-drag-spacer" id="titlebar-drag-spacer" data-wire-id="topbar.drag-region" data-tauri-drag-region aria-hidden="true"></div>
-          <div class="tb-right" data-tauri-drag-region>
+          <div class="tb-drag-spacer" id="titlebar-drag-spacer" data-wire-id="topbar.drag-region" data-alibai-drag-region aria-hidden="true"></div>
+          <div class="tb-right" data-alibai-drag-region>
             <a class="tb-text-btn" id="btn-open-cases" data-wire-id="topbar.open-cases" href="#cases">사건 기록</a>
             <button type="button" class="tb-text-btn" id="btn-toggle-theme" data-wire-id="topbar.toggle-theme" aria-label="화면 테마 전환">
               <span id="dashThemeIcon" aria-hidden="true"></span>

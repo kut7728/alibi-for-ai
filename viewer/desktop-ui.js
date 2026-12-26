@@ -253,6 +253,7 @@
     let host = null;
     let active = false;
     let initPending = false;
+    let windowDragBound = false;
     let overlayEl = null;
     let lastRenderedViewKey = "";
     let lastRenderedTheme = "";
@@ -600,6 +601,51 @@
         delete root.dataset.macosOverlayTitlebar;
         delete root.dataset.windowFullscreen;
       }
+    }
+
+    const ALIBAI_DRAG_ATTR = "data-alibai-drag-region";
+    const DRAG_INTERACTIVE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "LABEL", "SUMMARY"]);
+    const DRAG_INTERACTIVE_ROLES = new Set(["button", "link", "menuitem", "tab", "checkbox", "radio", "switch", "option"]);
+
+    function isInteractiveForDrag(el) {
+      return (
+        DRAG_INTERACTIVE_TAGS.has(el.tagName) ||
+        (el.hasAttribute("contenteditable") && el.getAttribute("contenteditable") !== "false") ||
+        (el.hasAttribute("tabindex") && el.getAttribute("tabindex") !== "-1") ||
+        DRAG_INTERACTIVE_ROLES.has(el.getAttribute("role"))
+      );
+    }
+
+    function isAlibaiDragRegionEvent(ev) {
+      const path = typeof ev.composedPath === "function" ? ev.composedPath() : [ev.target];
+      const first = path[0];
+      for (const el of path) {
+        if (!(el instanceof HTMLElement)) continue;
+        const attr = el.getAttribute(ALIBAI_DRAG_ATTR);
+        if (isInteractiveForDrag(el) && attr === null) return false;
+        if (attr === null) continue;
+        if (attr === "false") return false;
+        if (attr === "deep") return true;
+        if (attr === "" || attr === "true") return el === first;
+      }
+      return false;
+    }
+
+    function bindWindowChromeDragHandlers() {
+      if (windowDragBound) return;
+      windowDragBound = true;
+      document.addEventListener("mousedown", (ev) => {
+        if (!host?.desktopInvoke || ev.button !== 0 || ev.detail !== 1) return;
+        if (!isAlibaiDragRegionEvent(ev)) return;
+        ev.preventDefault();
+        void host.desktopInvoke("start_window_dragging").catch(() => {});
+      });
+      document.addEventListener("dblclick", (ev) => {
+        if (!host?.desktopInvoke || ev.button !== 0) return;
+        if (!isAlibaiDragRegionEvent(ev)) return;
+        ev.preventDefault();
+        void host.desktopInvoke("toggle_window_maximize").catch(() => {});
+      });
     }
 
     function cliNeedsPrivilege(cli) {
@@ -4937,7 +4983,7 @@
 
       const shell = node("div", "ob-shell", card);
       const overlay = node("div", "al-desktop-overlay al-desktop-overlay--onboarding", shell);
-      overlay.setAttribute("data-tauri-drag-region", "");
+      overlay.setAttribute("data-alibai-drag-region", "");
       return overlay;
     }
 
@@ -5302,7 +5348,7 @@
         nav,
         node("div", "al-settings-sidebar__ver", `Alibai ${formatVersion(state.appVersion)}`),
       );
-      sidebar.setAttribute("data-tauri-drag-region", "");
+      sidebar.setAttribute("data-alibai-drag-region", "");
 
       const compactBackBtn = node("button", "al-settings-back al-settings-back--compact",
         createIcon("back"),
@@ -5358,7 +5404,7 @@
       });
 
       const topbar = node("div", "al-settings-topbar", compactBackBtn, pageTrigger);
-      topbar.setAttribute("data-tauri-drag-region", "");
+      topbar.setAttribute("data-alibai-drag-region", "");
 
       const paneTitle = currentNavItem.label;
       const paneDesc = currentNavItem.desc;
@@ -7491,6 +7537,7 @@
       }
       applyReduceTransparency(Boolean(desktopState.reduceTransparency));
       applyWindowChrome(desktopState);
+      bindWindowChromeDragHandlers();
       host.hydrateDesktopPrefs?.({
         language: typeof desktopState.language === "string" ? desktopState.language : null,
         runsTableColumns: desktopState.runsTableColumns && typeof desktopState.runsTableColumns === "object"

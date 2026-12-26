@@ -14,6 +14,7 @@ pub const MIN_WINDOW_WIDTH: f64 = 640.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 480.0;
 pub const MACOS_TRAFFIC_LIGHT_X: f64 = 14.0;
 pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 22.0;
+pub const MACOS_OVERLAY_INIT_SCRIPT: &str = r#"(function(){function apply(){var root=document.documentElement;if(!root)return false;if(location.protocol==="tauri:"||location.hostname==="tauri.localhost"){root.classList.add("is-macos-overlay");}return true;}if(!apply()){document.addEventListener("DOMContentLoaded",apply,{once:true});}})();"#;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MainWindowChromeConfig {

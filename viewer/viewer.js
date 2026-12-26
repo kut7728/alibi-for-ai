@@ -2091,7 +2091,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     editRight);
 
   const headerTopRow = el("div", "case-header-top", backLink, editLeft, collapsedTitle, headerRight);
-  headerTopRow.setAttribute("data-tauri-drag-region", "");
+  headerTopRow.setAttribute("data-alibai-drag-region", "");
 
   const title = heading(run.title);
   title.classList.add("case-title-heading");
@@ -2678,6 +2678,8 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     summary.dataset.collapseProgress = p.toFixed(3);
     summary.classList.toggle("is-collapsing", p > 0);
     summary.classList.toggle("is-collapsed", p >= 1);
+    if (hasMacOverlay && p >= 0.5) summary.setAttribute("data-alibai-drag-region", "");
+    else summary.removeAttribute("data-alibai-drag-region");
     summary.classList.toggle("is-narrow-hdr", vw < 720);
     summary.classList.toggle("is-narrow-collapsed", vw < 720 && p >= 0.35);
 

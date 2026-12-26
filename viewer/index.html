@@ -23,8 +23,8 @@
   <script src="./viewer.js" defer></script>
 </head>
 <body>
-  <header class="appbar glass" data-tauri-drag-region>
-    <div class="appbar-inner" data-tauri-drag-region>
+  <header class="appbar glass" data-alibai-drag-region>
+    <div class="appbar-inner" data-alibai-drag-region>
       <a class="logo" href="#">
         <svg class="logo-mark" viewBox="0 0 64 64" width="26" height="26" aria-hidden="true">
           <defs>
@@ -43,7 +43,7 @@
         </svg>
         <span class="logo-wordmark">alibai</span>
       </a>
-      <nav class="app-tabs" data-tauri-drag-region>
+      <nav class="app-tabs" data-alibai-drag-region>
         <a href="#dashboard" id="dashboard-tab" hidden></a>
         <a href="#" id="case-files"></a>
         <a href="#targets/app" id="test-targets"><span id="target-tab-label"></span><span id="target-count" class="tab-count mono" hidden></span></a>
@@ -82,7 +82,7 @@
       </div>
     </div>
   </header>
-  <div class="macos-case-drag-strip" data-tauri-drag-region aria-hidden="true"></div>
+  <div class="macos-case-drag-strip" data-alibai-drag-region aria-hidden="true"></div>
   <main id="app" aria-busy="true"><p role="status"></p></main>
 </body>
 </html>
