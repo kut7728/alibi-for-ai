@@ -62,6 +62,13 @@ h1:focus { outline: none; }
 }
 .appbar-inner, main { width: min(100%, var(--viewer-width)); margin: auto; padding-inline: var(--viewer-gutter); }
 .appbar-inner { display: flex; align-items: center; gap: var(--al-space-4); min-height: var(--appbar-height); }
+:root[data-macos-overlay-titlebar="true"]:not([data-window-fullscreen="true"]) .appbar {
+  user-select: none;
+  -webkit-user-select: none;
+}
+:root[data-macos-overlay-titlebar="true"]:not([data-window-fullscreen="true"]) .appbar-inner {
+  padding-inline-start: max(var(--viewer-gutter), calc(var(--al-macos-traffic-light-inset, 78px) - max(0px, (100vw - var(--viewer-width)) / 2)));
+}
 .logo {
   display: inline-flex;
   align-items: center;
@@ -932,6 +939,17 @@ table.runs-table { font-variant-numeric: tabular-nums; }
 :root.is-case-detail .appbar { display: none; }
 :root.is-case-detail { scroll-padding-top: 68px; }
 :root.is-case-detail main { padding-top: 16px; }
+:root[data-macos-overlay-titlebar="true"]:not([data-window-fullscreen="true"]).is-case-detail main { padding-top: 44px; }
+.macos-case-drag-strip { display: none; }
+:root[data-macos-overlay-titlebar="true"]:not([data-window-fullscreen="true"]).is-case-detail .macos-case-drag-strip {
+  display: block;
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 40px;
+  z-index: 15;
+  user-select: none;
+  -webkit-user-select: none;
+}
 :root.is-case-menu-open, :root.is-case-menu-open body { overflow: hidden; }
 
 .case-detail {
@@ -1004,7 +1022,8 @@ table.runs-table { font-variant-numeric: tabular-nums; }
   gap: 10px;
   height: 28px;
   margin-top: var(--hdr-row-top, 16px);
-  padding-inline: var(--hdr-pad-x, 20px);
+  padding-inline-start: var(--hdr-pad-start, var(--hdr-pad-x, 20px));
+  padding-inline-end: var(--hdr-pad-x, 20px);
 }
 .case-sticky-header .case-back {
   display: inline-flex;

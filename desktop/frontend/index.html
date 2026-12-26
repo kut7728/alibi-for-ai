@@ -75,6 +75,24 @@
       -webkit-font-smoothing: antialiased;
     }
 
+    .titlebar-drag {
+      display: none;
+    }
+
+    html.is-macos-overlay body {
+      padding-top: 48px;
+    }
+
+    html.is-macos-overlay .titlebar-drag {
+      display: block;
+      position: fixed;
+      inset: 0 0 auto 0;
+      height: 40px;
+      z-index: 10;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
     .shell {
       display: flex;
       flex-direction: column;
@@ -238,7 +256,8 @@
     }
   </style>
 </head>
-<body>
+<body data-alibai-drag-region>
+  <div class="titlebar-drag" data-alibai-drag-region aria-hidden="true"></div>
   <main class="shell" id="shell" data-state="starting" aria-busy="true">
     <svg class="brand-lockup" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 175 64" role="img" aria-label="alibai — Alibi for AI">
       <defs>
@@ -359,6 +378,37 @@
       const listen = tauri && tauri.event && typeof tauri.event.listen === "function"
         ? tauri.event.listen.bind(tauri.event)
         : null;
+
+      function isOverlayDragTarget(event) {
+        if (!document.documentElement.classList.contains("is-macos-overlay")) return false;
+        const path = typeof event.composedPath === "function" ? event.composedPath() : [event.target];
+        const first = path[0];
+        for (const el of path) {
+          if (!(el instanceof HTMLElement)) continue;
+          const attr = el.getAttribute("data-alibai-drag-region");
+          if ((el.tagName === "BUTTON" || el.tagName === "A" || el.tagName === "INPUT") && attr === null) {
+            return false;
+          }
+          if (attr === null) continue;
+          if (attr === "false") return false;
+          if (attr === "" || attr === "true") return el === first;
+        }
+        return false;
+      }
+
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("mousedown", (event) => {
+          if (!invoke || event.button !== 0 || event.detail !== 1 || !isOverlayDragTarget(event)) return;
+          event.preventDefault();
+          invoke("start_window_dragging").catch(() => {});
+        });
+
+        document.addEventListener("dblclick", (event) => {
+          if (!invoke || event.button !== 0 || !isOverlayDragTarget(event)) return;
+          event.preventDefault();
+          invoke("toggle_window_maximize").catch(() => {});
+        });
+      }
 
       retryBtn.addEventListener("click", async () => {
         if (!invoke || retryBtn.disabled) return;

@@ -9,6 +9,8 @@
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
+    "allow-start-window-dragging",
+    "allow-toggle-window-maximize",
     "allow-get-autostart-enabled",
     "allow-set-autostart-enabled",
     "allow-get-desktop-state",

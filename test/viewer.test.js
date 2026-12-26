@@ -517,7 +517,7 @@ test("viewer renders case files and exhibits in Chromium", { skip: !chromium, ti
   assert.match(list, /class="badge fail"><svg[^>]*>.*?<\/svg>Failed<\/span>/);
   assert.doesNotMatch(list, /Alibi holds|Alibi broken|\bExhibit\b|\bExhibits\b/);
   const detail = await dump(`?lang=en#case/${sample.id}`, "detail-profile");
-  const [, caseHeaderTop] = detail.match(/<section class="summary case-sticky-header"[^>]*><div class="case-header-top">(.*?)<\/div><div class="case-header-clip">/s) ?? [];
+  const [, caseHeaderTop] = detail.match(/<section class="summary case-sticky-header"[^>]*><div class="case-header-top"[^>]*>(.*?)<\/div><div class="case-header-clip">/s) ?? [];
   assert.ok(caseHeaderTop, "Expected the sticky header top row in the case card");
   assert.match(caseHeaderTop, /^<a class="case-back" href="#" aria-label="Back to case files"[^>]*><svg.*?<\/svg><span class="case-back-label">Case files<\/span><\/a>/s);
   assert.match(caseHeaderTop, /<div class="case-header-counts"><span class="case-total-count mono">11 items<\/span><span class="case-collapsed-summary"><span class="mini-pass">Passed 7<\/span><span class="mini-fail">Failed 2<\/span><\/span><\/div><button class="case-menu-trigger"[^>]*aria-haspopup="menu"[^>]*>/s);

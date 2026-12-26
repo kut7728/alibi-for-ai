@@ -2291,6 +2291,10 @@ label.ob-agent-row__name {
   overscroll-behavior: contain;
 }
 
+:root[data-macos-overlay-titlebar="true"]:not([data-window-fullscreen="true"]) .al-settings-sidebar {
+  padding-top: 46px;
+}
+
 .al-settings-back {
   width: 100%;
   height: 28px;
@@ -2450,6 +2454,10 @@ label.ob-agent-row__name {
   flex: none;
   background: var(--al-bg);
   overscroll-behavior: none;
+}
+
+:root[data-macos-overlay-titlebar="true"]:not([data-window-fullscreen="true"]) .al-settings-topbar {
+  padding-left: var(--al-macos-traffic-light-inset, 78px);
 }
 
 .al-settings-page-menu {
