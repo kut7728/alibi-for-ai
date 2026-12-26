@@ -194,6 +194,16 @@
     }
   }
 
+  function findRequestById(reqs, reqId) {
+    if (!reqId) return undefined;
+    return reqs.find((x) => x.id === reqId) || reqs.find((x) => Array.isArray(x.aliases) && x.aliases.includes(reqId));
+  }
+
+  function findItemById(items, selId) {
+    if (!selId || !Array.isArray(items)) return undefined;
+    return items.find((item) => item.id === selId) || items.find((item) => Array.isArray(item.aliases) && item.aliases.includes(selId));
+  }
+
   async function openOriginal(item) {
     const target = item?.openTarget;
     if (!target) {
@@ -211,6 +221,10 @@
         return;
       }
       if (res.ok) {
+        if (res.mode === "terminal-window" && res.verifiedResumeCmd && typeof host?.t === "function") {
+          showToast(host.t("dashTerminalDispatched", { cmd: res.verifiedResumeCmd }));
+          return;
+        }
         const msg = res.message || (res.opened ? "원본 세션을 열었습니다." : "복사되었습니다.");
         showToast(msg);
         return;
@@ -482,11 +496,11 @@
     const show = (b) => state.listFilter === "all" || state.listFilter === b;
     const visibleItems = [...(show("active") ? active : []), ...(show("finished") ? finished : [])];
 
-    const curReq = visibleItems.find((r) => r.id === state.activeReqId) || visibleItems[0];
+    const curReq = findRequestById(visibleItems, state.activeReqId) || visibleItems[0];
     let curSess = null;
     if (curReq) {
       state.activeReqId = curReq.id;
-      curSess = (curReq.activeSessions || []).find((s) => s.id === state.selectedId) || curReq.activeSessions?.[0];
+      curSess = findItemById(curReq.activeSessions || [], state.selectedId) || curReq.activeSessions?.[0];
       if (curSess) state.selectedId = curSess.id;
     }
 
@@ -785,7 +799,7 @@
     }
 
     const reqs = getRequests();
-    const r = reqs.find((x) => x.id === state.activeReqId);
+    const r = findRequestById(reqs, state.activeReqId);
     // P2-9: When a requested ID no longer exists after snapshot load, NEVER substitute another request.
     if (!r) {
       wsScroll.innerHTML = `
@@ -816,8 +830,8 @@
       return;
     }
     const selEv =
-      (r.events || []).find((e) => e.id === state.selectedId) ||
-      (r.events || []).find((e) => e.id === r.defaultSessionId) ||
+      findItemById(r.events || [], state.selectedId) ||
+      findItemById(r.events || [], r.defaultSessionId) ||
       r.events?.[0];
     if (selEv) state.selectedId = selEv.id;
 

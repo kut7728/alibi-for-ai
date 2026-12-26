@@ -4375,6 +4375,7 @@ function onDashboard() {
 
 function createDashboardHostApi() {
   return {
+    t,
     getTheme: () => theme,
     setTheme: (next) => {
       theme = next;

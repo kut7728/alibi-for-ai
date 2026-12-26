@@ -504,7 +504,7 @@ fn open_terminal_target_with(
             mode: "terminal-window".to_owned(),
             verified_resume_cmd: Some(resume_cmd.clone()),
             copied_text: None,
-            message: format!("새 터미널 창에서 이어 열었습니다 ({resume_cmd})"),
+            message: format!("새 터미널에 재개 명령을 전달했습니다 ({resume_cmd})"),
             error: None,
         });
     }
@@ -788,6 +788,17 @@ mod tests {
         assert!(term_res.copied);
         assert_eq!(term_res.scope, "clipboard_only");
         assert_eq!(term_res.verified_resume_cmd.as_deref(), Some("codex resume thr_42"));
+
+        // B-3: Terminal osascript succeeds -> honest "delivered command" wording (never claims resume succeeded)
+        let term_ok_runner = MockRunner::new(vec![Ok(())], Ok(()));
+        let term_ok_res = open_terminal_target_with(&term_req, &term_ok_runner).unwrap();
+        assert!(term_ok_res.ok);
+        assert!(term_ok_res.opened);
+        assert_eq!(term_ok_res.mode, "terminal-window");
+        assert_eq!(
+            term_ok_res.message,
+            "새 터미널에 재개 명령을 전달했습니다 (codex resume thr_42)"
+        );
     }
 
     #[test]
