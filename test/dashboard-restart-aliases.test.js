@@ -2170,6 +2170,146 @@ test("P3 (Node + Bun + Chromium UI): reset never reuses stale in-flight GET/back
     })`);
     assert.equal(afterLateGet.settled, true);
     assert.equal(afterLateGet.cardCount, 2, "Late stale GET MUST NOT revert UI back to pre-reset merged card");
+
+    // Part B-2 (Reversed order — exact /tmp/alibai-e609-restart-ui.test.cjs repro):
+    // Re-seed merged state, click Reset while POST send is held -> later GET paints pre-reset 1-card state
+    // (overrideGeneration=0) -> release held POST (saves overrideGeneration=1) -> UI MUST immediately paint
+    // 2 cards WITHOUT any extra refresh(), and a subsequent stale gen=0 GET arriving late MUST be discarded!
+    await writeFile(
+      join(dataDir, "dashboard", "overrides.json"),
+      JSON.stringify({
+        version: 1,
+        merges: { "codex:ui_x": "req-codex-ui_tgt" },
+        detaches: [],
+        customSubtasks: {},
+      }),
+    );
+    const proc2 = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+    t.after(() => proc2.stop());
+    await send("Page.navigate", { url: proc2.url }, sessionId);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const tick = () => {
+        const cards = document.querySelectorAll("#workbench article.req-block");
+        if (cards.length === 1 && document.querySelector('[data-session-id="codex:ui_x"]')) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for merged card in Part B-2"));
+        setTimeout(tick, 50);
+      };
+      tick();
+    })`);
+
+    await evaluate(`document.querySelector('[data-session-id="codex:ui_x"]').click()`);
+    await evaluate(`(() => {
+      const origFetch = window.fetch.bind(window);
+      window.__postHeld = false;
+      window.__releasePost = null;
+      window.__postReply = null;
+      window.__staleGen0Body = null;
+      window.__holdStaleGetAfterPost = false;
+      window.__releaseStaleGet2 = null;
+      window.__staleGet2Settled = false;
+      window.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input?.url || "";
+        if (!window.__postHeld && url.includes("api/dashboard/overrides")) {
+          window.__postHeld = true;
+          await new Promise((r) => { window.__releasePost = r; });
+          const resp = await origFetch(input, init);
+          window.__postReply = await resp.clone().json();
+          return resp;
+        }
+        if (url.includes("api/dashboard/snapshot")) {
+          if (window.__holdStaleGetAfterPost && window.__staleGen0Body) {
+            window.__holdStaleGetAfterPost = false;
+            await new Promise((r) => { window.__releaseStaleGet2 = r; });
+            window.__staleGet2Settled = true;
+            return new Response(window.__staleGen0Body, {
+              status: 200,
+              headers: { "Content-Type": "application/json", ETag: '"stale-gen0"' },
+            });
+          }
+          const resp = await origFetch(input, init);
+          if (!window.__staleGen0Body && resp.ok) {
+            window.__staleGen0Body = await resp.clone().text();
+          }
+          return resp;
+        }
+        return origFetch(input, init);
+      };
+      document.querySelector("#btn-reset-override").click();
+    })()`);
+
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 5000;
+      const tick = () => {
+        if (typeof window.__releasePost === "function") return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for held POST"));
+        setTimeout(tick, 20);
+      };
+      tick();
+    })`);
+
+    // Start a LATER GET while POST is still held -> paints pre-reset 1-card state (overrideGeneration=0)
+    await evaluate(`window.AlibaiDashboard.refresh()`);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 5000;
+      const tick = () => {
+        if (window.__staleGen0Body) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for later pre-reset GET to paint"));
+        setTimeout(tick, 20);
+      };
+      tick();
+    })`);
+    // Still 1 merged card before POST is released
+    assert.equal(await evaluate(`document.querySelectorAll("#workbench article.req-block").length`), 1);
+
+    // Also queue a stale gen=0 GET that will resolve AFTER POST finishes
+    await evaluate(`window.__holdStaleGetAfterPost = true; void window.AlibaiDashboard.refresh();`);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 5000;
+      const tick = () => {
+        if (typeof window.__releaseStaleGet2 === "function") return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for queued stale gen=0 GET"));
+        setTimeout(tick, 20);
+      };
+      tick();
+    })`);
+
+    // Release the held POST -> server increments overrideGeneration (0 -> 1) and returns 2 cards
+    await evaluate(`window.__releasePost()`);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const tick = () => {
+        const toast = document.querySelector("#dashToast")?.textContent || "";
+        if (window.__postReply?.ok && toast.includes("초기화했습니다")) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for POST success toast"));
+        setTimeout(tick, 25);
+      };
+      tick();
+    })`);
+
+    // IMMEDIATELY after POST finishes (NO extra refresh()!), UI MUST show 2 separated cards!
+    const immediatelyAfterPost = await evaluate(`({
+      gen: window.__postReply?.overrideGeneration,
+      cardCount: document.querySelectorAll("#workbench article.req-block").length,
+    })`);
+    assert.equal(immediatelyAfterPost.gen, 1, "POST snapshot must carry incremented server overrideGeneration=1");
+    assert.equal(
+      immediatelyAfterPost.cardCount,
+      2,
+      "Delayed POST with newer server overrideGeneration MUST immediately update UI to 2 cards even after a later pre-reset GET",
+    );
+
+    // Release the late stale gen=0 GET -> MUST be discarded and UI MUST stay at 2 cards!
+    await evaluate(`window.__releaseStaleGet2()`);
+    await new Promise((r) => setTimeout(r, 150));
+    const afterStaleGen0 = await evaluate(`({
+      settled: Boolean(window.__staleGet2Settled),
+      cardCount: document.querySelectorAll("#workbench article.req-block").length,
+    })`);
+    assert.equal(afterStaleGen0.settled, true);
+    assert.equal(afterStaleGen0.cardCount, 2, "Stale gen=0 GET arriving after delayed POST must NOT revert UI");
+
+    await proc2.stop();
     await proc.stop();
   }
 });
