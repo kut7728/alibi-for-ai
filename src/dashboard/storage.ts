@@ -81,7 +81,45 @@ function sanitizeOverrides(raw: unknown): ManualOverrides {
       if (cleaned.length > 0) out.customSubtasks[reqId] = cleaned;
     }
   }
+  if (Array.isArray(obj.aliasGroups)) {
+    const groups: string[][] = [];
+    for (const rawGroup of obj.aliasGroups) {
+      if (!Array.isArray(rawGroup)) continue;
+      const cleanGroup = [...new Set(rawGroup.filter(isValidKey).map((k) => k.trim()))];
+      if (cleanGroup.length >= 2) groups.push(cleanGroup);
+    }
+    if (groups.length > 0) out.aliasGroups = groups;
+  }
   return out;
+}
+
+/**
+ * Expands a session's seed keys with any confirmed alias groups persisted in `overrides.aliasGroups`.
+ * Strictly scoped to groups intersecting `seedKeys` so unrelated sessions' overrides are never touched.
+ */
+export function expandSessionAliasKeys(overrides: ManualOverrides, seedKeys: Iterable<string>): Set<string> {
+  const expanded = new Set<string>();
+  for (const k of seedKeys) {
+    if (isValidKey(k)) expanded.add(k.trim());
+  }
+  const groups = overrides.aliasGroups;
+  if (!Array.isArray(groups) || groups.length === 0) return expanded;
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const group of groups) {
+      if (group.some((k) => expanded.has(k))) {
+        for (const k of group) {
+          if (!expanded.has(k)) {
+            expanded.add(k);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return expanded;
 }
 
 async function ensurePrivateDir(dirPath: string): Promise<void> {
@@ -181,18 +219,41 @@ export async function applyOverrideAction(
   const current = await loadOverrides(env);
   if (action.action === "merge" || action.action === "detach" || action.action === "reset") {
     const canonicalKey = resolved?.canonicalKey ?? action.sessionKey;
-    const keySet = new Set<string>([action.sessionKey, canonicalKey, ...(resolved?.aliasKeys ?? [])]);
+    const seedKeys = [action.sessionKey, canonicalKey, ...(resolved?.aliasKeys ?? [])];
+    // Union of input key + server snapshot confirmed aliases + persisted aliasGroups for THIS session only
+    const keySet = expandSessionAliasKeys(current, seedKeys);
+    const remainingGroups = (current.aliasGroups ?? []).filter((g) => !g.some((k) => keySet.has(k)));
+
     if (action.action === "merge") {
       current.detaches = current.detaches.filter((k) => !keySet.has(k));
       for (const k of keySet) delete current.merges[k];
       current.merges[canonicalKey] = resolved?.targetRequestId ?? action.targetRequestId;
+      if (keySet.size >= 2) {
+        current.aliasGroups = [...remainingGroups, [...keySet].sort()];
+      } else if (remainingGroups.length > 0) {
+        current.aliasGroups = remainingGroups;
+      } else {
+        delete current.aliasGroups;
+      }
     } else if (action.action === "detach") {
       for (const k of keySet) delete current.merges[k];
       current.detaches = current.detaches.filter((k) => !keySet.has(k));
       current.detaches.push(canonicalKey);
+      if (keySet.size >= 2) {
+        current.aliasGroups = [...remainingGroups, [...keySet].sort()];
+      } else if (remainingGroups.length > 0) {
+        current.aliasGroups = remainingGroups;
+      } else {
+        delete current.aliasGroups;
+      }
     } else if (action.action === "reset") {
       for (const k of keySet) delete current.merges[k];
       current.detaches = current.detaches.filter((k) => !keySet.has(k));
+      if (remainingGroups.length > 0) {
+        current.aliasGroups = remainingGroups;
+      } else {
+        delete current.aliasGroups;
+      }
     }
   } else if (action.action === "add_subtask") {
     const list = current.customSubtasks[action.requestId] ?? [];

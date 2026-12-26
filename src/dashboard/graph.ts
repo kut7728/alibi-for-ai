@@ -21,6 +21,7 @@ import type {
   SessionStatus,
 } from "./types";
 import { deduplicateSessions } from "./dedup";
+import { expandSessionAliasKeys } from "./storage";
 import { formatClockHHMM, formatElapsedKo, formatRelativeKo, truncateText } from "./util";
 
 const APP_LABELS: Record<AppId, string> = {
@@ -496,7 +497,9 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
     if (s.orcaSessionId) requestIdByOrcaSessionId.set(s.orcaSessionId, reqId);
   };
 
-  const sessionLookupKeys = (s: RawSession): string[] => [s.id, ...(s.aliases ?? [])];
+  const sessionLookupKeys = (s: RawSession): string[] => [
+    ...expandSessionAliasKeys(options.overrides, [s.id, ...(s.aliases ?? [])]),
+  ];
 
   const isDetachedSession = (s: RawSession): boolean =>
     sessionLookupKeys(s).some((k) => detachSet.has(k));
@@ -529,35 +532,20 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
     return draft;
   };
 
-  // First pass: assign confirmed non-subagent sessions (manual overrides + Orca Items)
+  // First pass: assign confirmed non-subagent sessions (detaches + Orca Items);
+  // defer manual merges until all natural request cards exist so merging into a standalone
+  // request can NEVER be overwritten when the target standalone card is created!
   const subagents: RawSession[] = [];
   const unassignedStandalone: RawSession[] = [];
+  const pendingManualMerges: Array<{ session: RawSession; targetReqId: string }> = [];
 
   for (const s of deduped) {
     if (isDetachedSession(s)) {
       const reqId = `req-${s.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
-      const draft: RequestDraft = {
-        id: reqId,
-        title: s.title,
-        repo: s.repo ?? "local",
-        repoKey: s.repoKey ?? "local",
-        repoHost: s.repoHost,
-        branch: s.branch ?? "main",
-        pr: s.pr,
-        prRef: s.prRef,
-        entries: [{ session: s, confidence: "manual", reason: "사용자 분리" }],
-      };
-      draftsById.set(reqId, draft);
-      registerSessionRequest(s, reqId);
-      continue;
-    }
-
-    const manualTarget = findManualMergeTarget(s);
-    if (manualTarget) {
-      let target = draftsById.get(manualTarget);
-      if (!target) {
-        target = {
-          id: manualTarget,
+      let draft = draftsById.get(reqId);
+      if (!draft) {
+        draft = {
+          id: reqId,
           title: s.title,
           repo: s.repo ?? "local",
           repoKey: s.repoKey ?? "local",
@@ -567,10 +555,16 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
           prRef: s.prRef,
           entries: [],
         };
-        draftsById.set(manualTarget, target);
+        draftsById.set(reqId, draft);
       }
-      target.entries.push({ session: s, confidence: "manual", reason: "사용자 연결" });
-      registerSessionRequest(s, target.id);
+      draft.entries.push({ session: s, confidence: "manual", reason: "사용자 분리" });
+      registerSessionRequest(s, reqId);
+      continue;
+    }
+
+    const manualTarget = findManualMergeTarget(s);
+    if (manualTarget) {
+      pendingManualMerges.push({ session: s, targetReqId: manualTarget });
       continue;
     }
 
@@ -784,8 +778,47 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
       registerSessionRequest(s, suspectedHost.draft.id);
     } else {
       const reqId = `req-${s.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
-      const draft: RequestDraft = {
-        id: reqId,
+      let draft = draftsById.get(reqId);
+      if (!draft) {
+        draft = {
+          id: reqId,
+          title: s.title,
+          repo: s.repo ?? "local",
+          repoKey: s.repoKey ?? "local",
+          repoHost: s.repoHost,
+          branch: s.branch ?? "main",
+          pr: s.pr,
+          prRef: s.prRef,
+          entries: [],
+        };
+        draftsById.set(reqId, draft);
+      }
+      draft.entries.push({ session: s, confidence: "confirmed" });
+      registerSessionRequest(s, reqId);
+    }
+  }
+
+  // Apply deferred manual merges now that all natural request cards (Orca items, delegations, standalone cards) exist
+  const findTargetDraftByIdOrAlias = (targetReqId: string): RequestDraft | undefined => {
+    const direct = draftsById.get(targetReqId);
+    if (direct) return direct;
+    for (const draft of draftsById.values()) {
+      for (const entry of draft.entries) {
+        for (const key of sessionLookupKeys(entry.session)) {
+          if (`req-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}` === targetReqId) {
+            return draft;
+          }
+        }
+      }
+    }
+    return undefined;
+  };
+
+  for (const { session: s, targetReqId } of pendingManualMerges) {
+    let target = findTargetDraftByIdOrAlias(targetReqId);
+    if (!target) {
+      target = {
+        id: targetReqId,
         title: s.title,
         repo: s.repo ?? "local",
         repoKey: s.repoKey ?? "local",
@@ -793,11 +826,12 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
         branch: s.branch ?? "main",
         pr: s.pr,
         prRef: s.prRef,
-        entries: [{ session: s, confidence: "confirmed" }],
+        entries: [],
       };
-      draftsById.set(reqId, draft);
-      registerSessionRequest(s, reqId);
+      draftsById.set(targetReqId, target);
     }
+    target.entries.push({ session: s, confidence: "manual", reason: "사용자 연결" });
+    registerSessionRequest(s, target.id);
   }
 
   // Third pass (B-2): Order-independent fixed-point attachment of multi-level subagents

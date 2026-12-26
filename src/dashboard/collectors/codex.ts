@@ -367,7 +367,7 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
     readMode: latestHookBySession.size > 0 ? "ro+hooks" : "ro",
     ...(errors.length > 0 ? { error: errors.join(" / ") } : {}),
     ...(warnings.length > 0 ? { warning: warnings.join(" / ") } : {}),
-    limitationNote: "실시간 권한 승인 대기(waitingOnApproval)는 설정의 옵트인 훅(~/.codex/hooks.json) 연결 시 감지됩니다.",
+    limitationNote: "실시간 권한 승인 대기(waitingOnApproval)는 읽기 전용 모드에서 확인할 수 없습니다.",
     sessions,
     durationMs: Date.now() - started,
   };

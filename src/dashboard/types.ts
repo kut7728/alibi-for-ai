@@ -191,6 +191,8 @@ export type ManualOverrides = {
   detaches: string[];
   /** Maps requestId -> user-specified subtasks */
   customSubtasks: Record<string, CustomSubtask[]>;
+  /** Confirmed same-session alias groups persisted across wrapper loss & restarts (optional, backwards-compatible) */
+  aliasGroups?: string[][];
 };
 
 export type HookEventRecord = {
