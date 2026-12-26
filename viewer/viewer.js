@@ -1,6 +1,7 @@
 "use strict";
 
 const app = document.getElementById("app");
+const dashboardTab = document.getElementById("dashboard-tab");
 const caseFilesTab = document.getElementById("case-files");
 const targetsTab = document.getElementById("test-targets");
 const settingsToggle = document.getElementById("settings-toggle");
@@ -422,6 +423,7 @@ function applyTheme() {
     button.setAttribute("aria-pressed", String(button.dataset.theme === theme));
   }
   window.AlibaiDesktopUI?.syncExternal?.();
+  window.AlibaiDashboard?.syncTheme?.();
 }
 
 settings.addEventListener("beforetoggle", ({ newState }) => {
@@ -542,7 +544,12 @@ function applyLocale() {
   document.documentElement.lang = locale;
   document.querySelector(".logo").setAttribute("aria-label", t("homeLabel"));
   document.querySelector(".appbar nav").setAttribute("aria-label", t("viewerNavigation"));
+  if (dashboardTab) {
+    dashboardTab.textContent = t("dashboardTab");
+    dashboardTab.hidden = !desktopInvoke;
+  }
   caseFilesTab.textContent = t("caseFiles");
+  caseFilesTab.setAttribute("href", desktopInvoke ? "#cases" : "#");
   document.getElementById("target-tab-label").textContent = t("testTargets");
   updateTargetTab();
   settingsToggle.setAttribute("aria-label", t("settings"));
@@ -4361,7 +4368,42 @@ function onTargets() {
   return /^#targets(?:\/(?:app|web))?$/.test(location.hash);
 }
 
+function onDashboard() {
+  return Boolean(desktopInvoke && window.AlibaiDashboard) &&
+    (location.hash === "#dashboard" || location.hash.startsWith("#dashboard/"));
+}
+
 function render(moveFocus = false) {
+  if (onDashboard()) {
+    cleanupCurrentView?.();
+    cleanupCurrentView = null;
+    currentCaseId = null;
+    captureListState = null;
+    activeComments?.stop();
+    activeComments = undefined;
+    refreshView = undefined;
+    document.documentElement.classList.remove("is-case-detail", "is-case-menu-open");
+    clearGroupedLayout();
+    if (dashboardTab) dashboardTab.setAttribute("aria-current", "page");
+    caseFilesTab.removeAttribute("aria-current");
+    targetsTab.removeAttribute("aria-current");
+    document.title = `${t("dashboardTab")} · alibai`;
+    window.AlibaiDashboard.mount(app, {
+      getTheme: () => theme,
+      setTheme: (next) => {
+        theme = next;
+        savePreference("alibai-theme", theme);
+        applyTheme();
+      },
+      openSettings: (tab = "general") => window.AlibaiDesktopUI?.openSettings?.(tab),
+      getDesktopSessionToken: () => window.AlibaiDesktopUI?.getDesktopSessionToken?.() || "",
+      getDashboardPrefs: () => window.AlibaiDesktopUI?.getDashboardPrefs?.() || null,
+      desktopInvoke,
+    });
+    return;
+  }
+  window.AlibaiDashboard?.unmount?.();
+  if (dashboardTab) dashboardTab.removeAttribute("aria-current");
   const previousCaseId = currentCaseId;
   const previousListState = !moveFocus && captureListState ? captureListState() : null;
   const previousCaseDetailsOpen = !moveFocus && previousCaseId
@@ -4489,7 +4531,7 @@ async function refreshRunsNow() {
       const route = location.hash;
       const view = refreshView;
       const revision = runsRevision;
-      const targets = onTargets();
+      const targets = onTargets() || onDashboard();
       try {
         const snapshot = await readSnapshot("./api/runs", runsEtag);
         if (location.hash !== route || (!targets && refreshView !== view) || runsRevision !== revision) return;
@@ -4517,7 +4559,7 @@ async function refreshRunsNow() {
 async function pollRuns() {
   pollRunsTimer = undefined;
   try {
-    if (!onTargets()) await refreshRunsNow();
+    if (!onTargets() && !onDashboard()) await refreshRunsNow();
   } finally {
     schedulePollRuns();
   }
@@ -4784,7 +4826,7 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
     onDesktopInitSettled: (ready) => settleDesktopInit(ready),
     captureAppFocus,
     resolveAppFocus,
-    hydrateDesktopPrefs: ({ language, runsTableColumns } = {}) => {
+    hydrateDesktopPrefs: ({ language, runsTableColumns, defaultStartView } = {}) => {
       const parsedCols = parseRunsColumns(runsTableColumns);
       if (parsedCols) {
         savedRunsColumns = parsedCols;
@@ -4799,6 +4841,13 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
         } else {
           savePreference("alibai-lang", desktopPersistedLocale);
         }
+      }
+      if (dashboardTab) dashboardTab.hidden = false;
+      if (defaultStartView === "dashboard" && (!location.hash || location.hash === "#")) {
+        history.replaceState(history.state, "", "#dashboard");
+        render();
+      } else if (onDashboard()) {
+        window.AlibaiDashboard?.refresh?.();
       }
     },
     getTheme: () => theme,
@@ -4832,6 +4881,11 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
     openRun: (runId) => {
       location.hash = `#case/${runId}`;
     },
+    navigateView: (view) => {
+      if (view === "dashboard") location.hash = "#dashboard";
+      else if (view === "cases") location.hash = "#cases";
+      else if (view === "targets") location.hash = "#targets/app";
+    },
     getRuns: () => files?.runs ?? [],
     refreshRuns: () => refreshRunsNow(),
     refreshTargets: (nextState) => refreshTargetsFromServer(nextState),
@@ -4855,11 +4909,11 @@ Promise.all([
     syncProjectSelection();
     runsEtag = snapshot?.etag;
     loadFailed = !snapshot;
-    if (!onTargets()) render();
+    if (!onTargets() && !onDashboard()) render();
   })
   .catch(() => {
     loadFailed = true;
-    if (!onTargets()) render();
+    if (!onTargets() && !onDashboard()) render();
   })
   .finally(() => {
     app.removeAttribute("aria-busy");

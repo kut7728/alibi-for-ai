@@ -291,7 +291,18 @@
       obFinishError: null,
       settingsTab: "general", // 'general' | 'cli' | 'agents' | 'devices' | 'updates'
       settingsMenuOpen: false,
-      stOpenPop: null, // null | 'lang' | 'theme'
+      stOpenPop: null, // null | 'lang' | 'theme' | 'startView' | 'stalledMinutes'
+      defaultStartView: "dashboard",
+      dashboardNotifications: {
+        enabled: true,
+        onDecision: true,
+        onCompleted: true,
+        onFailureOrStalled: true,
+        stalledMinutes: 10,
+      },
+      dashboardPrefsSaving: false,
+      dashboardHooks: null,
+      dashboardHooksBusy: false,
 
       // CLI state
       cliStatus: null,
@@ -5543,6 +5554,31 @@
         const startupRows = node("div", "al-st-rows",
           node("div", "al-st-row al-st-row--keep",
             node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stGeneralStartViewTitle")),
+              node("div", "al-st-row__sub", t("stGeneralStartViewSub")),
+            ),
+            node("div", "al-st-row__ctl", buildSettingsPopup({
+              popKey: "startView",
+              triggerId: "al-st-start-view-trigger",
+              menuId: "al-st-start-view-menu",
+              triggerDatasetKey: "stStartViewTrigger",
+              menuDatasetKey: "stStartViewMenu",
+              optionDatasetKey: "stStartView",
+              ariaLabel: t("stGeneralStartViewTitle"),
+              currentLabel: state.defaultStartView === "cases" ? t("stGeneralStartViewCases") : t("stGeneralStartViewDashboard"),
+              options: [
+                { value: "dashboard", label: t("stGeneralStartViewDashboard"), selected: state.defaultStartView !== "cases" },
+                { value: "cases", label: t("stGeneralStartViewCases"), selected: state.defaultStartView === "cases" },
+              ],
+              disabled: state.dashboardPrefsSaving,
+              onSelect: (val) => {
+                state.stOpenPop = null;
+                void saveDashboardPrefs({ defaultStartView: val });
+              },
+            })),
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main",
               node("div", "al-st-row__title", t("launchAtLogin")),
               node("div", "al-st-row__sub", t("stGeneralLoginSub")),
             ),
@@ -5557,9 +5593,76 @@
           ),
         );
 
+        const notifs = state.dashboardNotifications;
+        const makeNotifSwitch = (key, label, checked, disabled = false) => {
+          const sw = node("button", "al-switch");
+          sw.type = "button";
+          sw.dataset[`stNotif_${key}`] = "true";
+          sw.setAttribute("role", "switch");
+          sw.setAttribute("aria-checked", String(Boolean(checked)));
+          sw.setAttribute("aria-label", label);
+          sw.disabled = state.dashboardPrefsSaving || disabled;
+          sw.addEventListener("click", () => {
+            const next = { ...state.dashboardNotifications, [key]: !checked };
+            void saveDashboardPrefs({ dashboardNotifications: next });
+          });
+          return sw;
+        };
+
+        const stalledPop = buildSettingsPopup({
+          popKey: "stalledMinutes",
+          triggerId: "al-st-stalled-trigger",
+          menuId: "al-st-stalled-menu",
+          triggerDatasetKey: "stStalledTrigger",
+          menuDatasetKey: "stStalledMenu",
+          optionDatasetKey: "stStalled",
+          ariaLabel: t("stGeneralStalledMinutes"),
+          currentLabel: t("stGeneralStalledOpt", { minutes: notifs.stalledMinutes || 10 }),
+          options: [5, 10, 15, 30].map((m) => ({
+            value: String(m),
+            label: t("stGeneralStalledOpt", { minutes: m }),
+            selected: (notifs.stalledMinutes || 10) === m,
+          })),
+          disabled: state.dashboardPrefsSaving || !notifs.enabled,
+          onSelect: (val) => {
+            state.stOpenPop = null;
+            const mins = Number(val) || 10;
+            void saveDashboardPrefs({
+              dashboardNotifications: { ...state.dashboardNotifications, stalledMinutes: mins },
+            });
+          },
+        });
+
+        const notifRows = node("div", "al-st-rows",
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main",
+              node("div", "al-st-row__title", t("stGeneralNotifEnabled")),
+              node("div", "al-st-row__sub", t("stGeneralNotifEnabledSub")),
+            ),
+            node("div", "al-st-row__ctl", makeNotifSwitch("enabled", t("stGeneralNotifEnabled"), notifs.enabled)),
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("stGeneralNotifDecision"))),
+            node("div", "al-st-row__ctl", makeNotifSwitch("onDecision", t("stGeneralNotifDecision"), notifs.onDecision, !notifs.enabled)),
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("stGeneralNotifCompleted"))),
+            node("div", "al-st-row__ctl", makeNotifSwitch("onCompleted", t("stGeneralNotifCompleted"), notifs.onCompleted, !notifs.enabled)),
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("stGeneralNotifFailedStalled"))),
+            node("div", "al-st-row__ctl", makeNotifSwitch("onFailureOrStalled", t("stGeneralNotifFailedStalled"), notifs.onFailureOrStalled, !notifs.enabled)),
+          ),
+          node("div", "al-st-row al-st-row--keep",
+            node("div", "al-st-row__main", node("div", "al-st-row__title", t("stGeneralStalledMinutes"))),
+            node("div", "al-st-row__ctl", stalledPop),
+          ),
+        );
+
         paneCol.append(
           buildSettingsSection(t("stGeneralAppearanceGroup"), appearanceRows),
           buildSettingsSection(t("stGeneralStartupGroup"), startupRows),
+          buildSettingsSection(t("stGeneralNotifGroup"), notifRows),
         );
       }
 
@@ -6390,6 +6493,33 @@
         submitBtn.dataset.focusKey = "st-agents-submit";
         submitBtn.disabled = state.skillsBusy || submitTargets.length === 0;
         submitBtn.addEventListener("click", () => void installSelectedSkills(submitTargets));
+
+        if (!state.dashboardHooks && !state.dashboardHooksBusy && state.desktopSessionToken) {
+          void loadDashboardHooks();
+        }
+        if (Array.isArray(state.dashboardHooks) && state.dashboardHooks.length > 0) {
+          const hookRows = state.dashboardHooks.map((hk) => {
+            const btn = node("button", "al-btn al-btn--sm", hk.installed ? t("stAgentsHookDisable") : t("stAgentsHookEnable"));
+            btn.type = "button";
+            btn.dataset.stHookToggle = hk.app;
+            btn.disabled = state.dashboardHooksBusy;
+            btn.addEventListener("click", () => void toggleDashboardHook(hk.app, !hk.installed));
+            return node("div", "al-st-row al-st-row--keep",
+              node("div", "al-st-row__main",
+                node("div", "al-st-row__title", `${hk.app} · ${hk.installed ? t("stAgentsHookInstalled") : t("stAgentsHookOff")}`),
+                node("div", "al-st-row__sub", hk.note || hk.configPath),
+              ),
+              node("div", "al-st-row__ctl", btn),
+            );
+          });
+          paneCol.append(
+            buildSettingsSection(
+              t("stAgentsHooksGroup"),
+              node("div", "al-st-rows", ...hookRows),
+              { subtitle: t("stAgentsHooksSub") },
+            ),
+          );
+        }
 
         paneFooter = node("div", "al-settings-pane-footer",
           node("span", "al-settings-pane-footer__sel", t("stAgentsSelectedCount", { count: submitTargets.length })),
@@ -7331,12 +7461,22 @@
       initPending = false;
       state.appVersion = desktopState.appVersion || "0.1.0";
       state.desktopSessionToken = typeof desktopState.desktopSessionToken === "string" ? desktopState.desktopSessionToken : "";
+      if (desktopState.defaultStartView === "dashboard" || desktopState.defaultStartView === "cases") {
+        state.defaultStartView = desktopState.defaultStartView;
+      }
+      if (desktopState.dashboardNotifications && typeof desktopState.dashboardNotifications === "object") {
+        state.dashboardNotifications = {
+          ...state.dashboardNotifications,
+          ...desktopState.dashboardNotifications,
+        };
+      }
       applyReduceTransparency(Boolean(desktopState.reduceTransparency));
       host.hydrateDesktopPrefs?.({
         language: typeof desktopState.language === "string" ? desktopState.language : null,
         runsTableColumns: desktopState.runsTableColumns && typeof desktopState.runsTableColumns === "object"
           ? desktopState.runsTableColumns
           : null,
+        defaultStartView: typeof desktopState.defaultStartView === "string" ? desktopState.defaultStartView : null,
       });
       host.onDesktopInitSettled?.(true);
 
@@ -7504,6 +7644,13 @@
       });
 
       if (host.desktopListen) {
+        host.desktopListen("alibai://navigate-view", (event) => {
+          if (typeof event?.payload === "string") {
+            closeOverlay();
+            host.navigateView?.(event.payload);
+          }
+        }).catch(() => {});
+
         host.desktopListen("alibai://open-settings", (event) => {
           const payload = event?.payload ?? {};
           void openSettings(payload.tab || "general", Boolean(payload.checkUpdates));
@@ -7593,6 +7740,72 @@
       render();
     }
 
+    async function saveDashboardPrefs(patch) {
+      if (!host?.desktopInvoke || state.dashboardPrefsSaving) return;
+      state.dashboardPrefsSaving = true;
+      render();
+      try {
+        const updated = await host.desktopInvoke("set_dashboard_prefs", { prefs: patch });
+        if (updated?.defaultStartView === "dashboard" || updated?.defaultStartView === "cases") {
+          state.defaultStartView = updated.defaultStartView;
+        }
+        if (updated?.dashboardNotifications) {
+          state.dashboardNotifications = { ...state.dashboardNotifications, ...updated.dashboardNotifications };
+        }
+        window.AlibaiDashboard?.refresh?.();
+      } catch {
+        showToast("설정을 저장하지 못했습니다.", "fail");
+      } finally {
+        state.dashboardPrefsSaving = false;
+        render();
+      }
+    }
+
+    async function loadDashboardHooks() {
+      if (!state.desktopSessionToken || state.dashboardHooksBusy) return;
+      state.dashboardHooksBusy = true;
+      try {
+        const resp = await fetch("./api/dashboard/hooks", {
+          headers: { "X-Alibai-Desktop-Token": state.desktopSessionToken },
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          state.dashboardHooks = Array.isArray(data?.hooks) ? data.hooks : [];
+        }
+      } catch {
+        // Leave hooks null if endpoint unavailable.
+      } finally {
+        state.dashboardHooksBusy = false;
+        renderForSettingsTabs(["agents"]);
+      }
+    }
+
+    async function toggleDashboardHook(app, enabled) {
+      if (!state.desktopSessionToken || state.dashboardHooksBusy) return;
+      state.dashboardHooksBusy = true;
+      renderForSettingsTabs(["agents"]);
+      try {
+        const resp = await fetch("./api/dashboard/hooks/toggle", {
+          method: "POST",
+          headers: {
+            "X-Alibai-Desktop-Token": state.desktopSessionToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ app, enabled }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (Array.isArray(data?.hooks)) state.dashboardHooks = data.hooks;
+          window.AlibaiDashboard?.refresh?.();
+        }
+      } catch {
+        showToast("훅 설정을 변경하지 못했습니다.", "fail");
+      } finally {
+        state.dashboardHooksBusy = false;
+        renderForSettingsTabs(["agents"]);
+      }
+    }
+
     return {
       init,
       openOnboarding,
@@ -7603,6 +7816,11 @@
       clearLanguageError,
       reportLanguageError,
       isLanguageBusy,
+      getDesktopSessionToken: () => state.desktopSessionToken,
+      getDashboardPrefs: () => ({
+        defaultStartView: state.defaultStartView,
+        dashboardNotifications: { ...state.dashboardNotifications },
+      }),
       isInitializing: () => initPending,
       isActive: () => active,
       getState: () => ({ mode: state.mode, obStep: state.obStep, settingsTab: state.settingsTab }),
