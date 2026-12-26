@@ -12,12 +12,14 @@
   <link rel="stylesheet" href="./tokens.css">
   <link rel="stylesheet" href="./viewer.css">
   <link rel="stylesheet" href="./desktop-ui.css">
+  <link rel="stylesheet" href="./dashboard.css">
   <script src="./messages.js" defer></script>
   <script src="./evidence.js" defer></script>
   <script src="./devices.js" defer></script>
   <script src="./targets.js" defer></script>
   <script src="./grouped-view.js" defer></script>
   <script src="./desktop-ui.js" defer></script>
+  <script src="./dashboard.js" defer></script>
   <script src="./viewer.js" defer></script>
 </head>
 <body>
@@ -42,6 +44,7 @@
         <span class="logo-wordmark">alibai</span>
       </a>
       <nav class="app-tabs">
+        <a href="#dashboard" id="dashboard-tab" hidden></a>
         <a href="#" id="case-files"></a>
         <a href="#targets/app" id="test-targets"><span id="target-tab-label"></span><span id="target-count" class="tab-count mono" hidden></span></a>
       </nav>

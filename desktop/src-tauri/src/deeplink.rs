@@ -11,6 +11,8 @@ pub const DEDUP_WINDOW: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLinkAction {
     OpenApp,
+    OpenDashboard,
+    OpenCases,
     OpenRun(String),
 }
 
@@ -128,6 +130,12 @@ pub fn parse_deep_link_url(url: &Url) -> Option<DeepLinkAction> {
         (Some(host), "" | "/") if host.eq_ignore_ascii_case("open") => {
             Some(DeepLinkAction::OpenApp)
         }
+        (Some(host), "" | "/") if host.eq_ignore_ascii_case("dashboard") => {
+            Some(DeepLinkAction::OpenDashboard)
+        }
+        (Some(host), "" | "/") if host.eq_ignore_ascii_case("cases") => {
+            Some(DeepLinkAction::OpenCases)
+        }
         (Some(host), path) if host.eq_ignore_ascii_case("run") => {
             let stripped = path.strip_prefix('/')?;
             let id = stripped.strip_suffix('/').unwrap_or(stripped);
@@ -177,6 +185,16 @@ pub fn dispatch_action_now<R: Runtime>(app: &AppHandle<R>, action: DeepLinkActio
             lifecycle::open_run_in_window(&app_handle, &run_id);
             let _ = tray::refresh_recent_cases(&app_handle);
         }
+        DeepLinkAction::OpenDashboard => {
+            eprintln!("[alibai-desktop] deep-link opening dashboard");
+            lifecycle::open_dashboard_in_window(&app_handle, None, None);
+            let _ = tray::refresh_recent_cases(&app_handle);
+        }
+        DeepLinkAction::OpenCases => {
+            eprintln!("[alibai-desktop] deep-link opening cases");
+            lifecycle::open_cases_in_window(&app_handle);
+            let _ = tray::refresh_recent_cases(&app_handle);
+        }
         DeepLinkAction::OpenApp => {
             eprintln!("[alibai-desktop] deep-link opening app");
             lifecycle::show_and_focus_main_window(&app_handle);
@@ -218,6 +236,14 @@ mod tests {
                 "expected OpenApp for {raw:?}"
             );
         }
+        assert_eq!(
+            parse_deep_link_str("alibai://dashboard"),
+            Some(DeepLinkAction::OpenDashboard)
+        );
+        assert_eq!(
+            parse_deep_link_str("alibai://cases/"),
+            Some(DeepLinkAction::OpenCases)
+        );
     }
 
     #[test]

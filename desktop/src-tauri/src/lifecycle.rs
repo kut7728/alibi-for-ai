@@ -74,6 +74,71 @@ pub fn format_run_url(base_url: &Url, run_id: &str) -> Url {
     target
 }
 
+pub fn format_hash_url(base_url: &Url, fragment: &str) -> Url {
+    let mut target = base_url.clone();
+    target.set_fragment(Some(fragment));
+    target
+}
+
+pub fn resolve_hash_navigation_url(
+    current_url: Option<&Url>,
+    sidecar_base_url: &Url,
+    fragment: &str,
+) -> Url {
+    if let Some(current) = current_url {
+        if current.scheme() == sidecar_base_url.scheme()
+            && current.host_str() == sidecar_base_url.host_str()
+            && current.port_or_known_default() == sidecar_base_url.port_or_known_default()
+        {
+            return format_hash_url(current, fragment);
+        }
+    }
+    format_hash_url(sidecar_base_url, fragment)
+}
+
+pub fn open_hash_in_window<R: Runtime>(app: &AppHandle<R>, fragment: &str) {
+    let base_url = app
+        .state::<SidecarUrlState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let current = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .and_then(|window| window.url().ok());
+    if let Some(base) = base_url {
+        let target = resolve_hash_navigation_url(current.as_ref(), &base, fragment);
+        if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            let _ = window.navigate(target);
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        activate_macos_app();
+    } else {
+        show_and_focus_main_window(app);
+    }
+}
+
+pub fn open_dashboard_in_window<R: Runtime>(
+    app: &AppHandle<R>,
+    request_id: Option<&str>,
+    session_id: Option<&str>,
+) {
+    let fragment = match (request_id, session_id) {
+        (Some(req), Some(sel)) if !req.is_empty() && !sel.is_empty() => {
+            format!("dashboard/req/{req}?sel={sel}")
+        }
+        (Some(req), _) if !req.is_empty() => format!("dashboard/req/{req}"),
+        _ => "dashboard".to_owned(),
+    };
+    open_hash_in_window(app, &fragment);
+}
+
+pub fn open_cases_in_window<R: Runtime>(app: &AppHandle<R>) {
+    open_hash_in_window(app, "cases");
+}
+
 pub fn resolve_navigation_url(
     current_url: Option<&Url>,
     sidecar_base_url: &Url,
