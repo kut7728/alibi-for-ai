@@ -1,5 +1,6 @@
 mod cli_install;
 mod cli_updater;
+mod dashboard_open;
 mod deeplink;
 mod desktop_prefs;
 mod export;
@@ -15,8 +16,8 @@ use cli_install::{CliActionResult, CliInstallOptions, CliStatus, CliUninstallRes
 use cli_updater::CliUpdaterStatusSnapshot;
 use deeplink::DeepLinkState;
 use desktop_prefs::{
-    load_desktop_prefs, normalize_language, update_desktop_prefs, validate_runs_table_columns,
-    DesktopPrefs, RunsTableColumns,
+    load_desktop_prefs, normalize_language, normalize_start_view, update_desktop_prefs,
+    validate_runs_table_columns, DashboardNotificationPrefs, DesktopPrefs, RunsTableColumns,
 };
 use export::ExportState;
 use lifecycle::{
@@ -50,9 +51,13 @@ use watcher::RunsWatcherState;
 pub const AUTOSTART_CHANGED_EVENT: &str = "alibai://autostart-changed";
 pub const OPEN_SETTINGS_EVENT: &str = "alibai://open-settings";
 pub const ACCESSIBILITY_CHANGED_EVENT: &str = "alibai://accessibility-changed";
+pub const NAVIGATE_VIEW_EVENT: &str = "alibai://navigate-view";
 
 const APP_MENU_SETTINGS: &str = "app-settings";
 const APP_MENU_QUIT: &str = "app-quit";
+const VIEW_MENU_DASHBOARD: &str = "view-dashboard";
+const VIEW_MENU_CASES: &str = "view-cases";
+const VIEW_MENU_TARGETS: &str = "view-targets";
 
 pub(crate) struct SidecarUrlState(pub Mutex<Option<Url>>);
 pub(crate) struct DesktopSessionToken(pub String);
@@ -99,6 +104,8 @@ pub struct DesktopStateSnapshot {
     pub auto_check_updates: bool,
     pub language: Option<String>,
     pub runs_table_columns: Option<RunsTableColumns>,
+    pub default_start_view: String,
+    pub dashboard_notifications: DashboardNotificationPrefs,
     pub reduce_transparency: bool,
     pub desktop_session_token: String,
     pub pending_settings: Option<OpenSettingsPayload>,
@@ -117,6 +124,8 @@ fn build_desktop_state_snapshot(
         auto_check_updates: prefs.auto_check_updates,
         language: prefs.language.clone(),
         runs_table_columns: prefs.runs_table_columns.clone(),
+        default_start_view: prefs.effective_start_view().to_owned(),
+        dashboard_notifications: prefs.dashboard_notifications.clone(),
         reduce_transparency: macos_reduce_transparency(),
         desktop_session_token: app.state::<DesktopSessionToken>().0.clone(),
         pending_settings,
@@ -320,6 +329,90 @@ fn set_runs_table_columns(
         p.runs_table_columns = validated;
     })?;
     Ok(build_desktop_state_snapshot(&app, &prefs, None))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardPrefsUpdate {
+    default_start_view: Option<String>,
+    dashboard_notifications: Option<DashboardNotificationPrefs>,
+}
+
+#[tauri::command]
+fn set_dashboard_prefs(
+    window: WebviewWindow,
+    app: AppHandle,
+    prefs: DashboardPrefsUpdate,
+) -> Result<DesktopStateSnapshot, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let validated_start = match prefs.default_start_view {
+        Some(raw) => Some(
+            normalize_start_view(&raw)
+                .ok_or_else(|| format!("Unsupported start view '{raw}'. Expected 'dashboard' or 'cases'."))?
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let updated = update_desktop_prefs(|p| {
+        if let Some(view) = validated_start {
+            p.default_start_view = Some(view);
+        }
+        if let Some(notifs) = prefs.dashboard_notifications {
+            p.dashboard_notifications = notifs.sanitized();
+        }
+    })?;
+    Ok(build_desktop_state_snapshot(&app, &updated, None))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardAlertInput {
+    id: String,
+    category: String,
+    request_id: String,
+    session_id: String,
+    title: String,
+    subtitle: String,
+    body: String,
+}
+
+#[tauri::command]
+fn dispatch_dashboard_notification(
+    window: WebviewWindow,
+    app: AppHandle,
+    alert: DashboardAlertInput,
+) -> Result<bool, String> {
+    require_local_viewer_origin(&window, &app)?;
+    let prefs = load_desktop_prefs().dashboard_notifications;
+    if !prefs.enabled {
+        return Ok(false);
+    }
+    let allowed = match alert.category.as_str() {
+        "decision" => prefs.on_decision,
+        "completed" => prefs.on_completed,
+        "failure_or_stalled" => prefs.on_failure_or_stalled,
+        _ => false,
+    };
+    if !allowed {
+        return Ok(false);
+    }
+    if !notifications::is_safe_dashboard_nav_id(&alert.request_id) {
+        return Err("Invalid dashboard request ID.".to_owned());
+    }
+    let payload = notifications::DashboardNotificationPayload {
+        identifier: alert.id.chars().take(120).collect(),
+        request_id: alert.request_id,
+        session_id: if notifications::is_safe_dashboard_nav_id(&alert.session_id) {
+            alert.session_id
+        } else {
+            String::new()
+        },
+        title: alert.title.chars().take(80).collect(),
+        subtitle: alert.subtitle.chars().take(80).collect(),
+        body: alert.body.chars().take(160).collect(),
+    };
+    notifications::dispatch_dashboard_notification(&app, &payload);
+    Ok(true)
 }
 
 #[tauri::command]
@@ -701,6 +794,22 @@ fn setup_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .item(&PredefinedMenuItem::select_all(app, None)?)
         .build()?;
 
+    let view_dashboard_item = MenuItemBuilder::with_id(VIEW_MENU_DASHBOARD, "Dashboard")
+        .accelerator("CmdOrCtrl+1")
+        .build(app)?;
+    let view_cases_item = MenuItemBuilder::with_id(VIEW_MENU_CASES, "Case History")
+        .accelerator("CmdOrCtrl+2")
+        .build(app)?;
+    let view_targets_item = MenuItemBuilder::with_id(VIEW_MENU_TARGETS, "Test Targets")
+        .accelerator("CmdOrCtrl+3")
+        .build(app)?;
+
+    let view_submenu = SubmenuBuilder::new(app, "View")
+        .item(&view_dashboard_item)
+        .item(&view_cases_item)
+        .item(&view_targets_item)
+        .build()?;
+
     let window_submenu = SubmenuBuilder::new(app, "Window")
         .item(&PredefinedMenuItem::minimize(app, None)?)
         .item(&PredefinedMenuItem::close_window(app, None)?)
@@ -709,12 +818,25 @@ fn setup_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let menu = MenuBuilder::new(app)
         .item(&app_submenu)
         .item(&edit_submenu)
+        .item(&view_submenu)
         .item(&window_submenu)
         .build()?;
 
     app.set_menu(menu)?;
     app.on_menu_event(|app_handle, event| match event.id().as_ref() {
         APP_MENU_SETTINGS => open_settings_tab(app_handle, "general", false),
+        VIEW_MENU_DASHBOARD => {
+            lifecycle::show_and_focus_main_window(app_handle);
+            let _ = app_handle.emit_to(MAIN_WINDOW_LABEL, NAVIGATE_VIEW_EVENT, "dashboard");
+        }
+        VIEW_MENU_CASES => {
+            lifecycle::show_and_focus_main_window(app_handle);
+            let _ = app_handle.emit_to(MAIN_WINDOW_LABEL, NAVIGATE_VIEW_EVENT, "cases");
+        }
+        VIEW_MENU_TARGETS => {
+            lifecycle::show_and_focus_main_window(app_handle);
+            let _ = app_handle.emit_to(MAIN_WINDOW_LABEL, NAVIGATE_VIEW_EVENT, "targets");
+        }
         APP_MENU_QUIT => {
             request_app_quit(app_handle);
             app_handle.exit(0);
@@ -937,6 +1059,9 @@ pub fn run() {
             set_onboarding_state,
             set_desktop_language,
             set_runs_table_columns,
+            set_dashboard_prefs,
+            dispatch_dashboard_notification,
+            dashboard_open::open_dashboard_source,
             get_cli_status,
             install_cli_command,
             repair_cli_command,
@@ -1213,7 +1338,12 @@ mod origin_tests {
             );
         }
 
-        let combined_sources = format!("{}\n{}", include_str!("lib.rs"), include_str!("export.rs"));
+        let combined_sources = format!(
+            "{}\n{}\n{}",
+            include_str!("lib.rs"),
+            include_str!("export.rs"),
+            include_str!("dashboard_open.rs")
+        );
         for cmd in &app_commands {
             let fn_sig = format!("fn {cmd}(");
             let start = combined_sources

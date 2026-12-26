@@ -8,11 +8,66 @@ const DESKTOP_PREFS_FILE: &str = "desktop.json";
 
 pub const RUNS_COL_MIN_WIDTH: u32 = 100;
 pub const RUNS_COL_MAX_WIDTH: u32 = 2400;
+pub const STALLED_MIN_MINUTES: u32 = 1;
+pub const STALLED_MAX_MINUTES: u32 = 120;
+pub const DEFAULT_STALLED_MINUTES: u32 = 10;
 
 static PREFS_LOCK: Mutex<()> = Mutex::new(());
 
 fn default_auto_check_updates() -> bool {
     true
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_stalled_minutes() -> u32 {
+    DEFAULT_STALLED_MINUTES
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardNotificationPrefs {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub on_decision: bool,
+    #[serde(default = "default_true")]
+    pub on_completed: bool,
+    #[serde(default = "default_true")]
+    pub on_failure_or_stalled: bool,
+    #[serde(default = "default_stalled_minutes")]
+    pub stalled_minutes: u32,
+}
+
+impl Default for DashboardNotificationPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            on_decision: true,
+            on_completed: true,
+            on_failure_or_stalled: true,
+            stalled_minutes: DEFAULT_STALLED_MINUTES,
+        }
+    }
+}
+
+impl DashboardNotificationPrefs {
+    pub fn sanitized(mut self) -> Self {
+        if !(STALLED_MIN_MINUTES..=STALLED_MAX_MINUTES).contains(&self.stalled_minutes) {
+            self.stalled_minutes = DEFAULT_STALLED_MINUTES;
+        }
+        self
+    }
+}
+
+pub fn normalize_start_view(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dashboard" => Some("dashboard"),
+        "cases" => Some("cases"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +112,10 @@ pub struct DesktopPrefs {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs_table_columns: Option<RunsTableColumns>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_start_view: Option<String>,
+    #[serde(default)]
+    pub dashboard_notifications: DashboardNotificationPrefs,
 }
 
 impl Default for DesktopPrefs {
@@ -68,6 +127,8 @@ impl Default for DesktopPrefs {
             last_update_check_at: None,
             language: None,
             runs_table_columns: None,
+            default_start_view: None,
+            dashboard_notifications: DashboardNotificationPrefs::default(),
         }
     }
 }
@@ -75,6 +136,13 @@ impl Default for DesktopPrefs {
 impl DesktopPrefs {
     pub fn should_show_onboarding(&self) -> bool {
         !self.onboarding_completed && !self.onboarding_skipped
+    }
+
+    pub fn effective_start_view(&self) -> &'static str {
+        self.default_start_view
+            .as_deref()
+            .and_then(normalize_start_view)
+            .unwrap_or("dashboard")
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -86,6 +154,12 @@ impl DesktopPrefs {
         self.runs_table_columns = self
             .runs_table_columns
             .and_then(|cols| validate_runs_table_columns(&cols).ok());
+        self.default_start_view = self
+            .default_start_view
+            .as_deref()
+            .and_then(normalize_start_view)
+            .map(str::to_owned);
+        self.dashboard_notifications = self.dashboard_notifications.sanitized();
         self
     }
 }
@@ -311,6 +385,14 @@ mod tests {
                 title: 340,
                 branch: 280,
             }),
+            default_start_view: Some("cases".to_owned()),
+            dashboard_notifications: DashboardNotificationPrefs {
+                enabled: true,
+                on_decision: true,
+                on_completed: false,
+                on_failure_or_stalled: true,
+                stalled_minutes: 15,
+            },
         };
         save_desktop_prefs_to(&prefs_path, &updated).unwrap();
 
@@ -349,6 +431,8 @@ mod tests {
         assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.language, None);
         assert_eq!(loaded.runs_table_columns, None);
+        assert_eq!(loaded.effective_start_view(), "dashboard");
+        assert_eq!(loaded.dashboard_notifications, DashboardNotificationPrefs::default());
 
         // Invalid language / out-of-range column widths are sanitized without discarding other valid prefs
         let invalid_new = r#"{

@@ -7,6 +7,9 @@ use tauri::{AppHandle, Runtime};
 use tauri_plugin_notification::NotificationExt;
 
 pub const USER_INFO_RUN_ID_KEY: &str = "runId";
+pub const USER_INFO_KIND_KEY: &str = "kind";
+pub const USER_INFO_REQUEST_ID_KEY: &str = "requestId";
+pub const USER_INFO_SESSION_ID_KEY: &str = "sessionId";
 pub const DISABLE_OS_NOTIFICATIONS_ENV: &str = "ALIBAI_DESKTOP_DISABLE_OS_NOTIFICATIONS";
 
 const MAX_NOTIFICATION_PROJECT_CHARS: usize = 32;
@@ -84,6 +87,79 @@ pub fn extract_run_id_from_extra(extra: &HashMap<String, Value>) -> Option<Strin
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardNotificationPayload {
+    pub identifier: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationClickTarget {
+    Run(String),
+    Dashboard {
+        request_id: String,
+        session_id: Option<String>,
+    },
+}
+
+pub fn is_safe_dashboard_nav_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 160
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+        })
+}
+
+pub fn extract_click_target_from_extra(
+    extra: &HashMap<String, Value>,
+) -> Option<NotificationClickTarget> {
+    if extra.get(USER_INFO_KIND_KEY).and_then(Value::as_str) == Some("dashboard") {
+        let req = extra.get(USER_INFO_REQUEST_ID_KEY)?.as_str()?;
+        if !is_safe_dashboard_nav_id(req) {
+            return None;
+        }
+        let session = extra
+            .get(USER_INFO_SESSION_ID_KEY)
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_dashboard_nav_id(s))
+            .map(str::to_owned);
+        return Some(NotificationClickTarget::Dashboard {
+            request_id: req.to_owned(),
+            session_id: session,
+        });
+    }
+    extract_run_id_from_extra(extra).map(NotificationClickTarget::Run)
+}
+
+pub fn handle_dashboard_notification_click<R: Runtime>(
+    app: &AppHandle<R>,
+    request_id: &str,
+    session_id: Option<&str>,
+) {
+    if !is_safe_dashboard_nav_id(request_id) {
+        return;
+    }
+    let clean_session = session_id
+        .filter(|s| is_safe_dashboard_nav_id(s))
+        .map(str::to_owned);
+    eprintln!(
+        "[alibai-desktop] dashboard notification clicked: request_id={request_id}"
+    );
+    let app_handle = app.clone();
+    let req_owned = request_id.to_owned();
+    let _ = app.run_on_main_thread(move || {
+        lifecycle::open_dashboard_in_window(
+            &app_handle,
+            Some(&req_owned),
+            clean_session.as_deref(),
+        );
+    });
+}
+
 pub fn handle_notification_click<R: Runtime>(app: &AppHandle<R>, run_id: &str) {
     if !is_valid_run_id(run_id) {
         return;
@@ -99,7 +175,12 @@ pub fn handle_notification_click<R: Runtime>(app: &AppHandle<R>, run_id: &str) {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::{handle_notification_click, NotificationPayload, USER_INFO_RUN_ID_KEY};
+    use super::{
+        handle_dashboard_notification_click, handle_notification_click, is_safe_dashboard_nav_id,
+        DashboardNotificationPayload, NotificationClickTarget, NotificationPayload,
+        USER_INFO_KIND_KEY, USER_INFO_REQUEST_ID_KEY, USER_INFO_RUN_ID_KEY,
+        USER_INFO_SESSION_ID_KEY,
+    };
     use crate::tray::is_valid_run_id;
     use block2::{DynBlock, RcBlock};
     use objc2::rc::Retained;
@@ -142,6 +223,48 @@ mod macos {
         let dict = NSDictionary::<NSString, NSString>::from_slices(&[&*key], &[&*value]);
         // SAFETY: NSDictionary<NSString, NSString> is layout-identical to untyped NSDictionary<AnyObject, AnyObject>.
         unsafe { Retained::cast_unchecked(dict) }
+    }
+
+    pub fn build_dashboard_user_info(request_id: &str, session_id: &str) -> Retained<NSDictionary> {
+        let k_kind = NSString::from_str(USER_INFO_KIND_KEY);
+        let v_kind = NSString::from_str("dashboard");
+        let k_req = NSString::from_str(USER_INFO_REQUEST_ID_KEY);
+        let v_req = NSString::from_str(request_id);
+        let k_sess = NSString::from_str(USER_INFO_SESSION_ID_KEY);
+        let v_sess = NSString::from_str(session_id);
+        let dict = NSDictionary::<NSString, NSString>::from_slices(
+            &[&*k_kind, &*k_req, &*k_sess],
+            &[&*v_kind, &*v_req, &*v_sess],
+        );
+        // SAFETY: NSDictionary<NSString, NSString> is layout-identical to untyped NSDictionary<AnyObject, AnyObject>.
+        unsafe { Retained::cast_unchecked(dict) }
+    }
+
+    fn read_ns_string_key(user_info: &NSDictionary, key_name: &str) -> Option<String> {
+        let key = NSString::from_str(key_name);
+        // SAFETY: NSString is an Objective-C object valid as an NSDictionary key.
+        let key_obj: &AnyObject = unsafe { &*(Retained::as_ptr(&key) as *const AnyObject) };
+        let value = user_info.objectForKey(key_obj)?;
+        let ns_string = value.downcast::<NSString>().ok()?;
+        Some(ns_string.to_string())
+    }
+
+    pub fn extract_click_target_from_user_info(
+        user_info: &NSDictionary,
+    ) -> Option<NotificationClickTarget> {
+        if read_ns_string_key(user_info, USER_INFO_KIND_KEY).as_deref() == Some("dashboard") {
+            let req = read_ns_string_key(user_info, USER_INFO_REQUEST_ID_KEY)?;
+            if !is_safe_dashboard_nav_id(&req) {
+                return None;
+            }
+            let sess = read_ns_string_key(user_info, USER_INFO_SESSION_ID_KEY)
+                .filter(|s| is_safe_dashboard_nav_id(s));
+            return Some(NotificationClickTarget::Dashboard {
+                request_id: req,
+                session_id: sess,
+            });
+        }
+        extract_run_id_from_user_info(user_info).map(NotificationClickTarget::Run)
     }
 
     pub fn extract_run_id_from_user_info(user_info: &NSDictionary) -> Option<String> {
@@ -188,13 +311,27 @@ mod macos {
                 completion_handler: &DynBlock<dyn Fn()>,
             ) {
                 let user_info = response.notification().request().content().userInfo();
-                if let Some(run_id) = extract_run_id_from_user_info(&user_info) {
+                if let Some(target) = extract_click_target_from_user_info(&user_info) {
                     let app = app_handle_slot()
                         .lock()
                         .ok()
                         .and_then(|guard| guard.clone());
                     if let Some(app_handle) = app {
-                        handle_notification_click(&app_handle, &run_id);
+                        match target {
+                            NotificationClickTarget::Run(run_id) => {
+                                handle_notification_click(&app_handle, &run_id);
+                            }
+                            NotificationClickTarget::Dashboard {
+                                request_id,
+                                session_id,
+                            } => {
+                                handle_dashboard_notification_click(
+                                    &app_handle,
+                                    &request_id,
+                                    session_id.as_deref(),
+                                );
+                            }
+                        }
                     }
                 }
                 completion_handler.call(());
@@ -304,6 +441,47 @@ mod macos {
         center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
         true
     }
+
+    pub fn deliver_dashboard(payload: &DashboardNotificationPayload) -> bool {
+        if !is_running_in_app_bundle() {
+            return false;
+        }
+
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(&payload.title));
+        content.setSubtitle(&NSString::from_str(&payload.subtitle));
+        content.setBody(&NSString::from_str(&payload.body));
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+
+        let user_info = build_dashboard_user_info(&payload.request_id, &payload.session_id);
+        // SAFETY: `user_info` contains NSString keys and NSString values (property-list types).
+        unsafe {
+            content.setUserInfo(&user_info);
+        }
+
+        let identifier = NSString::from_str(&payload.identifier);
+        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+            &identifier,
+            &content,
+            None,
+        );
+
+        let req_id_for_log = payload.request_id.clone();
+        let completion = RcBlock::new(move |error: *mut NSError| {
+            if !error.is_null() {
+                // SAFETY: Non-null NSError pointer provided by UserNotifications completion handler.
+                let err = unsafe { &*error };
+                eprintln!(
+                    "[alibai-desktop] failed to deliver dashboard notification for request_id={req_id_for_log}: {}",
+                    err.localizedDescription()
+                );
+            }
+        });
+
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
+        true
+    }
 }
 
 #[derive(Default)]
@@ -318,8 +496,22 @@ pub fn setup_notifications(app: &AppHandle) {
     let app_for_plugin = app.clone();
     let _ = app.notification().on_action(move |action| {
         if let Some(notification) = action.notification() {
-            if let Some(run_id) = extract_run_id_from_extra(notification.extra()) {
-                handle_notification_click(&app_for_plugin, &run_id);
+            if let Some(target) = extract_click_target_from_extra(notification.extra()) {
+                match target {
+                    NotificationClickTarget::Run(run_id) => {
+                        handle_notification_click(&app_for_plugin, &run_id);
+                    }
+                    NotificationClickTarget::Dashboard {
+                        request_id,
+                        session_id,
+                    } => {
+                        handle_dashboard_notification_click(
+                            &app_for_plugin,
+                            &request_id,
+                            session_id.as_deref(),
+                        );
+                    }
+                }
             }
         }
     });
@@ -337,6 +529,47 @@ pub fn setup_notifications(app: &AppHandle) {
             if let Ok(mut guard) = app.state::<NotificationState>().delegate.lock() {
                 *guard = Some(retained);
             }
+        }
+    }
+}
+
+pub fn dispatch_dashboard_notification<R: Runtime>(
+    app: &AppHandle<R>,
+    payload: &DashboardNotificationPayload,
+) {
+    eprintln!(
+        "[alibai-desktop] dashboard notification: id={} request_id={} title={:?} subtitle={:?}",
+        payload.identifier, payload.request_id, payload.title, payload.subtitle
+    );
+
+    if os_notifications_disabled() {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if macos::deliver_dashboard(payload) {
+            return;
+        }
+        let _ = app;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let body = format!("{} — {}", payload.subtitle, payload.body);
+        if let Err(err) = app
+            .notification()
+            .builder()
+            .title(&payload.title)
+            .body(&body)
+            .extra(USER_INFO_KIND_KEY, "dashboard")
+            .extra(USER_INFO_REQUEST_ID_KEY, payload.request_id.as_str())
+            .extra(USER_INFO_SESSION_ID_KEY, payload.session_id.as_str())
+            .show()
+        {
+            eprintln!(
+                "[alibai-desktop] failed to deliver dashboard notification: {err}"
+            );
         }
     }
 }
@@ -473,5 +706,14 @@ mod tests {
 
         // Cargo test executable is unbundled, so is_running_in_app_bundle must return false safely.
         assert!(!macos::is_running_in_app_bundle());
+
+        let dash_dict = macos::build_dashboard_user_info("req-item-1234", "codex:thr_99");
+        assert_eq!(
+            macos::extract_click_target_from_user_info(&dash_dict),
+            Some(NotificationClickTarget::Dashboard {
+                request_id: "req-item-1234".to_owned(),
+                session_id: Some("codex:thr_99".to_owned()),
+            })
+        );
     }
 }

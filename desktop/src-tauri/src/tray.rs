@@ -17,6 +17,8 @@ pub const MENU_RECENT_HEADER: &str = "recent-header";
 pub const MENU_RECENT_EMPTY: &str = "recent-empty";
 pub const MENU_RECENT_PREFIX: &str = "recent-case:";
 pub const MENU_OPEN_ALIBAI: &str = "open-alibai";
+pub const MENU_OPEN_DASHBOARD: &str = "open-dashboard";
+pub const MENU_OPEN_CASES: &str = "open-cases";
 pub const MENU_SETTINGS: &str = "open-settings";
 pub const MENU_LAUNCH_AT_LOGIN: &str = "launch-at-login";
 pub const MENU_INSTALL_CLI: &str = "install-cli";
@@ -324,6 +326,10 @@ fn build_menu<R: Runtime>(
         }
     }
 
+    let open_dashboard_item =
+        MenuItemBuilder::with_id(MENU_OPEN_DASHBOARD, "Open Dashboard").build(app)?;
+    let open_cases_item =
+        MenuItemBuilder::with_id(MENU_OPEN_CASES, "Open Case History").build(app)?;
     let open_item = MenuItemBuilder::with_id(MENU_OPEN_ALIBAI, "Open Alibai").build(app)?;
     let settings_item = MenuItemBuilder::with_id(MENU_SETTINGS, "Settings...").build(app)?;
     let autostart_item = CheckMenuItemBuilder::with_id(MENU_LAUNCH_AT_LOGIN, "Launch at Login")
@@ -338,6 +344,8 @@ fn build_menu<R: Runtime>(
 
     builder
         .separator()
+        .item(&open_dashboard_item)
+        .item(&open_cases_item)
         .item(&open_item)
         .item(&settings_item)
         .item(&autostart_item)
@@ -430,6 +438,16 @@ fn refresh_tray_menu<R: Runtime>(
 }
 
 fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
+    if menu_id == MENU_OPEN_DASHBOARD {
+        lifecycle::open_dashboard_in_window(app, None, None);
+        return;
+    }
+
+    if menu_id == MENU_OPEN_CASES {
+        lifecycle::open_cases_in_window(app);
+        return;
+    }
+
     if menu_id == MENU_OPEN_ALIBAI {
         lifecycle::show_and_focus_main_window(app);
         return;

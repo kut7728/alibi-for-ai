@@ -305,6 +305,12 @@ pub fn resolve_ready_target(
         Some(DeepLinkAction::OpenRun(run_id)) => {
             (lifecycle::format_run_url(base_url, &run_id), true)
         }
+        Some(DeepLinkAction::OpenDashboard) => {
+            (lifecycle::format_hash_url(base_url, "dashboard"), true)
+        }
+        Some(DeepLinkAction::OpenCases) => {
+            (lifecycle::format_hash_url(base_url, "cases"), true)
+        }
         Some(DeepLinkAction::OpenApp) => (base_url.clone(), true),
         None => (base_url.clone(), false),
     }
