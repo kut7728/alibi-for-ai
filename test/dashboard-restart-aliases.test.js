@@ -1565,3 +1565,611 @@ test("P2 Fix 3 (Node + Bun + clean real child viewer): first unmatched 404 reset
 
   await proc.stop();
 });
+
+test("P2-1 (real child viewer restart): polluted legacy requestAliasGroups with independent former-child never hijacks merge, and unconfirmed legacy data refuses to guess", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-p2-1-indep-child-"));
+  const dataDir = join(root, "data");
+  const configDir = join(root, "config");
+  const stateFile = join(root, "state.json");
+  await Promise.all([
+    mkdir(join(dataDir, "dashboard"), { recursive: true }),
+    mkdir(configDir, { recursive: true }),
+  ]);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const token = randomBytes(32).toString("hex");
+  const scriptPath = await writeChildViewerScript(root);
+  const nowIso = "2026-12-26T07:00:00.000Z";
+  const ovPath = join(dataDir, "dashboard", "overrides.json");
+
+  // Collector state: wrapper `orca:t_root_w` is absent; BOTH `codex:t_root_c` and former child `codex:t_child`
+  // appear as INDEPENDENT cards (no isSubagent, no parentNativeId, not detached!).
+  await writeFile(
+    stateFile,
+    JSON.stringify({
+      orcaSessions: [],
+      codexSessions: [
+        {
+          id: "codex:s_src",
+          app: "codex",
+          surface: "cli",
+          nativeId: "s_src",
+          title: "Merged Source",
+          role: "Codex",
+          nowWork: "Source work",
+          detailSummary: "Source work",
+          status: "running",
+          repo: "repo-src",
+          repoKey: "org/repo-src",
+          branch: "feat/src",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          evidence: "codex:s_src",
+        },
+        {
+          id: "codex:t_child",
+          app: "codex",
+          surface: "cli",
+          nativeId: "t_child",
+          title: "Former Child Now Independent",
+          role: "Codex",
+          nowWork: "Independent child work",
+          detailSummary: "Independent child work",
+          status: "running",
+          repo: "repo-child",
+          repoKey: "org/repo-child",
+          branch: "feat/child",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          evidence: "codex:t_child",
+        },
+        {
+          id: "codex:t_root_c",
+          app: "codex",
+          surface: "cli",
+          nativeId: "t_root_c",
+          title: "Original Root Target",
+          role: "Codex",
+          nowWork: "Root work",
+          detailSummary: "Root work",
+          status: "running",
+          repo: "repo-root",
+          repoKey: "org/repo-root",
+          branch: "feat/root",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          evidence: "codex:t_root_c",
+        },
+      ],
+      claudeSessions: [],
+    }),
+  );
+
+  // Case A: Polluted requestAliasGroups with child ID FIRST, plus confirmed root identity (`aliasGroups` or `mergeTargetSessions`)
+  await writeFile(
+    ovPath,
+    JSON.stringify({
+      version: 1,
+      merges: { "codex:s_src": "req-orca-t_root_w" },
+      detaches: [],
+      customSubtasks: {},
+      aliasGroups: [["codex:t_root_c", "orca:t_root_w"]],
+      requestAliasGroups: [["req-codex-t_child", "req-orca-t_root_w", "req-codex-t_root_c"]],
+    }),
+  );
+
+  let proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+  t.after(() => proc.stop());
+  const snapA = await (
+    await fetch(`${proc.url}api/dashboard/snapshot?force=1`, { headers: { "X-Alibai-Desktop-Token": token } })
+  ).json();
+  const rootCardA = snapA.requests.find((r) => r.id === "req-codex-t_root_c");
+  const childCardA = snapA.requests.find((r) => r.id === "req-codex-t_child");
+  assert.ok(rootCardA);
+  assert.ok(childCardA);
+  assert.deepEqual(
+    rootCardA.activeSessions.map((s) => s.id).sort(),
+    ["codex:s_src", "codex:t_root_c"],
+    "Confirmed root identity must route merge to original root card even when former child is independent",
+  );
+  assert.deepEqual(childCardA.activeSessions.map((s) => s.id), ["codex:t_child"]);
+  await proc.stop();
+
+  // Case B: Ambiguous/unconfirmed legacy file (ONLY polluted requestAliasGroups, NO mergeTargetSessions, NO aliasGroups for t_root)
+  const unconfirmedRaw = `${JSON.stringify(
+    {
+      version: 1,
+      merges: { "codex:s_src": "req-orca-t_root_w", "other:keep": "req-other-keep" },
+      detaches: [],
+      customSubtasks: {},
+      requestAliasGroups: [["req-codex-t_child", "req-orca-t_root_w", "req-codex-t_root_c"]],
+    },
+    null,
+    2,
+  )}\n`;
+  await writeFile(ovPath, unconfirmedRaw, "utf8");
+
+  proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+  const snapB = await (
+    await fetch(`${proc.url}api/dashboard/snapshot?force=1`, { headers: { "X-Alibai-Desktop-Token": token } })
+  ).json();
+  const childCardB = snapB.requests.find((r) => r.id === "req-codex-t_child");
+  const rootCardB = snapB.requests.find((r) => r.id === "req-codex-t_root_c");
+  assert.deepEqual(
+    childCardB.activeSessions.map((s) => s.id),
+    ["codex:t_child"],
+    "Unconfirmed polluted legacy requestAliasGroups must NEVER hijack independent former-child card by array order",
+  );
+  assert.deepEqual(rootCardB.activeSessions.map((s) => s.id), ["codex:t_root_c"]);
+  const fallbackCardB = snapB.requests.find((r) => r.id === "req-orca-t_root_w");
+  assert.ok(fallbackCardB, "Source stays in safe isolated fallback card when target root identity is unconfirmed");
+  assert.deepEqual(fallbackCardB.activeSessions.map((s) => s.id), ["codex:s_src"]);
+  await proc.stop();
+
+  // Original disk settings must remain preserved intact
+  const diskAfterB = JSON.parse(await readFile(ovPath, "utf8"));
+  assert.equal(diskAfterB.merges["codex:s_src"], "req-orca-t_root_w");
+  assert.equal(diskAfterB.merges["other:keep"], "req-other-keep");
+});
+
+test("P2-2 (real child viewer restart + Chromium CDP): merging into an explicitly detached target card survives target wrapper loss and restart", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-p2-2-detached-target-"));
+  const dataDir = join(root, "data");
+  const configDir = join(root, "config");
+  const stateFile = join(root, "state.json");
+  await Promise.all([
+    mkdir(join(dataDir, "dashboard"), { recursive: true }),
+    mkdir(configDir, { recursive: true }),
+  ]);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const token = randomBytes(32).toString("hex");
+  const scriptPath = await writeChildViewerScript(root);
+  const nowIso = "2026-12-26T07:10:00.000Z";
+  const ovPath = join(dataDir, "dashboard", "overrides.json");
+
+  const writeDetachedTargetState = async ({ tgtWrapped }) => {
+    await writeFile(
+      stateFile,
+      JSON.stringify({
+        orcaSessions: tgtWrapped
+          ? [
+              {
+                id: "orca:det_tgt_w",
+                app: "codex",
+                surface: "orca",
+                nativeId: "det_tgt_c",
+                orcaSessionId: "det_tgt_w",
+                providerHandles: [{ provider: "codex", nativeId: "det_tgt_c" }],
+                title: "Detached Target Root",
+                role: "개발봇",
+                nowWork: "Target work",
+                detailSummary: "Target work",
+                status: "running",
+                repo: "repo-det-tgt",
+                repoKey: "org/repo-det-tgt",
+                branch: "feat/det-tgt",
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                evidence: "orca:det_tgt_w",
+              },
+            ]
+          : [],
+        codexSessions: [
+          {
+            id: "codex:det_tgt_c",
+            app: "codex",
+            surface: "cli",
+            nativeId: "det_tgt_c",
+            title: "Detached Target Root",
+            role: "Codex",
+            nowWork: "Target work",
+            detailSummary: "Target work",
+            status: "running",
+            repo: "repo-det-tgt",
+            repoKey: "org/repo-det-tgt",
+            branch: "feat/det-tgt",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            evidence: "codex:det_tgt_c",
+          },
+          {
+            id: "codex:det_src",
+            app: "codex",
+            surface: "cli",
+            nativeId: "det_src",
+            title: "Source Merged Into Detached Target",
+            role: "Codex",
+            nowWork: "Source work",
+            detailSummary: "Source work",
+            status: "running",
+            repo: "repo-det-src",
+            repoKey: "org/repo-det-src",
+            branch: "feat/det-src",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            evidence: "codex:det_src",
+          },
+        ],
+        claudeSessions: [],
+      }),
+    );
+  };
+
+  // Process 1: Explicitly detach target root `orca:det_tgt_w`, then merge `codex:det_src` into that detached card!
+  await writeDetachedTargetState({ tgtWrapped: true });
+  let proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+  t.after(() => proc.stop());
+
+  // Explicitly detach target root
+  const detachRes = await fetch(`${proc.url}api/dashboard/overrides`, {
+    method: "POST",
+    headers: {
+      "X-Alibai-Desktop-Token": token,
+      Origin: new URL(proc.url).origin,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ action: "detach", sessionKey: "orca:det_tgt_w" }),
+  });
+  assert.equal(detachRes.status, 200);
+
+  if (chromium && process.platform !== "win32") {
+    const { send, sessionId, evaluate } = await connectChromium(t, root, token);
+    await send("Page.navigate", { url: proc.url }, sessionId);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const tick = () => {
+        if (document.querySelector('[data-session-id="codex:det_src"]') && document.querySelector('[data-session-id="orca:det_tgt_w"]')) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for detached target & source cards"));
+        setTimeout(tick, 50);
+      };
+      tick();
+    })`);
+    // Normal UI merge of `codex:det_src` into the detached target card `Detached Target Root`
+    await evaluate(`document.querySelector('[data-session-id="codex:det_src"]').click()`);
+    await evaluate(`
+      const sel = document.querySelector("#select-merge-target");
+      const opt = [...sel.options].find((o) => o.textContent.includes("Detached Target Root"));
+      sel.value = opt.value;
+      document.querySelector("#btn-merge-other").click();
+    `);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const tick = () => {
+        const card = [...document.querySelectorAll("#workbench article.req-block")].find((el) => el.textContent.includes("Detached Target Root"));
+        if (card && card.querySelector('[data-session-id="codex:det_src"]') && card.querySelector('[data-session-id="orca:det_tgt_w"]')) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for UI merge into detached target"));
+        setTimeout(tick, 50);
+      };
+      tick();
+    })`);
+    await proc.stop();
+
+    // Verify mergeTargetSessions persisted confirmed root identity
+    const ovPersisted = JSON.parse(await readFile(ovPath, "utf8"));
+    assert.deepEqual(ovPersisted.mergeTargetSessions["req-orca-det_tgt_w"], ["codex:det_tgt_c", "orca:det_tgt_w"]);
+
+    // Process 2: Target wrapper disappears -> REAL VIEWER RESTART -> BOTH stay together on the detached target card in API & Chromium!
+    await writeDetachedTargetState({ tgtWrapped: false });
+    proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+    const snapRestarted = await (
+      await fetch(`${proc.url}api/dashboard/snapshot?force=1`, { headers: { "X-Alibai-Desktop-Token": token } })
+    ).json();
+    assert.equal(snapRestarted.requests.length, 1, "Source merged into detached target MUST stay on 1 card after wrapper loss + restart");
+    assert.deepEqual(
+      snapRestarted.requests[0].activeSessions.map((s) => s.id).sort(),
+      ["codex:det_src", "codex:det_tgt_c"],
+    );
+
+    await send("Page.navigate", { url: proc.url }, sessionId);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const tick = () => {
+        const cards = [...document.querySelectorAll("#workbench article.req-block")];
+        const card = cards.find((el) => el.textContent.includes("Detached Target Root"));
+        if (cards.length === 1 && card && card.querySelector('[data-session-id="codex:det_src"]') && card.querySelector('[data-session-id="codex:det_tgt_c"]')) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for restarted single detached card in Chromium"));
+        setTimeout(tick, 50);
+      };
+      tick();
+    })`);
+    await proc.stop();
+  } else {
+    // Non-Chromium fallback: exercise via HTTP API directly
+    const mergeRes = await fetch(`${proc.url}api/dashboard/overrides`, {
+      method: "POST",
+      headers: {
+        "X-Alibai-Desktop-Token": token,
+        Origin: new URL(proc.url).origin,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ action: "merge", sessionKey: "codex:det_src", targetRequestId: "req-orca-det_tgt_w" }),
+    });
+    assert.equal(mergeRes.status, 200);
+    await proc.stop();
+
+    await writeDetachedTargetState({ tgtWrapped: false });
+    proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+    const snapRestarted = await (
+      await fetch(`${proc.url}api/dashboard/snapshot?force=1`, { headers: { "X-Alibai-Desktop-Token": token } })
+    ).json();
+    assert.equal(snapRestarted.requests.length, 1);
+    assert.deepEqual(
+      snapRestarted.requests[0].activeSessions.map((s) => s.id).sort(),
+      ["codex:det_src", "codex:det_tgt_c"],
+    );
+    await proc.stop();
+  }
+});
+
+test("P3 (Node + Bun + Chromium UI): reset never reuses stale in-flight GET/backfill snapshot and UI ignores late stale GET responses", async (t) => {
+  const { DashboardService } = require(join(REPO_ROOT, "dist", "dashboard", "service.js"));
+  const { saveOverrides, loadOverrides, dashboardOverridesPath } = require(join(REPO_ROOT, "dist", "dashboard", "storage.js"));
+
+  const nowIso = "2026-12-26T07:20:00.000Z";
+  const make = (id) => ({
+    id: `codex:${id}`,
+    nativeId: id,
+    app: "codex",
+    surface: "cli",
+    title: `Task ${id}`,
+    role: "Codex",
+    nowWork: `Work ${id}`,
+    detailSummary: `Work ${id}`,
+    status: "running",
+    waitEvidence: "none",
+    evidence: "fixture",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    repoKey: `test/${id}`,
+    branch: "main",
+  });
+  const wrap = (s) => ({
+    ...s,
+    id: `orca:${s.nativeId}`,
+    surface: "orca",
+    orcaSessionId: s.nativeId,
+    providerHandles: [{ provider: "codex", nativeId: s.nativeId }],
+  });
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  // Part A-1: Overlapping slow GET (collector paused after reading pre-reset overrides.json) vs reset
+  {
+    const root = await mkdtemp(join(tmpdir(), "alibai-p3-overlap-get-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const env = { ALIBAI_DATA_DIR: root };
+
+    const x = make("x");
+    const tgt = make("target");
+    await saveOverrides(
+      {
+        version: 1,
+        merges: { "codex:x": "req-codex-target" },
+        detaches: [],
+        customSubtasks: {},
+      },
+      env,
+    );
+
+    const getEntered = deferred();
+    const releaseGet = deferred();
+    let blockNext = false;
+
+    const svc = new DashboardService({
+      env,
+      cacheTtlMs: 60_000,
+      collectors: [
+        async () => {
+          if (blockNext) {
+            blockNext = false;
+            getEntered.resolve();
+            await releaseGet.promise;
+          }
+          return { app: "codex", sessions: [x, tgt], detected: true, readMode: "ro", durationMs: 1 };
+        },
+      ],
+    });
+
+    // Warm cache with merged state
+    const initial = (await svc.getSnapshot({ force: true })).snapshot;
+    assert.equal(initial.requests.length, 1);
+
+    // Start overlapping slow GET that has ALREADY read stale overrides.json
+    blockNext = true;
+    const slowGetPromise = svc.getSnapshot({ force: true });
+    await getEntered.promise;
+
+    // Now run reset while slow GET is still in flight!
+    const resetRes = await svc.applyOverride({ action: "reset", sessionKey: "codex:x" });
+    assert.equal(resetRes.ok, true);
+    assert.equal(
+      resetRes.snapshot.requests.length,
+      2,
+      "reset response MUST NOT reuse stale in-flight GET snapshot",
+    );
+
+    // Release slow GET and confirm cached snapshot is NOT overwritten with stale merged state!
+    releaseGet.resolve();
+    await slowGetPromise;
+    const cachedAfter = (await svc.getSnapshot()).snapshot;
+    assert.equal(cachedAfter.requests.length, 2, "late slow GET MUST NOT overwrite newer post-reset cache");
+  }
+
+  // Part A-2: Overlapping background backfill rename vs reset (ensuring reset response is immediately clean)
+  {
+    const root = await mkdtemp(join(tmpdir(), "alibai-p3-overlap-backfill-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const env = { ALIBAI_DATA_DIR: root };
+    const file = dashboardOverridesPath(env);
+
+    const x = make("x");
+    const y = make("y");
+    const tgt = make("target");
+    let input = [x, y, tgt, wrap(x)];
+    const svc = new DashboardService({
+      env,
+      cacheTtlMs: 60_000,
+      collectors: [async () => ({ app: "orca", sessions: input, detected: true, readMode: "ro", durationMs: 1 })],
+    });
+
+    await saveOverrides(
+      {
+        version: 1,
+        merges: { "orca:x": "req-codex-target", "orca:y": "req-codex-target" },
+        detaches: [],
+        customSubtasks: {},
+        aliasGroups: [["codex:x", "orca:x"]],
+      },
+      env,
+    );
+    await svc.getSnapshot({ force: true });
+    input = [x, y, tgt, wrap(x), wrap(y)];
+
+    const realRename = fsp.rename;
+    const backfillPaused = deferred();
+    const releaseBackfill = deferred();
+    let pausedOnce = false;
+    fsp.rename = async (from, to) => {
+      if (to === file && !pausedOnce) {
+        const body = JSON.parse(readFileSync(from, "utf8"));
+        if ((body.aliasGroups ?? []).some((g) => g.includes("orca:y")) && body.merges["orca:x"]) {
+          pausedOnce = true;
+          backfillPaused.resolve();
+          await releaseBackfill.promise;
+        }
+      }
+      return realRename(from, to);
+    };
+
+    try {
+      const backfillGet = svc.getSnapshot({ force: true });
+      await backfillPaused.promise;
+      const resetPromise = svc.applyOverride({ action: "reset", sessionKey: "codex:x" });
+      releaseBackfill.resolve();
+      const [resetRes] = await Promise.all([resetPromise, backfillGet]);
+      assert.equal(resetRes.ok, true);
+      // Target card has only `target` + `orca:y`; `orca:x` is separated into its own card (2 cards total)!
+      assert.equal(resetRes.snapshot.requests.length, 2, "reset response during backfill MUST immediately reflect deletion");
+      const tgtCard = resetRes.snapshot.requests.find((r) => r.id === "req-codex-target");
+      assert.equal(tgtCard.activeSessions.some((s) => s.id === "orca:x"), false);
+      const cached = (await svc.getSnapshot()).snapshot;
+      assert.equal(cached.requests.length, 2);
+      const finalOv = await loadOverrides(env);
+      assert.equal(finalOv.merges["orca:x"], undefined);
+      assert.equal((finalOv.aliasGroups ?? []).some((g) => g.includes("orca:y")), true);
+    } finally {
+      fsp.rename = realRename;
+    }
+  }
+
+  // Part B: Chromium UI sequence guard — late stale GET arriving AFTER postOverride never reverts DOM
+  if (chromium && process.platform !== "win32") {
+    const root = await mkdtemp(join(tmpdir(), "alibai-p3-ui-seq-"));
+    const dataDir = join(root, "data");
+    const configDir = join(root, "config");
+    const stateFile = join(root, "state.json");
+    await Promise.all([
+      mkdir(join(dataDir, "dashboard"), { recursive: true }),
+      mkdir(configDir, { recursive: true }),
+    ]);
+    t.after(() => rm(root, { recursive: true, force: true }));
+
+    const token = randomBytes(32).toString("hex");
+    const scriptPath = await writeChildViewerScript(root);
+    await writeFile(
+      join(dataDir, "dashboard", "overrides.json"),
+      JSON.stringify({
+        version: 1,
+        merges: { "codex:ui_x": "req-codex-ui_tgt" },
+        detaches: [],
+        customSubtasks: {},
+      }),
+    );
+    await writeFile(
+      stateFile,
+      JSON.stringify({
+        orcaSessions: [],
+        codexSessions: [make("ui_x"), make("ui_tgt")],
+        claudeSessions: [],
+      }),
+    );
+
+    const proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+    t.after(() => proc.stop());
+
+    const { send, sessionId, evaluate } = await connectChromium(t, root, token);
+    await send("Page.navigate", { url: proc.url }, sessionId);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const tick = () => {
+        const cards = document.querySelectorAll("#workbench article.req-block");
+        if (cards.length === 1 && document.querySelector('[data-session-id="codex:ui_x"]')) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for merged card"));
+        setTimeout(tick, 50);
+      };
+      tick();
+    })`);
+
+    // Wrap fetch so the NEXT GET /api/dashboard/snapshot stays pending until released (returning stale 1-card snapshot)
+    await evaluate(`(() => {
+      const origFetch = window.fetch.bind(window);
+      window.__holdNextGet = true;
+      window.__releaseHeldGet = null;
+      window.__heldGetSettled = false;
+      window.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input?.url || "";
+        if (window.__holdNextGet && url.includes("api/dashboard/snapshot")) {
+          window.__holdNextGet = false;
+          const resp = await origFetch(input, init);
+          const staleText = await resp.text();
+          await new Promise((r) => { window.__releaseHeldGet = r; });
+          window.__heldGetSettled = true;
+          return new Response(staleText, { status: 200, headers: { "Content-Type": "application/json", ETag: '"stale-get"' } });
+        }
+        return origFetch(input, init);
+      };
+    })()`);
+
+    // Start slow GET (captures stale 1-card snapshot and pauses)
+    await evaluate(`void window.AlibaiDashboard.refresh()`);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 5000;
+      const tick = () => {
+        if (typeof window.__releaseHeldGet === "function") return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Timed out waiting for held GET"));
+        setTimeout(tick, 20);
+      };
+      tick();
+    })`);
+
+    // Click Reset in UI while stale GET is still in flight -> immediately separates into 2 cards!
+    await evaluate(`document.querySelector('[data-session-id="codex:ui_x"]').click()`);
+    await evaluate(`document.querySelector("#btn-reset-override").click()`);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const tick = () => {
+        if (document.querySelectorAll("#workbench article.req-block").length === 2) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Waiting for 2 cards after reset"));
+        setTimeout(tick, 40);
+      };
+      tick();
+    })`);
+
+    // Now release the stale GET -> UI MUST stay at 2 cards (never revert to stale 1 card)!
+    await evaluate(`window.__releaseHeldGet()`);
+    await new Promise((r) => setTimeout(r, 150));
+    const afterLateGet = await evaluate(`({
+      settled: Boolean(window.__heldGetSettled),
+      cardCount: document.querySelectorAll("#workbench article.req-block").length,
+    })`);
+    assert.equal(afterLateGet.settled, true);
+    assert.equal(afterLateGet.cardCount, 2, "Late stale GET MUST NOT revert UI back to pre-reset merged card");
+    await proc.stop();
+  }
+});
