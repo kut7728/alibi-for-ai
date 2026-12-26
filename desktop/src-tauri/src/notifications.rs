@@ -97,6 +97,55 @@ pub struct DashboardNotificationPayload {
     pub body: String,
 }
 
+impl DashboardNotificationPayload {
+    /// P2-10: Builds strictly generic, privacy-minimized OS notification copy from alert
+    /// category only so private company work titles, repo names, or raw user questions are
+    /// never leaked onto macOS lock screens or Notification Center banners.
+    pub fn from_generic_alert(
+        identifier: &str,
+        category: &str,
+        request_id: &str,
+        session_id: &str,
+        is_stalled: bool,
+    ) -> Option<Self> {
+        if !is_safe_dashboard_nav_id(request_id) {
+            return None;
+        }
+        let (subtitle, body) = match category {
+            "decision" => (
+                "결정 필요",
+                "에이전트가 확인 또는 승인을 기다리고 있습니다. 앱에서 확인하세요.",
+            ),
+            "completed" => (
+                "요청 전체 완료",
+                "진행 중이던 에이전트 요청이 완료되었습니다. 앱에서 확인하세요.",
+            ),
+            "failure_or_stalled" if is_stalled => (
+                "세션 정체",
+                "에이전트 세션이 일정 시간 동안 진행되지 않고 있습니다. 앱에서 확인하세요.",
+            ),
+            "failure_or_stalled" => (
+                "세션 실패",
+                "에이전트 세션에서 오류가 발생했습니다. 앱에서 확인하세요.",
+            ),
+            _ => return None,
+        };
+        let clean_session = if is_safe_dashboard_nav_id(session_id) {
+            session_id.to_owned()
+        } else {
+            String::new()
+        };
+        Some(Self {
+            identifier: identifier.chars().take(120).collect(),
+            request_id: request_id.to_owned(),
+            session_id: clean_session,
+            title: "Alibai".to_owned(),
+            subtitle: subtitle.to_owned(),
+            body: body.to_owned(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationClickTarget {
     Run(String),
@@ -689,6 +738,70 @@ mod tests {
 
         extra.insert(USER_INFO_RUN_ID_KEY.into(), Value::String("not-a-uuid".into()));
         assert_eq!(extract_run_id_from_extra(&extra), None);
+    }
+
+    #[test]
+    fn builds_privacy_minimized_generic_dashboard_notifications() {
+        let dec = DashboardNotificationPayload::from_generic_alert(
+            "alert-dec-1",
+            "decision",
+            "req-item-1234",
+            "codex:thr_99",
+            false,
+        )
+        .expect("decision alert payload");
+        assert_eq!(dec.title, "Alibai");
+        assert_eq!(dec.subtitle, "결정 필요");
+        assert!(dec.body.contains("앱에서 확인"));
+        assert!(!dec.body.contains("req-item-1234"));
+
+        let done = DashboardNotificationPayload::from_generic_alert(
+            "alert-done-1",
+            "completed",
+            "req-item-1234",
+            "codex:thr_99",
+            false,
+        )
+        .expect("completed alert payload");
+        assert_eq!(done.title, "Alibai");
+        assert_eq!(done.subtitle, "요청 전체 완료");
+
+        let stalled = DashboardNotificationPayload::from_generic_alert(
+            "alert-stall-1",
+            "failure_or_stalled",
+            "req-item-1234",
+            "codex:thr_99",
+            true,
+        )
+        .expect("stalled alert payload");
+        assert_eq!(stalled.subtitle, "세션 정체");
+
+        let failed = DashboardNotificationPayload::from_generic_alert(
+            "alert-fail-1",
+            "failure_or_stalled",
+            "req-item-1234",
+            "codex:thr_99",
+            false,
+        )
+        .expect("failed alert payload");
+        assert_eq!(failed.subtitle, "세션 실패");
+
+        assert!(DashboardNotificationPayload::from_generic_alert(
+            "alert-x",
+            "unknown",
+            "req-1",
+            "",
+            false
+        )
+        .is_none());
+        assert!(DashboardNotificationPayload::from_generic_alert(
+            "alert-x",
+            "decision",
+            "../bad",
+            "",
+            false
+        )
+        .is_none());
     }
 
     #[cfg(target_os = "macos")]

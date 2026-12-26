@@ -371,8 +371,16 @@ struct DashboardAlertInput {
     category: String,
     request_id: String,
     session_id: String,
+    #[serde(default)]
+    is_stalled: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
     title: String,
+    #[serde(default)]
+    #[allow(dead_code)]
     subtitle: String,
+    #[serde(default)]
+    #[allow(dead_code)]
     body: String,
 }
 
@@ -399,18 +407,16 @@ fn dispatch_dashboard_notification(
     if !notifications::is_safe_dashboard_nav_id(&alert.request_id) {
         return Err("Invalid dashboard request ID.".to_owned());
     }
-    let payload = notifications::DashboardNotificationPayload {
-        identifier: alert.id.chars().take(120).collect(),
-        request_id: alert.request_id,
-        session_id: if notifications::is_safe_dashboard_nav_id(&alert.session_id) {
-            alert.session_id
-        } else {
-            String::new()
-        },
-        title: alert.title.chars().take(80).collect(),
-        subtitle: alert.subtitle.chars().take(80).collect(),
-        body: alert.body.chars().take(160).collect(),
-    };
+    // P2-10: Always construct strictly generic OS notification text regardless of caller-provided title/body.
+    let is_stalled = alert.is_stalled.unwrap_or(false);
+    let payload = notifications::DashboardNotificationPayload::from_generic_alert(
+        &alert.id,
+        &alert.category,
+        &alert.request_id,
+        &alert.session_id,
+        is_stalled,
+    )
+    .ok_or_else(|| "Unsupported dashboard alert category.".to_owned())?;
     notifications::dispatch_dashboard_notification(&app, &payload);
     Ok(true)
 }
