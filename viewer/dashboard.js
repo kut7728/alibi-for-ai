@@ -14,6 +14,8 @@
   let toastTimer = null;
   let lastEtag = null;
   let fetchInFlight = false;
+  let snapshotSeq = 0;
+  let appliedSeq = 0;
   let deliveredAlertIds = new Set();
 
   const state = {
@@ -135,6 +137,7 @@
       if (mounted) renderAll();
       return;
     }
+    const mySeq = ++snapshotSeq;
     fetchInFlight = true;
     try {
       const stalledMinutes = host?.getDashboardPrefs?.()?.dashboardNotifications?.stalledMinutes ?? 10;
@@ -143,12 +146,21 @@
       params.set("stalledMinutes", String(stalledMinutes));
       const headers = desktopHeaders(!force && lastEtag ? { "If-None-Match": lastEtag } : {});
       const resp = await fetch(`./api/dashboard/snapshot?${params.toString()}`, { headers });
+      if (mySeq < appliedSeq) {
+        state.loading = false;
+        return;
+      }
       if (resp.status === 304) {
         state.loading = false;
         return;
       }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      if (mySeq < appliedSeq) {
+        state.loading = false;
+        return;
+      }
+      appliedSeq = mySeq;
       lastEtag = resp.headers.get("ETag");
       state.snapshot = data;
       state.loading = false;
@@ -177,6 +189,7 @@
   }
 
   async function postOverride(payload, successToast) {
+    const mySeq = ++snapshotSeq;
     try {
       const resp = await fetch("./api/dashboard/overrides", {
         method: "POST",
@@ -196,8 +209,11 @@
         );
         return false;
       }
-      lastEtag = resp.headers.get("ETag");
-      state.snapshot = data;
+      if (mySeq >= appliedSeq) {
+        appliedSeq = mySeq;
+        lastEtag = resp.headers.get("ETag");
+        state.snapshot = data;
+      }
       if (successToast) showToast(successToast);
       renderAll();
       return true;

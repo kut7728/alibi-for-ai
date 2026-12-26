@@ -195,6 +195,11 @@ export type ManualOverrides = {
   aliasGroups?: string[][];
   /** Confirmed same-request alias groups persisted across target wrapper loss & restarts (optional, backwards-compatible) */
   requestAliasGroups?: string[][];
+  /**
+   * Confirmed root-session keys for each standalone/detached merge target request ID
+   * (maps targetRequestId -> [rootSession.id, ...rootSession.aliases]), persisted across wrapper loss & restarts.
+   */
+  mergeTargetSessions?: Record<string, string[]>;
 };
 
 export type HookEventRecord = {
@@ -313,6 +318,8 @@ export type DashboardTimelineEvent = {
 export type DashboardRequest = {
   id: string;
   aliases?: string[];
+  /** Confirmed root session identity keys (`[rootSession.id, ...rootSession.aliases]`) for standalone/detached requests only. */
+  rootSessionKeys?: string[];
   bucket: "active" | "finished";
   multiBot: boolean;
   orcaItemStatus?: string;

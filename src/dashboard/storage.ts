@@ -126,6 +126,19 @@ function sanitizeOverrides(raw: unknown): ManualOverrides {
     }
     if (reqGroups.length > 0) out.requestAliasGroups = reqGroups;
   }
+  if (
+    obj.mergeTargetSessions &&
+    typeof obj.mergeTargetSessions === "object" &&
+    !Array.isArray(obj.mergeTargetSessions)
+  ) {
+    const targetMap: Record<string, string[]> = {};
+    for (const [reqId, rawKeys] of Object.entries(obj.mergeTargetSessions as Record<string, unknown>)) {
+      if (!isValidKey(reqId) || !Array.isArray(rawKeys)) continue;
+      const cleanKeys = [...new Set(rawKeys.filter(isValidKey).map((k) => k.trim()))].sort();
+      if (cleanKeys.length > 0) targetMap[reqId.trim()] = cleanKeys;
+    }
+    if (Object.keys(targetMap).length > 0) out.mergeTargetSessions = targetMap;
+  }
   return out;
 }
 
@@ -178,14 +191,25 @@ function upsertAliasGroup(existing: string[][] | undefined, keys: Set<string>): 
 }
 
 function pruneUnreferencedRequestAliasGroups(overrides: ManualOverrides): void {
-  if (!overrides.requestAliasGroups?.length) {
-    delete overrides.requestAliasGroups;
-    return;
-  }
   const referencedTargets = new Set(Object.values(overrides.merges));
-  const kept = overrides.requestAliasGroups.filter((g) => g.some((reqId) => referencedTargets.has(reqId)));
-  if (kept.length > 0) overrides.requestAliasGroups = kept;
-  else delete overrides.requestAliasGroups;
+  if (overrides.requestAliasGroups?.length) {
+    const kept = overrides.requestAliasGroups.filter((g) => g.some((reqId) => referencedTargets.has(reqId)));
+    if (kept.length > 0) overrides.requestAliasGroups = kept;
+    else delete overrides.requestAliasGroups;
+  } else {
+    delete overrides.requestAliasGroups;
+  }
+
+  if (overrides.mergeTargetSessions) {
+    const keptMap: Record<string, string[]> = {};
+    for (const [reqId, keys] of Object.entries(overrides.mergeTargetSessions)) {
+      if (referencedTargets.has(reqId) && keys.length > 0) {
+        keptMap[reqId] = keys;
+      }
+    }
+    if (Object.keys(keptMap).length > 0) overrides.mergeTargetSessions = keptMap;
+    else delete overrides.mergeTargetSessions;
+  }
 }
 
 async function ensurePrivateDir(dirPath: string): Promise<void> {
@@ -280,6 +304,8 @@ export type ResolvedSessionOverrideTarget = {
   aliasKeys: string[];
   targetRequestId?: string;
   targetRequestAliasKeys?: string[];
+  /** Confirmed root session identity keys (`[root.id, ...root.aliases]`) for a standalone/detached merge target. */
+  targetRootSessionKeys?: string[];
 };
 
 export type OverrideApplyResult = {
@@ -287,15 +313,29 @@ export type OverrideApplyResult = {
   changed: boolean;
 };
 
+export type ConfirmedRequestRootObservation = {
+  reqId: string;
+  aliases: string[];
+  rootSessionKeys: string[];
+};
+
+function sessionKeyToRequestId(key: string): string {
+  return `req-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+}
+
 /**
- * Backfills confirmed session and request alias groups into Alibai's own `overrides.json`
+ * Backfills confirmed session and target root-session identity into Alibai's own `overrides.json`
  * ONLY for sessions/targets that ALREADY have an existing manual override (e.g. legacy v1
- * `overrides.json` without `aliasGroups`/`requestAliasGroups`) when both IDs are observed together.
- * Never mutates `merges`, `detaches`, other sessions, or any third-party files; only writes when new
- * confirmed aliases are discovered.
+ * `overrides.json` without `aliasGroups`/`mergeTargetSessions`) when both IDs are observed together.
+ * Also sanitizes any legacy polluted `requestAliasGroups` entries for observed targets so non-root
+ * member IDs are stripped. Never mutates `merges`, `detaches`, other sessions, or any third-party files.
  */
 export async function backfillConfirmedAliases(
-  observations: { sessionGroups: string[][]; requestGroups: string[][] },
+  observations: {
+    sessionGroups: string[][];
+    requestGroups: string[][];
+    requestRoots?: ConfirmedRequestRootObservation[];
+  },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<boolean> {
   const filePath = dashboardOverridesPath(env);
@@ -329,9 +369,68 @@ export async function backfillConfirmedAliases(
       }
     }
 
+    const handledTargetReqIds = new Set<string>();
+    for (const rr of observations.requestRoots ?? []) {
+      const cleanRootKeys = [...new Set(rr.rootSessionKeys.filter(isValidKey).map((k) => k.trim()))];
+      if (cleanRootKeys.length === 0) continue;
+      const expandedRootKeys = expandSessionAliasKeys(current, cleanRootKeys);
+      const rootDerivedReqIds = new Set<string>([
+        rr.reqId,
+        ...rr.aliases.filter(isValidKey).map((k) => k.trim()),
+        ...[...expandedRootKeys].map(sessionKeyToRequestId),
+      ]);
+
+      const matchingTargets = [...overriddenTargetReqIds].filter((tid) => rootDerivedReqIds.has(tid));
+      if (matchingTargets.length === 0) continue;
+
+      const sortedRootKeys = [...expandedRootKeys].sort();
+      for (const tid of matchingTargets) {
+        handledTargetReqIds.add(tid);
+        const existingKeys = current.mergeTargetSessions?.[tid] ?? [];
+        const mergedKeys = [...new Set([...existingKeys, ...sortedRootKeys])].sort();
+        if (
+          existingKeys.length !== mergedKeys.length ||
+          mergedKeys.some((k, idx) => existingKeys[idx] !== k)
+        ) {
+          current.mergeTargetSessions = {
+            ...(current.mergeTargetSessions ?? {}),
+            [tid]: mergedKeys,
+          };
+          dirty = true;
+        }
+      }
+
+      // Sanitize requestAliasGroups for this confirmed root so any legacy polluted non-root member IDs
+      // are replaced strictly by confirmed root-derived request IDs.
+      const cleanReqGroup = [...rootDerivedReqIds].sort();
+      const existingMatchingGroups = (current.requestAliasGroups ?? []).filter((g) =>
+        g.some((id) => rootDerivedReqIds.has(id)),
+      );
+      const alreadyExact =
+        cleanReqGroup.length >= 2 &&
+        existingMatchingGroups.length === 1 &&
+        existingMatchingGroups[0].length === cleanReqGroup.length &&
+        cleanReqGroup.every((id) => existingMatchingGroups[0].includes(id));
+
+      if (!alreadyExact && (cleanReqGroup.length >= 2 || existingMatchingGroups.length > 0)) {
+        const remaining = (current.requestAliasGroups ?? []).filter(
+          (g) => !g.some((id) => rootDerivedReqIds.has(id)),
+        );
+        if (cleanReqGroup.length >= 2) {
+          current.requestAliasGroups = [...remaining, cleanReqGroup];
+        } else if (remaining.length > 0) {
+          current.requestAliasGroups = remaining;
+        } else {
+          delete current.requestAliasGroups;
+        }
+        dirty = true;
+      }
+    }
+
     for (const rawReqGroup of observations.requestGroups) {
       const clean = [...new Set(rawReqGroup.filter(isValidKey).map((k) => k.trim()))];
       if (clean.length < 2) continue;
+      if (clean.some((id) => handledTargetReqIds.has(id))) continue;
       const expandedExisting = expandRequestAliasKeys(current, clean);
       const touchesExistingTarget = [...expandedExisting].some((k) => overriddenTargetReqIds.has(k));
       if (!touchesExistingTarget) continue;
@@ -374,10 +473,42 @@ export async function applyOverrideActionWithStatus(
         current.aliasGroups = upsertAliasGroup(remainingGroups, keySet);
         if (!current.aliasGroups) delete current.aliasGroups;
 
-        const targetSeed = [targetReqId, ...(resolved?.targetRequestAliasKeys ?? [])];
-        const targetReqAliasSet = expandRequestAliasKeys(current, targetSeed);
-        if (targetReqAliasSet.size >= 2) {
-          current.requestAliasGroups = upsertAliasGroup(current.requestAliasGroups, targetReqAliasSet);
+        if (resolved?.targetRootSessionKeys && resolved.targetRootSessionKeys.length > 0) {
+          const expandedTargetRoots = expandSessionAliasKeys(current, [
+            ...(current.mergeTargetSessions?.[targetReqId] ?? []),
+            ...resolved.targetRootSessionKeys,
+          ]);
+          const sortedTargetRoots = [...expandedTargetRoots].sort();
+          if (sortedTargetRoots.length > 0) {
+            current.mergeTargetSessions = {
+              ...(current.mergeTargetSessions ?? {}),
+              [targetReqId]: sortedTargetRoots,
+            };
+          }
+          // Replace any requestAliasGroups entry for targetReqId strictly with root-derived request IDs
+          const rootDerivedReqIds = new Set<string>([
+            targetReqId,
+            ...(resolved.targetRequestAliasKeys ?? []),
+            ...sortedTargetRoots.map(sessionKeyToRequestId),
+          ]);
+          const otherReqGroups = (current.requestAliasGroups ?? []).filter(
+            (g) => !g.some((id) => rootDerivedReqIds.has(id)),
+          );
+          if (rootDerivedReqIds.size >= 2) {
+            current.requestAliasGroups = [...otherReqGroups, [...rootDerivedReqIds].sort()];
+          } else if (otherReqGroups.length > 0) {
+            current.requestAliasGroups = otherReqGroups;
+          } else {
+            delete current.requestAliasGroups;
+          }
+        } else if (resolved?.targetRequestAliasKeys && resolved.targetRequestAliasKeys.length >= 2) {
+          const targetReqAliasSet = expandRequestAliasKeys(current, [
+            targetReqId,
+            ...resolved.targetRequestAliasKeys,
+          ]);
+          if (targetReqAliasSet.size >= 2) {
+            current.requestAliasGroups = upsertAliasGroup(current.requestAliasGroups, targetReqAliasSet);
+          }
         }
         pruneUnreferencedRequestAliasGroups(current);
       } else if (action.action === "detach") {
