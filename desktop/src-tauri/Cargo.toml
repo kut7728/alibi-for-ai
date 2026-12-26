@@ -26,6 +26,7 @@ flate2 = "1"
 minisign-verify = "0.3"
 notify = "9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "stream"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
@@ -35,9 +36,6 @@ tar = "0.4"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-notification = "2"
 url = "2"
-
-[dev-dependencies]
-ring = "0.17"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-autostart = "2"

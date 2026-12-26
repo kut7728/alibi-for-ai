@@ -559,7 +559,14 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
           return json(await store.deleteItems(change.runId, change.items, change.revision));
         } catch (error) {
           if (error instanceof RunMutationError) {
-            return json({ error: error.message, code: error.code }, error.status);
+            return json(
+              {
+                error: error.message,
+                code: error.code,
+                ...(error.pendingLeftover ? { pendingLeftover: error.pendingLeftover } : {}),
+              },
+              error.status,
+            );
           }
           return json({ error: (error as Error).message, code: "failed" }, 500);
         }

@@ -282,6 +282,7 @@
 
     const state = {
       mode: null, // null | 'onboarding' | 'settings'
+      desktopState: null,
       appVersion: "0.1.0",
       desktopSessionToken: "",
       obStep: 1, // 1..5
@@ -605,6 +606,55 @@
       return status === "installed_bundled" || status === "installed_standalone";
     }
 
+    function isLinuxDesktop() {
+      return state.desktopState?.platform === "linux";
+    }
+
+    function linkParentDir(linkPath) {
+      if (!linkPath || typeof linkPath !== "string") return "";
+      const trimmed = linkPath.replace(/\/+$/, "");
+      const idx = trimmed.lastIndexOf("/");
+      if (idx < 0) return "";
+      return idx === 0 ? "/" : trimmed.slice(0, idx);
+    }
+
+    function cliLinuxPathGuidance(cli) {
+      if (!isLinuxDesktop() || !isAppManagedCliStatus(cli?.status) || cli?.inPath !== false) {
+        return null;
+      }
+      const linkPath = cli?.linkPath || defaultCliLinkPath();
+      const dir = linkParentDir(linkPath) || linkPath;
+      if (cli?.usesDefaultUserBin === true) {
+        return {
+          kind: "relogin",
+          statusText: t("obCliStatusReloginNeeded"),
+          badgeText: t("obCliStatusReloginBadge"),
+          title: t("obCliReloginTitle"),
+          desc: t("obCliReloginDesc", { path: linkPath, dir }),
+          toast: t("obCliToastInstalledRelogin", { path: linkPath }),
+        };
+      }
+      return {
+        kind: "add_to_path",
+        statusText: t("obCliStatusPathNeeded"),
+        badgeText: t("obCliStatusPathNeededBadge"),
+        title: t("obCliAddToPathTitle", { dir }),
+        desc: t("obCliAddToPathDesc", { path: linkPath, dir }),
+        toast: t("obCliToastInstalledAddToPath", { path: linkPath, dir }),
+      };
+    }
+
+    function defaultCliLinkPath() {
+      return state.desktopState?.cliLinkPath || "/usr/local/bin/alibai";
+    }
+
+    function cliPathConflictTarget(cli) {
+      if (cli?.linkPath && cli.linkPath !== cli.existingPath) {
+        return cli.linkPath;
+      }
+      return defaultCliLinkPath();
+    }
+
     function cliManualCommand(cli) {
       return state.cliPermissionManualCmd || cli?.manualInstallCommand || DEFAULT_MANUAL_CLI_CMD;
     }
@@ -671,7 +721,12 @@
           state.cliPermissionManualCmd = null;
           state.cliManualExpanded = false;
           void loadCliUpdaterStatus();
-          showToast(t("obCliToastInstalled", { path: res.status?.linkPath || "/usr/local/bin/alibai" }));
+          const pathGuidance = cliLinuxPathGuidance(res.status);
+          showToast(
+            pathGuidance
+              ? pathGuidance.toast
+              : t("obCliToastInstalled", { path: res.status?.linkPath || defaultCliLinkPath() }),
+          );
         } else if (res?.outcome === "switched") {
           state.cliConfirmSwitch = false;
           state.cliPendingAction = null;
@@ -750,7 +805,8 @@
               version: res.status?.activeVersion || state.cliStatus?.activeVersion || "",
             }));
           } else {
-            showToast(t("obCliToastRepaired"));
+            const pathGuidance = cliLinuxPathGuidance(res.status);
+            showToast(pathGuidance ? pathGuidance.toast : t("obCliToastRepaired"));
           }
         } else if (res?.outcome === "auth_canceled") {
           state.cliActionError = null;
@@ -2243,7 +2299,7 @@
             removed: [],
             skipped: [],
             failed: [{
-              path: state.cliStatus?.linkPath || "/usr/local/bin/alibai",
+              path: state.cliStatus?.linkPath || defaultCliLinkPath(),
               code: "failed",
               error: String(err?.message ?? err),
               manualCommand: null,
@@ -2858,7 +2914,13 @@
       if (hasActionError || cli?.status === "sidecar_missing") return buildBadge("fail", "alert", t("obCliStatusFailed"));
       if (needsPriv) return buildBadge("skip", null, t("obCliStatusPermDenied"));
       if (!cli || cli.status === "not_installed") return buildBadge("skip", null, t("obCliStatusNotInstalled"));
-      if (isAppManagedCliStatus(cli.status)) return buildBadge("pass", "check", state.mode === "settings" ? t("obCliStatusConnected") : t("obCliStatusInstalled"));
+      if (isAppManagedCliStatus(cli.status)) {
+        const pathGuidance = cliLinuxPathGuidance(cli);
+        if (pathGuidance) {
+          return buildBadge("accent", "info", pathGuidance.badgeText);
+        }
+        return buildBadge("pass", "check", state.mode === "settings" ? t("obCliStatusConnected") : t("obCliStatusInstalled"));
+      }
       if (cli.status === "broken_symlink") return buildBadge("fail", "alert", t("obCliStatusBroken"));
       if (cli.status === "existing_npm") return buildBadge("accent", null, state.mode === "settings" ? t("obCliStatusNpmUsing") : t("obCliStatusNpm"));
       return buildBadge("accent", null, t("obCliStatusOther"));
@@ -2897,7 +2959,7 @@
     }
 
     function buildCliPrivilegeNotice(cli, inSettings) {
-      const linkPath = cli?.linkPath || "/usr/local/bin/alibai";
+      const linkPath = cli?.linkPath || defaultCliLinkPath();
       const isAdmin = cliIsAdminUser(cli);
       const userScopeReady = Boolean(cli?.userScopeAvailable && cli?.userScopeLinkPath) && (cli?.status ?? "not_installed") === "not_installed";
       const actions = [];
@@ -2981,7 +3043,15 @@
       } else if (needsPriv) {
         parts.push(...buildCliPrivilegeNotice(cli, inSettings));
       } else if (isAppManagedCliStatus(status)) {
-        if (!inSettings) {
+        const pathGuidance = cliLinuxPathGuidance(cli);
+        if (pathGuidance) {
+          const pathBanner = buildBanner("info", "info", pathGuidance.title, pathGuidance.desc);
+          pathBanner.dataset.cliPathNotice = pathGuidance.kind;
+          if (pathGuidance.kind === "relogin") {
+            pathBanner.dataset.cliReloginNotice = "true";
+          }
+          parts.push(pathBanner);
+        } else if (!inSettings) {
           parts.push(buildBanner("pass", "check", t("obCliInstalledTitle"), t("obCliInstalledDesc")));
         }
         if (cli?.shadowedPath) {
@@ -3019,7 +3089,7 @@
             "info",
             "info",
             t("obCliNpmTitle"),
-            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: "/usr/local/bin/alibai" }),
+            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cliPathConflictTarget(cli) }),
             actions,
           ));
           parts.push(buildCodeCard(npmCmd));
@@ -3079,7 +3149,7 @@
           ),
           node("div", "al-row al-row--kv",
             node("div", "al-row__main", node("span", "al-kv-label", t("obCliPathRow"))),
-            node("div", "al-row__end", node("span", "al-kv-val", cli?.linkPath || "/usr/local/bin/alibai")),
+            node("div", "al-row__end", node("span", "al-kv-val", cli?.linkPath || defaultCliLinkPath())),
           ),
           node("div", "al-row al-row--kv",
             node("div", "al-row__main", node("span", "al-kv-label", t("obCliTargetRow"))),
@@ -3141,7 +3211,7 @@
               node("div", "al-row__main",
                 node("div", "al-row__title", t("obCliPathRow")),
                 node("div", "al-row__sub",
-                  node("span", "al-inline-code", cli?.linkPath || "/usr/local/bin/alibai"),
+                  node("span", "al-inline-code", cli?.linkPath || defaultCliLinkPath()),
                   cli?.targetPath ? document.createTextNode(` → ${cli.targetPath}`) : null,
                 ),
               ),
@@ -3208,6 +3278,15 @@
       } else if (needsPriv) {
         parts.push(...buildCliPrivilegeNotice(cli, false));
       } else if (isAppManagedCliStatus(status)) {
+        const pathGuidance = cliLinuxPathGuidance(cli);
+        if (pathGuidance) {
+          const pathBanner = buildBanner("info", "info", pathGuidance.title, pathGuidance.desc);
+          pathBanner.dataset.cliPathNotice = pathGuidance.kind;
+          if (pathGuidance.kind === "relogin") {
+            pathBanner.dataset.cliReloginNotice = "true";
+          }
+          parts.push(pathBanner);
+        }
         if (cli?.shadowedPath) {
           parts.push(buildBanner("info", "info", null, t("obCliShadowedNote", { path: cli.shadowedPath })));
         }
@@ -3230,7 +3309,7 @@
             "info",
             "info",
             t("obCliNpmTitle"),
-            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: "/usr/local/bin/alibai" }),
+            t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cliPathConflictTarget(cli) }),
             [copyBtn, recheckBtn, keepBtn],
           ));
           parts.push(buildCodeCard(npmCmd));
@@ -3403,6 +3482,7 @@
         const status = cli?.status ?? "not_installed";
         const needsPriv = cliNeedsPrivilege(cli);
         const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
+        const pathGuidance = cliLinuxPathGuidance(cli);
 
         const descParts = t("obCliDesc").split("alibai");
         const descP = node("p", "");
@@ -3421,7 +3501,7 @@
         let statusText;
         if (hasFail) statusText = t("obCliStatusFailed");
         else if (needsPriv) statusText = t("obCliStatusPermDenied");
-        else if (isAppManagedCliStatus(status)) statusText = t("obCliStatusConnected");
+        else if (isAppManagedCliStatus(status)) statusText = pathGuidance ? pathGuidance.statusText : t("obCliStatusConnected");
         else if (status === "broken_symlink") statusText = t("obCliStatusBroken");
         else if (status === "existing_npm") statusText = t("obCliStatusNpm");
         else if (status === "existing_other") statusText = t("obCliStatusOther");
@@ -3432,11 +3512,17 @@
           // Single-button discipline: the notice/error banner below owns the single primary CTA or Retry button.
           cliRowEnd = cliStatusBadge(cli, needsPriv, hasFail);
         } else if (isAppManagedCliStatus(status)) {
-          const btn = node("button", "ob-btn", t("obCliInstalledCta"));
-          btn.type = "button";
-          btn.disabled = true;
-          btn.dataset.obCliAction = "installed";
-          cliRowEnd = btn;
+          if (pathGuidance) {
+            const badge = cliStatusBadge(cli, needsPriv, hasFail);
+            badge.dataset.obCliStatus = pathGuidance.kind === "relogin" ? "relogin-needed" : "path-needed";
+            cliRowEnd = badge;
+          } else {
+            const btn = node("button", "ob-btn", t("obCliInstalledCta"));
+            btn.type = "button";
+            btn.disabled = true;
+            btn.dataset.obCliAction = "installed";
+            cliRowEnd = btn;
+          }
         } else if (status === "broken_symlink") {
           const btn = node("button", "ob-btn", createIcon("link"), t("obCliRepairCta"));
           btn.type = "button";
@@ -3469,7 +3555,7 @@
           cliRowEnd = btn;
         }
 
-        const linkPathDisplay = cli?.existingPath || cli?.linkPath || "/usr/local/bin/alibai";
+        const linkPathDisplay = cli?.existingPath || cli?.linkPath || defaultCliLinkPath();
         const versionTag = formatVersion(cli?.bundledVersion || "0.10.0");
         const cliRows = node("div", "ob-rows",
           node("div", "ob-row",
@@ -5671,6 +5757,7 @@
         const status = cli?.status ?? "not_installed";
         const needsPriv = cliNeedsPrivilege(cli);
         const hasFail = Boolean(state.cliActionError) || status === "sidecar_missing";
+        const pathGuidance = cliLinuxPathGuidance(cli);
 
         // Build Row 1 status + inline actions + inline error / workflow extras
         const cmdCtl = node("div", "al-st-row__ctl");
@@ -5691,7 +5778,7 @@
             cmdExtra = node("div", "al-st-row__extra", buildManualTerminalDisclosure(cli, "al-st-cli-manual-panel"));
           }
         } else if (needsPriv) {
-          const linkPath = cli?.linkPath || "/usr/local/bin/alibai";
+          const linkPath = cli?.linkPath || defaultCliLinkPath();
           const isAdmin = cliIsAdminUser(cli);
           const userScopeReady = Boolean(cli?.userScopeAvailable && cli?.userScopeLinkPath) && status === "not_installed";
           cmdCtl.append(buildSettingsStatus("idle", t("obCliStatusPermDenied")));
@@ -5772,6 +5859,24 @@
               extraNodes.push(node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
             }
             cmdExtra = node("div", "al-st-row__extra", ...extraNodes);
+          } else if (pathGuidance) {
+            const pathStatus = buildSettingsStatus("new", pathGuidance.statusText);
+            pathStatus.dataset.stCliPathStatus = pathGuidance.kind;
+            if (pathGuidance.kind === "relogin") {
+              pathStatus.dataset.stCliReloginStatus = "true";
+            }
+            cmdCtl.append(pathStatus);
+            const pathNodes = [];
+            const pathNote = node("div", "al-st-row__sub", pathGuidance.desc);
+            pathNote.dataset.cliPathNotice = pathGuidance.kind;
+            if (pathGuidance.kind === "relogin") {
+              pathNote.dataset.cliReloginNotice = "true";
+            }
+            pathNodes.push(pathNote);
+            if (cli?.shadowedPath) {
+              pathNodes.push(node("div", "al-st-row__sub", t("obCliShadowedNote", { path: cli.shadowedPath })));
+            }
+            cmdExtra = node("div", "al-st-row__extra", ...pathNodes);
           } else {
             cmdCtl.append(buildSettingsStatus("ok", t("obCliStatusConnected")));
             if (cli?.shadowedPath) {
@@ -5801,7 +5906,7 @@
             recheckBtn.disabled = state.cliBusy;
             recheckBtn.addEventListener("click", () => void loadCliStatus());
             extraChildren.push(
-              node("div", "al-st-row__sub", t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: "/usr/local/bin/alibai" })),
+              node("div", "al-st-row__sub", t("obCliPathConflictDesc", { path: cli.existingPath || cli.linkPath, target: cliPathConflictTarget(cli) })),
               buildCodeCard(npmCmd),
               node("div", "al-inline-actions", copyBtn, recheckBtn),
             );
@@ -5844,7 +5949,7 @@
           cmdCtl.append(buildSettingsStatus("idle", t("obCliStatusNotInstalled")));
         }
 
-        const linkFull = cli?.linkPath || "/usr/local/bin/alibai";
+        const linkFull = cli?.linkPath || defaultCliLinkPath();
         const linkVal = node("span", "al-st-row__val al-st-row__val--mono", middleEllipsisPath(linkFull));
         linkVal.title = linkFull;
 
@@ -7458,6 +7563,7 @@
 
       active = true;
       initPending = false;
+      state.desktopState = desktopState;
       state.appVersion = desktopState.appVersion || "0.1.0";
       state.desktopSessionToken = typeof desktopState.desktopSessionToken === "string" ? desktopState.desktopSessionToken : "";
       if (desktopState.defaultStartView === "dashboard" || desktopState.defaultStartView === "cases") {

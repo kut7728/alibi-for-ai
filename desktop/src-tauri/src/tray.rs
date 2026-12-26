@@ -29,7 +29,10 @@ const MAX_TITLE_CHARS_WITH_PROJECT: usize = 40;
 const MAX_TITLE_CHARS_WITHOUT_PROJECT: usize = 56;
 const MAX_PROJECT_CHARS: usize = 20;
 
+#[cfg(target_os = "macos")]
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray-icon.png");
+#[cfg(not(target_os = "macos"))]
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -64,11 +67,28 @@ pub struct TrayMenuSnapshot {
     pub cases: Vec<RecentCase>,
     pub launch_at_login: bool,
     pub cli_status: CliStatusKind,
+    pub cli_in_path: bool,
+    pub cli_uses_default_user_bin: bool,
 }
 
-fn cli_menu_label(status: CliStatusKind) -> &'static str {
+fn cli_menu_label(
+    status: CliStatusKind,
+    in_path: bool,
+    uses_default_user_bin: bool,
+) -> &'static str {
     match status {
-        CliStatusKind::InstalledBundled | CliStatusKind::InstalledStandalone => "CLI: Connected",
+        CliStatusKind::InstalledBundled | CliStatusKind::InstalledStandalone => {
+            #[cfg(target_os = "linux")]
+            if !in_path {
+                return if uses_default_user_bin {
+                    "CLI: Installed (Re-login needed)"
+                } else {
+                    "CLI: Installed (Add to PATH)"
+                };
+            }
+            let _ = (in_path, uses_default_user_bin);
+            "CLI: Connected"
+        }
         CliStatusKind::BrokenSymlink => "Repair 'alibai' Command...",
         CliStatusKind::ExistingNpm => "CLI: Using npm (Switch in Settings...)",
         CliStatusKind::ExistingOther => "CLI: Custom Binary (Settings...)",
@@ -335,8 +355,14 @@ fn build_menu<R: Runtime>(
     let autostart_item = CheckMenuItemBuilder::with_id(MENU_LAUNCH_AT_LOGIN, "Launch at Login")
         .checked(snapshot.launch_at_login)
         .build(app)?;
-    let install_cli_item =
-        MenuItemBuilder::with_id(MENU_INSTALL_CLI, cli_menu_label(snapshot.cli_status))
+    let install_cli_item = MenuItemBuilder::with_id(
+        MENU_INSTALL_CLI,
+        cli_menu_label(
+            snapshot.cli_status,
+            snapshot.cli_in_path,
+            snapshot.cli_uses_default_user_bin,
+        ),
+    )
             .build(app)?;
     let check_updates_item =
         MenuItemBuilder::with_id(MENU_CHECK_FOR_UPDATES, "Check for Updates...").build(app)?;
@@ -357,10 +383,13 @@ fn build_menu<R: Runtime>(
 }
 
 pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let cli = inspect_current_cli_status(false);
     let snapshot = TrayMenuSnapshot {
         cases: load_recent_cases(),
         launch_at_login: autostart_is_enabled(app),
-        cli_status: inspect_current_cli_status(false).status,
+        cli_status: cli.status,
+        cli_in_path: cli.in_path,
+        cli_uses_default_user_bin: cli.uses_default_user_bin,
     };
     let menu = build_menu(app, &snapshot)?;
 
@@ -370,8 +399,13 @@ pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
     let icon = Image::from_bytes(TRAY_ICON_PNG)?;
 
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon_templated(icon)
+    let builder = TrayIconBuilder::with_id(TRAY_ID);
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(icon);
+
+    builder
         .tooltip("Alibai")
         .menu(&menu)
         .show_menu_on_left_click(true)
@@ -411,10 +445,13 @@ fn refresh_tray_menu<R: Runtime>(
     app: &AppHandle<R>,
     autostart_override: Option<bool>,
 ) -> tauri::Result<()> {
+    let cli = inspect_current_cli_status(false);
     let snapshot = TrayMenuSnapshot {
         cases: load_recent_cases(),
         launch_at_login: autostart_override.unwrap_or_else(|| autostart_is_enabled(app)),
-        cli_status: inspect_current_cli_status(false).status,
+        cli_status: cli.status,
+        cli_in_path: cli.in_path,
+        cli_uses_default_user_bin: cli.uses_default_user_bin,
     };
 
     if let Ok(guard) = app.state::<TrayMenuState>().0.lock() {
@@ -517,48 +554,64 @@ mod tests {
 
     #[test]
     fn resolves_central_runs_dir_precedence() {
-        let home = Path::new("/Users/tester");
+        let (home_str, custom_data, xdg_dir, local_app_data) = if cfg!(windows) {
+            (
+                r"C:\Users\tester",
+                r"C:\tmp\custom-data",
+                r"C:\tmp\xdg",
+                r"C:\Users\tester\AppData\Local",
+            )
+        } else {
+            (
+                "/Users/tester",
+                "/tmp/custom-data",
+                "/tmp/xdg",
+                "/Users/tester/AppData/Local",
+            )
+        };
+        let home = Path::new(home_str);
+        let padded_custom = format!("  {custom_data}  ");
 
         assert_eq!(
             resolve_runs_dir_from(
-                Some("  /tmp/custom-data  "),
-                Some("/tmp/xdg"),
+                Some(&padded_custom),
+                Some(xdg_dir),
                 None,
                 Some(home),
                 false,
             ),
-            Some(PathBuf::from("/tmp/custom-data/runs"))
+            Some(PathBuf::from(custom_data).join("runs"))
         );
 
         assert_eq!(
-            resolve_runs_dir_from(Some("relative/path"), Some("/tmp/xdg"), None, Some(home), false),
+            resolve_runs_dir_from(Some("relative/path"), Some(xdg_dir), None, Some(home), false),
             None
         );
 
         assert_eq!(
-            resolve_runs_dir_from(None, Some("/tmp/xdg"), None, Some(home), false),
-            Some(PathBuf::from("/tmp/xdg/alibai/runs"))
+            resolve_runs_dir_from(None, Some(xdg_dir), None, Some(home), false),
+            Some(PathBuf::from(xdg_dir).join("alibai").join("runs"))
         );
 
         assert_eq!(
             resolve_runs_dir_from(None, Some("relative-xdg"), None, Some(home), false),
-            Some(PathBuf::from("/Users/tester/.local/share/alibai/runs"))
+            Some(home.join(".local").join("share").join("alibai").join("runs"))
         );
 
         assert_eq!(
             resolve_runs_dir_from(None, None, None, Some(home), false),
-            Some(PathBuf::from("/Users/tester/.local/share/alibai/runs"))
+            Some(home.join(".local").join("share").join("alibai").join("runs"))
         );
 
         assert_eq!(
             resolve_runs_dir_from(
                 None,
                 None,
-                Some("/Users/tester/AppData/Local"),
+                Some(local_app_data),
                 Some(home),
                 true,
             ),
-            Some(PathBuf::from("/Users/tester/AppData/Local/alibai/runs"))
+            Some(PathBuf::from(local_app_data).join("alibai").join("runs"))
         );
     }
 
@@ -665,12 +718,141 @@ mod tests {
     }
 
     #[test]
+    fn cli_menu_label_distinguishes_linux_relogin_when_not_in_path() {
+        assert_eq!(
+            cli_menu_label(CliStatusKind::InstalledBundled, true, true),
+            "CLI: Connected"
+        );
+        assert_eq!(
+            cli_menu_label(CliStatusKind::InstalledBundled, true, false),
+            "CLI: Connected"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledBundled, false, true),
+                "CLI: Installed (Re-login needed)"
+            );
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledStandalone, false, true),
+                "CLI: Installed (Re-login needed)"
+            );
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledBundled, false, false),
+                "CLI: Installed (Add to PATH)"
+            );
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledStandalone, false, false),
+                "CLI: Installed (Add to PATH)"
+            );
+
+            // Verify tray label reflects real HOME-based CliStatus.uses_default_user_bin:
+            // (1) HOME under /tmp/... with <tmp_home>/.local/bin/alibai -> Re-login needed
+            // (2) Custom link looking like another user's home (/home/bob/.local/bin/alibai,
+            //     /var/home/other/.local/bin/alibai) under a different HOME -> Add to PATH
+            let tmp_root = std::env::temp_dir().join(format!(
+                "alibai-tray-home-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let tmp_home = tmp_root.join("custom-tmp-home");
+            let tmp_local_bin = tmp_home.join(".local/bin");
+            let sidecar_dir = tmp_root.join("usr/bin");
+            let sidecar = sidecar_dir.join("alibai-sidecar");
+            fs::create_dir_all(&tmp_local_bin).unwrap();
+            fs::create_dir_all(&sidecar_dir).unwrap();
+            fs::write(&sidecar, "#!/bin/sh\nprintf '0.10.0\\n'\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let default_link = tmp_local_bin.join("alibai");
+            std::os::unix::fs::symlink(&sidecar, &default_link).unwrap();
+            let default_status = crate::cli_install::inspect_cli_status_with_context(
+                &default_link,
+                Some(&sidecar),
+                &[],
+                &[],
+                Some(&tmp_home),
+                false,
+                false,
+            );
+            assert_eq!(default_status.status, CliStatusKind::InstalledBundled);
+            assert!(!default_status.in_path);
+            assert!(
+                default_status.uses_default_user_bin,
+                "HOME under /tmp/... with <home>/.local/bin/alibai must set uses_default_user_bin=true"
+            );
+            assert_eq!(
+                cli_menu_label(
+                    default_status.status,
+                    default_status.in_path,
+                    default_status.uses_default_user_bin,
+                ),
+                "CLI: Installed (Re-login needed)"
+            );
+
+            let alice_home = tmp_root.join("home/alice");
+            for other_dir in [
+                tmp_root.join("home/bob/.local/bin"),
+                tmp_root.join("var/home/other/.local/bin"),
+            ] {
+                fs::create_dir_all(&other_dir).unwrap();
+                let other_link = other_dir.join("alibai");
+                std::os::unix::fs::symlink(&sidecar, &other_link).unwrap();
+                let other_status = crate::cli_install::inspect_cli_status_with_context(
+                    &other_link,
+                    Some(&sidecar),
+                    &[],
+                    &[],
+                    Some(&alice_home),
+                    false,
+                    false,
+                );
+                assert_eq!(other_status.status, CliStatusKind::InstalledBundled);
+                assert!(!other_status.in_path);
+                assert!(
+                    !other_status.uses_default_user_bin,
+                    "custom link {} under HOME {} must set uses_default_user_bin=false",
+                    other_link.display(),
+                    alice_home.display()
+                );
+                assert_eq!(
+                    cli_menu_label(
+                        other_status.status,
+                        other_status.in_path,
+                        other_status.uses_default_user_bin,
+                    ),
+                    "CLI: Installed (Add to PATH)"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&tmp_root);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledBundled, false, true),
+                "CLI: Connected"
+            );
+            assert_eq!(
+                cli_menu_label(CliStatusKind::InstalledStandalone, false, false),
+                "CLI: Connected"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn embedded_tray_icon_decodes_at_36x36() {
         let image = Image::from_bytes(TRAY_ICON_PNG).expect("embedded tray PNG should decode");
         assert_eq!(image.width(), 36);
         assert_eq!(image.height(), 36);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn embedded_tray_icon_uses_pure_black_template_pixels() {
         let image = Image::from_bytes(TRAY_ICON_PNG).expect("embedded tray PNG should decode");
@@ -694,5 +876,32 @@ mod tests {
         }
         assert!(visible_pixels > 0, "tray icon must contain visible pixels");
         assert!(transparent_pixels > 0, "tray icon must have transparent background");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn embedded_non_macos_tray_icon_decodes_with_visible_colored_pixels() {
+        let image = Image::from_bytes(TRAY_ICON_PNG).expect("embedded tray PNG should decode");
+        assert_eq!(image.width(), 32);
+        assert_eq!(image.height(), 32);
+        let rgba = image.rgba();
+        assert_eq!(rgba.len(), (image.width() * image.height() * 4) as usize);
+
+        let mut visible_pixels = 0usize;
+        let mut non_black_visible_pixels = 0usize;
+        for px in rgba.chunks_exact(4) {
+            let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+            if a > 0 {
+                visible_pixels += 1;
+                if (r, g, b) != (0, 0, 0) {
+                    non_black_visible_pixels += 1;
+                }
+            }
+        }
+        assert!(visible_pixels > 0, "tray icon must contain visible pixels");
+        assert!(
+            non_black_visible_pixels > 0,
+            "non-macOS tray icon must not be pure black so it stays visible on dark taskbars"
+        );
     }
 }

@@ -280,10 +280,34 @@ pub fn save_desktop_prefs_to(path: &Path, prefs: &DesktopPrefs) -> Result<(), St
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
 
-    fs::rename(&tmp, path).map_err(|err| {
+    rename_with_windows_retry(&tmp, path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         format!("Failed to save {}: {err}", path.display())
     })
+}
+
+fn rename_with_windows_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..5u64 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
 }
 
 /// Serialized read-modify-write for desktop preferences so concurrent onboarding
@@ -319,23 +343,38 @@ mod tests {
 
     #[test]
     fn resolves_config_dir_precedence_matching_presets_ts() {
-        let home = Path::new("/Users/tester");
+        let (home_str, custom_config, xdg_dir, app_data) = if cfg!(windows) {
+            (
+                r"C:\Users\tester",
+                r"C:\tmp\custom-config",
+                r"C:\tmp\xdg",
+                r"C:\Users\tester\AppData\Roaming",
+            )
+        } else {
+            (
+                "/Users/tester",
+                "/tmp/custom-config",
+                "/tmp/xdg",
+                "/Users/tester/AppData/Roaming",
+            )
+        };
+        let home = Path::new(home_str);
 
         assert_eq!(
             resolve_config_dir_from(
-                Some("/tmp/custom-config"),
-                Some("/tmp/xdg"),
+                Some(custom_config),
+                Some(xdg_dir),
                 None,
                 Some(home),
                 false,
             )
             .unwrap(),
-            PathBuf::from("/tmp/custom-config")
+            PathBuf::from(custom_config)
         );
 
         assert!(resolve_config_dir_from(
             Some("relative/path"),
-            Some("/tmp/xdg"),
+            Some(xdg_dir),
             None,
             Some(home),
             false,
@@ -343,18 +382,23 @@ mod tests {
         .is_err());
 
         assert_eq!(
-            resolve_config_dir_from(None, Some("/tmp/xdg"), None, Some(home), false).unwrap(),
-            PathBuf::from("/tmp/xdg/alibai")
+            resolve_config_dir_from(None, Some(xdg_dir), None, Some(home), false).unwrap(),
+            PathBuf::from(xdg_dir).join("alibai")
         );
 
         assert_eq!(
             resolve_config_dir_from(None, Some("relative-xdg"), None, Some(home), false).unwrap(),
-            PathBuf::from("/Users/tester/.config/alibai")
+            home.join(".config").join("alibai")
         );
 
         assert_eq!(
             resolve_config_dir_from(None, None, None, Some(home), false).unwrap(),
-            PathBuf::from("/Users/tester/.config/alibai")
+            home.join(".config").join("alibai")
+        );
+
+        assert_eq!(
+            resolve_config_dir_from(None, None, Some(app_data), Some(home), true).unwrap(),
+            PathBuf::from(app_data).join("alibai")
         );
     }
 
