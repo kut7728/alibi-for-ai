@@ -4,20 +4,18 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
 /**
- * Zero-Write Adaptive WAL-aware Read-Only SQLite adapter (wait-probe-report.md + P2-8):
+ * Zero-Write Adaptive WAL-aware Read-Only SQLite adapter (wait-probe-report.md + P2-8 + Blocker 4):
  * 1. Percent-encodes SQLite `file:` URI paths (handles spaces like `Application Support`).
- * 2. NEVER creates `-shm` or mutates mtime inside any provider directory:
+ * 2. NEVER modifies ANY byte in any provider directory (`.db`, `-wal`, or `-shm`):
  *    - When `-wal` is absent: opens `file:<encoded>?mode=ro&immutable=1` directly (zero writes).
- *    - When `-wal` exists:
+ *    - When `-wal` exists (WHETHER OR NOT `-shm` exists):
  *      a) Computes TOTAL size = size(db) + size(wal) + (exists(shm) ? size(shm) : 0).
- *      b) If `-shm` is absent AND totalSize <= MAX_SNAPSHOT_COPY_BYTES (100 MiB):
- *         copies db + -wal into an isolated temp directory with before/after consistency check
- *         so SQLite creates `-shm` ONLY in temp, never in the provider directory.
- *      c) If `-shm` ALREADY exists (provider holds active WAL/SHM): opens `file:<encoded>?mode=ro`
- *         with `PRAGMA query_only=ON; PRAGMA busy_timeout=500;`, falling back to temp snapshot
- *         only on transient WAL contention AND strictly when totalSize <= 100 MiB.
- *      d) If `-shm` is absent AND totalSize > 100 MiB (large DB): NEVER copies and NEVER creates
- *         `-shm`; uses `?mode=ro&immutable=1` with an explicit diagnostic warning.
+ *      b) If totalSize <= MAX_SNAPSHOT_COPY_BYTES (100 MiB): copies `.db` + `-wal` into an
+ *         isolated temp directory (NEVER touching or modifying the provider's `-shm`), verifies
+ *         before/after (size, mtimeMs) consistency, and opens `?mode=ro` ONLY inside temp so
+ *         SQLite creates/updates `-shm` exclusively in temp.
+ *      c) If totalSize > 100 MiB (or continuous mid-copy mutation): NEVER copies and NEVER opens
+ *         `?mode=ro` on provider DB; opens `?mode=ro&immutable=1` directly with explicit `warning`.
  * 3. Returns structured error diagnostics (`querySqliteReadOnlyDetailed`) so DB corruption or
  *    SQLite version incompatibilities are never silently masked as empty lists.
  */
@@ -207,7 +205,7 @@ function querySmallDbSnapshotCopy(
   sql: string,
   params: Array<string | number | null>,
   maxCopyBytes: number,
-): SqlRow[] {
+): { rows: SqlRow[]; mutatedDuringCopy: false } | { rows: SqlRow[]; mutatedDuringCopy: true } {
   const walSrc = `${dbPath}-wal`;
   const shmSrc = `${dbPath}-shm`;
 
@@ -228,24 +226,19 @@ function querySmallDbSnapshotCopy(
       if (copiedWal) {
         copyFileSync(walSrc, `${snapPath}-wal`);
       }
-      if (beforeShm && existsSync(shmSrc)) {
-        try {
-          copyFileSync(shmSrc, `${snapPath}-shm`);
-        } catch {
-          // SHM is regenerable by SQLite inside the isolated temp dir.
-        }
-      }
+      // Deliberately do NOT copy `-shm`: SQLite regenerates a clean `-shm` solely inside `dir`
+      // from the copied `.db` + `-wal`, leaving the provider's `.db`, `-wal`, and `-shm` untouched.
 
       // Consistency check: ensure main DB and WAL did not change mid-copy
       const afterMain = safeStatStamp(dbPath);
       const afterWal = safeStatStamp(walSrc);
       if (!stampsEqual(beforeMain, afterMain) || !stampsEqual(beforeWal, afterWal)) {
         if (attempt === 0) continue;
-        throw new Error("Database mutated during snapshot copy");
+        return { rows: [], mutatedDuringCopy: true };
       }
 
       const uri = encodeSqliteFileUri(snapPath, copiedWal ? "mode=ro" : "mode=ro&immutable=1");
-      return driver.query(uri, sql, params, copiedWal);
+      return { rows: driver.query(uri, sql, params, copiedWal), mutatedDuringCopy: false };
     } finally {
       try {
         rmSync(dir, { recursive: true, force: true });
@@ -254,7 +247,7 @@ function querySmallDbSnapshotCopy(
       }
     }
   }
-  throw new Error("Snapshot copy consistency retries exhausted");
+  return { rows: [], mutatedDuringCopy: true };
 }
 
 export type QueryReadOnlyOptions = {
@@ -263,8 +256,8 @@ export type QueryReadOnlyOptions = {
 };
 
 /**
- * Executes a single read-only SQLite query following the zero-write WAL-aware RO contract.
- * Never creates `-shm` or mutates files in the provider directory.
+ * Executes a single read-only SQLite query following the strict zero-write WAL-aware RO contract.
+ * Never creates or modifies ANY file (`.db`, `-wal`, `-shm`) inside the provider directory.
  */
 export function querySqliteReadOnlyDetailed(
   dbPath: string,
@@ -275,7 +268,6 @@ export function querySqliteReadOnlyDetailed(
   if (!existsSync(dbPath)) return { ok: true, rows: [] };
   const driver = resolveDriver();
   const hasWal = existsSync(`${dbPath}-wal`);
-  const hasShm = existsSync(`${dbPath}-shm`);
   const maxCopy = options.maxCopyBytes ?? MAX_SNAPSHOT_COPY_BYTES;
 
   // Case A: No WAL -> immutable read directly on main DB (zero provider-dir writes)
@@ -288,55 +280,37 @@ export function querySqliteReadOnlyDetailed(
     }
   }
 
-  // Case B: WAL exists WITHOUT `-shm` -> opening `?mode=ro` directly would create `-shm` in provider dir!
-  if (!hasShm) {
-    const totalBytes = totalSqliteSetBytes(dbPath);
-    if (totalBytes <= maxCopy) {
-      try {
-        const rows = querySmallDbSnapshotCopy(driver, dbPath, sql, params, maxCopy);
-        return { ok: true, rows };
-      } catch (err) {
-        return { ok: false, rows: [], error: String(err), code: classifyErrorCode(err) };
-      }
-    }
-    // Large DB (> 100 MiB total) without `-shm`: never copy and never create `-shm` in provider dir.
+  // Case B (Blocker 4): WAL exists (with OR without `-shm`) -> NEVER open `?mode=ro` directly
+  // on the provider directory because SQLite writes to `-shm` (creating or updating reader slots).
+  const totalBytes = totalSqliteSetBytes(dbPath);
+  if (totalBytes <= maxCopy) {
     try {
+      const snap = querySmallDbSnapshotCopy(driver, dbPath, sql, params, maxCopy);
+      if (!snap.mutatedDuringCopy) {
+        return { ok: true, rows: snap.rows };
+      }
+      // Concurrent mutation during snapshot retries: fall back to immutable zero-write read + warning
       const rows = driver.query(encodeSqliteFileUri(dbPath, "mode=ro&immutable=1"), sql, params, false);
       return {
         ok: true,
         rows,
-        warning: "대용량 DB에 미체크포인트 WAL이 있으나 공급자 디렉터리 무쓰기 보호를 위해 본체 기준으로 읽었습니다.",
+        warning: "공급자 DB 동시 쓰기로 스냅샷 일관성 검증을 건너뛰고 본체 기준으로 무쓰기 조회했습니다.",
       };
     } catch (err) {
       return { ok: false, rows: [], error: String(err), code: classifyErrorCode(err) };
     }
   }
 
-  // Case C: Both WAL and `-shm` already exist -> direct RO query will NOT create new files.
+  // Case C: Large WAL DB (> 100 MiB total) -> NEVER copy and NEVER touch `-shm`; immutable read + warning
   try {
-    const rows = driver.query(encodeSqliteFileUri(dbPath, "mode=ro"), sql, params, true);
-    return { ok: true, rows };
-  } catch (err1) {
-    if (isCantOpenError(err1)) {
-      try {
-        const rows = driver.query(encodeSqliteFileUri(dbPath, "mode=ro&immutable=1"), sql, params, false);
-        return { ok: true, rows };
-      } catch (err2) {
-        return { ok: false, rows: [], error: String(err2), code: classifyErrorCode(err2) };
-      }
-    }
-    if (isTransientOrWalRaceError(err1)) {
-      const totalBytes = totalSqliteSetBytes(dbPath);
-      if (totalBytes <= maxCopy) {
-        try {
-          const rows = querySmallDbSnapshotCopy(driver, dbPath, sql, params, maxCopy);
-          return { ok: true, rows };
-        } catch (err2) {
-          return { ok: false, rows: [], error: String(err2), code: classifyErrorCode(err2) };
-        }
-      }
-    }
-    return { ok: false, rows: [], error: String(err1), code: classifyErrorCode(err1) };
+    const rows = driver.query(encodeSqliteFileUri(dbPath, "mode=ro&immutable=1"), sql, params, false);
+    return {
+      ok: true,
+      rows,
+      warning: "대용량 DB에 미체크포인트 WAL이 있으나 공급자 디렉터리 무쓰기 보호를 위해 본체 기준으로 읽었습니다.",
+    };
+  } catch (err) {
+    return { ok: false, rows: [], error: String(err), code: classifyErrorCode(err) };
   }
 }
 

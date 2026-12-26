@@ -243,22 +243,30 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
     const hook = latestHookBySession.get(threadId);
 
     const createdAt = normalizeTimestamp(row.created_at);
-    const updatedAt = normalizeTimestamp(row.updated_at);
+    let updatedAt = normalizeTimestamp(row.updated_at);
     const hookTs = hook ? Date.parse(hook.receivedAt) || 0 : 0;
-    const turnActivityTs = Math.max(
-      Date.parse(updatedAt) || 0,
-      latestTurn?.completedAt ? Date.parse(latestTurn.completedAt) || 0 : 0,
-      latestTurn?.createdAt ? Date.parse(latestTurn.createdAt) || 0 : 0,
-    );
     const turnFinished =
       latestTurn?.status === "completed" ||
       latestTurn?.status === "failed" ||
       latestTurn?.status === "interrupted";
-    // Expire stale PermissionRequest hooks when latest turn is finished or newer activity occurred
+    const latestFinishedTs = Math.max(
+      Date.parse(updatedAt) || 0,
+      latestTurn?.completedAt ? Date.parse(latestTurn.completedAt) || 0 : 0,
+    );
+    const turnActivityTs = Math.max(
+      latestFinishedTs,
+      latestTurn?.createdAt ? Date.parse(latestTurn.createdAt) || 0 : 0,
+    );
+    // Blocker 3: Keep a PermissionRequest hook active if it arrived STRICTLY AFTER the
+    // latest completed/failed/interrupted turn (and no later Stop/Interrupt/PostToolUse hook
+    // replaced it in `latestHookBySession`), while still expiring stale hooks older than
+    // a completed turn.
     const hookFresh =
       Boolean(hook && hook.event === "PermissionRequest") &&
-      !turnFinished &&
-      hookTs >= turnActivityTs - 2000;
+      (turnFinished ? hookTs > latestFinishedTs : hookTs >= turnActivityTs - 2000);
+    if (hookFresh && hook && hookTs > (Date.parse(updatedAt) || 0)) {
+      updatedAt = hook.receivedAt;
+    }
 
     let status: SessionStatus = "completed";
     let questionText: string | undefined;

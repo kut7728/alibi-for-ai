@@ -109,15 +109,24 @@ function mapOrcaAgentState(
   return "completed";
 }
 
+function isValidTerminalHandle(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 160 || trimmed.startsWith("-")) return undefined;
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
 function buildWorkerOpenTarget(options: {
   orcaSessionId: string;
   terminalHandle?: string;
   cwd?: string;
 }): RawSession["openTarget"] {
-  if (options.terminalHandle) {
+  const validHandle = isValidTerminalHandle(options.terminalHandle);
+  if (validHandle) {
     return {
       kind: "orca",
-      terminalHandle: options.terminalHandle,
+      terminalHandle: validHandle,
       orcaSessionId: options.orcaSessionId,
       worktreePath: options.cwd,
       openScope: "direct",
@@ -386,8 +395,10 @@ export async function collectOrca(options: OrcaCollectorOptions = {}): Promise<C
     }
   }
 
-  // Selective `orca orchestration worker-show` (unwrap `result` envelope!)
+  // Selective `orca orchestration worker-show` (unwrap `result` envelope, capture `result.terminal` & waiting state)
   const workerWaitByDispatch = new Map<string, { waiting: boolean; evidence: WaitEvidenceKind; text?: string }>();
+  const workerTerminalByDispatch = new Map<string, string>();
+  const workerTerminalBySession = new Map<string, string>();
   if (orcaBin) {
     const activeDispatches = orcaDispatches
       .filter((d) => ["dispatched", "working", "running"].includes(d.status.toLowerCase()))
@@ -396,6 +407,7 @@ export async function collectOrca(options: OrcaCollectorOptions = {}): Promise<C
       const shows = await Promise.all(
         activeDispatches.map(async (d) => ({
           dispatchId: d.dispatchId,
+          assigneeSessionId: d.assigneeOrcaSessionId,
           res: await runCliJsonDetailed(
             orcaBin,
             ["orchestration", "worker-show", "--dispatch", d.dispatchId, "--json"],
@@ -404,20 +416,34 @@ export async function collectOrca(options: OrcaCollectorOptions = {}): Promise<C
           ),
         })),
       );
-      for (const { dispatchId, res } of shows) {
+      for (const { dispatchId, assigneeSessionId, res } of shows) {
         if (!res.ok) continue;
         const rec = unwrapEnvelope(res.data);
         if (!rec) continue;
-        const waitingOnHuman = Boolean(rec.waitingOnHuman);
         const obs = rec.observation as Record<string, unknown> | undefined;
+        const termHandle =
+          isValidTerminalHandle(rec.terminal) ??
+          isValidTerminalHandle(rec.terminalHandle) ??
+          isValidTerminalHandle(obs?.terminal) ??
+          isValidTerminalHandle(obs?.terminalHandle);
+        if (termHandle) {
+          workerTerminalByDispatch.set(dispatchId, termHandle);
+          const sid =
+            (typeof rec.orcaSessionId === "string" && rec.orcaSessionId) ||
+            (typeof rec.sessionId === "string" && rec.sessionId) ||
+            assigneeSessionId;
+          if (sid) workerTerminalBySession.set(sid, termHandle);
+        }
+
+        const waitingOnHuman = Boolean(rec.waitingOnHuman);
         const agentWait = (obs?.agentWait ?? rec.agentWait) as Record<string, unknown> | null | undefined;
-        if (agentWait && typeof agentWait === "object") {
+        if (agentWait && typeof agentWait === "object" && agentWait.waiting !== false) {
           const rawEv = String(agentWait.evidence ?? "").toLowerCase();
           const evidence: WaitEvidenceKind =
             rawEv === "hook" ? "hook" : rawEv === "title" ? "title" : rawEv === "prompt-text" ? "prompt-text" : "db";
-          const txt = typeof agentWait.summary === "string"
+          const txt = typeof agentWait.summary === "string" && agentWait.summary.trim()
             ? agentWait.summary
-            : typeof agentWait.prompt === "string"
+            : typeof agentWait.prompt === "string" && agentWait.prompt.trim()
               ? agentWait.prompt
               : undefined;
           workerWaitByDispatch.set(dispatchId, { waiting: true, evidence, text: txt ? truncateText(txt, 240) : undefined });
@@ -518,17 +544,26 @@ export async function collectOrca(options: OrcaCollectorOptions = {}): Promise<C
       140,
     );
     const rawState = String(agent.state ?? agent.status ?? dispatch?.status ?? "working");
-    const status = openQuestion
+    const isStructuredWait = Boolean(openQuestion || waitInfo?.waiting);
+    const status = isStructuredWait
       ? (waitInfo?.evidence === "prompt-text" ? "needs_reply_check" : "needs_decision")
       : mapOrcaAgentState(rawState, waitInfo?.evidence);
+    const waitFallbackText =
+      isStructuredWait && !openQuestion
+        ? waitInfo?.evidence === "prompt-text"
+          ? "에이전트 응답 확인이 필요합니다."
+          : "Orca 워커가 사용자 결정 또는 승인을 기다리고 있습니다."
+        : undefined;
+    const effectiveQuestion = openQuestion ?? waitFallbackText;
     const updatedAt = normalizeTimestamp(agent.updatedAt ?? domain?.updatedAt ?? dispatch?.updatedAt);
     const createdAt = normalizeTimestamp(agent.createdAt ?? dispatch?.createdAt ?? updatedAt);
 
     const terminalHandle =
-      (typeof agent.terminalHandle === "string" && agent.terminalHandle) ||
-      (typeof agent.terminal === "string" && agent.terminal) ||
-      (typeof agent.handle === "string" && agent.handle) ||
-      undefined;
+      isValidTerminalHandle(agent.terminalHandle) ??
+      isValidTerminalHandle(agent.terminal) ??
+      isValidTerminalHandle(agent.handle) ??
+      (dispatch ? workerTerminalByDispatch.get(dispatch.dispatchId) : undefined) ??
+      workerTerminalBySession.get(orcaSessionId);
     const botName = item?.ownerBotName ?? (typeof agent.botName === "string" ? agent.botName : undefined);
 
     const evidenceParts = [
@@ -557,13 +592,13 @@ export async function collectOrca(options: OrcaCollectorOptions = {}): Promise<C
       providerHandles: handles,
       title,
       role: dispatch ? (dispatch.depth >= 2 ? "하위 워커" : botName ?? "Orca 워커") : (botName ?? "Orca 세션"),
-      nowWork: openQuestion ?? title,
-      detailSummary: openQuestion
-        ? openQuestion
-        : `${title} (${String(agent.state ?? dispatch?.status ?? "working")})`,
-      questionText: openQuestion,
+      nowWork: effectiveQuestion ?? title,
+      detailSummary: effectiveQuestion
+        ? effectiveQuestion
+        : `${title} (${rawState})`,
+      questionText: effectiveQuestion,
       status,
-      waitEvidence: waitInfo?.evidence ?? (openQuestion ? "db" : "none"),
+      waitEvidence: waitInfo?.evidence ?? (isStructuredWait ? "db" : "none"),
       cwd,
       repo: typeof agent.repo === "string" && agent.repo ? agent.repo : repoInfo.repo,
       repoKey: repoInfo.repoKey,
@@ -589,18 +624,30 @@ export async function collectOrca(options: OrcaCollectorOptions = {}): Promise<C
     const item = itemByDispatch.get(dispatch.dispatchId);
     const waitInfo = workerWaitByDispatch.get(dispatch.dispatchId);
     const openQuestion = openQuestionByDispatch.get(dispatch.dispatchId) ?? waitInfo?.text;
+    const isStructuredWait = Boolean(openQuestion || waitInfo?.waiting);
     const app = handles[0]?.provider ?? mapProviderToApp(domain?.provider);
     const title = truncateText(
       String(domain?.conversationName ?? item?.title ?? `워커 ${dispatch.dispatchId.slice(0, 10)}`),
       140,
     );
-    const status = openQuestion
+    const status = isStructuredWait
       ? (waitInfo?.evidence === "prompt-text" ? "needs_reply_check" : "needs_decision")
       : mapOrcaAgentState(dispatch.status, waitInfo?.evidence);
+    const effectiveQuestion =
+      openQuestion ??
+      (isStructuredWait
+        ? waitInfo?.evidence === "prompt-text"
+          ? "에이전트 응답 확인이 필요합니다."
+          : "Orca 워커가 사용자 결정 또는 승인을 기다리고 있습니다."
+        : undefined);
+    const terminalHandle =
+      workerTerminalByDispatch.get(dispatch.dispatchId) ??
+      workerTerminalBySession.get(sid);
 
     const evidenceParts = [
       `dispatch:${dispatch.dispatchId}`,
       ...(handles[0] ? [`원본 ID ${handles[0].provider}:${handles[0].nativeId.slice(0, 12)} 통합`] : []),
+      ...(waitInfo?.evidence ? [`대기 근거:${waitInfo.evidence}`] : []),
     ];
 
     sessions.push({
@@ -614,18 +661,19 @@ export async function collectOrca(options: OrcaCollectorOptions = {}): Promise<C
       orcaItemId: item?.id,
       orcaBotId: item?.ownerBotId,
       orcaBotName: item?.ownerBotName ?? "Orca 워커",
+      orcaTerminalHandle: terminalHandle,
       parentDispatchId: dispatch.creatorDispatchId,
       isSubagent: dispatch.depth >= 2,
       providerHandles: handles,
       title,
       role: dispatch.depth >= 2 ? "하위 워커" : (item?.ownerBotName ?? "Orca 워커"),
-      nowWork: openQuestion ?? title,
-      detailSummary: openQuestion
-        ? openQuestion
+      nowWork: effectiveQuestion ?? title,
+      detailSummary: effectiveQuestion
+        ? effectiveQuestion
         : dispatch.terminationReason
           ? `${title} (종료 사유: ${dispatch.terminationReason})`
           : title,
-      questionText: openQuestion,
+      questionText: effectiveQuestion,
       status,
       waitEvidence: waitInfo?.evidence ?? "db",
       repo: item?.repo ?? "orca",
@@ -637,7 +685,7 @@ export async function collectOrca(options: OrcaCollectorOptions = {}): Promise<C
       createdAt: dispatch.createdAt,
       updatedAt: dispatch.updatedAt,
       evidence: evidenceParts.join(" · "),
-      openTarget: buildWorkerOpenTarget({ orcaSessionId: sid }),
+      openTarget: buildWorkerOpenTarget({ orcaSessionId: sid, terminalHandle }),
     });
   }
 
