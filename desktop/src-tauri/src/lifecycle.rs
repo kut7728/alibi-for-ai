@@ -12,6 +12,49 @@ pub const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
 pub const DEFAULT_WINDOW_HEIGHT: f64 = 840.0;
 pub const MIN_WINDOW_WIDTH: f64 = 640.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 480.0;
+pub const MACOS_TRAFFIC_LIGHT_X: f64 = 14.0;
+pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 22.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MainWindowChromeConfig {
+    pub platform: &'static str,
+    pub macos_overlay_titlebar: bool,
+    pub hidden_title: bool,
+    pub traffic_light_position: Option<(f64, f64)>,
+}
+
+pub fn main_window_chrome_config_for(target_os: &str) -> MainWindowChromeConfig {
+    match target_os {
+        "macos" => MainWindowChromeConfig {
+            platform: "macos",
+            macos_overlay_titlebar: true,
+            hidden_title: true,
+            traffic_light_position: Some((MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y)),
+        },
+        "windows" => MainWindowChromeConfig {
+            platform: "windows",
+            macos_overlay_titlebar: false,
+            hidden_title: false,
+            traffic_light_position: None,
+        },
+        "linux" => MainWindowChromeConfig {
+            platform: "linux",
+            macos_overlay_titlebar: false,
+            hidden_title: false,
+            traffic_light_position: None,
+        },
+        _ => MainWindowChromeConfig {
+            platform: "other",
+            macos_overlay_titlebar: false,
+            hidden_title: false,
+            traffic_light_position: None,
+        },
+    }
+}
+
+pub fn current_window_chrome_config() -> MainWindowChromeConfig {
+    main_window_chrome_config_for(std::env::consts::OS)
+}
 
 pub fn window_state_flags() -> StateFlags {
     // Exclude VISIBLE and FULLSCREEN so closing to tray or quitting while hidden
@@ -372,5 +415,29 @@ mod tests {
             resolve_run_click_target(Some(&current), Some(&base), "../escape"),
             RunClickAction::IgnoreInvalidRunId
         );
+    }
+
+    #[test]
+    fn enables_overlay_titlebar_and_hidden_title_only_on_macos() {
+        let mac = main_window_chrome_config_for("macos");
+        assert_eq!(mac.platform, "macos");
+        assert!(mac.macos_overlay_titlebar);
+        assert!(mac.hidden_title);
+        assert_eq!(
+            mac.traffic_light_position,
+            Some((MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y))
+        );
+
+        for (os, expected_platform) in [
+            ("windows", "windows"),
+            ("linux", "linux"),
+            ("freebsd", "other"),
+        ] {
+            let cfg = main_window_chrome_config_for(os);
+            assert_eq!(cfg.platform, expected_platform);
+            assert!(!cfg.macos_overlay_titlebar);
+            assert!(!cfg.hidden_title);
+            assert_eq!(cfg.traffic_light_position, None);
+        }
     }
 }

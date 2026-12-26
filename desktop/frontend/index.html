@@ -68,11 +68,20 @@
     body {
       display: grid;
       place-items: center;
-      padding: 24px;
+      padding: 48px 24px 24px;
       background: var(--al-bg);
       color: var(--al-label);
       font-family: var(--al-font-sans);
       -webkit-font-smoothing: antialiased;
+    }
+
+    .titlebar-drag {
+      position: fixed;
+      inset: 0 0 auto 0;
+      height: 40px;
+      z-index: 10;
+      user-select: none;
+      -webkit-user-select: none;
     }
 
     .shell {
@@ -238,7 +247,8 @@
     }
   </style>
 </head>
-<body>
+<body data-tauri-drag-region>
+  <div class="titlebar-drag" data-tauri-drag-region aria-hidden="true"></div>
   <main class="shell" id="shell" data-state="starting" aria-busy="true">
     <svg class="brand-lockup" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 175 64" role="img" aria-label="alibai — Alibi for AI">
       <defs>

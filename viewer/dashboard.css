@@ -209,7 +209,7 @@ html.is-dashboard main#app {
   cursor: col-resize;
 }
 
-/* Titlebar (40px, real macOS window uses native traffic lights) */
+/* Titlebar (40px, real macOS window uses native traffic lights via Overlay titlebar) */
 .al-dash-root .titlebar {
   flex: none;
   height: var(--al-d-titlebar-h);
@@ -219,6 +219,12 @@ html.is-dashboard main#app {
   padding: 0 12px 0 14px;
   background: var(--al-d-rail-bg);
   border-bottom: 1px solid var(--al-d-border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+:root[data-macos-overlay-titlebar="true"]:not([data-window-fullscreen="true"]) .al-dash-root .titlebar {
+  padding-left: var(--al-macos-traffic-light-inset, 78px);
 }
 
 .al-dash-root .tb-left {
@@ -226,6 +232,12 @@ html.is-dashboard main#app {
   align-items: center;
   gap: 6px;
   flex: none;
+}
+
+.al-dash-root .tb-drag-spacer {
+  flex: 1 1 auto;
+  align-self: stretch;
+  min-width: 12px;
 }
 
 .al-dash-root .brand-btn {
@@ -279,7 +291,6 @@ html.is-dashboard main#app {
   align-items: center;
   gap: 4px;
   flex: none;
-  margin-left: auto;
 }
 
 .al-dash-root .tb-text-btn {

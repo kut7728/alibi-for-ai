@@ -2091,6 +2091,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     editRight);
 
   const headerTopRow = el("div", "case-header-top", backLink, editLeft, collapsedTitle, headerRight);
+  headerTopRow.setAttribute("data-tauri-drag-region", "");
 
   const title = heading(run.title);
   title.classList.add("case-title-heading");
@@ -2654,6 +2655,9 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     const r = lerp(16, 0, p);
     const rowTop = lerp(16, 12, p);
     const padX = lerp(20, 16, p);
+    const hasMacOverlay = document.documentElement.dataset.macosOverlayTitlebar === "true"
+      && document.documentElement.dataset.windowFullscreen !== "true";
+    const padStart = hasMacOverlay ? lerp(20, 78, p) : padX;
     const bodyOp = 1 - clamp01((p - 0.08) / 0.37);
     const titleOp = clamp01((p - 0.25) / 0.35);
     const miniOp = vw >= 720 ? 1 : 1 - clamp01((p - 0.15) / 0.3);
@@ -2665,6 +2669,7 @@ function showCase(run, params = new URLSearchParams(), preservedDetailsOpen = nu
     summary.style.setProperty("--hdr-r", `${r.toFixed(2)}px`);
     summary.style.setProperty("--hdr-row-top", `${rowTop.toFixed(2)}px`);
     summary.style.setProperty("--hdr-pad-x", `${padX.toFixed(2)}px`);
+    summary.style.setProperty("--hdr-pad-start", `${padStart.toFixed(2)}px`);
     summary.style.setProperty("--hdr-body-y", `${(-p * Math.max(0, measuredFullH - minH)).toFixed(2)}px`);
     summary.style.setProperty("--hdr-body-op", `${bodyOp.toFixed(3)}`);
     summary.style.setProperty("--hdr-title-op", `${titleOp.toFixed(3)}`);

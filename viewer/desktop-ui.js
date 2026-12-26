@@ -586,6 +586,22 @@
       document.documentElement.dataset.reduceTransparency = enabled ? "true" : "false";
     }
 
+    function applyWindowChrome(chrome) {
+      const root = document.documentElement;
+      const platform = typeof chrome?.platform === "string" ? chrome.platform : "";
+      const overlay = platform === "macos" && chrome?.macosOverlayTitlebar === true;
+      const isFullscreen = Boolean(chrome?.isFullscreen);
+      if (platform) root.dataset.desktopPlatform = platform;
+      else delete root.dataset.desktopPlatform;
+      if (overlay) {
+        root.dataset.macosOverlayTitlebar = "true";
+        root.dataset.windowFullscreen = isFullscreen ? "true" : "false";
+      } else {
+        delete root.dataset.macosOverlayTitlebar;
+        delete root.dataset.windowFullscreen;
+      }
+    }
+
     function cliNeedsPrivilege(cli) {
       if (state.cliPermissionManualCmd) return true;
       if (!cli?.requiresAdmin) return false;
@@ -4920,7 +4936,9 @@
       card.append(stage, ...(step4FooterAlerts ? [step4FooterAlerts] : []), footer);
 
       const shell = node("div", "ob-shell", card);
-      return node("div", "al-desktop-overlay al-desktop-overlay--onboarding", shell);
+      const overlay = node("div", "al-desktop-overlay al-desktop-overlay--onboarding", shell);
+      overlay.setAttribute("data-tauri-drag-region", "");
+      return overlay;
     }
 
     // ------------------------------------------------------------------------
@@ -5284,6 +5302,7 @@
         nav,
         node("div", "al-settings-sidebar__ver", `Alibai ${formatVersion(state.appVersion)}`),
       );
+      sidebar.setAttribute("data-tauri-drag-region", "");
 
       const compactBackBtn = node("button", "al-settings-back al-settings-back--compact",
         createIcon("back"),
@@ -5339,6 +5358,7 @@
       });
 
       const topbar = node("div", "al-settings-topbar", compactBackBtn, pageTrigger);
+      topbar.setAttribute("data-tauri-drag-region", "");
 
       const paneTitle = currentNavItem.label;
       const paneDesc = currentNavItem.desc;
@@ -7470,6 +7490,7 @@
         };
       }
       applyReduceTransparency(Boolean(desktopState.reduceTransparency));
+      applyWindowChrome(desktopState);
       host.hydrateDesktopPrefs?.({
         language: typeof desktopState.language === "string" ? desktopState.language : null,
         runsTableColumns: desktopState.runsTableColumns && typeof desktopState.runsTableColumns === "object"
@@ -7657,6 +7678,11 @@
 
         host.desktopListen("alibai://accessibility-changed", (event) => {
           applyReduceTransparency(Boolean(event?.payload?.reduceTransparency));
+        }).catch(() => {});
+
+        host.desktopListen("alibai://window-chrome-changed", (event) => {
+          applyWindowChrome(event?.payload);
+          window.dispatchEvent(new Event("resize"));
         }).catch(() => {});
 
         host.desktopListen("alibai://updater-status", (event) => {

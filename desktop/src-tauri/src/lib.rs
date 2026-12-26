@@ -34,6 +34,7 @@ use startup::{
     is_bundled_shell_url, PendingViewerTransition, SidecarReadyOutcome, StartupCoordinator,
     StartupStatus, SHELL_READY_FALLBACK_POLL, SHELL_READY_FALLBACK_TIMEOUT, STARTUP_STATE_EVENT,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use tauri::{
@@ -52,6 +53,7 @@ pub const AUTOSTART_CHANGED_EVENT: &str = "alibai://autostart-changed";
 pub const OPEN_SETTINGS_EVENT: &str = "alibai://open-settings";
 pub const ACCESSIBILITY_CHANGED_EVENT: &str = "alibai://accessibility-changed";
 pub const NAVIGATE_VIEW_EVENT: &str = "alibai://navigate-view";
+pub const WINDOW_CHROME_CHANGED_EVENT: &str = "alibai://window-chrome-changed";
 
 const APP_MENU_SETTINGS: &str = "app-settings";
 const APP_MENU_QUIT: &str = "app-quit";
@@ -96,8 +98,19 @@ pub struct AccessibilityPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WindowChromePayload {
+    pub platform: String,
+    pub macos_overlay_titlebar: bool,
+    pub is_fullscreen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DesktopStateSnapshot {
     pub app_version: String,
+    pub platform: String,
+    pub macos_overlay_titlebar: bool,
+    pub is_fullscreen: bool,
     pub onboarding_completed: bool,
     pub onboarding_skipped: bool,
     pub should_show_onboarding: bool,
@@ -116,8 +129,16 @@ fn build_desktop_state_snapshot(
     prefs: &DesktopPrefs,
     pending_settings: Option<OpenSettingsPayload>,
 ) -> DesktopStateSnapshot {
+    let chrome = lifecycle::current_window_chrome_config();
+    let is_fullscreen = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .and_then(|window| window.is_fullscreen().ok())
+        .unwrap_or(false);
     DesktopStateSnapshot {
         app_version: app.package_info().version.to_string(),
+        platform: chrome.platform.to_owned(),
+        macos_overlay_titlebar: chrome.macos_overlay_titlebar,
+        is_fullscreen,
         onboarding_completed: prefs.onboarding_completed,
         onboarding_skipped: prefs.onboarding_skipped,
         should_show_onboarding: prefs.should_show_onboarding(),
@@ -1116,7 +1137,7 @@ pub fn run() {
                 }
             }
 
-            let window = WebviewWindowBuilder::new(
+            let mut window_builder = WebviewWindowBuilder::new(
                 app,
                 MAIN_WINDOW_LABEL,
                 WebviewUrl::App("index.html".into()),
@@ -1125,8 +1146,23 @@ pub fn run() {
             .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
             .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
             .visible(false)
-            .on_download(|webview, event| export::handle_download_event(&webview, event))
-            .build()?;
+            .on_download(|webview, event| export::handle_download_event(&webview, event));
+
+            #[cfg(target_os = "macos")]
+            {
+                let chrome = lifecycle::current_window_chrome_config();
+                if chrome.macos_overlay_titlebar {
+                    window_builder = window_builder
+                        .title_bar_style(tauri::TitleBarStyle::Overlay)
+                        .hidden_title(chrome.hidden_title);
+                    if let Some((x, y)) = chrome.traffic_light_position {
+                        window_builder = window_builder
+                            .traffic_light_position(tauri::LogicalPosition::new(x, y));
+                    }
+                }
+            }
+
+            let window = window_builder.build()?;
 
             let _ = window.restore_state(lifecycle::window_state_flags());
             lifecycle::ensure_valid_window_size(&window);
@@ -1138,6 +1174,8 @@ pub fn run() {
 
             let app_handle = app.handle().clone();
             let window_for_events = window.clone();
+            let last_fullscreen =
+                AtomicBool::new(window.is_fullscreen().unwrap_or(false));
             window.on_window_event(move |event| match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     if app_handle.state::<AppLifecycle>().on_close_requested()
@@ -1155,6 +1193,21 @@ pub fn run() {
                         }
                     }
                 }
+                WindowEvent::Resized(_) => {
+                    let now_fullscreen = window_for_events.is_fullscreen().unwrap_or(false);
+                    if last_fullscreen.swap(now_fullscreen, Ordering::SeqCst) != now_fullscreen {
+                        let chrome = lifecycle::current_window_chrome_config();
+                        let _ = app_handle.emit_to(
+                            MAIN_WINDOW_LABEL,
+                            WINDOW_CHROME_CHANGED_EVENT,
+                            WindowChromePayload {
+                                platform: chrome.platform.to_owned(),
+                                macos_overlay_titlebar: chrome.macos_overlay_titlebar,
+                                is_fullscreen: now_fullscreen,
+                            },
+                        );
+                    }
+                }
                 WindowEvent::Focused(true) => {
                     let _ = tray::refresh_recent_cases(&app_handle);
                     let _ = app_handle.emit_to(
@@ -1164,6 +1217,19 @@ pub fn run() {
                             reduce_transparency: macos_reduce_transparency(),
                         },
                     );
+                    let now_fullscreen = window_for_events.is_fullscreen().unwrap_or(false);
+                    if last_fullscreen.swap(now_fullscreen, Ordering::SeqCst) != now_fullscreen {
+                        let chrome = lifecycle::current_window_chrome_config();
+                        let _ = app_handle.emit_to(
+                            MAIN_WINDOW_LABEL,
+                            WINDOW_CHROME_CHANGED_EVENT,
+                            WindowChromePayload {
+                                platform: chrome.platform.to_owned(),
+                                macos_overlay_titlebar: chrome.macos_overlay_titlebar,
+                                is_fullscreen: now_fullscreen,
+                            },
+                        );
+                    }
                 }
                 _ => {}
             });
@@ -1468,5 +1534,29 @@ mod origin_tests {
             "/tmp/report.html",
         )
         .is_ok());
+    }
+
+    #[test]
+    fn capabilities_allow_titlebar_drag_and_double_click_zoom_for_main_and_shell() {
+        for (name, raw) in [
+            ("default.json", include_str!("../capabilities/default.json")),
+            ("shell.json", include_str!("../capabilities/shell.json")),
+        ] {
+            let cap: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let perms: Vec<&str> = cap["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|p| p.as_str())
+                .collect();
+            assert!(
+                perms.contains(&"core:window:allow-start-dragging"),
+                "{name} must allow core:window:allow-start-dragging"
+            );
+            assert!(
+                perms.contains(&"core:window:allow-internal-toggle-maximize"),
+                "{name} must allow core:window:allow-internal-toggle-maximize"
+            );
+        }
     }
 }
