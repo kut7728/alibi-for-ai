@@ -7,6 +7,9 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
 import { resolveAssetsDir } from "./assets";
 import { parseCleanupRequest, runDesktopCleanup } from "./cleanup";
+import { isHookAppId } from "./dashboard/hooks";
+import { DashboardService } from "./dashboard/service";
+import { parseOverrideAction } from "./dashboard/storage";
 import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } from "./desktop-app";
 import { isPresetChange } from "./device-state";
 import { gitProject, optionalGitRoot } from "./git";
@@ -43,9 +46,11 @@ const assets = new Map([
   ["/tokens.css", ["tokens.css", "text/css; charset=utf-8"]],
   ["/viewer.css", ["viewer.css", "text/css; charset=utf-8"]],
   ["/desktop-ui.css", ["desktop-ui.css", "text/css; charset=utf-8"]],
+  ["/dashboard.css", ["dashboard.css", "text/css; charset=utf-8"]],
   ["/grouped-view.js", ["grouped-view.js", "text/javascript; charset=utf-8"]],
   ["/viewer.js", ["viewer.js", "text/javascript; charset=utf-8"]],
   ["/desktop-ui.js", ["desktop-ui.js", "text/javascript; charset=utf-8"]],
+  ["/dashboard.js", ["dashboard.js", "text/javascript; charset=utf-8"]],
   ["/messages.js", ["messages.js", "text/javascript; charset=utf-8"]],
   ["/evidence.js", ["evidence.js", "text/javascript; charset=utf-8"]],
   ["/devices.js", ["devices.js", "text/javascript; charset=utf-8"]],
@@ -195,6 +200,7 @@ export type StartViewerOptions = {
   port?: number;
   assetsDir?: string;
   desktopSessionToken?: string;
+  dashboardService?: DashboardService;
 };
 
 function readSeaAsset(key: string): Buffer | undefined {
@@ -223,6 +229,7 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
   sharedConfigDir();
   const dataDir = sharedDataDir();
   const store = new RunStore(dataDir);
+  const dashboardService = options.dashboardService ?? new DashboardService();
   const readAsset = resolveAssetReader(options.assetsDir);
   const listenPort = options.port ?? 0;
   const rawDesktopToken = (options.desktopSessionToken ?? process.env.ALIBAI_DESKTOP_SESSION_TOKEN ?? "").trim();
@@ -356,6 +363,73 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
         if (parsed.scope === "skills" || parsed.scope === "skills_and_data") sharedConfigDir();
         if (parsed.scope === "skills_and_data" || parsed.scope === "pending_runs") sharedDataDir();
         return json(await runDesktopCleanup(store, parsed.scope, root));
+      }
+      if (path === "/api/dashboard/snapshot") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
+        if (!hasValidDesktopToken()) return text(403, "Forbidden.");
+        if (request.method !== "GET") {
+          response.setHeader("Allow", "GET");
+          return text(405, "Method not allowed.");
+        }
+        const force = requestUrl.searchParams.get("force") === "1";
+        const stalledRaw = requestUrl.searchParams.get("stalledMinutes");
+        const stalledMinutes = stalledRaw && /^\d+$/.test(stalledRaw) ? Number(stalledRaw) : undefined;
+        const { snapshot: dashSnap, etag } = await dashboardService.getSnapshot({ force, stalledMinutes });
+        response.setHeader("ETag", etag);
+        if (!force && request.headers["if-none-match"] === etag) return response.writeHead(304).end();
+        return json(dashSnap);
+      }
+      if (path === "/api/dashboard/overrides") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        if (!hasValidDesktopToken() || !hasStrictOrigin) return text(403, "Forbidden.");
+        if (contentType() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid dashboard override request.");
+        }
+        const parsed = parseOverrideAction(body.value);
+        if (!parsed) return text(400, "Invalid dashboard override request.");
+        const { snapshot: dashSnap, etag } = await dashboardService.applyOverride(parsed);
+        response.setHeader("ETag", etag);
+        return json(dashSnap);
+      }
+      if (path === "/api/dashboard/hooks") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
+        if (!hasValidDesktopToken()) return text(403, "Forbidden.");
+        if (request.method !== "GET") {
+          response.setHeader("Allow", "GET");
+          return text(405, "Method not allowed.");
+        }
+        return json({ hooks: await dashboardService.inspectHooks() });
+      }
+      if (path === "/api/dashboard/hooks/toggle") {
+        if (!desktopTokenBuffer) return text(404, "Not found.");
+        if (request.method !== "POST") {
+          response.setHeader("Allow", "POST");
+          return text(405, "Method not allowed.");
+        }
+        if (!hasValidDesktopToken() || !hasStrictOrigin) return text(403, "Forbidden.");
+        if (contentType() !== "application/json") {
+          return text(415, "Expected application/json.");
+        }
+        const body = await readJson(request);
+        if ("status" in body) {
+          request.resume();
+          return text(body.status, "Invalid hook toggle request.");
+        }
+        const rec = body.value as Record<string, unknown> | null;
+        if (!rec || typeof rec !== "object" || Array.isArray(rec) || !isHookAppId(rec.app) || typeof rec.enabled !== "boolean") {
+          return text(400, "Invalid hook toggle request.");
+        }
+        const updated = await dashboardService.setOptInHook(rec.app, rec.enabled);
+        return json({ hook: updated, hooks: await dashboardService.inspectHooks() });
       }
       if (path === "/api/devices") {
         if (request.method === "GET") return json(await loadDeviceState(root));

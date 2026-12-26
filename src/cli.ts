@@ -4,6 +4,8 @@ import { realpathSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 import { recordCapture } from "./capture";
+import { isHookAppId } from "./dashboard/hooks";
+import { appendHookEvent } from "./dashboard/storage";
 import { recordMobileCapture, startMobileCapture } from "./mobile-capture";
 import { formFactors } from "./device-state";
 import { importDevices, listDevices, pickDevices, saveDevices } from "./devices-cli";
@@ -143,7 +145,69 @@ const { values, positionals, tokens } = parseArgs({
 });
 const json = values.json === true;
 
+async function handleHookEventCommand(rawApp: string | undefined): Promise<void> {
+  if (!isHookAppId(rawApp)) {
+    throw new Error("Usage: alibai hook-event <claude|codex|cursor|antigravity>");
+  }
+  const chunks: Buffer[] = [];
+  if (!process.stdin.isTTY) {
+    let total = 0;
+    for await (const chunk of process.stdin) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      total += buf.length;
+      if (total > 65_536) break;
+      chunks.push(buf);
+    }
+  }
+  let payload: Record<string, unknown> = {};
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore non-JSON stdin.
+    }
+  }
+  const eventName = String(payload.hook_event_name ?? payload.event ?? payload.hookEventName ?? "unknown");
+  const sessionId =
+    (typeof payload.session_id === "string" && payload.session_id) ||
+    (typeof payload.sessionId === "string" && payload.sessionId) ||
+    (typeof payload.thread_id === "string" && payload.thread_id) ||
+    undefined;
+  const conversationId =
+    (typeof payload.conversationId === "string" && payload.conversationId) ||
+    (typeof payload.conversation_id === "string" && payload.conversation_id) ||
+    undefined;
+  const toolObj = (payload.toolCall ?? payload.tool) as Record<string, unknown> | undefined;
+  const toolName =
+    (typeof payload.tool_name === "string" && payload.tool_name) ||
+    (typeof toolObj?.name === "string" && toolObj.name) ||
+    undefined;
+  const message =
+    (typeof payload.message === "string" && payload.message.slice(0, 240)) ||
+    (typeof payload.notification_type === "string" && payload.notification_type) ||
+    undefined;
+  await appendHookEvent({
+    app: rawApp,
+    event: eventName,
+    ...(sessionId ? { sessionId } : {}),
+    ...(conversationId ? { conversationId } : {}),
+    ...(typeof payload.cwd === "string" ? { cwd: payload.cwd } : {}),
+    ...(toolName ? { toolName } : {}),
+    ...(message ? { message } : {}),
+    ...(typeof payload.status === "string" ? { status: payload.status } : {}),
+    receivedAt: new Date().toISOString(),
+  });
+}
+
 async function main(): Promise<void> {
+  if (positionals[0] === "hook-event") {
+    await handleHookEventCommand(positionals[1]);
+    return;
+  }
   for (const flag of ["json", "help", "version"]) {
     if (typeof values[flag] === "string") throw new Error(`--${flag} does not take a value.`);
   }
