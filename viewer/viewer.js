@@ -4373,6 +4373,21 @@ function onDashboard() {
     (location.hash === "#dashboard" || location.hash.startsWith("#dashboard/"));
 }
 
+function createDashboardHostApi() {
+  return {
+    getTheme: () => theme,
+    setTheme: (next) => {
+      theme = next;
+      savePreference("alibai-theme", theme);
+      applyTheme();
+    },
+    openSettings: (tab = "general") => window.AlibaiDesktopUI?.openSettings?.(tab),
+    getDesktopSessionToken: () => window.AlibaiDesktopUI?.getDesktopSessionToken?.() || "",
+    getDashboardPrefs: () => window.AlibaiDesktopUI?.getDashboardPrefs?.() || null,
+    desktopInvoke,
+  };
+}
+
 function render(moveFocus = false) {
   if (onDashboard()) {
     cleanupCurrentView?.();
@@ -4388,18 +4403,7 @@ function render(moveFocus = false) {
     caseFilesTab.removeAttribute("aria-current");
     targetsTab.removeAttribute("aria-current");
     document.title = `${t("dashboardTab")} · alibai`;
-    window.AlibaiDashboard.mount(app, {
-      getTheme: () => theme,
-      setTheme: (next) => {
-        theme = next;
-        savePreference("alibai-theme", theme);
-        applyTheme();
-      },
-      openSettings: (tab = "general") => window.AlibaiDesktopUI?.openSettings?.(tab),
-      getDesktopSessionToken: () => window.AlibaiDesktopUI?.getDesktopSessionToken?.() || "",
-      getDashboardPrefs: () => window.AlibaiDesktopUI?.getDashboardPrefs?.() || null,
-      desktopInvoke,
-    });
+    window.AlibaiDashboard.mount(app, createDashboardHostApi());
     return;
   }
   window.AlibaiDashboard?.unmount?.();
@@ -4843,6 +4847,7 @@ if (desktopInvoke && window.AlibaiDesktopUI) {
         }
       }
       if (dashboardTab) dashboardTab.hidden = false;
+      window.AlibaiDashboard?.startBackgroundPolling?.(createDashboardHostApi());
       if (defaultStartView === "dashboard" && (!location.hash || location.hash === "#")) {
         history.replaceState(history.state, "", "#dashboard");
         render();

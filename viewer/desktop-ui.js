@@ -303,6 +303,8 @@
       dashboardPrefsSaving: false,
       dashboardHooks: null,
       dashboardHooksBusy: false,
+      dashboardHooksError: null,
+      dashboardHooksRetry: null,
 
       // CLI state
       cliStatus: null,
@@ -6497,25 +6499,55 @@
         if (!state.dashboardHooks && !state.dashboardHooksBusy && state.desktopSessionToken) {
           void loadDashboardHooks();
         }
-        if (Array.isArray(state.dashboardHooks) && state.dashboardHooks.length > 0) {
-          const hookRows = state.dashboardHooks.map((hk) => {
+        const hasHookRows = Array.isArray(state.dashboardHooks) && state.dashboardHooks.length > 0;
+        if (hasHookRows || state.dashboardHooksError) {
+          const hookRows = (state.dashboardHooks || []).map((hk) => {
             const btn = node("button", "al-btn al-btn--sm", hk.installed ? t("stAgentsHookDisable") : t("stAgentsHookEnable"));
             btn.type = "button";
             btn.dataset.stHookToggle = hk.app;
-            btn.disabled = state.dashboardHooksBusy;
+            btn.disabled = state.dashboardHooksBusy || hk.compatible === false;
             btn.addEventListener("click", () => void toggleDashboardHook(hk.app, !hk.installed));
+            const subText = hk.compatible === false && hk.compatibilityError
+              ? `${hk.compatibilityError} (${hk.configPath})`
+              : (hk.note || hk.configPath);
             return node("div", "al-st-row al-st-row--keep",
               node("div", "al-st-row__main",
                 node("div", "al-st-row__title", `${hk.app} · ${hk.installed ? t("stAgentsHookInstalled") : t("stAgentsHookOff")}`),
-                node("div", "al-st-row__sub", hk.note || hk.configPath),
+                node("div", "al-st-row__sub", subText),
               ),
               node("div", "al-st-row__ctl", btn),
             );
           });
+          const hookChildren = [node("div", "al-st-rows", ...hookRows)];
+          if (state.dashboardHooksError) {
+            const retryBtn = state.dashboardHooksRetry
+              ? (() => {
+                  const rb = node("button", "al-btn al-btn--sm", "다시 시도");
+                  rb.type = "button";
+                  rb.dataset.stHooksRetry = "true";
+                  rb.disabled = state.dashboardHooksBusy;
+                  rb.addEventListener("click", () => {
+                    const target = state.dashboardHooksRetry;
+                    if (target) void toggleDashboardHook(target.app, target.enabled);
+                  });
+                  return rb;
+                })()
+              : null;
+            const errBox = node("div", "al-st-row al-st-row--keep",
+              node("div", "al-st-row__main",
+                node("div", "al-st-row__title", "훅 설정 변경 실패"),
+                node("div", "al-st-row__sub", state.dashboardHooksError),
+              ),
+              ...(retryBtn ? [node("div", "al-st-row__ctl", retryBtn)] : []),
+            );
+            errBox.dataset.stHooksError = "true";
+            errBox.setAttribute("role", "alert");
+            hookChildren.push(errBox);
+          }
           paneCol.append(
             buildSettingsSection(
               t("stAgentsHooksGroup"),
-              node("div", "al-st-rows", ...hookRows),
+              node("div", "", ...hookChildren),
               { subtitle: t("stAgentsHooksSub") },
             ),
           );
@@ -7783,23 +7815,54 @@
     async function toggleDashboardHook(app, enabled) {
       if (!state.desktopSessionToken || state.dashboardHooksBusy) return;
       state.dashboardHooksBusy = true;
+      state.dashboardHooksError = null;
+      state.dashboardHooksRetry = null;
       renderForSettingsTabs(["agents"]);
       try {
+        const current = Array.isArray(state.dashboardHooks)
+          ? state.dashboardHooks.find((h) => h.app === app)
+          : null;
+        const payload = {
+          app,
+          enabled,
+          ...(current?.configVersion ? { expectedVersion: current.configVersion } : {}),
+        };
         const resp = await fetch("./api/dashboard/hooks/toggle", {
           method: "POST",
           headers: {
             "X-Alibai-Desktop-Token": state.desktopSessionToken,
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ app, enabled }),
+          body: JSON.stringify(payload),
         });
-        if (resp.ok) {
-          const data = await resp.json();
-          if (Array.isArray(data?.hooks)) state.dashboardHooks = data.hooks;
-          window.AlibaiDashboard?.refresh?.();
+        let data = null;
+        try {
+          data = await resp.json();
+        } catch {
+          data = null;
         }
-      } catch {
-        showToast("훅 설정을 변경하지 못했습니다.", "fail");
+        if (Array.isArray(data?.hooks) && data.hooks.length > 0) state.dashboardHooks = data.hooks;
+        if (resp.ok) {
+          state.dashboardHooksError = null;
+          state.dashboardHooksRetry = null;
+          window.AlibaiDashboard?.refresh?.();
+        } else {
+          const fallbackMsg =
+            resp.status === 409
+              ? "설정 파일이 외부에서 변경되었습니다. 최신 상태로 갱신했으니 다시 시도하세요."
+              : resp.status === 422
+                ? "설정 파일 구조가 호환되지 않아 자동 수정할 수 없습니다."
+                : `훅 설정 변경 실패 (HTTP ${resp.status})`;
+          const errMsg = (typeof data?.error === "string" && data.error.trim()) || fallbackMsg;
+          state.dashboardHooksError = errMsg;
+          state.dashboardHooksRetry = resp.status === 422 ? null : { app, enabled };
+          showToast(errMsg, "fail");
+        }
+      } catch (err) {
+        const errMsg = `훅 설정을 변경하지 못했습니다: ${err?.message || err}`;
+        state.dashboardHooksError = errMsg;
+        state.dashboardHooksRetry = { app, enabled };
+        showToast(errMsg, "fail");
       } finally {
         state.dashboardHooksBusy = false;
         renderForSettingsTabs(["agents"]);

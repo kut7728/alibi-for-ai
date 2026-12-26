@@ -772,6 +772,36 @@ html.is-dashboard main#app {
   letter-spacing: -0.02em;
 }
 
+.al-dash-root .provider-diag {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.al-dash-root .provider-diag__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--al-d-r-sm);
+  font-size: 12px;
+  line-height: 1.45;
+  border: 1px solid var(--al-d-border);
+}
+
+.al-dash-root .provider-diag__item--error {
+  border-color: var(--al-d-fail-dot);
+  background: var(--al-d-fail-tint);
+  color: var(--al-d-fail);
+}
+
+.al-dash-root .provider-diag__item--warning {
+  border-color: var(--al-d-decision-dot);
+  background: var(--al-d-decision-tint);
+  color: var(--al-d-decision);
+}
+
 .al-dash-root .flat-group {
   display: flex;
   flex-direction: column;

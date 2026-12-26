@@ -120,12 +120,19 @@
     };
   }
 
+  function notificationsEnabled() {
+    const prefs = host?.getDashboardPrefs?.()?.dashboardNotifications;
+    if (!prefs) return true;
+    return prefs.enabled !== false;
+  }
+
   async function fetchSnapshot({ force = false } = {}) {
-    if (!mounted || fetchInFlight) return;
+    if (fetchInFlight) return;
+    if (!mounted && !notificationsEnabled()) return;
     const token = host?.getDesktopSessionToken?.() || "";
     if (!token) {
       state.loading = false;
-      renderAll();
+      if (mounted) renderAll();
       return;
     }
     fetchInFlight = true;
@@ -147,11 +154,11 @@
       state.loading = false;
       state.loadError = null;
       dispatchAlerts(data.alerts);
-      renderAll();
+      if (mounted) renderAll();
     } catch (err) {
       state.loading = false;
       if (!state.snapshot) state.loadError = String(err?.message || err);
-      renderAll();
+      if (mounted) renderAll();
     } finally {
       fetchInFlight = false;
     }
@@ -193,32 +200,28 @@
       showToast("열 수 있는 원본 세션 정보가 없습니다.");
       return;
     }
-    if (host?.desktopInvoke) {
-      try {
-        const res = await host.desktopInvoke("open_dashboard_source", { request: target });
-        if (res?.message) {
-          showToast(res.message);
-          return;
-        }
-      } catch {
-        // Fall through to clipboard fallback.
-      }
+    if (!host?.desktopInvoke) {
+      showToast("데스크톱 앱에서만 원본 세션 열기를 지원합니다.");
+      return;
     }
-    const copyStr = target.kind === "terminal" ? target.resumeCmd : target.title || target.label;
-    if (copyStr && navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(copyStr);
-      } catch {
-        // Ignore clipboard errors.
+    try {
+      const res = await host.desktopInvoke("open_dashboard_source", { request: target });
+      if (!res || typeof res !== "object") {
+        showToast("원본 세션 열기 결과를 확인할 수 없습니다.");
+        return;
       }
+      if (res.ok) {
+        const msg = res.message || (res.opened ? "원본 세션을 열었습니다." : "복사되었습니다.");
+        showToast(msg);
+        return;
+      }
+      // P1-5: Never fake success or copy unverified resume commands when open fails.
+      const errDetail = res.error ? ` (${res.error})` : "";
+      showToast(`${res.message || "원본 세션을 열지 못했습니다."}${errDetail}`);
+    } catch (err) {
+      const reason = err?.message || String(err || "IPC 오류");
+      showToast(`원본 세션을 열지 못했습니다: ${reason}`);
     }
-    showToast(
-      target.kind === "terminal"
-        ? `터미널 재개 명령 복사됨: ${target.resumeCmd}`
-        : target.kind === "orca"
-          ? "Orca에서 원본 대화를 엽니다."
-          : `${target.app} 앱을 열고 대화 제목을 복사했습니다.`,
-    );
   }
 
   function openDashboard() {
@@ -234,12 +237,12 @@
   }
 
   function openDetail(reqId, selId = null) {
+    if (!reqId) return;
     const src = getRequests();
-    const r = src.find((x) => x.id === reqId) || src[0];
-    if (!r) return;
-    state.activeReqId = r.id;
+    const r = src.find((x) => x.id === reqId);
+    state.activeReqId = reqId;
     state.view = "detail";
-    state.selectedId = selId || r.defaultSessionId || r.events?.[0]?.id || null;
+    state.selectedId = selId || r?.defaultSessionId || r?.events?.[0]?.id || null;
     if (window.innerWidth <= 780) state.leftOpen = false;
     if (window.innerWidth > 1040) state.rightOpen = true;
     syncDashboardHash();
@@ -630,6 +633,22 @@
       bodyContent = `${activeEmptyBlock}${activeListBlock}${finishedListBlock}${finishedEmptyBlock}`;
     }
 
+    const providerIssues = (state.snapshot?.connectedApps ?? []).filter((a) => a.error || a.warning);
+    const providerDiagHTML =
+      providerIssues.length > 0
+        ? `
+      <section class="provider-diag" id="dashboard-provider-diagnostics" data-wire-id="dashboard.diagnostics" role="status" aria-label="공급자 수집 상태 안내">
+        ${providerIssues
+          .map((a) => {
+            const isErr = Boolean(a.error);
+            const cls = isErr ? "provider-diag__item--error" : "provider-diag__item--warning";
+            const msg = a.error || a.warning;
+            return `<div class="provider-diag__item ${cls}" data-provider-diag="${escHtml(a.app)}" data-diag-level="${isErr ? "error" : "warning"}"><strong>${escHtml(a.label)}</strong><span>${escHtml(msg)}</span></div>`;
+          })
+          .join("")}
+      </section>`
+        : "";
+
     wsScroll.innerHTML = `
       <header class="page-bar" id="dashboard-header" data-wire-id="dashboard.header">
         <h1 id="dashboard-title" data-wire-id="dashboard.title">대시보드</h1>
@@ -639,6 +658,7 @@
           <button type="button" id="filter-btn-finished" data-wire-id="dashboard.filter.finished" data-lf="finished" aria-pressed="${state.listFilter === "finished"}">최근 끝남</button>
         </div>
       </header>
+      ${providerDiagHTML}
       ${bodyContent}
     `;
 
@@ -739,10 +759,60 @@
     const wsScroll = rootEl.querySelector("#wsScroll");
     if (!wsScroll) return;
 
+    // P2-9: Preserve initial detail URL (#dashboard/req/<id>?sel=<sid>) while first snapshot is loading.
+    if (!state.snapshot && state.loading) {
+      wsScroll.innerHTML = `
+        <header class="detail-top" id="detail-header" data-wire-id="detail.header" data-req-id="${escHtml(state.activeReqId || "")}">
+          <nav class="detail-crumb" aria-label="현재 위치">
+            <button type="button" id="crumb-dashboard">대시보드</button>
+            <span aria-hidden="true">/</span>
+            <span>불러오는 중…</span>
+          </nav>
+          <div class="detail-top__r1">
+            <button type="button" class="detail-back-btn" id="btn-back-dashboard" data-wire-id="detail.back-dashboard" aria-label="대시보드로 돌아가기" title="대시보드로 돌아가기">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.2L5.2 8l4.8 4.8"/></svg>
+            </button>
+            <h1 id="detail-title" data-wire-id="detail.title">요청 상세 불러오는 중…</h1>
+          </div>
+        </header>
+        <section class="empty-state" role="status">
+          <p class="empty-state__title">선택한 요청 정보를 불러오고 있습니다…</p>
+        </section>`;
+      wsScroll.querySelector("#btn-back-dashboard")?.addEventListener("click", () => openDashboard());
+      wsScroll.querySelector("#crumb-dashboard")?.addEventListener("click", () => openDashboard());
+      renderEmptyInspector("active");
+      return;
+    }
+
     const reqs = getRequests();
-    const r = reqs.find((x) => x.id === state.activeReqId) || reqs[0];
+    const r = reqs.find((x) => x.id === state.activeReqId);
+    // P2-9: When a requested ID no longer exists after snapshot load, NEVER substitute another request.
     if (!r) {
-      openDashboard();
+      wsScroll.innerHTML = `
+        <header class="detail-top" id="detail-header" data-wire-id="detail.header" data-req-id="${escHtml(state.activeReqId || "")}">
+          <nav class="detail-crumb" aria-label="현재 위치">
+            <button type="button" id="crumb-dashboard">대시보드</button>
+            <span aria-hidden="true">/</span>
+            <span>만료된 요청</span>
+          </nav>
+          <div class="detail-top__r1">
+            <button type="button" class="detail-back-btn" id="btn-back-dashboard" data-wire-id="detail.back-dashboard" aria-label="대시보드로 돌아가기" title="대시보드로 돌아가기">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.2L5.2 8l4.8 4.8"/></svg>
+            </button>
+            <h1 id="detail-title" data-wire-id="detail.title">요청을 찾을 수 없습니다</h1>
+          </div>
+        </header>
+        <section class="empty-state" id="detail-not-found" data-wire-id="detail.not-found" role="status">
+          <h2 class="empty-state__title">요청이 만료되었거나 목록에서 사라졌습니다</h2>
+          <p class="empty-state__desc">요청 ID(<code>${escHtml(state.activeReqId || "")}</code>)에 해당하는 현재 활성 또는 최근 기록을 찾을 수 없습니다.</p>
+          <div class="empty-state__actions">
+            <button type="button" class="quiet-meta-link" id="btn-not-found-back" data-wire-id="detail.not-found.back">대시보드로 돌아가기</button>
+          </div>
+        </section>`;
+      wsScroll.querySelector("#btn-back-dashboard")?.addEventListener("click", () => openDashboard());
+      wsScroll.querySelector("#crumb-dashboard")?.addEventListener("click", () => openDashboard());
+      wsScroll.querySelector("#btn-not-found-back")?.addEventListener("click", () => openDashboard());
+      renderEmptyInspector("active");
       return;
     }
     const selEv =
@@ -1209,16 +1279,21 @@
   }
 
   function startPolling() {
-    stopPolling();
+    if (pollTimer) return;
+    // P2-9: Decouple alert polling from dashboard mount state and document.hidden so
+    // desktop alerts keep working while viewing Case History / Test Targets or in background.
     pollTimer = setInterval(() => {
-      if (mounted && !document.hidden) void fetchSnapshot();
+      if (mounted || notificationsEnabled()) {
+        void fetchSnapshot();
+      }
     }, POLL_INTERVAL_MS);
   }
 
-  function stopPolling() {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
+  function startBackgroundPolling(hostApi) {
+    if (hostApi) host = hostApi;
+    startPolling();
+    if (!state.snapshot) {
+      void fetchSnapshot({ force: true });
     }
   }
 
@@ -1289,7 +1364,7 @@
   function unmount() {
     if (!mounted) return;
     mounted = false;
-    stopPolling();
+    // Keep background alert polling alive while navigated away to Cases / Targets (P2-9).
     window.removeEventListener("resize", onResize);
     window.removeEventListener("keydown", onKeydown);
     document.documentElement.classList.remove("is-dashboard");
@@ -1299,6 +1374,7 @@
   window.AlibaiDashboard = {
     mount,
     unmount,
+    startBackgroundPolling,
     isMounted: () => mounted,
     refresh: () => void fetchSnapshot({ force: true }),
     syncTheme: () => renderChrome(),
