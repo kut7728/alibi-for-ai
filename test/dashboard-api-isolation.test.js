@@ -378,3 +378,332 @@ test("alias-consistent override writes (detach -> wrapper arrival -> merge -> re
   assert.equal(ovAfterRevDetach.merges["other:merged_1"], "req-other-target");
   assert.ok(ovAfterRevDetach.detaches.includes("other:detached_1"));
 });
+
+test("merging two standalone requests preserves both sessions via HTTP overrides API (P2 Fix 1)", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-standalone-merge-"));
+  const dataDir = join(root, "data");
+  const configDir = join(root, "config");
+  await Promise.all([mkdir(dataDir, { recursive: true }), mkdir(configDir, { recursive: true })]);
+
+  const prevData = process.env.ALIBAI_DATA_DIR;
+  const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+  process.env.ALIBAI_DATA_DIR = dataDir;
+  process.env.ALIBAI_CONFIG_DIR = configDir;
+
+  const nowIso = "2026-12-26T05:10:00.000Z";
+  const desktopSessionToken = randomBytes(32).toString("hex");
+  const dashboardService = new DashboardService({
+    env: { ...process.env, ALIBAI_DATA_DIR: dataDir },
+    cacheTtlMs: 0,
+    collectors: [
+      async () => ({
+        app: "claude",
+        detected: true,
+        readMode: "ro",
+        durationMs: 1,
+        sessions: [
+          {
+            id: "claude:sessA",
+            app: "claude",
+            surface: "cli",
+            nativeId: "sessA",
+            title: "Standalone Request A",
+            role: "Claude Code",
+            nowWork: "Working on A",
+            detailSummary: "Working on A",
+            status: "running",
+            repo: "repo-a",
+            repoKey: "org/repo-a",
+            branch: "feat/a",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            evidence: "claude:sessA",
+          },
+        ],
+      }),
+      async () => ({
+        app: "codex",
+        detected: true,
+        readMode: "ro",
+        durationMs: 1,
+        sessions: [
+          {
+            id: "codex:sessB",
+            app: "codex",
+            surface: "cli",
+            nativeId: "sessB",
+            title: "Standalone Request B",
+            role: "Codex",
+            nowWork: "Working on B",
+            detailSummary: "Working on B",
+            status: "running",
+            repo: "repo-b",
+            repoKey: "org/repo-b",
+            branch: "feat/b",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            evidence: "codex:sessB",
+          },
+        ],
+      }),
+    ],
+  });
+
+  const { server, url } = await startViewer(undefined, { desktopSessionToken, dashboardService });
+  t.after(async () => {
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections();
+    });
+    if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+    else process.env.ALIBAI_DATA_DIR = prevData;
+    if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+    else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const initResp = await fetch(`${url}api/dashboard/snapshot?force=1`, {
+    headers: { "X-Alibai-Desktop-Token": desktopSessionToken },
+  });
+  const initSnap = await initResp.json();
+  assert.equal(initSnap.requests.length, 2);
+  const reqA = initSnap.requests.find((r) => r.title === "Standalone Request A");
+  const reqB = initSnap.requests.find((r) => r.title === "Standalone Request B");
+  assert.ok(reqA && reqB);
+
+  const origin = new URL(url).origin;
+  const mergeResp = await fetch(`${url}api/dashboard/overrides`, {
+    method: "POST",
+    headers: {
+      "X-Alibai-Desktop-Token": desktopSessionToken,
+      Origin: origin,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      action: "merge",
+      sessionKey: "claude:sessA",
+      targetRequestId: reqB.id,
+    }),
+  });
+  assert.equal(mergeResp.status, 200);
+  const mergedSnap = await mergeResp.json();
+  assert.equal(mergedSnap.requests.length, 1, "reqA must collapse into reqB");
+  assert.equal(mergedSnap.requests[0].id, reqB.id);
+  const ids = mergedSnap.requests[0].activeSessions.map((s) => s.id);
+  assert.ok(ids.includes("codex:sessB"), "target session B must remain in reqB");
+  assert.ok(ids.includes("claude:sessA"), "merged source session A MUST NOT be dropped from reqB");
+  const mergedA = mergedSnap.requests[0].activeSessions.find((s) => s.id === "claude:sessA");
+  assert.equal(mergedA.linkConfidence, "manual");
+});
+
+test("wrapper disappearance, process restart, reset, and wrapper return stay consistent for both standalone and Orca Item targets while preserving legacy other-session overrides (P2 Fix 2)", async (t) => {
+  const { writeFile: fsWrite } = require("node:fs/promises");
+  const { dashboardOverridesPath, loadOverrides } = require("../dist/dashboard/storage");
+  const nowIso = "2026-12-26T05:20:00.000Z";
+
+  for (const targetKind of ["standalone", "orca-item"]) {
+    const root = await mkdtemp(join(tmpdir(), `alibai-flap-${targetKind}-`));
+    const dataDir = join(root, "data");
+    await mkdir(join(dataDir, "dashboard"), { recursive: true });
+    t.after(() => rm(root, { recursive: true, force: true }));
+
+    const env = { ...process.env, ALIBAI_DATA_DIR: dataDir };
+    // 1. Seed LEGACY overrides.json (NO aliasGroups field!) with another session's overrides
+    await fsWrite(
+      dashboardOverridesPath(env),
+      JSON.stringify(
+        {
+          version: 1,
+          merges: { "other:legacy_merge": "req-other-legacy" },
+          detaches: ["other:legacy_detach"],
+          customSubtasks: {},
+        },
+        null,
+        2,
+      ),
+    );
+
+    let wrapperVisible = true;
+    const makeService = () =>
+      new DashboardService({
+        env,
+        cacheTtlMs: 0,
+        collectors: [
+          async () => ({
+            app: "orca",
+            detected: true,
+            readMode: "ro",
+            durationMs: 1,
+            ...(targetKind === "orca-item"
+              ? {
+                  orcaItems: [
+                    {
+                      uid: "item-flap-target",
+                      id: "801",
+                      title: "Target Orca Item",
+                      status: "working",
+                      ownerBotName: "헤드봇",
+                      repo: "repo-target",
+                      branch: "feat/target",
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                      dispatchIds: ["disp_t"],
+                      linkedSessions: [],
+                    },
+                  ],
+                  orcaDispatches: [
+                    {
+                      dispatchId: "disp_t",
+                      assigneeOrcaSessionId: "o_target",
+                      status: "working",
+                      depth: 1,
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                    },
+                  ],
+                }
+              : {}),
+            sessions: [
+              ...(targetKind === "orca-item"
+                ? [
+                    {
+                      id: "orca:o_target",
+                      app: "claude",
+                      surface: "orca",
+                      nativeId: "cc_target",
+                      orcaSessionId: "o_target",
+                      orcaDispatchId: "disp_t",
+                      orcaItemUid: "item-flap-target",
+                      title: "Target Item Worker",
+                      role: "개발봇",
+                      nowWork: "Target work",
+                      detailSummary: "Target work",
+                      status: "running",
+                      repo: "repo-target",
+                      repoKey: "org/repo-target",
+                      branch: "feat/target",
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                      evidence: "dispatch:disp_t",
+                    },
+                  ]
+                : []),
+              ...(wrapperVisible
+                ? [
+                    {
+                      id: "orca:w1",
+                      app: "codex",
+                      surface: "orca",
+                      nativeId: "c1",
+                      orcaSessionId: "w1",
+                      providerHandles: [{ provider: "codex", nativeId: "c1" }],
+                      title: "Flapping Worker",
+                      role: "검증봇",
+                      nowWork: "Checking",
+                      detailSummary: "Checking",
+                      status: "running",
+                      repo: "repo-src",
+                      repoKey: "org/repo-src",
+                      branch: "feat/src",
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                      evidence: "orca:w1",
+                    },
+                  ]
+                : []),
+            ],
+          }),
+          async () => ({
+            app: "codex",
+            detected: true,
+            readMode: "ro",
+            durationMs: 1,
+            sessions: [
+              {
+                id: "codex:c1",
+                app: "codex",
+                surface: "cli",
+                nativeId: "c1",
+                title: "Flapping Source Session",
+                role: "Codex",
+                nowWork: "Checking",
+                detailSummary: "Checking",
+                status: "running",
+                repo: "repo-src",
+                repoKey: "org/repo-src",
+                branch: "feat/src",
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                evidence: "codex:c1",
+              },
+              ...(targetKind === "standalone"
+                ? [
+                    {
+                      id: "codex:target_standalone",
+                      app: "codex",
+                      surface: "cli",
+                      nativeId: "target_standalone",
+                      title: "Target Standalone Request",
+                      role: "Codex",
+                      nowWork: "Target standalone work",
+                      detailSummary: "Target standalone work",
+                      status: "running",
+                      repo: "repo-target",
+                      repoKey: "org/repo-target",
+                      branch: "feat/target",
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                      evidence: "codex:target_standalone",
+                    },
+                  ]
+                : []),
+            ],
+          }),
+        ],
+      });
+
+    // 2. Wrapper present (`orca:w1` + alias `codex:c1`): merge into target
+    const svc1 = makeService();
+    const s0 = (await svc1.getSnapshot({ force: true })).snapshot;
+    assert.equal(s0.requests.length, 2);
+    const targetReq = s0.requests.find((r) => r.title.startsWith("Target"));
+    assert.ok(targetReq);
+
+    const sMerged = (
+      await svc1.applyOverride({ action: "merge", sessionKey: "orca:w1", targetRequestId: targetReq.id })
+    ).snapshot;
+    assert.equal(sMerged.requests.length, 1);
+    assert.equal(sMerged.requests[0].activeSessions.length, 2);
+
+    // 3. Wrapper disappears (`codex:c1` only) + PROCESS RESTART (brand-new DashboardService instance!)
+    wrapperVisible = false;
+    const svcAfterRestart1 = makeService();
+    const sNoWrapper = (await svcAfterRestart1.getSnapshot({ force: true })).snapshot;
+    assert.equal(sNoWrapper.requests.length, 1, `${targetKind}: merge must persist when wrapper vanishes after restart`);
+    const c1Row = sNoWrapper.requests[0].activeSessions.find((s) => s.id === "codex:c1");
+    assert.ok(c1Row, `${targetKind}: codex:c1 must still be in target card`);
+    assert.equal(c1Row.linkConfidence, "manual");
+
+    // 4. Reset using original ID (`codex:c1`) while wrapper is absent
+    const sReset = (await svcAfterRestart1.applyOverride({ action: "reset", sessionKey: "codex:c1" })).snapshot;
+    assert.equal(sReset.requests.length, 2, `${targetKind}: reset while wrapper absent must separate back to 2 cards`);
+
+    // 5. Wrapper returns (`orca:w1` + `codex:c1`) + PROCESS RESTART -> previous merge MUST NOT resurrect!
+    wrapperVisible = true;
+    const svcAfterRestart2 = makeService();
+    const sReturned = (await svcAfterRestart2.getSnapshot({ force: true })).snapshot;
+    assert.equal(sReturned.requests.length, 2, `${targetKind}: reset merge must NOT resurrect when wrapper returns`);
+    const returnedW1 = sReturned.requests
+      .flatMap((r) => r.activeSessions)
+      .find((s) => s.id === "orca:w1");
+    assert.ok(returnedW1);
+    assert.notEqual(returnedW1.linkConfidence, "manual");
+
+    // Legacy other-session overrides remain 100% intact!
+    const finalOv = await loadOverrides(env);
+    assert.equal(finalOv.merges["other:legacy_merge"], "req-other-legacy");
+    assert.ok(finalOv.detaches.includes("other:legacy_detach"));
+    assert.equal(finalOv.merges["orca:w1"], undefined);
+    assert.equal(finalOv.merges["codex:c1"], undefined);
+  }
+});

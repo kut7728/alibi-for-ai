@@ -132,6 +132,8 @@ test(
     const desktopSessionToken = randomBytes(32).toString("hex");
     let workerAStatus = "running";
     let aliasWrapperArrived = false;
+    let standaloneFlapActive = false;
+    let standaloneFlapWrapperVisible = true;
     const dashboardService = new DashboardService({
       env: { ...process.env, ALIBAI_DATA_DIR: dataDir },
       homeDir: fakeHome,
@@ -237,6 +239,29 @@ test(
                   },
                 ]
               : []),
+            ...(standaloneFlapActive && standaloneFlapWrapperVisible
+              ? [
+                  {
+                    id: "orca:w_flap_ui",
+                    app: "codex",
+                    surface: "orca",
+                    nativeId: "c_flap_ui",
+                    orcaSessionId: "w_flap_ui",
+                    providerHandles: [{ provider: "codex", nativeId: "c_flap_ui" }],
+                    title: "Standalone Source A",
+                    role: "검증봇",
+                    nowWork: "Flap source work",
+                    detailSummary: "Flap source work",
+                    status: "running",
+                    repo: "repo-flap-a",
+                    repoKey: "org/repo-flap-a",
+                    branch: "feat/flap-a",
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                    evidence: "orca:w_flap_ui",
+                  },
+                ]
+              : []),
           ],
         }),
         async () => ({
@@ -271,7 +296,44 @@ test(
           detected: true,
           readMode: "ro",
           durationMs: 1,
-          sessions: [],
+          sessions: standaloneFlapActive
+            ? [
+                {
+                  id: "codex:c_flap_ui",
+                  app: "codex",
+                  surface: "cli",
+                  nativeId: "c_flap_ui",
+                  title: "Standalone Source A",
+                  role: "Codex",
+                  nowWork: "Flap source work",
+                  detailSummary: "Flap source work",
+                  status: "running",
+                  repo: "repo-flap-a",
+                  repoKey: "org/repo-flap-a",
+                  branch: "feat/flap-a",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                  evidence: "codex:c_flap_ui",
+                },
+                {
+                  id: "codex:standalone_target_b",
+                  app: "codex",
+                  surface: "cli",
+                  nativeId: "standalone_target_b",
+                  title: "Standalone Target B",
+                  role: "Codex",
+                  nowWork: "Standalone target B work",
+                  detailSummary: "Standalone target B work",
+                  status: "running",
+                  repo: "repo-flap-b",
+                  repoKey: "org/repo-flap-b",
+                  branch: "feat/flap-b",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                  evidence: "codex:standalone_target_b",
+                },
+              ]
+            : [],
           error: "Codex DB schema mismatch test diagnostic",
         }),
       ],
@@ -621,6 +683,100 @@ test(
     assert.equal(await evaluate(`Boolean(document.querySelector("#btn-reset-override"))`), true);
     await evaluate(`document.querySelector("#btn-reset-override").click()`);
     await new Promise((r) => setTimeout(r, 120));
+
+    // P2 Fix 1 + Fix 2 UI: Merge standalone Source A (`orca:w_flap_ui` wrapping `codex:c_flap_ui`)
+    // into standalone Target B (`codex:standalone_target_b`) -> BOTH sessions remain visible in Target B DOM ->
+    // wrapper disappears (`codex:c_flap_ui` only) -> still in Target B with #btn-reset-override visible ->
+    // click #btn-reset-override -> wrapper returns -> merge does NOT resurrect!
+    standaloneFlapActive = true;
+    standaloneFlapWrapperVisible = true;
+    await evaluate(`window.AlibaiDashboard.refresh()`);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.querySelector('[data-session-id="orca:w_flap_ui"]') && document.querySelector('[data-session-id="codex:standalone_target_b"]')) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for standalone A & B"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    await evaluate(`document.querySelector('[data-session-id="orca:w_flap_ui"]').click()`);
+    await evaluate(`
+      const sel = document.querySelector("#select-merge-target");
+      const targetOpt = [...sel.options].find((o) => o.textContent.includes("Standalone Target B"));
+      sel.value = targetOpt.value;
+      document.querySelector("#btn-merge-other").click();
+    `);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          const cardB = [...document.querySelectorAll("#workbench article.req-block")].find((c) => c.textContent.includes("Standalone Target B"));
+          if (cardB && cardB.querySelector('[data-session-id="codex:standalone_target_b"]') && cardB.querySelector('[data-session-id="orca:w_flap_ui"]')) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for BOTH standalone sessions in Target B card"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    // Select merged source in Target B and verify Reset button appears
+    await evaluate(`document.querySelector('[data-session-id="orca:w_flap_ui"]').click()`);
+    assert.equal(await evaluate(`Boolean(document.querySelector("#btn-reset-override"))`), true);
+
+    // Wrapper disappears (`codex:c_flap_ui` only): still merged inside Target B AND Reset button remains visible!
+    standaloneFlapWrapperVisible = false;
+    await evaluate(`window.AlibaiDashboard.refresh()`);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          const cardB = [...document.querySelectorAll("#workbench article.req-block")].find((c) => c.textContent.includes("Standalone Target B"));
+          if (cardB && cardB.querySelector('[data-session-id="codex:c_flap_ui"]')) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for codex:c_flap_ui to stay merged in Target B when wrapper disappeared"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    await evaluate(`document.querySelector('[data-session-id="codex:c_flap_ui"]').click()`);
+    assert.equal(await evaluate(`Boolean(document.querySelector("#btn-reset-override"))`), true, "Reset button must remain visible when wrapper disappears");
+
+    // Click Reset while wrapper is absent -> separates into its own card
+    await evaluate(`document.querySelector("#btn-reset-override").click()`);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          const cardB = [...document.querySelectorAll("#workbench article.req-block")].find((c) => c.textContent.includes("Standalone Target B"));
+          if (cardB && !cardB.querySelector('[data-session-id="codex:c_flap_ui"]')) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for codex:c_flap_ui to separate on reset"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+
+    // Wrapper returns -> merge MUST NOT resurrect!
+    standaloneFlapWrapperVisible = true;
+    await evaluate(`window.AlibaiDashboard.refresh()`);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.querySelector('[data-session-id="orca:w_flap_ui"]')) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for returned wrapper"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    const resurrected = await evaluate(`(() => {
+      const cardB = [...document.querySelectorAll("#workbench article.req-block")].find((c) => c.textContent.includes("Standalone Target B"));
+      return Boolean(cardB && cardB.querySelector('[data-session-id="orca:w_flap_ui"]'));
+    })()`);
+    assert.equal(resurrected, false, "Reset merge must NOT resurrect in UI when wrapper returns");
 
     // Fix 1 UI: Settings -> Agents shows strictly Read-Only integration & limits section with ZERO hook write toggles
     await evaluate(`window.AlibaiDesktopUI.openSettings("agents")`);

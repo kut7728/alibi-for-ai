@@ -686,6 +686,11 @@ test("pure RO collectors detect Claude AskUserQuestion, Codex async questions, A
   const codexRes = await collectCodex({ homeDir: fakeHome });
   assert.equal(codexRes.sessions[0].status, "needs_decision");
   assert.equal(codexRes.sessions[0].questionText, "Use SQLite RO?");
+  // P3: Detected Codex limitationNote must describe read-only limit without removed opt-in hook guidance
+  assert.match(codexRes.limitationNote, /waitingOnApproval/);
+  assert.match(codexRes.limitationNote, /읽기 전용/);
+  assert.equal(codexRes.limitationNote.includes("옵트인"), false);
+  assert.equal(codexRes.limitationNote.includes("hooks.json"), false);
 
   const agyRoot = join(fakeHome, ".gemini", "antigravity-cli");
   const agyLogDir = join(agyRoot, "brain", "conv-ask-1", ".system_generated", "logs");
