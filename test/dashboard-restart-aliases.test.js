@@ -1,8 +1,9 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { randomBytes } = require("node:crypto");
-const { existsSync } = require("node:fs");
-const { mkdir, mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
+const { createHash, randomBytes } = require("node:crypto");
+const { existsSync, readFileSync } = require("node:fs");
+const fsp = require("node:fs/promises");
+const { mkdir, mkdtemp, readFile, rm, stat, writeFile } = fsp;
 const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { test } = require("node:test");
@@ -1069,3 +1070,498 @@ test(
     assert.equal(finalOv.merges["other:ui_keep"], "req-ui-keep");
   },
 );
+
+test("P2 Fix 1 (real child viewer restart + Chromium CDP): detached child subagent never hijacks standalone target merge even with polluted legacy requestAliasGroups", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-restart-detached-child-"));
+  const dataDir = join(root, "data");
+  const configDir = join(root, "config");
+  const stateFile = join(root, "state.json");
+  await Promise.all([
+    mkdir(join(dataDir, "dashboard"), { recursive: true }),
+    mkdir(configDir, { recursive: true }),
+  ]);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const token = randomBytes(32).toString("hex");
+  const scriptPath = await writeChildViewerScript(root);
+  const nowIso = "2026-12-26T06:30:00.000Z";
+  const ovPath = join(dataDir, "dashboard", "overrides.json");
+
+  const writeChildScenario = async ({ tgtWrapped }) => {
+    await writeFile(
+      stateFile,
+      JSON.stringify({
+        orcaSessions: tgtWrapped
+          ? [
+              {
+                id: "orca:t_root_w",
+                app: "codex",
+                surface: "orca",
+                nativeId: "t_root_c",
+                orcaSessionId: "t_root_w",
+                providerHandles: [{ provider: "codex", nativeId: "t_root_c" }],
+                title: "Target Root Request",
+                role: "개발봇",
+                nowWork: "Target root work",
+                detailSummary: "Target root work",
+                status: "running",
+                repo: "repo-root",
+                repoKey: "org/repo-root",
+                branch: "feat/root",
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                evidence: "orca:t_root_w",
+              },
+            ]
+          : [],
+        codexSessions: [
+          {
+            id: "codex:s_src",
+            app: "codex",
+            surface: "cli",
+            nativeId: "s_src",
+            title: "Independent Source Task",
+            role: "Codex",
+            nowWork: "Independent source work",
+            detailSummary: "Independent source work",
+            status: "running",
+            repo: "repo-src",
+            repoKey: "org/repo-src",
+            branch: "feat/src",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            evidence: "codex:s_src",
+          },
+          {
+            id: "codex:t_root_c",
+            app: "codex",
+            surface: "cli",
+            nativeId: "t_root_c",
+            title: "Target Root Request",
+            role: "Codex",
+            nowWork: "Target root work",
+            detailSummary: "Target root work",
+            status: "running",
+            repo: "repo-root",
+            repoKey: "org/repo-root",
+            branch: "feat/root",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            evidence: "codex:t_root_c",
+          },
+          {
+            id: "codex:t_child",
+            app: "codex",
+            surface: "cli",
+            nativeId: "t_child",
+            parentNativeId: "t_root_c",
+            isSubagent: true,
+            title: "Target Confirmed Child",
+            role: "서브에이전트",
+            nowWork: "Child work",
+            detailSummary: "Child work",
+            status: "running",
+            repo: "repo-root",
+            repoKey: "org/repo-root",
+            branch: "feat/root",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            evidence: "codex:t_child",
+          },
+        ],
+        claudeSessions: [],
+      }),
+    );
+  };
+
+  // Process 1: Target wrapped + confirmed child subagent -> merge source into target, then detach child
+  await writeChildScenario({ tgtWrapped: true });
+  let proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+  t.after(() => proc.stop());
+
+  const initSnap = await (
+    await fetch(`${proc.url}api/dashboard/snapshot?force=1`, { headers: { "X-Alibai-Desktop-Token": token } })
+  ).json();
+  const tgtReq = initSnap.requests.find((r) => r.title === "Target Root Request");
+  assert.equal(tgtReq.id, "req-orca-t_root_w");
+  // Child subagent ID MUST NEVER appear in target request's aliases!
+  assert.deepEqual(tgtReq.aliases, ["req-codex-t_root_c"]);
+
+  const mergeRes = await fetch(`${proc.url}api/dashboard/overrides`, {
+    method: "POST",
+    headers: {
+      "X-Alibai-Desktop-Token": token,
+      Origin: new URL(proc.url).origin,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ action: "merge", sessionKey: "codex:s_src", targetRequestId: tgtReq.id }),
+  });
+  assert.equal(mergeRes.status, 200);
+
+  // Verify persisted requestAliasGroups strictly contains ONLY root session aliases
+  const ovAfterMerge = JSON.parse(await readFile(ovPath, "utf8"));
+  assert.deepEqual(ovAfterMerge.requestAliasGroups, [["req-codex-t_root_c", "req-orca-t_root_w"]]);
+
+  // Explicitly detach child subagent `codex:t_child`
+  const detachRes = await fetch(`${proc.url}api/dashboard/overrides`, {
+    method: "POST",
+    headers: {
+      "X-Alibai-Desktop-Token": token,
+      Origin: new URL(proc.url).origin,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ action: "detach", sessionKey: "codex:t_child" }),
+  });
+  assert.equal(detachRes.status, 200);
+  await proc.stop();
+
+  // Process 2: Target wrapper disappears (native target + detached child remain) -> REAL RESTART!
+  await writeChildScenario({ tgtWrapped: false });
+  proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+  const snapAfterRestart = await (
+    await fetch(`${proc.url}api/dashboard/snapshot?force=1`, { headers: { "X-Alibai-Desktop-Token": token } })
+  ).json();
+  const rootCard = snapAfterRestart.requests.find((r) => r.id === "req-codex-t_root_c");
+  const childCard = snapAfterRestart.requests.find((r) => r.id === "req-codex-t_child");
+  assert.ok(rootCard, "Original target card must exist");
+  assert.ok(childCard, "Detached child card must exist");
+  assert.deepEqual(
+    rootCard.activeSessions.map((s) => s.id).sort(),
+    ["codex:s_src", "codex:t_root_c"],
+    "Merged source MUST stay on original target card, NOT move to detached child card",
+  );
+  assert.deepEqual(
+    childCard.activeSessions.map((s) => s.id),
+    ["codex:t_child"],
+    "Detached child card must contain ONLY the detached child",
+  );
+  await proc.stop();
+
+  // Process 3: Polluted legacy requestAliasGroups on disk (child ID deliberately listed FIRST!) -> REAL RESTART + Chromium check!
+  const polluted = JSON.parse(await readFile(ovPath, "utf8"));
+  polluted.requestAliasGroups = [["req-codex-t_child", "req-orca-t_root_w", "req-codex-t_root_c"]];
+  await writeFile(ovPath, JSON.stringify(polluted, null, 2));
+
+  proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+  const snapPolluted = await (
+    await fetch(`${proc.url}api/dashboard/snapshot?force=1`, { headers: { "X-Alibai-Desktop-Token": token } })
+  ).json();
+  const rootCardPolluted = snapPolluted.requests.find((r) => r.id === "req-codex-t_root_c");
+  const childCardPolluted = snapPolluted.requests.find((r) => r.id === "req-codex-t_child");
+  assert.deepEqual(
+    rootCardPolluted.activeSessions.map((s) => s.id).sort(),
+    ["codex:s_src", "codex:t_root_c"],
+    "Even with polluted legacy requestAliasGroups, source MUST stay on original target card",
+  );
+  assert.deepEqual(childCardPolluted.activeSessions.map((s) => s.id), ["codex:t_child"]);
+
+  if (chromium && process.platform !== "win32") {
+    const { send, sessionId, evaluate } = await connectChromium(t, root, token);
+    await send("Page.navigate", { url: proc.url }, sessionId);
+    await evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 8000;
+      const tick = () => {
+        const cards = [...document.querySelectorAll("#workbench article.req-block")];
+        const rootEl = cards.find((el) => el.textContent.includes("Target Root Request"));
+        const childEl = cards.find((el) => el.textContent.includes("Target Confirmed Child"));
+        if (rootEl && childEl) return resolve(true);
+        if (Date.now() > deadline) return reject(new Error("Timed out waiting for root & child cards"));
+        setTimeout(tick, 50);
+      };
+      tick();
+    })`);
+    const domCheck = await evaluate(`(() => {
+      const cards = [...document.querySelectorAll("#workbench article.req-block")];
+      const rootEl = cards.find((el) => el.textContent.includes("Target Root Request"));
+      const childEl = cards.find((el) => el.textContent.includes("Target Confirmed Child"));
+      return {
+        srcOnRoot: Boolean(rootEl && rootEl.querySelector('[data-session-id="codex:s_src"]')),
+        srcOnChild: Boolean(childEl && childEl.querySelector('[data-session-id="codex:s_src"]')),
+      };
+    })()`);
+    assert.equal(domCheck.srcOnRoot, true, "Chromium DOM must render merged source on original target card");
+    assert.equal(domCheck.srcOnChild, false, "Chromium DOM must NEVER render merged source on detached child card");
+  }
+
+  await proc.stop();
+});
+
+test("P2 Fix 2 (Node + Bun): background alias backfill and user reset are serialized under per-path mutex in both rename orders", async (t) => {
+  const { DashboardService } = require(join(REPO_ROOT, "dist", "dashboard", "service.js"));
+  const { saveOverrides, loadOverrides, dashboardOverridesPath } = require(join(REPO_ROOT, "dist", "dashboard", "storage.js"));
+
+  const nowIso = "2026-12-26T06:40:00.000Z";
+  const make = (id) => ({
+    id: `codex:${id}`,
+    nativeId: id,
+    app: "codex",
+    surface: "cli",
+    title: id,
+    role: "fixture",
+    nowWork: "fixture",
+    detailSummary: "fixture",
+    status: "running",
+    waitEvidence: "none",
+    evidence: "fixture",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    repoKey: `test/${id}`,
+    branch: "main",
+  });
+  const wrap = (s) => ({
+    ...s,
+    id: `orca:${s.nativeId}`,
+    surface: "orca",
+    orcaSessionId: s.nativeId,
+    providerHandles: [{ provider: "codex", nativeId: s.nativeId }],
+  });
+  const marker = (o, id) => (o.aliasGroups ?? []).some((g) => g.includes(id));
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  // Run BOTH interleavings:
+  // (A) backfill enters lock first & pauses at rename while user reset runs concurrently
+  // (B) user reset enters lock first & pauses at rename while backfill runs concurrently
+  for (const order of ["backfill_first", "reset_first"]) {
+    const root = await mkdtemp(join(tmpdir(), `alibai-race-${order}-`));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const env = { ALIBAI_DATA_DIR: root };
+    const file = dashboardOverridesPath(env);
+
+    const x = make("x");
+    const y = make("y");
+    const tgt = make("target");
+    let input = [x, y, tgt, wrap(x)];
+
+    const svc = new DashboardService({
+      env,
+      cacheTtlMs: 0,
+      collectors: [
+        async () => ({
+          app: "orca",
+          sessions: input,
+          detected: true,
+          readMode: "ro",
+          durationMs: 1,
+        }),
+      ],
+    });
+
+    await saveOverrides(
+      {
+        version: 1,
+        merges: {
+          "orca:x": "req-codex-target",
+          "orca:y": "req-codex-target",
+          "unrelated:keep": "req-unrelated",
+        },
+        detaches: [],
+        customSubtasks: {},
+        aliasGroups: [["codex:x", "orca:x"]],
+      },
+      env,
+    );
+    await svc.getSnapshot({ force: true });
+    // Now wrap(y) arrives so next getSnapshot triggers background backfill for orca:y
+    input = [x, y, tgt, wrap(x), wrap(y)];
+
+    const realRename = fsp.rename;
+    const paused = deferred();
+    const release = deferred();
+    let pausedHit = false;
+    let secondCompletedBeforeRelease = false;
+
+    fsp.rename = async (from, to) => {
+      if (to !== file) return realRename(from, to);
+      const body = JSON.parse(readFileSync(from, "utf8"));
+      if (!pausedHit) {
+        const shouldPause =
+          order === "backfill_first"
+            ? marker(body, "orca:y") && Boolean(body.merges["orca:x"])
+            : !body.merges["orca:x"];
+        if (shouldPause) {
+          pausedHit = true;
+          paused.resolve();
+          await release.promise;
+        }
+      }
+      return realRename(from, to);
+    };
+
+    try {
+      let refreshPromise;
+      let resetPromise;
+      if (order === "backfill_first") {
+        refreshPromise = svc.getSnapshot({ force: true });
+        await paused.promise;
+        resetPromise = svc.applyOverride({ action: "reset", sessionKey: "codex:x" }).then((r) => {
+          secondCompletedBeforeRelease = true;
+          return r;
+        });
+      } else {
+        resetPromise = svc.applyOverride({ action: "reset", sessionKey: "codex:x" });
+        await paused.promise;
+        refreshPromise = svc.getSnapshot({ force: true }).then((r) => {
+          secondCompletedBeforeRelease = true;
+          return r;
+        });
+      }
+
+      // Give microtasks/event loop a tick to prove the second writer is genuinely blocked on the per-path mutex
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(
+        secondCompletedBeforeRelease,
+        false,
+        `${order}: second writer MUST wait on per-path mutex until first rename completes`,
+      );
+
+      release.resolve();
+      const [reply] = await Promise.all([resetPromise, refreshPromise]);
+      assert.equal(reply.ok, true);
+
+      const final = await loadOverrides(env);
+      assert.equal(final.merges["orca:x"], undefined, `${order}: reset merge MUST stay deleted (never resurrected)`);
+      assert.equal(final.merges["codex:x"], undefined);
+      assert.equal(marker(final, "orca:y"), true, `${order}: orca:y alias must still be backfilled`);
+      assert.equal(final.merges["unrelated:keep"], "req-unrelated", `${order}: unrelated override must be preserved`);
+    } finally {
+      fsp.rename = realRename;
+    }
+  }
+});
+
+test("P2 Fix 3 (Node + Bun + clean real child viewer): first unmatched 404 reset before any GET leaves overrides.json bytes, sha256, size, ino, and mtimeMs 100% unchanged", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "alibai-first-404-nowrite-"));
+  const dataDir = join(root, "data");
+  const configDir = join(root, "config");
+  const stateFile = join(root, "state.json");
+  await Promise.all([
+    mkdir(join(dataDir, "dashboard"), { recursive: true }),
+    mkdir(configDir, { recursive: true }),
+  ]);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const token = randomBytes(32).toString("hex");
+  const scriptPath = await writeChildViewerScript(root);
+  const nowIso = "2026-12-26T06:50:00.000Z";
+  const ovPath = join(dataDir, "dashboard", "overrides.json");
+
+  // Seed v1 overrides.json WITH a backfillable legacy pair (`orca:leg_w` + `codex:leg_c`) AND unrelated override
+  const initialContent = `${JSON.stringify(
+    {
+      version: 1,
+      merges: {
+        "orca:leg_w": "req-leg-tgt",
+        "other:keep": "req-other-keep",
+      },
+      detaches: [],
+      customSubtasks: {},
+    },
+    null,
+    2,
+  )}\n`;
+  await writeFile(ovPath, initialContent, "utf8");
+
+  await writeFile(
+    stateFile,
+    JSON.stringify({
+      orcaSessions: [
+        {
+          id: "orca:leg_w",
+          app: "codex",
+          surface: "orca",
+          nativeId: "leg_c",
+          orcaSessionId: "leg_w",
+          providerHandles: [{ provider: "codex", nativeId: "leg_c" }],
+          title: "Backfillable Legacy Session",
+          role: "검증봇",
+          nowWork: "Working",
+          detailSummary: "Working",
+          status: "running",
+          repo: "repo-leg",
+          repoKey: "org/repo-leg",
+          branch: "feat/leg",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          evidence: "orca:leg_w",
+        },
+      ],
+      codexSessions: [
+        {
+          id: "codex:leg_c",
+          app: "codex",
+          surface: "cli",
+          nativeId: "leg_c",
+          title: "Backfillable Legacy Session",
+          role: "Codex",
+          nowWork: "Working",
+          detailSummary: "Working",
+          status: "running",
+          repo: "repo-leg",
+          repoKey: "org/repo-leg",
+          branch: "feat/leg",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          evidence: "codex:leg_c",
+        },
+        {
+          id: "codex:never_linked",
+          app: "codex",
+          surface: "cli",
+          nativeId: "never_linked",
+          title: "Unmatched Session",
+          role: "Codex",
+          nowWork: "Working",
+          detailSummary: "Working",
+          status: "running",
+          repo: "repo-unmatched",
+          repoKey: "org/repo-unmatched",
+          branch: "feat/unmatched",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          evidence: "codex:never_linked",
+        },
+      ],
+      claudeSessions: [],
+    }),
+  );
+
+  const beforeBytes = await readFile(ovPath);
+  const beforeSha = createHash("sha256").update(beforeBytes).digest("hex");
+  const beforeStat = await stat(ovPath);
+
+  // Boot a BRAND-NEW viewer process and send unmatched reset as the VERY FIRST HTTP request (NO prior GET!)
+  const proc = await spawnViewerProcess({ scriptPath, stateFile, dataDir, configDir, token });
+  t.after(() => proc.stop());
+
+  const res = await fetch(`${proc.url}api/dashboard/overrides`, {
+    method: "POST",
+    headers: {
+      "X-Alibai-Desktop-Token": token,
+      Origin: new URL(proc.url).origin,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ action: "reset", sessionKey: "codex:never_linked" }),
+  });
+  assert.equal(res.status, 404);
+  const body = await res.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.changed, false);
+  assert.equal(body.code, "no_matching_override");
+
+  // overrides.json MUST NOT have been rewritten, renamed, or touched at all!
+  const afterBytes = await readFile(ovPath);
+  const afterSha = createHash("sha256").update(afterBytes).digest("hex");
+  const afterStat = await stat(ovPath);
+  assert.equal(afterSha, beforeSha, "overrides.json SHA-256 must be 100% unchanged after first unmatched 404");
+  assert.equal(afterStat.size, beforeStat.size, "overrides.json size must be 100% unchanged");
+  assert.equal(afterStat.ino, beforeStat.ino, "overrides.json inode must be 100% unchanged (no atomic rewrite)");
+  assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs, "overrides.json mtimeMs must be 100% unchanged");
+
+  await proc.stop();
+});
