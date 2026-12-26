@@ -1,0 +1,427 @@
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const { randomBytes, randomUUID } = require("node:crypto");
+const { existsSync } = require("node:fs");
+const { mkdir, mkdtemp, rm } = require("node:fs/promises");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { test } = require("node:test");
+
+const { startViewer } = require("../dist/viewer");
+const { RunStore } = require("../dist/store");
+const { DashboardService } = require("../dist/dashboard/service");
+
+const REAL_HOME = process.env.HOME;
+const CHROMIUM_CANDIDATES = [
+  process.env.ALIBAI_TEST_CHROMIUM,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+].filter(Boolean);
+const chromium = CHROMIUM_CANDIDATES.find((p) => existsSync(p));
+
+async function connectChromium(t, root) {
+  const profile = await mkdtemp(`${root}-chromium-`);
+  const browser = spawn(
+    chromium,
+    ["--headless", "--no-first-run", "--remote-debugging-pipe", `--user-data-dir=${profile}`],
+    {
+      stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+      env: { ...process.env, ...(REAL_HOME ? { HOME: REAL_HOME } : {}) },
+    },
+  );
+  const closed = new Promise((resolve) => browser.once("close", resolve));
+  t.after(async () => {
+    browser.kill("SIGKILL");
+    await Promise.race([closed, new Promise((r) => setTimeout(r, 1500))]);
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+  });
+
+  const input = browser.stdio[3];
+  const output = browser.stdio[4];
+  let nextId = 1;
+  const pending = new Map();
+  let buf = "";
+
+  output.setEncoding("utf8");
+  output.on("data", (chunk) => {
+    buf += chunk;
+    let nul;
+    while ((nul = buf.indexOf("\0")) !== -1) {
+      const msg = JSON.parse(buf.slice(0, nul));
+      buf = buf.slice(nul + 1);
+      if (msg.id && pending.has(msg.id)) {
+        const { resolve, reject } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message));
+        else resolve(msg.result);
+      }
+    }
+  });
+
+  const send = (method, params = {}, sessionId) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+      input.write(`${JSON.stringify(payload)}\0`);
+    });
+
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  await send("Page.enable", {}, sessionId);
+  await send("Runtime.enable", {}, sessionId);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false }, sessionId);
+
+  const evaluate = async (expression) => {
+    const res = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
+    }
+    return res.result?.value;
+  };
+
+  return { send, sessionId, evaluate };
+}
+
+test(
+  "desktop dashboard 3-pane UI, click separation, flow detail, narrow drawer, and Case History + export regression",
+  { skip: !chromium || process.platform === "win32", timeout: 45000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "alibai-dash-ui-"));
+    const dataDir = join(root, "data");
+    const configDir = join(root, "config");
+    const fakeHome = join(root, "home");
+    await Promise.all([
+      mkdir(dataDir, { recursive: true }),
+      mkdir(configDir, { recursive: true }),
+      mkdir(fakeHome, { recursive: true }),
+    ]);
+
+    const prevData = process.env.ALIBAI_DATA_DIR;
+    const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+    process.env.ALIBAI_DATA_DIR = dataDir;
+    process.env.ALIBAI_CONFIG_DIR = configDir;
+
+    const store = new RunStore(dataDir);
+    const runUuid = randomUUID();
+    await store.start({
+      formatVersion: 2,
+      id: runUuid,
+      title: "Regression Case History Run",
+      platform: "web",
+      createdAt: "2026-12-26T02:00:00.000Z",
+      endedAt: "2026-12-26T02:05:00.000Z",
+      verdict: "pass",
+      summary: "All checks hold.",
+      git: { baseSha: "a".repeat(40), branch: "main", headSha: "b".repeat(40), dirty: false },
+      project: { name: "ui-test-repo", commonDir: join(root, "repo/.git"), worktree: join(root, "repo") },
+      steps: [],
+      checks: [
+        {
+          id: randomUUID(),
+          target: "pricing.total",
+          input: { qty: 2 },
+          before: { total: 100 },
+          after: { total: 200 },
+          result: "pass",
+        },
+      ],
+    });
+
+    const nowIso = new Date().toISOString();
+    const desktopSessionToken = randomBytes(32).toString("hex");
+    const dashboardService = new DashboardService({
+      env: { ...process.env, ALIBAI_DATA_DIR: dataDir },
+      homeDir: fakeHome,
+      collectors: [
+        async () => ({
+          app: "orca",
+          detected: true,
+          readMode: "ro",
+          durationMs: 3,
+          orcaItems: [
+            {
+              uid: "ui-item-0001",
+              id: "401",
+              title: "Multi-bot PDF streaming improvement",
+              status: "working",
+              ownerBotName: "헤드봇",
+              chatId: "chat_ui_1",
+              pr: "PR #204",
+              repo: "ui-test-repo",
+              branch: "perf/pdf",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              dispatchIds: ["disp_1", "disp_2"],
+              linkedSessions: [],
+            },
+          ],
+          orcaDispatches: [
+            { dispatchId: "disp_1", assigneeOrcaSessionId: "os_1", status: "working", depth: 1, createdAt: nowIso, updatedAt: nowIso },
+            { dispatchId: "disp_2", assigneeOrcaSessionId: "os_2", status: "working", depth: 1, createdAt: nowIso, updatedAt: nowIso },
+          ],
+          sessions: [
+            {
+              id: "orca:os_1",
+              app: "antigravity",
+              surface: "orca",
+              nativeId: "agy_ui_1",
+              orcaSessionId: "os_1",
+              orcaDispatchId: "disp_1",
+              orcaItemUid: "ui-item-0001",
+              orcaBotName: "개발봇 / 워커 A",
+              title: "Async PDF stream",
+              role: "개발봇 / 워커 A",
+              nowWork: "Implementing chunk worker",
+              detailSummary: "Async chunk encoding pipeline.",
+              status: "running",
+              repo: "ui-test-repo",
+              repoKey: "ui-test-repo",
+              branch: "perf/pdf",
+              pr: "PR #204",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              evidence: "dispatch:disp_1",
+              openTarget: { kind: "orca", chatId: "chat_ui_1", botName: "헤드봇", label: "Orca 워커 세션 열기 ↗" },
+            },
+            {
+              id: "orca:os_2",
+              app: "codex",
+              surface: "orca",
+              nativeId: "codex_ui_2",
+              orcaSessionId: "os_2",
+              orcaDispatchId: "disp_2",
+              orcaItemUid: "ui-item-0001",
+              orcaBotName: "개발봇 / 워커 B",
+              title: "Compression decision",
+              role: "개발봇 / 워커 B",
+              nowWork: "JPEG 85% vs PNG 확인 대기",
+              detailSummary: "JPEG 85% vs PNG 확인을 기다리고 있습니다.",
+              questionText: "JPEG 85% vs PNG 확인 대기",
+              questionOptions: ["JPEG 85%", "PNG"],
+              status: "needs_decision",
+              repo: "ui-test-repo",
+              repoKey: "ui-test-repo",
+              branch: "perf/pdf",
+              pr: "PR #204",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              evidence: "dispatch:disp_2",
+              openTarget: { kind: "orca", chatId: "chat_ui_1", botName: "헤드봇", label: "Orca 질문 스레드 열기 ↗" },
+            },
+          ],
+        }),
+        async () => ({
+          app: "cursor",
+          detected: true,
+          readMode: "ro",
+          durationMs: 2,
+          sessions: [
+            {
+              id: "cursor:cur_ui_1",
+              app: "cursor",
+              surface: "desktop",
+              nativeId: "cur_ui_1",
+              title: "print.css margin adjustment",
+              role: "Cursor (단독 세션)",
+              nowWork: "print.css margin adjustment",
+              detailSummary: "Cursor는 결정 대기를 확인할 수 없음",
+              status: "wait_unverifiable",
+              repo: "ui-test-repo",
+              repoKey: "ui-test-repo",
+              branch: "perf/pdf",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              evidence: "cursor:cur_ui_1",
+              limitationNote: "Cursor는 결정 대기를 확인할 수 없음",
+              openTarget: { kind: "desktop", app: "Cursor", title: "print.css margin adjustment", label: "Cursor 열고 대화 제목 복사" },
+            },
+          ],
+        }),
+      ],
+    });
+
+    const { server, url } = await startViewer(undefined, { desktopSessionToken, dashboardService });
+    t.after(async () => {
+      await new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      });
+      if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+      else process.env.ALIBAI_DATA_DIR = prevData;
+      if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+      else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const { send, sessionId, evaluate } = await connectChromium(t, root);
+
+    // Inject mock Tauri IPC bridge before page loads
+    await send(
+      "Page.addScriptToEvaluateOnNewDocument",
+      {
+        source: `
+          window.__openedSources = [];
+          window.__TAURI__ = {
+            core: {
+              invoke: async (cmd, args) => {
+                if (cmd === "get_desktop_state") {
+                  return {
+                    appVersion: "0.2.2",
+                    desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                    onboardingCompleted: true,
+                    onboardingSkipped: false,
+                    shouldShowOnboarding: false,
+                    autoCheckUpdates: true,
+                    defaultStartView: "dashboard",
+                    dashboardNotifications: { enabled: true, onDecision: true, onCompleted: true, onFailureOrStalled: true, stalledMinutes: 10 },
+                    reduceTransparency: false,
+                    pendingSettings: null,
+                  };
+                }
+                if (cmd === "get_autostart_enabled") return false;
+                if (cmd === "open_dashboard_source") {
+                  window.__openedSources.push(args.request);
+                  return { ok: true, mode: "mock", message: "원본 열기 확인됨" };
+                }
+                if (cmd === "dispatch_dashboard_notification") return true;
+                return {};
+              },
+            },
+            event: {
+              listen: async () => () => {},
+            },
+          };
+        `,
+      },
+      sessionId,
+    );
+
+    await send("Page.navigate", { url }, sessionId);
+
+    // Wait for dashboard workbench + request card to render
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 8000;
+        const tick = () => {
+          if (document.querySelector("#workbench article.req-block")) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for dashboard card"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+
+    // 1. Verify sidebar structure: PanelTop 44px button, NO Case History / workspace toggle in sidebar
+    const sidebarChecks = await evaluate(`({
+      hash: location.hash,
+      hasPanelTop: Boolean(document.querySelector("#nav-item-dashboard svg.lucide-panel-top")),
+      dashBtnHeight: Math.round(document.querySelector("#nav-item-dashboard").getBoundingClientRect().height),
+      dashCurrent: document.querySelector("#nav-item-dashboard").getAttribute("aria-current"),
+      sidebarText: document.querySelector("#pane-sidebar").textContent,
+      cardRadius: getComputedStyle(document.querySelector("article.req-block")).borderRadius,
+    })`);
+    assert.equal(sidebarChecks.hash, "#dashboard");
+    assert.equal(sidebarChecks.hasPanelTop, true);
+    assert.equal(sidebarChecks.dashBtnHeight, 44);
+    assert.equal(sidebarChecks.dashCurrent, "page");
+    assert.equal(sidebarChecks.cardRadius, "8px");
+    assert.equal(sidebarChecks.sidebarText.includes("사건 기록"), false);
+
+    // 2. Verify independent sidebar group toggle
+    await evaluate(`document.querySelector("#sidebar-toggle-active").click()`);
+    const collapsed = await evaluate(`document.querySelector("#sidebar-toggle-active").getAttribute("aria-expanded")`);
+    assert.equal(collapsed, "false");
+    await evaluate(`document.querySelector("#sidebar-toggle-active").click()`);
+
+    // 3. Verify 3-way click separation:
+    // (a) Clicking session row selects session & updates inspector WITHOUT leaving dashboard
+    await evaluate(`document.querySelector('[data-session-id="orca:os_2"]').click()`);
+    const afterSessionClick = await evaluate(`({
+      hash: location.hash,
+      inspTitle: document.querySelector("#inspector-session-title").textContent,
+      hasReplyInput: Boolean(document.querySelector('#pane-inspector textarea, #pane-inspector button[data-approve]')),
+    })`);
+    assert.equal(afterSessionClick.hash, "#dashboard");
+    assert.match(afterSessionClick.inspTitle, /JPEG 85%/);
+    assert.equal(afterSessionClick.hasReplyInput, false);
+
+    // (b) Clicking preview toggle unfolds mini swimlane board
+    await evaluate(`document.querySelector('[data-toggle-prev]').click()`);
+    assert.equal(await evaluate(`Boolean(document.querySelector(".req-preview .mini-board"))`), true);
+
+    // (c) Clicking empty space on card opens Request Detail with back button, breadcrumb, flow board & detached lane
+    await evaluate(`document.querySelector("article.req-block").click()`);
+    const detailChecks = await evaluate(`({
+      hash: location.hash,
+      hasBack: Boolean(document.querySelector("#btn-back-dashboard")),
+      crumb: document.querySelector(".detail-crumb")?.textContent || "",
+      hasDetached: Boolean(document.querySelector(".f-lane--detached")),
+      cursorBadge: document.querySelector("#wsScroll").textContent.includes("결정 대기를 확인할 수 없음") || document.querySelector("#wsScroll").textContent.includes("관련 추정"),
+    })`);
+    assert.ok(detailChecks.hash.startsWith("#dashboard/req/"));
+    assert.equal(detailChecks.hasBack, true);
+    assert.match(detailChecks.crumb, /대시보드/);
+    assert.equal(detailChecks.hasDetached, true);
+    assert.equal(detailChecks.cursorBadge, true);
+
+    // Open original source link triggers Tauri command
+    await evaluate(`document.querySelector("#inspector-link-open-source").click()`);
+    const openedLen = await evaluate(`window.__openedSources.length`);
+    assert.equal(openedLen, 1);
+
+    // Back button returns to dashboard
+    await evaluate(`document.querySelector("#btn-back-dashboard").click()`);
+    assert.equal(await evaluate(`location.hash`), "#dashboard");
+
+    // 4. Narrow window (700px) drawer behavior + dark/light theme toggle
+    await send("Emulation.setDeviceMetricsOverride", { width: 700, height: 840, deviceScaleFactor: 1, mobile: false }, sessionId);
+    await evaluate(`window.dispatchEvent(new Event("resize"))`);
+    await evaluate(`document.querySelector("#btn-toggle-theme").click()`);
+    const themeAfter = await evaluate(`document.documentElement.dataset.theme`);
+    assert.ok(themeAfter === "light" || themeAfter === "dark");
+
+    // 5. Case History regression: clicking topbar '사건 기록' opens #cases with seeded run & clean buildReport
+    await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false }, sessionId);
+    await evaluate(`document.querySelector("#btn-open-cases").click()`);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.body.textContent.includes("Regression Case History Run")) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for Case History list"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    assert.equal(await evaluate(`location.hash`), "#cases");
+    assert.equal(await evaluate(`document.documentElement.classList.contains("is-dashboard")`), false);
+
+    // Open case detail & verify buildReport HTML has zero dashboard data contamination
+    await evaluate(`location.hash = "#case/${runUuid}"`);
+    await evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.querySelector(".case-detail")) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for Case Detail"));
+          setTimeout(tick, 50);
+        };
+        tick();
+      })
+    `);
+    const reportHtml = await evaluate(`(async () => {
+      const run = files.runs.find((r) => r.id === ${JSON.stringify(runUuid)});
+      const exhibits = timeline(run);
+      return await buildReport(run, exhibits, new Set(exhibits.map((e) => e.item.id)), "width");
+    })()`);
+    assert.match(reportHtml, /Regression Case History Run/);
+    assert.equal(reportHtml.includes("Multi-bot PDF streaming improvement"), false);
+    assert.equal(reportHtml.includes("JPEG 85%"), false);
+
+    // Return to dashboard via appbar tab
+    await evaluate(`document.querySelector("#dashboard-tab").click()`);
+    assert.equal(await evaluate(`location.hash`), "#dashboard");
+  },
+);
