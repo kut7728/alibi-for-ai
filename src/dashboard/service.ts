@@ -10,8 +10,8 @@ import {
   diffDashboardAlerts,
   type TransitionSnapshotState,
 } from "./graph";
-import { inspectOptInHooks, installOptInHook, uninstallOptInHook, type HookAppId, type HookAppStatus } from "./hooks";
-import { applyOverrideAction, loadOverrides, readRecentHookEvents } from "./storage";
+import { inspectDashboardReadOnlyStatus, type ReadOnlyProviderInfo } from "./hooks";
+import { applyOverrideAction, loadOverrides, readRecentHookEvents, type ResolvedSessionOverrideTarget } from "./storage";
 import type {
   AppId,
   CollectorBundle,
@@ -161,21 +161,69 @@ export class DashboardService {
     return { snapshot, etag };
   }
 
+  /**
+   * Resolves a session key strictly against the server's current snapshot confirmed aliases
+   * so clients can never pass arbitrary foreign session IDs to clear another session's overrides.
+   */
+  private resolveSessionFromSnapshot(
+    snapshot: DashboardSnapshot,
+    sessionKey: string,
+    targetRequestId?: string,
+  ): ResolvedSessionOverrideTarget | undefined {
+    let resolvedTarget = targetRequestId;
+    if (targetRequestId) {
+      const targetReq = snapshot.requests.find(
+        (r) => r.id === targetRequestId || (r.aliases ?? []).includes(targetRequestId),
+      );
+      if (targetReq) resolvedTarget = targetReq.id;
+    }
+
+    for (const req of snapshot.requests) {
+      for (const sess of req.activeSessions) {
+        if (
+          sess.id === sessionKey ||
+          sess.sessionKey === sessionKey ||
+          (sess.aliases ?? []).includes(sessionKey)
+        ) {
+          const aliasSet = new Set<string>([sess.sessionKey, sess.id, ...(sess.aliases ?? [])]);
+          return {
+            canonicalKey: sess.sessionKey,
+            aliasKeys: [...aliasSet],
+            ...(resolvedTarget ? { targetRequestId: resolvedTarget } : {}),
+          };
+        }
+      }
+    }
+    return resolvedTarget ? { canonicalKey: sessionKey, aliasKeys: [sessionKey], targetRequestId: resolvedTarget } : undefined;
+  }
+
   async applyOverride(action: DashboardOverrideAction): Promise<{ snapshot: DashboardSnapshot; etag: string }> {
-    await applyOverrideAction(action, this.env);
+    let resolved: ResolvedSessionOverrideTarget | undefined;
+    if (action.action === "merge" || action.action === "detach" || action.action === "reset") {
+      // Refresh snapshot if cache is empty or doesn't contain this session key yet (e.g., wrapper just arrived)
+      let snap = this.cachedSnapshot?.snapshot;
+      if (snap) {
+        resolved = this.resolveSessionFromSnapshot(
+          snap,
+          action.sessionKey,
+          action.action === "merge" ? action.targetRequestId : undefined,
+        );
+      }
+      if (!snap || !resolved || resolved.aliasKeys.length <= 1) {
+        snap = (await this.getSnapshot({ force: true })).snapshot;
+        resolved = this.resolveSessionFromSnapshot(
+          snap,
+          action.sessionKey,
+          action.action === "merge" ? action.targetRequestId : undefined,
+        );
+      }
+    }
+    await applyOverrideAction(action, this.env, resolved);
     this.invalidateCache();
     return this.getSnapshot({ force: true });
   }
 
-  async inspectHooks(): Promise<HookAppStatus[]> {
-    return inspectOptInHooks({ homeDir: this.homeDir });
-  }
-
-  async setOptInHook(app: HookAppId, enabled: boolean, expectedVersion?: string): Promise<HookAppStatus> {
-    const status = enabled
-      ? await installOptInHook(app, { homeDir: this.homeDir, expectedVersion })
-      : await uninstallOptInHook(app, { homeDir: this.homeDir, expectedVersion });
-    this.invalidateCache();
-    return status;
+  inspectReadOnlyStatus(): ReadOnlyProviderInfo[] {
+    return inspectDashboardReadOnlyStatus({ homeDir: this.homeDir });
   }
 }

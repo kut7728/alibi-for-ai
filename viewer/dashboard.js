@@ -1104,6 +1104,7 @@
     const sessionKey = item.sessionKey || item.id;
     const otherRequests = getRequests().filter((other) => other.id !== r.id);
     const isSuspected = item.linkConfidence === "suspected" || item.suspected;
+    const isManual = item.linkConfidence === "manual";
     const canDetach = (r.activeSessions || []).length > 1;
 
     inspBody.innerHTML = `
@@ -1171,6 +1172,7 @@
         <div class="insp-actions-stack">
           ${isSuspected ? `<button type="button" class="quiet-meta-link" id="btn-confirm-merge">이 요청에 확정 연결</button>` : ""}
           ${canDetach ? `<button type="button" class="quiet-meta-link" id="btn-detach-session">별도 요청으로 분리</button>` : ""}
+          ${isManual ? `<button type="button" class="quiet-meta-link" id="btn-reset-override">연결 초기화</button>` : ""}
           ${
             otherRequests.length > 0
               ? `
@@ -1197,6 +1199,9 @@
     });
     inspBody.querySelector("#btn-detach-session")?.addEventListener("click", () => {
       void postOverride({ action: "detach", sessionKey }, "세션을 별도 요청으로 분리했습니다.");
+    });
+    inspBody.querySelector("#btn-reset-override")?.addEventListener("click", () => {
+      void postOverride({ action: "reset", sessionKey }, "수동 연결 설정을 초기화했습니다.");
     });
     inspBody.querySelector("#btn-merge-other")?.addEventListener("click", () => {
       const sel = inspBody.querySelector("#select-merge-target");

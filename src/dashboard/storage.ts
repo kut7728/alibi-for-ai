@@ -167,22 +167,33 @@ export function parseOverrideAction(value: unknown): DashboardOverrideAction | u
   }
 }
 
+export type ResolvedSessionOverrideTarget = {
+  canonicalKey: string;
+  aliasKeys: string[];
+  targetRequestId?: string;
+};
+
 export async function applyOverrideAction(
   action: DashboardOverrideAction,
   env: NodeJS.ProcessEnv = process.env,
+  resolved?: ResolvedSessionOverrideTarget,
 ): Promise<ManualOverrides> {
   const current = await loadOverrides(env);
-  if (action.action === "merge") {
-    current.detaches = current.detaches.filter((k) => k !== action.sessionKey);
-    current.merges[action.sessionKey] = action.targetRequestId;
-  } else if (action.action === "detach") {
-    delete current.merges[action.sessionKey];
-    if (!current.detaches.includes(action.sessionKey)) {
-      current.detaches.push(action.sessionKey);
+  if (action.action === "merge" || action.action === "detach" || action.action === "reset") {
+    const canonicalKey = resolved?.canonicalKey ?? action.sessionKey;
+    const keySet = new Set<string>([action.sessionKey, canonicalKey, ...(resolved?.aliasKeys ?? [])]);
+    if (action.action === "merge") {
+      current.detaches = current.detaches.filter((k) => !keySet.has(k));
+      for (const k of keySet) delete current.merges[k];
+      current.merges[canonicalKey] = resolved?.targetRequestId ?? action.targetRequestId;
+    } else if (action.action === "detach") {
+      for (const k of keySet) delete current.merges[k];
+      current.detaches = current.detaches.filter((k) => !keySet.has(k));
+      current.detaches.push(canonicalKey);
+    } else if (action.action === "reset") {
+      for (const k of keySet) delete current.merges[k];
+      current.detaches = current.detaches.filter((k) => !keySet.has(k));
     }
-  } else if (action.action === "reset") {
-    delete current.merges[action.sessionKey];
-    current.detaches = current.detaches.filter((k) => k !== action.sessionKey);
   } else if (action.action === "add_subtask") {
     const list = current.customSubtasks[action.requestId] ?? [];
     list.push({
