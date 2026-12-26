@@ -21,7 +21,7 @@ import type {
   SessionStatus,
 } from "./types";
 import { deduplicateSessions } from "./dedup";
-import { expandSessionAliasKeys } from "./storage";
+import { expandRequestAliasKeys, expandSessionAliasKeys } from "./storage";
 import { formatClockHHMM, formatElapsedKo, formatRelativeKo, truncateText } from "./util";
 
 const APP_LABELS: Record<AppId, string> = {
@@ -798,14 +798,20 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
     }
   }
 
-  // Apply deferred manual merges now that all natural request cards (Orca items, delegations, standalone cards) exist
+  // Apply deferred manual merges now that all natural request cards (Orca items, delegations, standalone cards) exist.
+  // Expand targetReqId strictly via confirmed `requestAliasGroups` + current session aliases so target wrapper loss
+  // + restart keeps source and target in ONE card without ever matching unrelated requests.
   const findTargetDraftByIdOrAlias = (targetReqId: string): RequestDraft | undefined => {
-    const direct = draftsById.get(targetReqId);
-    if (direct) return direct;
+    const targetCandidates = expandRequestAliasKeys(options.overrides, [targetReqId]);
+    for (const cand of targetCandidates) {
+      const direct = draftsById.get(cand);
+      if (direct) return direct;
+    }
     for (const draft of draftsById.values()) {
       for (const entry of draft.entries) {
+        if (entry.confidence !== "confirmed") continue;
         for (const key of sessionLookupKeys(entry.session)) {
-          if (`req-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}` === targetReqId) {
+          if (targetCandidates.has(`req-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`)) {
             return draft;
           }
         }
@@ -1163,6 +1169,8 @@ export function buildDashboardRequests(options: BuildGraphOptions): DashboardReq
 
     const reqAliasSet = new Set<string>();
     for (const entry of draft.entries) {
+      // Only confirmed (non-manual, non-suspected) entries define the request's own identity aliases
+      if (entry.confidence !== "confirmed") continue;
       const ids = [entry.session.id, ...(entry.session.aliases ?? [])];
       for (const sid of ids) {
         const candidateReqId = `req-${sid.replace(/[^a-zA-Z0-9_-]/g, "-")}`;

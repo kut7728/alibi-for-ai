@@ -90,19 +90,23 @@ function sanitizeOverrides(raw: unknown): ManualOverrides {
     }
     if (groups.length > 0) out.aliasGroups = groups;
   }
+  if (Array.isArray(obj.requestAliasGroups)) {
+    const reqGroups: string[][] = [];
+    for (const rawGroup of obj.requestAliasGroups) {
+      if (!Array.isArray(rawGroup)) continue;
+      const cleanGroup = [...new Set(rawGroup.filter(isValidKey).map((k) => k.trim()))];
+      if (cleanGroup.length >= 2) reqGroups.push(cleanGroup);
+    }
+    if (reqGroups.length > 0) out.requestAliasGroups = reqGroups;
+  }
   return out;
 }
 
-/**
- * Expands a session's seed keys with any confirmed alias groups persisted in `overrides.aliasGroups`.
- * Strictly scoped to groups intersecting `seedKeys` so unrelated sessions' overrides are never touched.
- */
-export function expandSessionAliasKeys(overrides: ManualOverrides, seedKeys: Iterable<string>): Set<string> {
+function expandGroups(groups: string[][] | undefined, seedKeys: Iterable<string>): Set<string> {
   const expanded = new Set<string>();
   for (const k of seedKeys) {
     if (isValidKey(k)) expanded.add(k.trim());
   }
-  const groups = overrides.aliasGroups;
   if (!Array.isArray(groups) || groups.length === 0) return expanded;
 
   let changed = true;
@@ -120,6 +124,41 @@ export function expandSessionAliasKeys(overrides: ManualOverrides, seedKeys: Ite
     }
   }
   return expanded;
+}
+
+/**
+ * Expands a session's seed keys with any confirmed alias groups persisted in `overrides.aliasGroups`.
+ * Strictly scoped to groups intersecting `seedKeys` so unrelated sessions' overrides are never touched.
+ */
+export function expandSessionAliasKeys(overrides: ManualOverrides, seedKeys: Iterable<string>): Set<string> {
+  return expandGroups(overrides.aliasGroups, seedKeys);
+}
+
+/**
+ * Expands a target request ID with any confirmed request alias groups persisted in `overrides.requestAliasGroups`.
+ * Strictly scoped to groups intersecting `seedKeys` so unrelated requests are never matched.
+ */
+export function expandRequestAliasKeys(overrides: ManualOverrides, seedKeys: Iterable<string>): Set<string> {
+  return expandGroups(overrides.requestAliasGroups, seedKeys);
+}
+
+function upsertAliasGroup(existing: string[][] | undefined, keys: Set<string>): string[][] | undefined {
+  const remaining = (existing ?? []).filter((g) => !g.some((k) => keys.has(k)));
+  if (keys.size >= 2) {
+    return [...remaining, [...keys].sort()];
+  }
+  return remaining.length > 0 ? remaining : undefined;
+}
+
+function pruneUnreferencedRequestAliasGroups(overrides: ManualOverrides): void {
+  if (!overrides.requestAliasGroups?.length) {
+    delete overrides.requestAliasGroups;
+    return;
+  }
+  const referencedTargets = new Set(Object.values(overrides.merges));
+  const kept = overrides.requestAliasGroups.filter((g) => g.some((reqId) => referencedTargets.has(reqId)));
+  if (kept.length > 0) overrides.requestAliasGroups = kept;
+  else delete overrides.requestAliasGroups;
 }
 
 async function ensurePrivateDir(dirPath: string): Promise<void> {
@@ -141,7 +180,7 @@ export async function saveOverrides(overrides: ManualOverrides, env: NodeJS.Proc
   const filePath = dashboardOverridesPath(env);
   const dir = dirname(filePath);
   await ensurePrivateDir(dir);
-  const tmp = join(dir, `.overrides.json.tmp.${process.pid}.${Date.now()}`);
+  const tmp = join(dir, `.overrides.json.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`);
   await writeFile(tmp, `${JSON.stringify(clean, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   try {
     await chmod(tmp, 0o600);
@@ -209,13 +248,80 @@ export type ResolvedSessionOverrideTarget = {
   canonicalKey: string;
   aliasKeys: string[];
   targetRequestId?: string;
+  targetRequestAliasKeys?: string[];
 };
 
-export async function applyOverrideAction(
+export type OverrideApplyResult = {
+  overrides: ManualOverrides;
+  changed: boolean;
+};
+
+/**
+ * Backfills confirmed session and request alias groups into Alibai's own `overrides.json`
+ * ONLY for sessions/targets that ALREADY have an existing manual override (e.g. legacy v1
+ * `overrides.json` without `aliasGroups`/`requestAliasGroups`) when both IDs are observed together.
+ * Never mutates `merges`, `detaches`, other sessions, or any third-party files; only writes when new
+ * confirmed aliases are discovered.
+ */
+export async function backfillConfirmedAliases(
+  observations: { sessionGroups: string[][]; requestGroups: string[][] },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  const current = await loadOverrides(env);
+  const overriddenSessionKeys = new Set<string>([
+    ...Object.keys(current.merges),
+    ...current.detaches,
+  ]);
+  const overriddenTargetReqIds = new Set<string>(Object.values(current.merges));
+
+  if (overriddenSessionKeys.size === 0 && overriddenTargetReqIds.size === 0) {
+    return false;
+  }
+
+  let dirty = false;
+
+  for (const rawGroup of observations.sessionGroups) {
+    const clean = [...new Set(rawGroup.filter(isValidKey).map((k) => k.trim()))];
+    if (clean.length < 2) continue;
+    const expandedExisting = expandSessionAliasKeys(current, clean);
+    const touchesExistingOverride = [...expandedExisting].some((k) => overriddenSessionKeys.has(k));
+    if (!touchesExistingOverride) continue;
+
+    const alreadyCovered = (current.aliasGroups ?? []).some(
+      (g) => clean.every((k) => g.includes(k)),
+    );
+    if (!alreadyCovered) {
+      current.aliasGroups = upsertAliasGroup(current.aliasGroups, expandedExisting);
+      dirty = true;
+    }
+  }
+
+  for (const rawReqGroup of observations.requestGroups) {
+    const clean = [...new Set(rawReqGroup.filter(isValidKey).map((k) => k.trim()))];
+    if (clean.length < 2) continue;
+    const expandedExisting = expandRequestAliasKeys(current, clean);
+    const touchesExistingTarget = [...expandedExisting].some((k) => overriddenTargetReqIds.has(k));
+    if (!touchesExistingTarget) continue;
+
+    const alreadyCovered = (current.requestAliasGroups ?? []).some(
+      (g) => clean.every((k) => g.includes(k)),
+    );
+    if (!alreadyCovered) {
+      current.requestAliasGroups = upsertAliasGroup(current.requestAliasGroups, expandedExisting);
+      dirty = true;
+    }
+  }
+
+  if (!dirty) return false;
+  await saveOverrides(current, env);
+  return true;
+}
+
+export async function applyOverrideActionWithStatus(
   action: DashboardOverrideAction,
   env: NodeJS.ProcessEnv = process.env,
   resolved?: ResolvedSessionOverrideTarget,
-): Promise<ManualOverrides> {
+): Promise<OverrideApplyResult> {
   const current = await loadOverrides(env);
   if (action.action === "merge" || action.action === "detach" || action.action === "reset") {
     const canonicalKey = resolved?.canonicalKey ?? action.sessionKey;
@@ -225,28 +331,33 @@ export async function applyOverrideAction(
     const remainingGroups = (current.aliasGroups ?? []).filter((g) => !g.some((k) => keySet.has(k)));
 
     if (action.action === "merge") {
+      const targetReqId = resolved?.targetRequestId ?? action.targetRequestId;
       current.detaches = current.detaches.filter((k) => !keySet.has(k));
       for (const k of keySet) delete current.merges[k];
-      current.merges[canonicalKey] = resolved?.targetRequestId ?? action.targetRequestId;
-      if (keySet.size >= 2) {
-        current.aliasGroups = [...remainingGroups, [...keySet].sort()];
-      } else if (remainingGroups.length > 0) {
-        current.aliasGroups = remainingGroups;
-      } else {
-        delete current.aliasGroups;
+      current.merges[canonicalKey] = targetReqId;
+      current.aliasGroups = upsertAliasGroup(remainingGroups, keySet);
+      if (!current.aliasGroups) delete current.aliasGroups;
+
+      const targetSeed = [targetReqId, ...(resolved?.targetRequestAliasKeys ?? [])];
+      const targetReqAliasSet = expandRequestAliasKeys(current, targetSeed);
+      if (targetReqAliasSet.size >= 2) {
+        current.requestAliasGroups = upsertAliasGroup(current.requestAliasGroups, targetReqAliasSet);
       }
+      pruneUnreferencedRequestAliasGroups(current);
     } else if (action.action === "detach") {
       for (const k of keySet) delete current.merges[k];
       current.detaches = current.detaches.filter((k) => !keySet.has(k));
       current.detaches.push(canonicalKey);
-      if (keySet.size >= 2) {
-        current.aliasGroups = [...remainingGroups, [...keySet].sort()];
-      } else if (remainingGroups.length > 0) {
-        current.aliasGroups = remainingGroups;
-      } else {
-        delete current.aliasGroups;
-      }
+      current.aliasGroups = upsertAliasGroup(remainingGroups, keySet);
+      if (!current.aliasGroups) delete current.aliasGroups;
+      pruneUnreferencedRequestAliasGroups(current);
     } else if (action.action === "reset") {
+      const hadMerge = [...keySet].some((k) => Object.prototype.hasOwnProperty.call(current.merges, k));
+      const hadDetach = current.detaches.some((k) => keySet.has(k));
+      if (!hadMerge && !hadDetach) {
+        // Never pretend an unmatched reset succeeded and never mutate disk!
+        return { overrides: current, changed: false };
+      }
       for (const k of keySet) delete current.merges[k];
       current.detaches = current.detaches.filter((k) => !keySet.has(k));
       if (remainingGroups.length > 0) {
@@ -254,6 +365,7 @@ export async function applyOverrideAction(
       } else {
         delete current.aliasGroups;
       }
+      pruneUnreferencedRequestAliasGroups(current);
     }
   } else if (action.action === "add_subtask") {
     const list = current.customSubtasks[action.requestId] ?? [];
@@ -278,7 +390,17 @@ export async function applyOverrideAction(
     if (list.length > 0) current.customSubtasks[action.requestId] = list;
     else delete current.customSubtasks[action.requestId];
   }
-  return saveOverrides(current, env);
+  const saved = await saveOverrides(current, env);
+  return { overrides: saved, changed: true };
+}
+
+export async function applyOverrideAction(
+  action: DashboardOverrideAction,
+  env: NodeJS.ProcessEnv = process.env,
+  resolved?: ResolvedSessionOverrideTarget,
+): Promise<ManualOverrides> {
+  const res = await applyOverrideActionWithStatus(action, env, resolved);
+  return res.overrides;
 }
 
 export async function appendHookEvent(record: HookEventRecord, env: NodeJS.ProcessEnv = process.env): Promise<void> {

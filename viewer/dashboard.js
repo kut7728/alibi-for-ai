@@ -183,14 +183,27 @@
         headers: desktopHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const next = await resp.json();
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch {
+        data = null;
+      }
+      if (!resp.ok || data?.ok === false) {
+        showToast(
+          (typeof data?.error === "string" && data.error.trim()) ||
+            `변경 사항을 저장하지 못했습니다 (HTTP ${resp.status}).`,
+        );
+        return false;
+      }
       lastEtag = resp.headers.get("ETag");
-      state.snapshot = next;
+      state.snapshot = data;
       if (successToast) showToast(successToast);
       renderAll();
+      return true;
     } catch {
       showToast("변경 사항을 저장하지 못했습니다.");
+      return false;
     }
   }
 

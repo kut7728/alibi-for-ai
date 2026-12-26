@@ -395,9 +395,12 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
         }
         const parsed = parseOverrideAction(body.value);
         if (!parsed) return text(400, "Invalid dashboard override request.");
-        const { snapshot: dashSnap, etag } = await dashboardService.applyOverride(parsed);
-        response.setHeader("ETag", etag);
-        return json(dashSnap);
+        const result = await dashboardService.applyOverride(parsed);
+        if (!result.ok) {
+          return json(result, 404);
+        }
+        response.setHeader("ETag", result.etag);
+        return json({ ...result.snapshot, ok: true, changed: true });
       }
       if (path === "/api/dashboard/hooks") {
         if (!desktopTokenBuffer) return text(404, "Not found.");

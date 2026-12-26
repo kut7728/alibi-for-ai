@@ -11,7 +11,13 @@ import {
   type TransitionSnapshotState,
 } from "./graph";
 import { inspectDashboardReadOnlyStatus, type ReadOnlyProviderInfo } from "./hooks";
-import { applyOverrideAction, loadOverrides, readRecentHookEvents, type ResolvedSessionOverrideTarget } from "./storage";
+import {
+  applyOverrideActionWithStatus,
+  backfillConfirmedAliases,
+  loadOverrides,
+  readRecentHookEvents,
+  type ResolvedSessionOverrideTarget,
+} from "./storage";
 import type {
   AppId,
   CollectorBundle,
@@ -129,6 +135,29 @@ export class DashboardService {
       nowMs,
     });
 
+    // Backfill confirmed session/request alias groups ONLY for existing legacy overrides (e.g. v1 files
+    // without aliasGroups) into Alibai's own <dataDir>/dashboard/overrides.json when both IDs are observed together.
+    const sessionGroups: string[][] = [];
+    const requestGroups: string[][] = [];
+    for (const req of requests) {
+      if (
+        !req.id.startsWith("req-item-") &&
+        !req.id.startsWith("req-del-") &&
+        req.aliases &&
+        req.aliases.length > 0
+      ) {
+        requestGroups.push([req.id, ...req.aliases]);
+      }
+      for (const sess of req.activeSessions) {
+        if (sess.aliases && sess.aliases.length > 0) {
+          sessionGroups.push([sess.sessionKey, ...sess.aliases]);
+        }
+      }
+    }
+    if (sessionGroups.length > 0 || requestGroups.length > 0) {
+      await backfillConfirmedAliases({ sessionGroups, requestGroups }, this.env).catch(() => {});
+    }
+
     const { alerts, nextState } = diffDashboardAlerts(this.transitionState, requests, nowIso);
     this.transitionState = nextState;
 
@@ -171,11 +200,17 @@ export class DashboardService {
     targetRequestId?: string,
   ): ResolvedSessionOverrideTarget | undefined {
     let resolvedTarget = targetRequestId;
+    let targetRequestAliasKeys: string[] | undefined;
     if (targetRequestId) {
       const targetReq = snapshot.requests.find(
         (r) => r.id === targetRequestId || (r.aliases ?? []).includes(targetRequestId),
       );
-      if (targetReq) resolvedTarget = targetReq.id;
+      if (targetReq) {
+        resolvedTarget = targetReq.id;
+        if (!targetReq.id.startsWith("req-item-") && !targetReq.id.startsWith("req-del-")) {
+          targetRequestAliasKeys = [...new Set([targetReq.id, ...(targetReq.aliases ?? [])])];
+        }
+      }
     }
 
     for (const req of snapshot.requests) {
@@ -190,17 +225,27 @@ export class DashboardService {
             canonicalKey: sess.sessionKey,
             aliasKeys: [...aliasSet],
             ...(resolvedTarget ? { targetRequestId: resolvedTarget } : {}),
+            ...(targetRequestAliasKeys ? { targetRequestAliasKeys } : {}),
           };
         }
       }
     }
-    return resolvedTarget ? { canonicalKey: sessionKey, aliasKeys: [sessionKey], targetRequestId: resolvedTarget } : undefined;
+    return resolvedTarget
+      ? {
+          canonicalKey: sessionKey,
+          aliasKeys: [sessionKey],
+          targetRequestId: resolvedTarget,
+          ...(targetRequestAliasKeys ? { targetRequestAliasKeys } : {}),
+        }
+      : undefined;
   }
 
-  async applyOverride(action: DashboardOverrideAction): Promise<{ snapshot: DashboardSnapshot; etag: string }> {
+  async applyOverride(action: DashboardOverrideAction): Promise<
+    | { ok: true; changed: true; snapshot: DashboardSnapshot; etag: string }
+    | { ok: false; changed: false; code: "no_matching_override"; error: string }
+  > {
     let resolved: ResolvedSessionOverrideTarget | undefined;
     if (action.action === "merge" || action.action === "detach" || action.action === "reset") {
-      // Refresh snapshot if cache is empty or doesn't contain this session key yet (e.g., wrapper just arrived)
       let snap = this.cachedSnapshot?.snapshot;
       if (snap) {
         resolved = this.resolveSessionFromSnapshot(
@@ -218,9 +263,18 @@ export class DashboardService {
         );
       }
     }
-    await applyOverrideAction(action, this.env, resolved);
+    const { changed } = await applyOverrideActionWithStatus(action, this.env, resolved);
+    if (!changed && action.action === "reset") {
+      return {
+        ok: false,
+        changed: false,
+        code: "no_matching_override",
+        error: "이 세션과 확인된 수동 연결·분리 설정이 없어 초기화하지 않았습니다.",
+      };
+    }
     this.invalidateCache();
-    return this.getSnapshot({ force: true });
+    const { snapshot, etag } = await this.getSnapshot({ force: true });
+    return { ok: true, changed: true, snapshot, etag };
   }
 
   inspectReadOnlyStatus(): ReadOnlyProviderInfo[] {

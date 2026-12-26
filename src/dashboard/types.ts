@@ -193,6 +193,8 @@ export type ManualOverrides = {
   customSubtasks: Record<string, CustomSubtask[]>;
   /** Confirmed same-session alias groups persisted across wrapper loss & restarts (optional, backwards-compatible) */
   aliasGroups?: string[][];
+  /** Confirmed same-request alias groups persisted across target wrapper loss & restarts (optional, backwards-compatible) */
+  requestAliasGroups?: string[][];
 };
 
 export type HookEventRecord = {
