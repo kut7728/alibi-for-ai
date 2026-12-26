@@ -2,11 +2,12 @@ const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { randomBytes, randomUUID } = require("node:crypto");
 const { existsSync } = require("node:fs");
-const { mkdir, mkdtemp, rm } = require("node:fs/promises");
+const { cp, mkdir, mkdtemp, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
 
+const { buildPages } = require("../scripts/build-pages");
 const { startViewer } = require("../dist/viewer");
 const { RunStore } = require("../dist/store");
 const { DashboardService } = require("../dist/dashboard/service");
@@ -804,5 +805,438 @@ test(
     assert.match(roUi.text, /결정 대기를 확인할 수 없음/);
     assert.match(roUi.text, /Cowork VM/);
     assert.equal(roUi.hasSkillsApply, true, "Existing agent skills UI must remain intact");
+  },
+);
+
+test(
+  "macOS overlay titlebar inset, drag-region separation, fullscreen toggle, Case History round-trip, and strict non-macOS/web/Pages isolation",
+  { skip: !chromium || process.platform === "win32", timeout: 45000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "alibai-titlebar-ui-"));
+    const dataDir = join(root, "data");
+    const configDir = join(root, "config");
+    const fakeHome = join(root, "home");
+    await Promise.all([
+      mkdir(dataDir, { recursive: true }),
+      mkdir(configDir, { recursive: true }),
+      mkdir(fakeHome, { recursive: true }),
+    ]);
+
+    const prevData = process.env.ALIBAI_DATA_DIR;
+    const prevConfig = process.env.ALIBAI_CONFIG_DIR;
+    process.env.ALIBAI_DATA_DIR = dataDir;
+    process.env.ALIBAI_CONFIG_DIR = configDir;
+
+    const store = new RunStore(dataDir);
+    const runUuid = randomUUID();
+    await store.start({
+      formatVersion: 2,
+      id: runUuid,
+      title: "Overlay Titlebar Regression Case",
+      platform: "web",
+      createdAt: "2026-12-26T02:00:00.000Z",
+      endedAt: "2026-12-26T02:05:00.000Z",
+      verdict: "pass",
+      summary: "All checks hold.",
+      git: { baseSha: "a".repeat(40), branch: "main", headSha: "b".repeat(40), dirty: false },
+      project: { name: "titlebar-test-repo", commonDir: join(root, "repo/.git"), worktree: join(root, "repo") },
+      steps: [],
+      checks: [
+        {
+          id: randomUUID(),
+          target: "titlebar.layout",
+          input: { platform: "macos" },
+          before: { rows: 2 },
+          after: { rows: 1 },
+          result: "pass",
+        },
+      ],
+    });
+
+    const nowIso = new Date().toISOString();
+    const desktopSessionToken = randomBytes(32).toString("hex");
+    const dashboardService = new DashboardService({
+      env: { ...process.env, ALIBAI_DATA_DIR: dataDir },
+      homeDir: fakeHome,
+      cacheTtlMs: 0,
+      collectors: [
+        async () => ({
+          app: "claude",
+          detected: true,
+          readMode: "ro",
+          durationMs: 1,
+          sessions: [
+            {
+              id: "claude:tb_1",
+              app: "claude",
+              surface: "cli",
+              nativeId: "tb_1",
+              title: "Single-row macOS overlay titlebar",
+              role: "Claude Code",
+              nowWork: "Verifying traffic light alignment",
+              detailSummary: "Verifying single-row titlebar chrome.",
+              status: "running",
+              repo: "titlebar-test-repo",
+              repoKey: "titlebar-test-repo",
+              branch: "fix/macos-overlay-titlebar",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              evidence: "claude:tb_1",
+            },
+          ],
+        }),
+      ],
+    });
+
+    const { server, url } = await startViewer(undefined, { desktopSessionToken, dashboardService });
+    t.after(async () => {
+      await new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      });
+      if (prevData === undefined) delete process.env.ALIBAI_DATA_DIR;
+      else process.env.ALIBAI_DATA_DIR = prevData;
+      if (prevConfig === undefined) delete process.env.ALIBAI_CONFIG_DIR;
+      else process.env.ALIBAI_CONFIG_DIR = prevConfig;
+      await rm(root, { recursive: true, force: true });
+    });
+
+    // Helper to open an isolated tab with a chosen runtime mode
+    async function openWithMode(modeConfig) {
+      const conn = await connectChromium(t, root);
+      if (modeConfig.tauri) {
+        await conn.send(
+          "Page.addScriptToEvaluateOnNewDocument",
+          {
+            source: `
+              window.__tauriListeners = {};
+              window.__emitTauriEvent = (name, payload) => {
+                for (const cb of (window.__tauriListeners[name] || [])) cb({ payload });
+              };
+              window.__TAURI__ = {
+                core: {
+                  invoke: async (cmd) => {
+                    if (cmd === "get_desktop_state") {
+                      return {
+                        appVersion: "0.2.2",
+                        platform: ${JSON.stringify(modeConfig.platform)},
+                        macosOverlayTitlebar: ${JSON.stringify(modeConfig.macosOverlayTitlebar)},
+                        isFullscreen: ${JSON.stringify(Boolean(modeConfig.isFullscreen))},
+                        desktopSessionToken: ${JSON.stringify(desktopSessionToken)},
+                        onboardingCompleted: true,
+                        onboardingSkipped: false,
+                        shouldShowOnboarding: false,
+                        autoCheckUpdates: true,
+                        defaultStartView: "dashboard",
+                        dashboardNotifications: { enabled: true, onDecision: true, onCompleted: true, onFailureOrStalled: true, stalledMinutes: 10 },
+                        reduceTransparency: false,
+                        pendingSettings: null,
+                      };
+                    }
+                    if (cmd === "get_autostart_enabled") return false;
+                    if (cmd === "get_cli_status") return { status: "not_installed", requiresAdmin: false, isAdminUser: true };
+                    if (cmd === "get_updater_status") return { phase: "idle", currentVersion: "0.2.2" };
+                    if (cmd === "get_cli_updater_status") return { phase: "idle", currentCliVersion: "0.10.0" };
+                    return null;
+                  },
+                },
+                event: {
+                  listen: async (name, cb) => {
+                    (window.__tauriListeners[name] ||= []).push(cb);
+                    return () => {};
+                  },
+                },
+              };
+            `,
+          },
+          conn.sessionId,
+        );
+      }
+      await conn.send("Page.navigate", { url: modeConfig.url || url }, conn.sessionId);
+      return conn;
+    }
+
+    // 1. macOS Tauri desktop app
+    const mac = await openWithMode({ tauri: true, platform: "macos", macosOverlayTitlebar: true, isFullscreen: false });
+    await mac.evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 8000;
+        const tick = () => {
+          if (document.querySelector("#workbench #app-titlebar") && document.documentElement.dataset.macosOverlayTitlebar === "true") {
+            return resolve(true);
+          }
+          if (Date.now() > deadline) return reject(new Error("Timed out waiting for macOS dashboard titlebar"));
+          setTimeout(tick, 40);
+        };
+        tick();
+      })
+    `);
+
+    const macDash = await mac.evaluate(`(() => {
+      const tb = document.querySelector("#app-titlebar");
+      const spacer = document.querySelector("#titlebar-drag-spacer");
+      const brand = document.querySelector("#btn-brand-home");
+      const sidebarBtn = document.querySelector("#btn-toggle-sidebar");
+      const casesBtn = document.querySelector("#btn-open-cases");
+      const themeBtn = document.querySelector("#btn-toggle-theme");
+      const settingsBtn = document.querySelector("#btn-open-settings");
+      const inspBtn = document.querySelector("#btn-toggle-inspector");
+      const controls = [brand, sidebarBtn, casesBtn, themeBtn, settingsBtn, inspBtn];
+      const tbRect = tb.getBoundingClientRect();
+      return {
+        platform: document.documentElement.dataset.desktopPlatform,
+        overlay: document.documentElement.dataset.macosOverlayTitlebar,
+        fullscreen: document.documentElement.dataset.windowFullscreen,
+        fakeTrafficLights: document.querySelectorAll(".traffic-lights").length,
+        height: Math.round(tbRect.height),
+        paddingLeft: getComputedStyle(tb).paddingLeft,
+        brandText: brand.textContent.trim(),
+        brandHasSvg: Boolean(brand.querySelector("svg")),
+        brandLeft: Math.round(brand.getBoundingClientRect().left),
+        tbHasDrag: tb.getAttribute("data-tauri-drag-region"),
+        spacerHasDrag: spacer.getAttribute("data-tauri-drag-region"),
+        spacerWidth: Math.round(spacer.getBoundingClientRect().width),
+        anyControlHasDrag: controls.some((c) => c.hasAttribute("data-tauri-drag-region")),
+        allSameRow: controls.every((c) => {
+          const r = c.getBoundingClientRect();
+          return r.top >= tbRect.top && r.bottom <= tbRect.bottom && r.height <= 30;
+        }),
+      };
+    })()`);
+
+    assert.equal(macDash.platform, "macos");
+    assert.equal(macDash.overlay, "true");
+    assert.equal(macDash.fullscreen, "false");
+    assert.equal(macDash.fakeTrafficLights, 0, "Must never render fake HTML traffic lights");
+    assert.equal(macDash.height, 40, "Dashboard titlebar must be single-row 40px");
+    assert.equal(macDash.paddingLeft, "78px", "macOS desktop must reserve native traffic-light inset");
+    assert.equal(macDash.brandText, "alibai");
+    assert.equal(macDash.brandHasSvg, false, "Wordmark only without duplicate brand icon");
+    assert.ok(macDash.brandLeft >= 78, `Expected brand button left >= 78px, got ${macDash.brandLeft}`);
+    assert.equal(macDash.tbHasDrag, "");
+    assert.equal(macDash.spacerHasDrag, "");
+    assert.ok(macDash.spacerWidth > 100, `Expected wide empty drag spacer, got ${macDash.spacerWidth}`);
+    assert.equal(macDash.anyControlHasDrag, false, "Interactive titlebar controls must not carry data-tauri-drag-region");
+    assert.equal(macDash.allSameRow, true, "All titlebar controls must stay cleanly aligned on one 40px row");
+
+    // Interactive buttons in titlebar still work (dark <-> light theme, sidebar toggle, inspector toggle)
+    await mac.evaluate(`document.querySelector("#btn-toggle-theme").click()`);
+    const themeAfterToggle = await mac.evaluate(`({
+      theme: document.documentElement.dataset.theme,
+      height: Math.round(document.querySelector("#app-titlebar").getBoundingClientRect().height),
+      paddingLeft: getComputedStyle(document.querySelector("#app-titlebar")).paddingLeft,
+    })`);
+    assert.ok(themeAfterToggle.theme === "light" || themeAfterToggle.theme === "dark");
+    assert.equal(themeAfterToggle.height, 40);
+    assert.equal(themeAfterToggle.paddingLeft, "78px");
+
+    await mac.evaluate(`document.querySelector("#btn-toggle-sidebar").click()`);
+    assert.equal(await mac.evaluate(`document.querySelector("#workbench").classList.contains("left-collapsed")`), true);
+    await mac.evaluate(`document.querySelector("#btn-toggle-sidebar").click()`);
+    assert.equal(await mac.evaluate(`document.querySelector("#workbench").classList.contains("left-collapsed")`), false);
+
+    // Narrow window (640x840): keeps macOS traffic-light inset AND stays single-row 40px without overlap
+    await mac.send("Emulation.setDeviceMetricsOverride", { width: 640, height: 840, deviceScaleFactor: 1, mobile: false }, mac.sessionId);
+    const macNarrow = await mac.evaluate(`(() => {
+      const tb = document.querySelector("#app-titlebar");
+      const spacer = document.querySelector("#titlebar-drag-spacer");
+      const brand = document.querySelector("#btn-brand-home");
+      const casesBtn = document.querySelector("#btn-open-cases");
+      const inspBtn = document.querySelector("#btn-toggle-inspector");
+      const tbRect = tb.getBoundingClientRect();
+      return {
+        height: Math.round(tbRect.height),
+        paddingLeft: getComputedStyle(tb).paddingLeft,
+        brandLeft: Math.round(brand.getBoundingClientRect().left),
+        spacerWidth: Math.round(spacer.getBoundingClientRect().width),
+        casesTop: Math.round(casesBtn.getBoundingClientRect().top),
+        inspRight: Math.round(inspBtn.getBoundingClientRect().right),
+        overflowX: tb.scrollWidth > tb.clientWidth,
+      };
+    })()`);
+    assert.equal(macNarrow.height, 40);
+    assert.equal(macNarrow.paddingLeft, "78px", "Narrow macOS window must preserve native traffic-light inset");
+    assert.ok(macNarrow.brandLeft >= 78);
+    assert.ok(macNarrow.spacerWidth >= 12);
+    assert.ok(macNarrow.inspRight <= 640);
+    assert.equal(macNarrow.overflowX, false);
+
+    // Fullscreen enter -> removes left traffic-light inset; fullscreen exit -> restores 78px inset
+    await mac.evaluate(`window.__emitTauriEvent("alibai://window-chrome-changed", { platform: "macos", macosOverlayTitlebar: true, isFullscreen: true })`);
+    assert.equal(await mac.evaluate(`getComputedStyle(document.querySelector("#app-titlebar")).paddingLeft`), "14px");
+    await mac.evaluate(`window.__emitTauriEvent("alibai://window-chrome-changed", { platform: "macos", macosOverlayTitlebar: true, isFullscreen: false })`);
+    assert.equal(await mac.evaluate(`getComputedStyle(document.querySelector("#app-titlebar")).paddingLeft`), "78px");
+
+    // Settings overlay clears traffic lights in both wide & narrow widths
+    await mac.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 840, deviceScaleFactor: 1, mobile: false }, mac.sessionId);
+    await mac.evaluate(`document.querySelector("#btn-open-settings").click()`);
+    await mac.evaluate(`new Promise((r) => setTimeout(r, 120))`);
+    const settingsWide = await mac.evaluate(`({
+      sidebarPadTop: getComputedStyle(document.querySelector(".al-settings-sidebar")).paddingTop,
+      sidebarDrag: document.querySelector(".al-settings-sidebar").getAttribute("data-tauri-drag-region"),
+      topbarDrag: document.querySelector(".al-settings-topbar").getAttribute("data-tauri-drag-region"),
+    })`);
+    assert.equal(settingsWide.sidebarPadTop, "46px");
+    assert.equal(settingsWide.sidebarDrag, "");
+    assert.equal(settingsWide.topbarDrag, "");
+
+    await mac.send("Emulation.setDeviceMetricsOverride", { width: 640, height: 840, deviceScaleFactor: 1, mobile: false }, mac.sessionId);
+    assert.equal(await mac.evaluate(`getComputedStyle(document.querySelector(".al-settings-topbar")).paddingLeft`), "78px");
+    await mac.evaluate(`window.AlibaiDesktopUI.closeOverlay()`);
+
+    // Case History (#cases) -> Test Targets (#targets/app) -> Case Detail (#case/<uuid>) -> Dashboard round-trip
+    await mac.send("Emulation.setDeviceMetricsOverride", { width: 720, height: 840, deviceScaleFactor: 1, mobile: false }, mac.sessionId);
+    await mac.evaluate(`document.querySelector("#btn-open-cases").click()`);
+    await mac.evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (!document.documentElement.classList.contains("is-dashboard") && location.hash === "#cases") return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out navigating to #cases"));
+          setTimeout(tick, 40);
+        };
+        tick();
+      })
+    `);
+    const macCasesAppbar = await mac.evaluate(`(() => {
+      const appbar = document.querySelector("header.appbar");
+      const inner = document.querySelector(".appbar-inner");
+      const logo = document.querySelector("header.appbar a.logo");
+      return {
+        appbarDrag: appbar.getAttribute("data-tauri-drag-region"),
+        innerDrag: inner.getAttribute("data-tauri-drag-region"),
+        logoHasDrag: logo.hasAttribute("data-tauri-drag-region"),
+        logoLeft: Math.round(logo.getBoundingClientRect().left),
+      };
+    })()`);
+    assert.equal(macCasesAppbar.appbarDrag, "");
+    assert.equal(macCasesAppbar.innerDrag, "");
+    assert.equal(macCasesAppbar.logoHasDrag, false);
+    assert.ok(macCasesAppbar.logoLeft >= 78, `Expected .appbar logo left >= 78px on macOS at 720px width, got ${macCasesAppbar.logoLeft}`);
+
+    // Case Detail (#case/<uuid>)
+    await mac.evaluate(`location.hash = ${JSON.stringify(`#case/${runUuid}`)}`);
+    await mac.evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.documentElement.classList.contains("is-case-detail") && document.querySelector(".case-header-top")) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out navigating to case detail"));
+          setTimeout(tick, 40);
+        };
+        tick();
+      })
+    `);
+    const macCaseDetail = await mac.evaluate(`({
+      mainPadTop: getComputedStyle(document.querySelector("main#app")).paddingTop,
+      stripHeight: Math.round(document.querySelector(".macos-case-drag-strip").getBoundingClientRect().height),
+      topRowDrag: document.querySelector(".case-header-top").getAttribute("data-tauri-drag-region"),
+    })`);
+    assert.equal(macCaseDetail.mainPadTop, "44px");
+    assert.equal(macCaseDetail.stripHeight, 40);
+    assert.equal(macCaseDetail.topRowDrag, "");
+
+    // Return to Dashboard
+    await mac.evaluate(`location.hash = "#dashboard"`);
+    await mac.evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          if (document.documentElement.classList.contains("is-dashboard") && document.querySelector("#app-titlebar")) return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out returning to dashboard"));
+          setTimeout(tick, 40);
+        };
+        tick();
+      })
+    `);
+    assert.equal(await mac.evaluate(`getComputedStyle(document.querySelector("#app-titlebar")).paddingLeft`), "78px");
+
+    // 2. Non-macOS Desktop (Windows & Linux) -> ZERO macOS traffic-light inset!
+    for (const nonMacPlatform of ["windows", "linux"]) {
+      const nonMac = await openWithMode({
+        tauri: true,
+        platform: nonMacPlatform,
+        macosOverlayTitlebar: false,
+        isFullscreen: false,
+      });
+      await nonMac.evaluate(`
+        new Promise((resolve, reject) => {
+          const deadline = Date.now() + 8000;
+          const tick = () => {
+            if (document.querySelector("#workbench #app-titlebar") && document.documentElement.dataset.desktopPlatform === ${JSON.stringify(nonMacPlatform)}) {
+              return resolve(true);
+            }
+            if (Date.now() > deadline) return reject(new Error("Timed out waiting for non-macOS dashboard"));
+            setTimeout(tick, 40);
+          };
+          tick();
+        })
+      `);
+      assert.equal(await nonMac.evaluate(`document.documentElement.dataset.macosOverlayTitlebar`), undefined);
+      assert.equal(await nonMac.evaluate(`getComputedStyle(document.querySelector("#app-titlebar")).paddingLeft`), "14px");
+
+      await nonMac.send("Emulation.setDeviceMetricsOverride", { width: 720, height: 840, deviceScaleFactor: 1, mobile: false }, nonMac.sessionId);
+      await nonMac.evaluate(`document.querySelector("#btn-open-cases").click()`);
+      await nonMac.evaluate(`new Promise((r) => setTimeout(r, 120))`);
+      assert.equal(
+        await nonMac.evaluate(`getComputedStyle(document.querySelector(".appbar-inner")).paddingLeft`),
+        "16px",
+        `${nonMacPlatform} .appbar-inner must have zero macOS traffic-light inset`,
+      );
+    }
+
+    // 3. Web browser mode (no __TAURI__, e.g. `alibai open --browser`) -> ZERO macOS inset even on macOS host!
+    const browserConn = await openWithMode({ tauri: false });
+    await browserConn.send("Emulation.setDeviceMetricsOverride", { width: 720, height: 840, deviceScaleFactor: 1, mobile: false }, browserConn.sessionId);
+    await browserConn.evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          const inner = document.querySelector(".appbar-inner");
+          if (document.readyState === "complete" && inner && getComputedStyle(inner).minHeight === "56px") return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out loading browser viewer"));
+          setTimeout(tick, 40);
+        };
+        tick();
+      })
+    `);
+    assert.equal(await browserConn.evaluate(`document.documentElement.dataset.macosOverlayTitlebar`), undefined);
+    assert.equal(
+      await browserConn.evaluate(`getComputedStyle(document.querySelector(".appbar-inner")).paddingLeft`),
+      "16px",
+      "Web browser mode must never apply macOS traffic-light inset",
+    );
+
+    // 4. GitHub Pages static demo (built via buildPages into temp dir) -> ZERO macOS inset!
+    const pagesSrc = join(root, "pages-src");
+    await mkdir(pagesSrc, { recursive: true });
+    await Promise.all([
+      cp(join(__dirname, "..", "viewer"), join(pagesSrc, "viewer"), { recursive: true }),
+      cp(join(__dirname, "..", "examples"), join(pagesSrc, "examples"), { recursive: true }),
+    ]);
+    const pagesOut = await buildPages(pagesSrc);
+    const pagesConn = await connectChromium(t, root);
+    const pagesUrl = `file://${join(pagesOut, "index.html")}`;
+    await pagesConn.send("Emulation.setDeviceMetricsOverride", { width: 720, height: 840, deviceScaleFactor: 1, mobile: false }, pagesConn.sessionId);
+    await pagesConn.send("Page.navigate", { url: pagesUrl }, pagesConn.sessionId);
+    await pagesConn.evaluate(`
+      new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const tick = () => {
+          const inner = document.querySelector(".appbar-inner");
+          if (document.readyState === "complete" && inner && getComputedStyle(inner).minHeight === "56px") return resolve(true);
+          if (Date.now() > deadline) return reject(new Error("Timed out loading Pages demo"));
+          setTimeout(tick, 40);
+        };
+        tick();
+      })
+    `);
+    assert.equal(await pagesConn.evaluate(`document.documentElement.dataset.runsUrl`), "./runs.json");
+    assert.equal(await pagesConn.evaluate(`document.documentElement.dataset.macosOverlayTitlebar`), undefined);
+    assert.equal(
+      await pagesConn.evaluate(`getComputedStyle(document.querySelector(".appbar-inner")).paddingLeft`),
+      "16px",
+      "GitHub Pages static demo must never apply macOS traffic-light inset",
+    );
   },
 );
