@@ -301,10 +301,8 @@
         stalledMinutes: 10,
       },
       dashboardPrefsSaving: false,
-      dashboardHooks: null,
-      dashboardHooksBusy: false,
-      dashboardHooksError: null,
-      dashboardHooksRetry: null,
+      dashboardProviders: null,
+      dashboardProvidersBusy: false,
 
       // CLI state
       cliStatus: null,
@@ -6496,61 +6494,30 @@
         submitBtn.disabled = state.skillsBusy || submitTargets.length === 0;
         submitBtn.addEventListener("click", () => void installSelectedSkills(submitTargets));
 
-        if (!state.dashboardHooks && !state.dashboardHooksBusy && state.desktopSessionToken) {
-          void loadDashboardHooks();
+        if (!state.dashboardProviders && !state.dashboardProvidersBusy && state.desktopSessionToken) {
+          void loadDashboardProviders();
         }
-        const hasHookRows = Array.isArray(state.dashboardHooks) && state.dashboardHooks.length > 0;
-        if (hasHookRows || state.dashboardHooksError) {
-          const hookRows = (state.dashboardHooks || []).map((hk) => {
-            const btn = node("button", "al-btn al-btn--sm", hk.installed ? t("stAgentsHookDisable") : t("stAgentsHookEnable"));
-            btn.type = "button";
-            btn.dataset.stHookToggle = hk.app;
-            btn.disabled = state.dashboardHooksBusy || hk.compatible === false;
-            btn.addEventListener("click", () => void toggleDashboardHook(hk.app, !hk.installed));
-            const subText = hk.compatible === false && hk.compatibilityError
-              ? `${hk.compatibilityError} (${hk.configPath})`
-              : (hk.note || hk.configPath);
-            return node("div", "al-st-row al-st-row--keep",
+        if (Array.isArray(state.dashboardProviders) && state.dashboardProviders.length > 0) {
+          const providerRows = state.dashboardProviders.map((prov) => {
+            const badge = node("span", "al-st-badge", t("stAgentsReadOnlyBadge"));
+            badge.dataset.stProviderMode = prov.readMode || "ro";
+            const row = node("div", "al-st-row al-st-row--keep",
               node("div", "al-st-row__main",
-                node("div", "al-st-row__title", `${hk.app} · ${hk.installed ? t("stAgentsHookInstalled") : t("stAgentsHookOff")}`),
-                node("div", "al-st-row__sub", subText),
+                node("div", "al-st-row__title", `${prov.label || prov.app} · ${prov.detected ? t("stAgentsProviderDetected") : t("stAgentsProviderNotDetected")}`),
+                node("div", "al-st-row__sub", `${prov.summary}${prov.limitation ? ` ${prov.limitation}` : ""}`),
               ),
-              node("div", "al-st-row__ctl", btn),
+              node("div", "al-st-row__ctl", badge),
             );
+            row.dataset.stDashboardProvider = prov.app;
+            return row;
           });
-          const hookChildren = [node("div", "al-st-rows", ...hookRows)];
-          if (state.dashboardHooksError) {
-            const retryBtn = state.dashboardHooksRetry
-              ? (() => {
-                  const rb = node("button", "al-btn al-btn--sm", "다시 시도");
-                  rb.type = "button";
-                  rb.dataset.stHooksRetry = "true";
-                  rb.disabled = state.dashboardHooksBusy;
-                  rb.addEventListener("click", () => {
-                    const target = state.dashboardHooksRetry;
-                    if (target) void toggleDashboardHook(target.app, target.enabled);
-                  });
-                  return rb;
-                })()
-              : null;
-            const errBox = node("div", "al-st-row al-st-row--keep",
-              node("div", "al-st-row__main",
-                node("div", "al-st-row__title", "훅 설정 변경 실패"),
-                node("div", "al-st-row__sub", state.dashboardHooksError),
-              ),
-              ...(retryBtn ? [node("div", "al-st-row__ctl", retryBtn)] : []),
-            );
-            errBox.dataset.stHooksError = "true";
-            errBox.setAttribute("role", "alert");
-            hookChildren.push(errBox);
-          }
-          paneCol.append(
-            buildSettingsSection(
-              t("stAgentsHooksGroup"),
-              node("div", "", ...hookChildren),
-              { subtitle: t("stAgentsHooksSub") },
-            ),
+          const readOnlySection = buildSettingsSection(
+            t("stAgentsReadOnlyGroup"),
+            node("div", "al-st-rows", ...providerRows),
+            { subtitle: t("stAgentsReadOnlySub") },
           );
+          readOnlySection.dataset.stDashboardReadonly = "true";
+          paneCol.append(readOnlySection);
         }
 
         paneFooter = node("div", "al-settings-pane-footer",
@@ -7793,78 +7760,21 @@
       }
     }
 
-    async function loadDashboardHooks() {
-      if (!state.desktopSessionToken || state.dashboardHooksBusy) return;
-      state.dashboardHooksBusy = true;
+    async function loadDashboardProviders() {
+      if (!state.desktopSessionToken || state.dashboardProvidersBusy) return;
+      state.dashboardProvidersBusy = true;
       try {
         const resp = await fetch("./api/dashboard/hooks", {
           headers: { "X-Alibai-Desktop-Token": state.desktopSessionToken },
         });
         if (resp.ok) {
           const data = await resp.json();
-          state.dashboardHooks = Array.isArray(data?.hooks) ? data.hooks : [];
+          state.dashboardProviders = Array.isArray(data?.providers) ? data.providers : [];
         }
       } catch {
-        // Leave hooks null if endpoint unavailable.
+        // Leave providers null if endpoint unavailable.
       } finally {
-        state.dashboardHooksBusy = false;
-        renderForSettingsTabs(["agents"]);
-      }
-    }
-
-    async function toggleDashboardHook(app, enabled) {
-      if (!state.desktopSessionToken || state.dashboardHooksBusy) return;
-      state.dashboardHooksBusy = true;
-      state.dashboardHooksError = null;
-      state.dashboardHooksRetry = null;
-      renderForSettingsTabs(["agents"]);
-      try {
-        const current = Array.isArray(state.dashboardHooks)
-          ? state.dashboardHooks.find((h) => h.app === app)
-          : null;
-        const payload = {
-          app,
-          enabled,
-          ...(current?.configVersion ? { expectedVersion: current.configVersion } : {}),
-        };
-        const resp = await fetch("./api/dashboard/hooks/toggle", {
-          method: "POST",
-          headers: {
-            "X-Alibai-Desktop-Token": state.desktopSessionToken,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(payload),
-        });
-        let data = null;
-        try {
-          data = await resp.json();
-        } catch {
-          data = null;
-        }
-        if (Array.isArray(data?.hooks) && data.hooks.length > 0) state.dashboardHooks = data.hooks;
-        if (resp.ok) {
-          state.dashboardHooksError = null;
-          state.dashboardHooksRetry = null;
-          window.AlibaiDashboard?.refresh?.();
-        } else {
-          const fallbackMsg =
-            resp.status === 409
-              ? "설정 파일이 외부에서 변경되었습니다. 최신 상태로 갱신했으니 다시 시도하세요."
-              : resp.status === 422
-                ? "설정 파일 구조가 호환되지 않아 자동 수정할 수 없습니다."
-                : `훅 설정 변경 실패 (HTTP ${resp.status})`;
-          const errMsg = (typeof data?.error === "string" && data.error.trim()) || fallbackMsg;
-          state.dashboardHooksError = errMsg;
-          state.dashboardHooksRetry = resp.status === 422 ? null : { app, enabled };
-          showToast(errMsg, "fail");
-        }
-      } catch (err) {
-        const errMsg = `훅 설정을 변경하지 못했습니다: ${err?.message || err}`;
-        state.dashboardHooksError = errMsg;
-        state.dashboardHooksRetry = { app, enabled };
-        showToast(errMsg, "fail");
-      } finally {
-        state.dashboardHooksBusy = false;
+        state.dashboardProvidersBusy = false;
         renderForSettingsTabs(["agents"]);
       }
     }

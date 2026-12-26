@@ -108,7 +108,7 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
       app: "codex",
       detected,
       readMode: "ro",
-      limitationNote: "실시간 권한 승인 대기(waitingOnApproval)는 설정의 옵트인 훅(~/.codex/hooks.json) 연결 시 감지됩니다.",
+      limitationNote: "Codex 실시간 권한 승인 대기(waitingOnApproval)는 읽기 전용 모드에서 확인할 수 없습니다.",
       sessions: [],
       durationMs: Date.now() - started,
     };
@@ -285,7 +285,7 @@ export async function collectCodex(options: CodexCollectorOptions = {}): Promise
       questionOptions = question.options;
     } else if (latestTurn?.status === "inProgress") {
       status = "running";
-      limitationNote = "Codex 순수 읽기 전용 모드에서는 실행 중 명령과 권한 승인 대기를 구분할 수 없습니다(옵트인 훅으로 보강 가능).";
+      limitationNote = "Codex 읽기 전용 모드에서는 실행 중 명령과 실시간 권한 승인 대기(waitingOnApproval)를 구분할 수 없습니다.";
     } else if (latestTurn?.status === "failed" || latestTurn?.status === "interrupted") {
       status = "failed";
     } else if (looksLikePlainTextQuestion(lastText)) {

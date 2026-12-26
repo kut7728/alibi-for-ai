@@ -7,7 +7,6 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { basename, extname, join, resolve } from "node:path";
 import { resolveAssetsDir } from "./assets";
 import { parseCleanupRequest, runDesktopCleanup } from "./cleanup";
-import { HookConfigError, isHookAppId } from "./dashboard/hooks";
 import { DashboardService } from "./dashboard/service";
 import { parseOverrideAction } from "./dashboard/storage";
 import { buildDeepLinkUrl, launchDesktopDeepLink, resolveDesktopAppForOpen } from "./desktop-app";
@@ -407,46 +406,7 @@ export async function startViewer(root?: string, options: StartViewerOptions = {
           response.setHeader("Allow", "GET");
           return text(405, "Method not allowed.");
         }
-        return json({ hooks: await dashboardService.inspectHooks() });
-      }
-      if (path === "/api/dashboard/hooks/toggle") {
-        if (!desktopTokenBuffer) return text(404, "Not found.");
-        if (request.method !== "POST") {
-          response.setHeader("Allow", "POST");
-          return text(405, "Method not allowed.");
-        }
-        if (!hasValidDesktopToken() || !hasStrictOrigin) return text(403, "Forbidden.");
-        if (contentType() !== "application/json") {
-          return text(415, "Expected application/json.");
-        }
-        const body = await readJson(request);
-        if ("status" in body) {
-          request.resume();
-          return text(body.status, "Invalid hook toggle request.");
-        }
-        const rec = body.value as Record<string, unknown> | null;
-        if (
-          !rec ||
-          typeof rec !== "object" ||
-          Array.isArray(rec) ||
-          !isHookAppId(rec.app) ||
-          typeof rec.enabled !== "boolean" ||
-          (rec.expectedVersion !== undefined && typeof rec.expectedVersion !== "string")
-        ) {
-          return text(400, "Invalid hook toggle request.");
-        }
-        try {
-          const updated = await dashboardService.setOptInHook(rec.app, rec.enabled, rec.expectedVersion);
-          return json({ hook: updated, hooks: await dashboardService.inspectHooks() });
-        } catch (err) {
-          if (err instanceof HookConfigError) {
-            return json(
-              { error: err.message, code: err.code, hooks: await dashboardService.inspectHooks() },
-              err.status,
-            );
-          }
-          return json({ error: err instanceof Error ? err.message : "Failed to update hook config.", code: "failed" }, 500);
-        }
+        return json({ readOnly: true, providers: dashboardService.inspectReadOnlyStatus() });
       }
       if (path === "/api/devices") {
         if (request.method === "GET") return json(await loadDeviceState(root));
