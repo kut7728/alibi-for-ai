@@ -150,6 +150,8 @@ For physical devices, split APKs, and web apps served by a local or hosted serve
 2. **Choose what to share.** Check individual exhibits or use **Select all** above the timeline. The sticky toolbar at the bottom shows the selection count and lets you clear it.
 3. **Export the report.** Choose **HTML report** to save a self-contained file (with **Reveal in Finder** in the desktop app) containing the case summary, selected screenshots, logic checks, and comments. Choose **PDF** to open the native macOS print dialog and save as PDF.
 
+Outside text fields, **←**/**→** move to the previous or next case and **j**/**k** to the next or previous exhibit in the timeline.
+
 All runs recorded on this Mac are stored locally in `~/.local/share/alibai/runs/<run-id>/` (following `XDG_DATA_HOME` or an absolute `ALIBAI_DATA_DIR`), so the Alibai desktop app automatically collects and filters cases across every repository and linked Git worktree on your machine. To share a case itself with another person, copy its `<run-id>/` folder (`run.json`, `screenshots/`, and any `comments.json`); the recipient can import it with `alibai runs import --from <path>` and view it in Alibai. Existing per-worktree `.alibai/runs/` folders can be imported explicitly without touching the originals using `alibai runs import`. Comments you write in the live web demo stay in your browser.
 
 <a name="record-test-evidence"></a>

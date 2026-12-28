@@ -21,6 +21,19 @@ function hidePopoverSafely(el) {
   }
 }
 
+const navigationShortcuts = { ArrowLeft: "previousCase", ArrowRight: "nextCase", j: "nextExhibit", k: "previousExhibit" };
+
+// Case and exhibit shortcuts. They never fire while someone types in a field, works a menu or slider, or has a dialog open.
+function navigationShortcut(event, root = globalThis.document) {
+  if (!Object.hasOwn(navigationShortcuts, event.key)) return null;
+  if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return null;
+  const target = event.target;
+  if (target?.isContentEditable) return null;
+  if (target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="menu"], [role="slider"], [role="radiogroup"]')) return null;
+  if (root?.querySelector?.("dialog[open]")) return null;
+  return navigationShortcuts[event.key];
+}
+
 const demoCommentChanges = new Map();
 let pendingCommentSaves = 0;
 let commentRevision = 0;

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add viewer keyboard shortcuts outside text fields and dialogs: `←` / `→` open the previous or next case (like the case pager) and `j` / `k` focus the next or previous exhibit in the timeline, in the local viewer and the GitHub Pages demo. [#33](https://github.com/kut7728/alibi-for-ai/issues/33)
+
 ## [0.10.0] - 2026-12-10
 
 ### Added
